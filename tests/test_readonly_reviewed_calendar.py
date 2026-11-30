@@ -157,6 +157,132 @@ def test_actual_session_owner_bounds_optin_before_runtime(owned, instant, allowe
         os.environ.clear(); os.environ.update(before); cfg.set_config_overrides(overrides)
 
 
+def _calendar_clock(instant):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(instant)
+    return Clock
+
+
+@pytest.fixture
+def december_benchmark(owned):
+    path, _, blob, digest = owned['_december_benchmark_review']()
+    receipt = REPO / path
+    target = owned['repo'] / path
+    source = receipt.read_bytes()
+    target.write_bytes(source)
+
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=owned['repo'], text=True).strip()
+
+    def commit(message):
+        git('add', '.')
+        git('-c', 'user.name=Fixture', '-c', 'user.email=x@example.invalid', 'commit', '-qm', message)
+        return git('rev-parse', 'HEAD')
+
+    evidence_commit = commit('reviewed December evidence')
+    (owned['repo'] / 'integration').write_text('candidate loader', encoding='utf-8')
+    owned['expected'] = commit('integration follows evidence')
+    # Anchor the test to the real reviewed bytes, with a fixture-specific
+    # commit that lets the actual Git ancestry and blob comparisons run.
+    assert git('hash-object', '--no-filters', path) == blob
+    owned['_december_benchmark_review'] = lambda: (path, evidence_commit, blob, digest)
+    owned.update(benchmark_capture=True, datetime=_calendar_clock('2026-12-01T14:55:00+00:00'),
+        december_path=target, december_commit=evidence_commit, commit=commit)
+    return owned
+
+
+def test_december_review_binds_only_benchmark_and_uses_exchange_date(december_benchmark):
+    ns = december_benchmark
+    env = build_safe_readonly_env(dict(IBKR_CLIENT_ID='71', IBKR_HOST='127.0.0.1', IBKR_PORT='7497'))
+    load = ns['reviewed_calendar_environment']
+    updates, enrollment = load(ns['repo'], True, env, ns['expected'])
+    assert enrollment['review_commit'] == ns['december_commit']
+    assert updates['ROSS_NEXT_SESSION_CATALYST_ENABLED'] == 'false'
+    assert (updates['MARKET_HOLIDAYS'], updates['MARKET_HALF_DAYS'], updates['MARKET_EARLY_CLOSE_TIME']) == (
+        '2026-12-25', '2026-12-24', '13:00')
+    coverage = json.loads(updates['MARKET_SESSION_COVERAGE'])
+    assert (min(coverage['days']), max(coverage['days'])) == ('2026-11-30', '2026-12-31')
+    raw = ns['december_path'].read_bytes().replace(b'\r\n', b'\n')
+    ns['december_path'].write_bytes(raw.replace(b'\n', b'\r\n'))
+    assert load(ns['repo'], True, env, ns['expected'])[0] == updates
+    ns['datetime'] = _calendar_clock('2026-12-01T02:00:00+00:00')  # November 30 in New York.
+    november, note = load(ns['repo'], True, env, ns['expected'])
+    assert november['MARKET_HOLIDAYS'] == '2026-11-26'
+    assert november['MARKET_HALF_DAYS'] == '2026-11-27'
+    assert note['review_commit'] == '196c45f0c34749aa17d74c67022656d0e6837f60'
+    assert november['ROSS_NEXT_SESSION_CATALYST_ENABLED'] == 'false'
+    ns.update(datetime=_calendar_clock('2026-12-01T14:55:00+00:00'), benchmark_capture=False)
+    standard, note = load(ns['repo'], True, env, ns['expected'])
+    assert standard == dict(november, ROSS_NEXT_SESSION_CATALYST_ENABLED='true')
+
+
+@pytest.mark.parametrize('instant,allowed', [
+    ('2026-12-01T14:45:59+00:00', False),
+    ('2026-12-01T14:46:00+00:00', True),
+    ('2026-12-05T14:55:00+00:00', False),
+    ('2026-12-24T15:20:59.999999+00:00', True),
+    ('2026-12-24T15:21:00+00:00', False),
+    ('2026-12-25T14:55:00+00:00', False),
+    ('2026-12-28T14:55:00+00:00', True),
+    ('2026-12-31T14:55:00+00:00', True),
+    ('2027-01-01T14:55:00+00:00', False),
+])
+def test_december_benchmark_opening_retains_original_envelope(december_benchmark, instant, allowed):
+    ns = december_benchmark
+    before = dict(os.environ)
+    overrides = dict(cfg._CONFIG_OVERRIDES)
+    ns.update(runtime_seconds=180, datetime=_calendar_clock(instant))
+    try:
+        if instant.startswith('2027'):
+            with pytest.raises(SystemExit, match='outside reviewed calendar coverage'):
+                scrub(ns, True)
+            return
+        scrub(ns, True)
+        cfg.set_config_overrides({})
+        if not allowed:
+            with pytest.raises(SystemExit):
+                ns['session_check']()
+            return
+        ns['session_check']()
+        from src.market_data.session_pct_change import covered_opening_window
+        window = covered_opening_window(ns['datetime'].now(timezone.utc))
+        if instant.startswith('2026-12-01'):
+            assert window.previous_session == '2026-11-30'
+        if instant.startswith('2026-12-24'):
+            assert window.current_close.isoformat() == '2026-12-24T18:00:00+00:00'
+        if instant.startswith('2026-12-28'):
+            assert window.previous_session == '2026-12-24'
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+        cfg.set_config_overrides(overrides)
+
+
+@pytest.mark.parametrize('change,match', [
+    ('checkout_bytes', 'evidence bytes differ'),
+    ('committed_receipt', 'calendar Git blob differs'),
+    ('commit_missing', 'evidence commit is not bound'),
+    ('source_owner', 'source owner changed'),
+])
+def test_december_benchmark_refuses_changed_source_pins(december_benchmark, change, match):
+    ns = december_benchmark
+    env = build_safe_readonly_env(dict(IBKR_CLIENT_ID='71', IBKR_HOST='127.0.0.1', IBKR_PORT='7497'))
+    if change in ('checkout_bytes', 'committed_receipt'):
+        ns['december_path'].write_bytes(b'{}')
+        if change == 'committed_receipt':
+            ns['expected'] = ns['commit']('replace reviewed bytes')
+    elif change == 'commit_missing':
+        path, _, blob, digest = ns['_december_benchmark_review']()
+        ns['_december_benchmark_review'] = lambda: (path, '0' * 40, blob, digest)
+    else:
+        (ns['repo'] / 'src/core/time/calendar_session.py').write_text('# owner changed')
+        ns['expected'] = ns['commit']('change reviewed owner')
+    with pytest.raises(SystemExit, match=match):
+        ns['reviewed_calendar_environment'](ns['repo'], True, env, ns['expected'])
+
+
 @pytest.mark.parametrize('args,seconds,enrolled',[
     ([],180,False),(['900'],900,False),(['--reviewed-calendar'],180,True),
     (['900','--reviewed-calendar'],900,True),
