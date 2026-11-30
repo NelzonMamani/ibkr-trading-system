@@ -2133,12 +2133,16 @@ def benchmark_private_console(directory):
     return capture()
 
 
-def benchmark_json_bytes(value):
-    """Original detached datetime representation shared by the offline owner."""
+def benchmark_json_bytes(value, *, retain_sdk_decimals=False):
+    """Encode benchmark facts, with exact Decimal tags only for private evidence."""
     from datetime import datetime as DateTimeType
+    from decimal import Decimal
+
     def encode(item):
         if isinstance(item, DateTimeType):
             return {"datetime": item.isoformat(), "fold": item.fold}
+        if retain_sdk_decimals and type(item) is Decimal and item.is_finite():
+            return {"decimal": str(item)}
         if is_dataclass(item):
             return asdict(item)
         if hasattr(item, "__dict__"):
@@ -2328,7 +2332,8 @@ def collect_benchmark_capture(*, manager, private_directory, shared_directory, _
                         facts["daily_history"] = asdict(daily)
                         if not isinstance(daily, HistoricalDataResult):
                             raise BenchmarkCaptureRefused("REFERENCE_SOURCE_TYPE_UNKNOWN")
-                        benchmark_private_write(private_directory, symbol+"-daily.json", benchmark_json_bytes(daily))
+                        benchmark_private_write(private_directory, symbol+"-daily.json",
+                            benchmark_json_bytes(daily, retain_sdk_decimals=True))
                         # Native formatDate1 DAILY dates are original YYYYMMDD
                         # literals. Never trim a valid prefix from malformed data.
                         for bar in daily:
@@ -2357,7 +2362,8 @@ def collect_benchmark_capture(*, manager, private_directory, shared_directory, _
                             completed_opening=True, expected_client=client,
                             expected_connection_epoch=epoch, qualified_contract=contract, expected_identity=identity)
                         facts["opening_history"] = asdict(history)
-                        benchmark_private_write(private_directory, symbol+"-opening.json", benchmark_json_bytes(history))
+                        benchmark_private_write(private_directory, symbol+"-opening.json",
+                            benchmark_json_bytes(history, retain_sdk_decimals=True))
                         _benchmark_scope(manager, client, epoch, generation, window_fingerprint=window.fingerprint, expected_accounts=original_accounts)
                         quote, quality = MarketDataSnapshotManager(market).get_snapshot(contract,
                             expected_client=client, expected_connection_epoch=epoch, single_attempt=True,
@@ -2415,7 +2421,7 @@ def collect_benchmark_capture(*, manager, private_directory, shared_directory, _
                 finally:
                     facts["elapsed_seconds"] = time.monotonic() - started
                     try:
-                        raw = benchmark_json_bytes(facts)
+                        raw = benchmark_json_bytes(facts, retain_sdk_decimals=True)
                     except (ValueError, TypeError):
                         # Malformed source values stay distinguishable; they are
                         # raw diagnostic representations, never offline inputs.
