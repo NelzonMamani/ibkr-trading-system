@@ -170,11 +170,13 @@ def december_benchmark(owned):
     path, _, blob, digest = owned['_december_benchmark_review']()
     receipt = REPO / path
     target = owned['repo'] / path
-    source = receipt.read_bytes()
+    source = receipt.read_bytes().replace(b'\r\n', b'\n')
     target.write_bytes(source)
 
     def git(*args):
         return subprocess.check_output(['git', *args], cwd=owned['repo'], text=True).strip()
+
+    git('config', '--local', 'core.autocrlf', 'input')
 
     def commit(message):
         git('add', '.')
