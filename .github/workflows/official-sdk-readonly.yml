@@ -6,17 +6,22 @@ on:
       - '.github/workflows/official-sdk-readonly.yml'
       - 'src/ibkr/**'
       - 'src/adapters/brokers/ibkr/ibkr_client.py'
+      - 'src/adapters/data/historical_data_provider.py'
       - 'src/core/engines/trade_lifecycle_engine.py'
       - 'src/execution/execution_engine.py'
       - 'src/domain/volume_evidence.py'
+      - 'src/strategies/statistical_intraday_momentum/signal_engine/features.py'
       - 'scripts/certification/*official_sdk*'
       - 'scripts/certification/*quote_transport*'
       - 'scripts/certification/capture_tws_volume_display.ps1'
+      - 'scripts/certification/pr1040_real_readonly_runtime_observation_adapter.py'
       - 'scripts/certification/ross_paper_release_operator.py'
       - 'docs/ross/ORDINARY_RTH_PAPER_LOCAL_EXECUTION.ps1.in'
       - 'tests/test_ross_paper_release.py'
       - 'tests/test_native_stop_price_prerequisite.py'
       - 'tests/test_completed_daily_volume.py'
+      - 'tests/test_benchmark_capture_profile.py'
+      - 'tests/test_benchmark_completed_opening_history.py'
       - 'tests/test_official_sdk*'
 
 jobs:
@@ -57,8 +62,9 @@ jobs:
               tests\test_official_sdk_commission_presence.py tests\test_official_sdk_paper_lifecycle.py `
               tests\test_official_sdk_local_fee_settlement.py `
               tests\test_completed_daily_volume.py `
+              tests\test_benchmark_capture_profile.py tests\test_benchmark_completed_opening_history.py `
               tests\test_pr1090_evidence_safety.py::test_enum_values_redact_before_freeform_siblings_without_copying_shared_metadata `
               tests\test_pr1090_evidence_safety.py::test_enum_in_account_field_registers_its_value_before_sibling_redaction `
               tests\test_ross_paper_release.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host 'OFFICIAL_SDK_COMPATIBILITY_CONTROLS_PASSED: verified source/protobuf, unchanged base environment, READ_ONLY and LIVE denial, PAPER account scope, owned serializers, decoder fee presence and memory-only one-share lifecycle.'
+          Write-Host 'OFFICIAL_SDK_COMPATIBILITY_CONTROLS_PASSED: verified source/protobuf, unchanged base environment, READ_ONLY and LIVE denial, PAPER account scope, owned benchmark history and snapshots, decoder fee presence and memory-only one-share lifecycle.'
