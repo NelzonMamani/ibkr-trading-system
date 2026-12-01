@@ -174,11 +174,12 @@ $frameFunctions = @($ast.FindAll({ param($node)
 }, $true))
 if ($frameFunctions.Count -ne 3) { throw 'ACTUAL_FRAME_COMPARISON_CONTRACT_NOT_FOUND' }
 $frameHarness = [ScriptBlock]::Create(@'
-param([object[]]$Manifest, [object]$Received, [string]$Failure, [string]$Code, [object]$At)
+param([object[]]$Manifest, [object]$Received, [string]$Failure, [string]$Code,
+    [object]$At, [object]$ReportedAt = $At)
 '@ + "`n" + (($frameFunctions | ForEach-Object { $_.Extent.Text }) -join "`n") + "`n" + @'
 $receivedTime = ConvertTo-VolumeEvidenceTime $Received
 if ($null -eq $receivedTime) { return }
-$before = Get-VolumeDisplayInterruptionTime -Failure $Failure -Code $Code -RecordedAt $At
+$before = Get-VolumeDisplayInterruptionTime -Failure $Failure -Code $Code -RecordedAt $ReportedAt -NotBefore $At
 if ($Failure -and $null -eq $before) { return }
 Get-VolumeComparisonFrames -Manifest $Manifest -Received $receivedTime -Before $before
 '@)
@@ -226,6 +227,12 @@ foreach ($case in @(
 $boundary = @($manifest[2],$manifest[3])
 $retained = @(& $frameHarness -Manifest $boundary -Received $sample -Failure 'InvalidOperationException' -Code 'TWS_DISPLAY_OBSCURED' -At $late)
 if ($retained.Count) { throw 'POST_INTERRUPTION_OR_BOUNDARY_FRAME_ADMITTED' }
+foreach ($unproven in @($null, '2026-12-01T14:40:02', $sample.AddSeconds(3).ToString('o'))) {
+    if (@(& $frameHarness -Manifest $manifest -Received $sample -Failure 'InvalidOperationException' `
+            -Code 'TWS_DISPLAY_OBSCURED' -At $unproven -ReportedAt $late).Count) {
+        throw 'UNVERIFIED_FAILED_READ_START_ADMITTED'
+    }
+}
 
 # Exercise the exact JSON decoder path. PowerShell editions may promote ISO
 # text to a timezone-aware DateTime. One tick is 100 ns.
@@ -337,6 +344,31 @@ public static class SyntheticVolumeFrames {
     }
     public static VolumeDisplayRecorder Slow(string path) {
         return new VolumeDisplayRecorder(path, delegate { Thread.Sleep(500); return new Bitmap(120, 50); });
+    }
+}
+public sealed class InterruptedVolumeSequence : IDisposable {
+    readonly ManualResetEvent permitFailure = new ManualResetEvent(false);
+    public readonly VolumeDisplayRecorder Recorder;
+    public DateTimeOffset DetectedAt;
+    public DateTimeOffset SampleAfterDetection;
+    int reads;
+
+    public InterruptedVolumeSequence(string path) {
+        Recorder = new VolumeDisplayRecorder(path, delegate {
+            if (reads++ == 0) return new Bitmap(120, 50);
+            if (!permitFailure.WaitOne(5000)) throw new InvalidOperationException("Synthetic timing control timed out");
+            DetectedAt = DateTimeOffset.UtcNow;
+            Thread.Sleep(40);
+            SampleAfterDetection = DateTimeOffset.UtcNow;
+            Thread.Sleep(40);
+            throw new InvalidOperationException("TWS_DISPLAY_FOREGROUND_CHANGED");
+        });
+    }
+    public void AllowFailure() { permitFailure.Set(); }
+    public void Dispose() {
+        permitFailure.Set();
+        try { Recorder.Dispose(); }
+        finally { permitFailure.Dispose(); }
     }
 }
 '@
@@ -510,7 +542,8 @@ try {
     $good.Stop(); $before = $good.Count
     Start-Sleep -Milliseconds 600
     $good.Stop()
-    if ($good.Count -ne $before -or $good.Count -lt 1 -or $good.Failure -or $good.FailureCode -or $good.UTCFailureAt) {
+    if ($good.Count -ne $before -or $good.Count -lt 1 -or $good.Failure -or $good.FailureCode -or
+        $good.UTCFailureAt -or $good.UTCFailureNotBefore) {
         throw 'STOP_DID_NOT_JOIN_FRAME_OWNER'
     }
     $rows = @(Get-Content -LiteralPath (Join-Path $goodPath 'frames.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
@@ -530,7 +563,7 @@ try {
     $failed.Stop()
     $failureEnded = [datetimeoffset]::UtcNow
     $failedAt = [datetimeoffset]::Parse($failed.UTCFailureAt)
-    if ($failed.FailureCode -cne 'DISPLAY_CAPTURE_FAILED' -or $failedAt -lt $failureBegan -or
+    if ($failed.FailureCode -cne 'DISPLAY_CAPTURE_FAILED' -or $failed.UTCFailureNotBefore -or $failedAt -lt $failureBegan -or
         $failedAt -gt $failureEnded -or $failedAt.Offset -ne [timespan]::Zero) { throw 'UNKNOWN_CAPTURE_ERROR_NOT_SANITIZED_OR_TIMED' }
     $savedFailureAt = $failed.UTCFailureAt
     $failed.Stop()
@@ -552,9 +585,46 @@ foreach ($code in @('TWS_DISPLAY_IDENTITY_UNAVAILABLE', 'TWS_DISPLAY_MINIMIZED',
             $knownAt -lt $failureBegan -or $knownAt -gt $failureEnded -or $knownAt.Offset -ne [timespan]::Zero) {
             throw 'KNOWN_CAPTURE_FAILURE_CODE_OR_TIME_LOST'
         }
+        if ($code -cin @('TWS_DISPLAY_FOREGROUND_CHANGED', 'TWS_DISPLAY_OBSCURED')) {
+            $lower = [datetimeoffset]::Parse($known.UTCFailureNotBefore)
+            if ($lower -lt $failureBegan -or $lower -gt $knownAt -or $lower.Offset -ne [timespan]::Zero) {
+                throw 'KNOWN_INTERRUPTION_FAILED_READ_START_LOST'
+            }
+        } elseif ($known.UTCFailureNotBefore) { throw 'NON_INTERRUPTION_EXPOSED_FAILED_READ_START' }
         $known.Stop()
     } finally { $known.Dispose() }
 }
+$timingPath = Join-Path $root 'interruption-order'
+$timing = [InterruptedVolumeSequence]::new($timingPath)
+try {
+    if (!$timing.Recorder.Start(3000)) { throw 'INTERRUPTION_TIMING_CONTROL_NOT_READY' }
+    $timing.AllowFailure()
+    $deadline = [datetime]::UtcNow.AddSeconds(3)
+    while (!$timing.Recorder.Failure -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+    $timing.Recorder.Stop()
+    $timingRows = @(Get-Content -LiteralPath (Join-Path $timingPath 'frames.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    if ($timingRows.Count -ne 1 -or $timing.Recorder.Failure -cne 'InvalidOperationException' -or
+        $timing.Recorder.FailureCode -cne 'TWS_DISPLAY_FOREGROUND_CHANGED') {
+        throw 'INTERRUPTION_TIMING_CONTROL_DID_NOT_CAPTURE_AND_FAIL'
+    }
+    $frameEnd = [datetimeoffset]::Parse($timingRows[0].finished_utc)
+    $lower = [datetimeoffset]::Parse($timing.Recorder.UTCFailureNotBefore)
+    $reported = [datetimeoffset]::Parse($timing.Recorder.UTCFailureAt)
+    if ($frameEnd -ge $lower -or $lower -gt $timing.DetectedAt -or
+        $timing.DetectedAt -ge $timing.SampleAfterDetection -or $timing.SampleAfterDetection -ge $reported) {
+        throw 'INTERRUPTION_TIMING_CONTROL_NOT_ORDERED'
+    }
+    $timingArgs = @{
+        Manifest=$timingRows; Failure=$timing.Recorder.Failure; Code=$timing.Recorder.FailureCode
+        At=$timing.Recorder.UTCFailureNotBefore; ReportedAt=$timing.Recorder.UTCFailureAt
+    }
+    if (@(& $frameHarness @timingArgs -Received $timing.SampleAfterDetection).Count) {
+        throw 'LATE_FAILURE_REPORT_RECLASSIFIED_AN_EARLY_INTERRUPTION'
+    }
+    if (@(& $frameHarness @timingArgs -Received $frameEnd).Count -ne 1) {
+        throw 'PROVABLY_LATE_INTERRUPTION_DISCARDED_COMPLETED_FRAME'
+    }
+} finally { $timing.Dispose() }
 $missing = [SyntheticVolumeFrames]::MissingImage((Join-Path $root 'missing-image'))
 try {
     if ($missing.Start(3000) -or $missing.Count -ne 0 -or
@@ -568,4 +638,4 @@ try {
     Start-Sleep -Milliseconds 600
     if ($slow.Count -ne $before) { throw 'TIMED_OUT_OWNER_WROTE_AFTER_JOIN' }
 } finally { $slow.Dispose() }
-Write-Host 'TWS_DISPLAY_CONTROLS_PASSED: no manual-selection entry, listener-PID binding, minimized dynamic-title discovery/restore, full client geometry/pixels/times and caps, passive overlay refusal, private discovery counts, safe probe/capture failure codes and UTC clocks, failed/slow startup, repeated joined stop.'
+Write-Host 'TWS_DISPLAY_CONTROLS_PASSED: no manual-selection entry, listener-PID binding, minimized dynamic-title discovery/restore, full client geometry/pixels/times and caps, passive overlay refusal, private discovery counts, safe probe/capture failure codes and UTC clocks, strict failed-read ordering, failed/slow startup, repeated joined stop.'

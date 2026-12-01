@@ -116,10 +116,13 @@ function ConvertTo-VolumeEvidenceTime {
             [Globalization.DateTimeStyles]::None, [ref]$stamp)) { $stamp }
 }
 function Get-VolumeDisplayInterruptionTime {
-    param([string]$Failure, [string]$Code, [object]$RecordedAt)
+    param([string]$Failure, [string]$Code, [object]$RecordedAt, [object]$NotBefore)
     if ($Failure -cne 'InvalidOperationException' -or
         $Code -cnotin @('TWS_DISPLAY_FOREGROUND_CHANGED','TWS_DISPLAY_OBSCURED')) { return }
-    ConvertTo-VolumeEvidenceTime $RecordedAt
+    $reported = ConvertTo-VolumeEvidenceTime $RecordedAt
+    $boundary = ConvertTo-VolumeEvidenceTime $NotBefore
+    if ($null -eq $reported -or $null -eq $boundary -or $boundary -gt $reported) { return }
+    $boundary
 }
 function Get-VolumeComparisonFrames {
     param([object[]]$Manifest, [datetimeoffset]$Received, [Nullable[datetimeoffset]]$Before)
@@ -160,6 +163,7 @@ $probeFailureMessage = $null
 $screenFailure = $null
 $screenFailureCode = $null
 $screenFailureAt = $null
+$screenFailureNotBefore = $null
 $runtimeArguments = @{}
 if ($PythonExecutable) { $runtimeArguments.PythonExecutable = $PythonExecutable }
 try {
@@ -183,6 +187,7 @@ finally {
         $screenFailure = $recorder.Failure
         $screenFailureCode = $recorder.FailureCode
         $screenFailureAt = $recorder.UTCFailureAt
+        $screenFailureNotBefore = $recorder.UTCFailureNotBefore
     }
     finally { $count = $recorder.Count; $recorder.Dispose() }
 }
@@ -238,12 +243,14 @@ $status = [ordered]@{
     source=$ExpectedCommit; frame_count=$count; probe_failure_type=$probeFailure
     probe_failure_code=$probeFailureCode; screen_failure_type=$screenFailure
     screen_failure_code=$screenFailureCode; screen_failure_at_utc=$screenFailureAt
+    screen_failure_not_before_utc=$screenFailureNotBefore
     late_screen_interruption=$false
     quote_diagnostics_read_state=$quoteReadState; quote_diagnostics=$quoteDiagnostics
     probe_result_status=$probeResultStatus; native_volume_sample_status=$nativeVolumeStatus
     capture_scope='TWS_CLIENT_AREA_NO_REDACTION'; PAPER_READY=$false
 }
-$beforeInterruption = Get-VolumeDisplayInterruptionTime -Failure $screenFailure -Code $screenFailureCode -RecordedAt $screenFailureAt
+$beforeInterruption = Get-VolumeDisplayInterruptionTime -Failure $screenFailure -Code $screenFailureCode `
+    -RecordedAt $screenFailureAt -NotBefore $screenFailureNotBefore
 if ($rootLines.Count -eq 1 -and !$probeFailure -and (!$screenFailure -or $null -ne $beforeInterruption)) {
     $probeRoot = $rootLines[0].Substring('live-volume diagnostic only. Fresh root: '.Length)
     $receipt = Get-Content -LiteralPath (Join-Path $probeRoot 'e\result.json') -Raw | ConvertFrom-Json

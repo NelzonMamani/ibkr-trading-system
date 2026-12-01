@@ -24,10 +24,12 @@ namespace RossDiagnostics {
         volatile string failure;
         volatile string failureCode;
         volatile string utcFailureAt;
+        volatile string utcFailureNotBefore;
         int count;
         public string Failure { get { return failure; } }
         public string FailureCode { get { return failureCode; } }
         public string UTCFailureAt { get { return utcFailureAt; } }
+        public string UTCFailureNotBefore { get { return utcFailureNotBefore; } }
         public int Count { get { return count; } }
 
         static string SafeFailureCode(Exception error) {
@@ -50,8 +52,10 @@ namespace RossDiagnostics {
             }
             return "DISPLAY_CAPTURE_FAILED";
         }
-        void RecordFailure(string type, string code) {
+        void RecordFailure(string type, string code, string failedReadStartedUtc = null) {
             failureCode = code;
+            if (code == "TWS_DISPLAY_FOREGROUND_CHANGED" || code == "TWS_DISPLAY_OBSCURED")
+                utcFailureNotBefore = failedReadStartedUtc;
             utcFailureAt = DateTimeOffset.UtcNow.ToString("o");
             failure = type;
         }
@@ -111,13 +115,22 @@ namespace RossDiagnostics {
             return ready.WaitOne(timeoutMilliseconds) && failure == null && count > 0;
         }
         void Run() {
+            string failedReadStartedUtc = null;
             try {
                 using (StreamWriter log = new StreamWriter(Path.Combine(directory, "frames.jsonl"), false, new UTF8Encoding(false))) {
                     log.AutoFlush = true;
                     long bytes = 0;
                     while (!stop.WaitOne(0) && count < 600) {
                         string began = DateTimeOffset.UtcNow.ToString("o");
-                        using (Bitmap image = read()) {
+                        Bitmap captured;
+                        try { captured = read(); }
+                        catch {
+                            // A failing read may unwind slow cleanup before RecordFailure.
+                            // Its start is a conservative lower bound on the failed check.
+                            failedReadStartedUtc = began;
+                            throw;
+                        }
+                        using (Bitmap image = captured) {
                             if (image == null) throw new InvalidOperationException("DISPLAY_IMAGE_UNAVAILABLE");
                             string ended = DateTimeOffset.UtcNow.ToString("o");
                             string name = "frame-" + count.ToString("D4") + ".png";
@@ -141,7 +154,10 @@ namespace RossDiagnostics {
                     }
                     if (count >= 600 && !stop.WaitOne(0)) RecordFailure("CAPTURE_FRAME_LIMIT", "CAPTURE_FRAME_LIMIT");
                 }
-            } catch (Exception ex) { RecordFailure(ex.GetType().Name, SafeFailureCode(ex)); ready.Set(); }
+            } catch (Exception ex) {
+                RecordFailure(ex.GetType().Name, SafeFailureCode(ex), failedReadStartedUtc);
+                ready.Set();
+            }
         }
         public void Stop() {
             stop.Set();
