@@ -10,6 +10,7 @@ from src.ibkr.sdk_profile import SUPPORTED_DIAGNOSTIC_SDKS
 VERIFIED_SHARE_UNIT = "SHARES"
 READ_ONLY_VOLUME_DIAGNOSTIC = "VOLUME_UNVERIFIED_READ_ONLY_DIAGNOSTIC"
 SHARE_UNIT_SOURCE = "TWS_WATCHLIST_SHARE_COMPARISON"
+_IBKR_UNSET_DECIMAL = 2**127 - 1
 US_PRIMARY_EXCHANGES = frozenset({
     "NYSE", "NASDAQ", "ISLAND", "AMEX", "NYSEAMERICAN", "ARCA", "NYSEARCA",
     "BATS", "CBOE", "IEX", "MEMX", "LTSE", "NASDAQ.NMS", "NASDAQ.NGM", "NASDAQ.NCM",
@@ -49,7 +50,10 @@ def native_stock_volume_rejection(evidence, *, client_id=None, connection_epoch=
 
 
 def _valid_raw_volume(value):
-    return (type(value) is int or (type(value) is float and isfinite(value))) and value >= 0
+    # The official SDK uses a finite Decimal sentinel for an omitted size.
+    # Reject it after exact integer conversion and after float rounding.
+    numeric = type(value) is int or (type(value) is float and isfinite(value))
+    return numeric and 0 <= value < _IBKR_UNSET_DECIMAL
 
 
 def verified_volume_shares(evidence):
