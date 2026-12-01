@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.adapters.brokers.ibkr import ibkr_client as native_module
-from src.domain.volume_evidence import native_stock_volume_rejection
+from src.domain.volume_evidence import native_stock_volume_rejection, verified_volume_shares
 from src.ibkr.market_data_client import exact_raw_volume, historical_bar_facts, average_daily_bar_volume
 from src.ibkr.volume_calibration import _same_number
 from test_post_pr1090_market_data_authority import native, contract
@@ -98,6 +98,40 @@ def test_official_decoder_delivers_fractional_tick_and_scoped_snapshot_end(nativ
     replacement = native.reqMktData(contract(), snapshot=True)
     decoder.processTickSizeMsgProtoBuf(TickSize(reqId=ticker.reqId, tickType=8, size="999").SerializeToString())
     assert replacement.volumeRawValue is None and not replacement.snapshotEnd
+
+
+@modern
+def test_official_missing_tick_size_cannot_inherit_ross_share_calibration(native, monkeypatch):
+    from ibapi.const import UNSET_DECIMAL
+    from ibapi.decoder import Decoder
+    from ibapi.protobuf.TickSize_pb2 import TickSize
+
+    native.serverVersion_ = 221
+    target = contract()
+    target.primaryExchange = "NASDAQ"
+    monkeypatch.setattr(native, "_paper_volume_calibration", lambda: {
+        "con_id": target.conId, "symbol": target.symbol, "primary_exchange": target.primaryExchange,
+        "calibration_id": "SYNTHETIC_CALIBRATION",
+    })
+    ticker = native.reqMktData(target, snapshot=True)
+    native.marketDataType(ticker.reqId, 1)
+    native.tickString(ticker.reqId, 45, str(datetime.now(timezone.utc).timestamp()))
+    decoder = Decoder(native, native.serverVersion_)
+    decoder.processTickSizeMsgProtoBuf(
+        TickSize(reqId=ticker.reqId, tickType=8, size="123456").SerializeToString())
+    calibrated = native.snapshot_volume_evidence(ticker)
+    assert calibrated["calibration_id"] == "SYNTHETIC_CALIBRATION"
+    assert verified_volume_shares(calibrated) == 123456
+
+    decoder.processTickSizeMsgProtoBuf(TickSize(reqId=ticker.reqId, tickType=8).SerializeToString())
+    missing = native.snapshot_volume_evidence(ticker)
+    assert type(missing["raw_value"]) is int and missing["raw_value"] == UNSET_DECIMAL
+    assert native_stock_volume_rejection(missing) == "ROSS_VOLUME_VALUE_INVALID"
+    assert missing["unit"] == "UNKNOWN" and missing["shares"] is None
+    assert "calibration_id" not in missing
+    for raw in (missing["raw_value"], float(UNSET_DECIMAL)):
+        assert verified_volume_shares({**calibrated, "raw_value": raw, "shares": raw}) is None
+    native.cancelMktData(ticker.reqId)
 
 
 @modern
