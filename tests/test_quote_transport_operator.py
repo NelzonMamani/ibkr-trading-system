@@ -396,10 +396,12 @@ def test_automatic_live_volume_never_pairs_history_for_unqualified_quote(monkeyp
 def test_exact_live_volume_retries_only_a_stale_completed_quote(
         monkeypatch, first, second, attempts, history_request):
     from datetime import timedelta
+    from importlib.metadata import version
     from src.config import system_config
 
     f = Fake()
     request = f.reqMktData
+    sdk_distribution = version('ibapi')
     native_samples = []
     history_targets = []
 
@@ -431,7 +433,7 @@ def test_exact_live_volume_retries_only_a_stale_completed_quote(
     def evidence(ticker):
         outcome = ticker.fixture_outcome
         sample = {
-            'source': 'IBKR_NATIVE_TICK_SIZE', 'sdk_distribution': '9.81.1.post1',
+            'source': 'IBKR_NATIVE_TICK_SIZE', 'sdk_distribution': sdk_distribution,
             'session_basis': 'IBKR_CURRENT_TRADING_DAY_CUMULATIVE', 'security_type': 'STK',
             'currency': 'USD', 'primary_exchange': 'NASDAQ', 'symbol': ticker.contract.symbol,
             'market_data_status': 'LIVE' if ticker.marketDataType == 1 else 'DELAYED',
