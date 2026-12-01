@@ -538,7 +538,7 @@ def test_actual_profile_environment_and_binding_own_calendar_without_enrolling_r
     before=dict(os.environ);overrides=dict(cfg._CONFIG_OVERRIDES)
     try:
         os.environ['READONLY_BENCHMARK_CAPTURE']='untrusted-ambient'
-        owned['benchmark_capture']=selected
+        owned.update(benchmark_capture=selected,datetime=Clock)
         env=scrub(owned,True)
         cfg.set_config_overrides({})
         assert cfg.get_config('ROSS_NEXT_SESSION_CATALYST_ENABLED') is (not selected)
