@@ -3,6 +3,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace as NS
 import json
@@ -169,6 +170,214 @@ def component(native, monkeypatch, tmp_path):
 def run(component):
     return capture.collect_benchmark_capture(manager=component.manager,
         private_directory=component.private,shared_directory=component.shared)
+
+
+@pytest.fixture
+def benchmark_volume(component, monkeypatch):
+    """Keep actual native owners and replace the SDK wire at its normal seam."""
+    snapshot_send = EClient.reqMktData
+    state = NS(primary="missing_volume", companion="live", now=1000.0, requests=[],
+               cancels=[], values={"SPY": 1800042, "QQQ": 2900188}, pending=None)
+
+    class ReceiptClock(Clock):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(super().now(tz).isoformat())
+
+    for module in (capture, native_module, market_module, historical, snapshot_module):
+        monkeypatch.setattr(module, "datetime", ReceiptClock)
+
+    def send(owner, req, contract, generic, snapshot, regulatory, options):
+        symbol = contract.symbol
+        assert owner is component.native and (generic, regulatory, options) == ("", False, [])
+        state.requests.append((symbol, req, snapshot, contract.conId))
+        if snapshot:
+            if state.primary == "complete":
+                return snapshot_send(owner, req, contract, generic, snapshot, regulatory, options)
+            component.sent.append(("quote", symbol))
+            delayed = state.primary == "delayed"
+            if state.primary != "unconfirmed":
+                owner.marketDataType(req, 3 if delayed else 1)
+            for kind, value in zip((66, 67, 68, 75) if delayed else (1, 2, 4, 9),
+                                   (100.18, 100.20, 100.19, 100.0)):
+                if state.primary != "missing_last" or kind != 4:
+                    owner.tickPrice(req, kind, 100.25 if state.primary == "crossed" and kind == 1 else value, None)
+            observed = NOW - timedelta(seconds=60) if state.primary == "stale" else NOW
+            owner.tickString(req, 88 if delayed else 45, str(int(observed.timestamp())))
+            if state.primary != "no_end":
+                owner.tickSnapshotEnd(req)
+            return
+
+        component.sent.append(("volume", symbol))
+        if state.companion not in {"unconfirmed", "absent"}:
+            owner.marketDataType(req, 3 if state.companion == "delayed" else 1)
+        if state.companion == "late":
+            state.pending = (owner, req, symbol)
+        elif state.companion == "foreign_request":
+            _, snapshot_id, _, _ = state.requests[-2]
+            owner.tickSize(snapshot_id, 8, Decimal(state.values[symbol]))
+        elif state.companion != "absent":
+            value = -1 if state.companion == "invalid_value" else state.values[symbol]
+            owner.tickSize(req, 74 if state.companion == "delayed" else 8, Decimal(value))
+        if state.companion == "conflict":
+            owner._order_state_registry[req] = {"request_id_conflict": True}
+        if state.companion == "epoch_change":
+            owner._position_connection_epoch += 1
+
+    def wait_on_update(timeout=0):
+        assert timeout > 0
+        if state.pending:
+            owner, req, symbol = state.pending
+            state.pending = None
+            state.now += 13
+            owner.tickSize(req, 8, Decimal(state.values[symbol]))
+        else:
+            state.now += timeout
+        return False
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected request outside the canonical benchmark acquisition")
+
+    monkeypatch.setattr(capture.time, "monotonic", lambda: state.now)
+    monkeypatch.setattr(EClient, "reqMktData", send)
+    monkeypatch.setattr(EClient, "cancelMktData", lambda owner, req: state.cancels.append(req))
+    monkeypatch.setattr(component.native, "serverVersion_", 219)
+    monkeypatch.setattr(component.native, "waitOnUpdate", wait_on_update)
+    for action in ("connect", "reqScannerData", "submit_order", "placeOrder", "cancelOrder", "reqGlobalCancel"):
+        monkeypatch.setattr(component.native, action, forbidden)
+    component.native.reqMarketDataType(1)
+    return component, state
+
+
+def assert_benchmark_volume_dispatch(component, state, *, streaming):
+    phases = ("qualify", "history", "history", "quote", "volume") if streaming else (
+        "qualify", "history", "history", "quote")
+    assert [row[:2] for row in component.sent] == [
+        (phase, symbol) for symbol in ("SPY", "QQQ") for phase in phases]
+    assert [(symbol, snapshot, con_id) for symbol, _, snapshot, con_id in state.requests] == [
+        (symbol, snapshot, con_id) for symbol, con_id in (("SPY", 123), ("QQQ", 456))
+        for snapshot in ((True, False) if streaming else (True,))]
+    assert len({req for _, req, _, _ in state.requests}) == len(state.requests)
+    if streaming:
+        assert state.cancels == [req for _, req, snapshot, _ in state.requests if not snapshot]
+    assert capture._benchmark_capture_requests_retired(component.native)
+
+
+def test_full_benchmark_snapshots_keep_the_existing_route_without_companion(benchmark_volume):
+    component, state = benchmark_volume
+    state.primary = "complete"
+    result = run(component)
+
+    assert [row["status"] for row in result["assets"]] == ["MEASUREMENT_RECORDED"] * 2
+    assert_benchmark_volume_dispatch(component, state, streaming=False)
+    assert state.cancels == []
+    assert not list(component.private.glob("*-volume-companion.json"))
+    for symbol in ("SPY", "QQQ"):
+        source = json.loads((component.private / f"{symbol}-offline-input.json").read_bytes())
+        assert source["schema"] == "P02_ATR_OFFLINE_V1"
+
+
+def test_missing_snapshot_volume_uses_distinct_owned_witness_and_replays_both_assets(benchmark_volume):
+    from src.strategies.statistical_intraday_momentum.signal_engine.features import (
+        BENCHMARK_COMPANION_INPUT_SCHEMA, BENCHMARK_COMPANION_REPORT_SCHEMA, offline_atr_report)
+
+    component, state = benchmark_volume
+    result = run(component)
+
+    assert result["capture_completed"] is True and result["retention_complete"] is True
+    assert result["ATR_admission"] == "UNKNOWN" and result["PAPER_READY"] is False
+    assert result["approved_dataset"] is False
+    assert [row["status"] for row in result["assets"]] == ["MEASUREMENT_RECORDED"] * 2, result
+    assert [row["quote_volume_source"] for row in result["assets"]] == ["LIVE_STREAM_COMPANION"] * 2
+    assert_benchmark_volume_dispatch(component, state, streaming=True)
+    assert getattr(component.native, "_last_native_volume_sample", None) is None
+    assert not getattr(component.native, "_native_volume_evidence", {})
+    for row in result["assets"]:
+        symbol = row["symbol"]
+        (snapshot_req, _, con_id), (stream_req, _, _) = [
+            request[1:] for request in state.requests if request[0] == symbol]
+        original = json.loads((component.private / f"{symbol}-quote.json").read_bytes())["quote"]
+        assert original["request_id"] == snapshot_req
+        assert original["completion_reason"] == "snapshot_end" and original["snapshot_complete"]
+        assert original["volume"] is None and original["field_availability"]["volume"] is False
+        assert "volume" not in original["field_received_at_utc"] and original["volume_evidence"] is None
+        assert "MD_MISSING_VOLUME" in original["data_quality_flags"]
+
+        witness = json.loads((component.private / f"{symbol}-volume-companion.json").read_bytes())
+        assert witness["snapshot_request_id"] == snapshot_req
+        assert witness["snapshot_scope"] == witness["stream_scope"]
+        assert witness["local_cancel_and_retirement_verified"] is True
+        assert witness["request_mode"] == "STREAMING"
+        native_volume = witness["native_volume"]
+        assert native_volume["request_id"] == stream_req and stream_req != snapshot_req
+        assert native_volume["con_id"] == con_id and native_volume["connection_epoch"] == 23
+        assert native_volume["symbol"] == symbol and native_volume["client_id"] == 71
+        assert (native_volume["tick_type"], native_volume["raw_value"]) == (8, state.values[symbol])
+        assert native_volume["unit"] == "UNKNOWN" and native_volume["shares"] is None
+
+        source = (component.private / f"{symbol}-offline-input.json").read_bytes()
+        bundle = json.loads(source)
+        assert bundle["schema"] == BENCHMARK_COMPANION_INPUT_SCHEMA
+        session, = bundle["sessions"]
+        assert session["source_facts"]["quote"] == original
+        assert session["source_facts"]["volume_companion"] == witness
+        retained = (component.private / f"{symbol}-offline-report.json").read_bytes()
+        assert row["input"]["sha256"] == sha256(source).hexdigest()
+        assert retained == offline_atr_report(source, expected_sha256=row["input"]["sha256"])
+        report = json.loads(retained)
+        assert report["schema"] == BENCHMARK_COMPANION_REPORT_SCHEMA and report["approved_dataset"] is False
+        measured, = report["sessions"]
+        assert measured["measurement"]["admission"] == "UNKNOWN"
+        assert measured["costs_availability"] == "UNAVAILABLE"
+
+    public = (component.shared / "benchmark-capture-summary.json").read_text()
+    assert all(value not in public for value in ("1800042", "2900188", "DU000000001", "native_volume"))
+
+
+@pytest.mark.parametrize("primary", ["missing_last", "delayed", "unconfirmed", "stale", "crossed", "no_end"])
+def test_benchmark_only_starts_companion_for_sole_missing_volume(benchmark_volume, primary):
+    component, state = benchmark_volume
+    state.primary = primary
+    result = run(component)
+
+    assert [row["status"] for row in result["assets"]] == ["REFUSED"] * 2
+    assert [row["reason"] for row in result["assets"]] == ["QUOTE_QUALITY_UNVERIFIED"] * 2
+    assert_benchmark_volume_dispatch(component, state, streaming=False)
+    assert not list(component.private.glob("*-volume-companion.json"))
+    assert not list(component.private.glob("*-offline-input.json"))
+
+
+@pytest.mark.parametrize("companion", [
+    "absent", "late", "delayed", "unconfirmed", "foreign_request", "invalid_value", "conflict",
+])
+def test_benchmark_companion_rejects_unproven_live_volume_without_retry(benchmark_volume, companion):
+    component, state = benchmark_volume
+    state.companion = companion
+    result = run(component)
+
+    assert result["capture_completed"] is True
+    assert [row["status"] for row in result["assets"]] == ["REFUSED"] * 2
+    expected_failure = {"invalid_value": "VALUE_UNUSABLE", "conflict": "SCOPE_CONFLICT"}.get(companion, "UNVERIFIED")
+    assert [row["reason"] for row in result["assets"]] == [f"BENCHMARK_VOLUME_COMPANION_{expected_failure}"] * 2
+    assert_benchmark_volume_dispatch(component, state, streaming=True)
+    assert not list(component.private.glob("*-offline-input.json"))
+    if companion == "foreign_request":
+        trace = component.native._quote_trace.requests
+        assert all(trace[req]["callbacks"].get("tickSize:inactive") == 1
+                   for _, req, snapshot, _ in state.requests if snapshot)
+
+
+def test_benchmark_companion_aborts_on_native_epoch_change(benchmark_volume):
+    component, state = benchmark_volume
+    state.companion = "epoch_change"
+
+    with pytest.raises(capture.BenchmarkCaptureRefused, match="CAPTURE_SOURCE_SCOPE_CHANGED"):
+        run(component)
+
+    assert [(symbol, snapshot) for symbol, _, snapshot, _ in state.requests] == [("SPY", True), ("SPY", False)]
+    assert state.cancels == [state.requests[1][1]]
+    assert capture._benchmark_capture_requests_retired(component.native)
+    assert not list(component.private.glob("*-offline-input.json"))
 
 
 @pytest.mark.parametrize("quote_fault", [None, "fields_before_end"])
@@ -538,7 +747,7 @@ def test_actual_profile_environment_and_binding_own_calendar_without_enrolling_r
     before=dict(os.environ);overrides=dict(cfg._CONFIG_OVERRIDES)
     try:
         os.environ['READONLY_BENCHMARK_CAPTURE']='untrusted-ambient'
-        owned['benchmark_capture']=selected
+        owned.update(benchmark_capture=selected,datetime=Clock)
         env=scrub(owned,True)
         cfg.set_config_overrides({})
         assert cfg.get_config('ROSS_NEXT_SESSION_CATALYST_ENABLED') is (not selected)
