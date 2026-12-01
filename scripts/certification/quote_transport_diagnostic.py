@@ -74,7 +74,9 @@ def acquire(client, put, *, put_private=None, requested_type="DELAYED", volume_s
     subscription.instrument, subscription.locationCode, subscription.scanCode = 'STK', 'STK.US.MAJOR', 'TOP_PERC_GAIN'
     subscription.numberOfRows, subscription.abovePrice, subscription.belowPrice = 50, 1, 20
     result = {'scan_outcome': 'UNAVAILABLE', 'selected': [], 'quotes': [], 'PAPER_READY': False}
-    with acquisition_deadline(time.monotonic() + 25):
+    retry_stale_snapshot = bool(volume_symbol and put_private is not None and requested_type == "LIVE")
+    # Reserve one additional snapshot wait only for the explicit calibration contract.
+    with acquisition_deadline(time.monotonic() + (37 if retry_stale_snapshot else 25)):
         if volume_symbol:
             contract = client.resolve_contract(volume_symbol).contract
             if (contract.symbol != volume_symbol or contract.secType != "STK"
@@ -122,51 +124,84 @@ def acquire(client, put, *, put_private=None, requested_type="DELAYED", volume_s
                     break
             put('acquisition.json', result)
         for c in selected:
-            checkpoint()
-            ticker = client.reqMktData(c, genericTickList='', snapshot=True, regulatorySnapshot=False)
-            req = ticker.reqId
-            reason = 'interrupted'
-            try:
-                signalled = wait_event(client._market_events[req], 12 if put_private is not None else 5)
-                with client._lock:
-                    client._raise_if_request_id_conflicted(req)
-                    t = copy.deepcopy(vars(ticker))
-                    # Compare the retained observation with a clock sampled after
-                    # its copy, never with a pre-lock clock from an older state.
-                    now = datetime.now(timezone.utc)
-                from types import SimpleNamespace
-                t = SimpleNamespace(**t)
-                reason = 'snapshot_end' if t.snapshotEnd else 'broker_error' if t.brokerErrors else 'timeout'
-                fields = {k: _clean(getattr(t, k, None)) for k in ('bid', 'ask', 'last', 'close', 'volume')}
-                for k, value in fields.items():
-                    if value is not None and (value < 0 if k == 'volume' else value <= 0):
-                        fields[k] = None
-                stamp = _resolve_snapshot_timestamp(t)
-                age = (now-stamp).total_seconds() if stamp else None
-                returned = _returned_market_data_type(t)
-                available = bool(signalled and t.snapshotEnd and not t.brokerErrors
-                    and client.is_connected() and returned != 'UNKNOWN'
-                    and age is not None and 0 <= age <= int(get_config('IBKR_SNAPSHOT_MAX_AGE_SECONDS'))
-                    and all(v is not None for v in fields.values()))
-                result['quotes'].append({'symbol': c.symbol, 'con_id': c.conId, 'request_id': req,
-                    'requested_type': requested_type, 'returned_type': returned, 'snapshot_complete': t.snapshotEnd,
-                    'market_timestamp_utc': stamp.isoformat() if stamp else None, 'age_seconds': age,
-                    'field_presence': {k: v is not None for k, v in fields.items()}, 'diagnostic_fields_available': available,
-                    'canonical_qualification': 'NOT_PERFORMED',
-                    'completion_reason': reason, **broker_error_facts(t.brokerErrors)})
-                if put_private is not None:
-                    from src.domain.volume_evidence import native_stock_volume_rejection
-                    volume_sample = client.snapshot_volume_evidence(t)
-                    put_private("native-volume.json", volume_sample)
-                    result["native_volume_sample_status"] = (
-                        native_stock_volume_rejection(volume_sample)
-                        or ("LIVE_TICK8_CAPTURED_UNITS_UNVERIFIED" if available
-                            else "PAPER_RELEASE_VOLUME_NATIVE_PROBE_INCOMPLETE")
-                    )
-            finally:
-                client.record_quote_completion(req, reason)
-                client.cancelMktData(req)
-                put('acquisition.json', result)
+            retry_scope = None
+            for attempt in range(2 if retry_stale_snapshot else 1):
+                checkpoint()
+                if attempt:
+                    from src.config.system_config import get_current_market_session
+                    require_diagnostic_session('live-volume', get_current_market_session())
+                options = {"freeze_on_snapshot_end": True} if attempt else {}
+                ticker = client.reqMktData(c, genericTickList='', snapshot=True, regulatorySnapshot=False, **options)
+                req = ticker.reqId
+                reason = 'interrupted'
+                retry = False
+                try:
+                    signalled = wait_event(client._market_events[req], 12 if put_private is not None else 5)
+                    with client._lock:
+                        client._raise_if_request_id_conflicted(req)
+                        t = copy.deepcopy(vars(ticker))
+                        # Compare the retained observation with a clock sampled after
+                        # its copy, never with a pre-lock clock from an older state.
+                        now = datetime.now(timezone.utc)
+                    from types import SimpleNamespace
+                    t = SimpleNamespace(**t)
+                    reason = 'snapshot_end' if t.snapshotEnd else 'broker_error' if t.brokerErrors else 'timeout'
+                    fields = {k: _clean(getattr(t, k, None)) for k in ('bid', 'ask', 'last', 'close', 'volume')}
+                    for k, value in fields.items():
+                        if value is not None and (value < 0 if k == 'volume' else value <= 0):
+                            fields[k] = None
+                    stamp = _resolve_snapshot_timestamp(t)
+                    market_timestamp = stamp.isoformat() if stamp else None
+                    age = (now - stamp).total_seconds() if stamp else None
+                    max_age = int(get_config('IBKR_SNAPSHOT_MAX_AGE_SECONDS'))
+                    returned = _returned_market_data_type(t)
+                    completed = bool(signalled and t.snapshotEnd and not t.brokerErrors
+                        and client.is_connected() and returned != 'UNKNOWN'
+                        and all(v is not None for v in fields.values()))
+                    available = completed and age is not None and 0 <= age <= max_age
+                    if attempt and returned != 'LIVE':
+                        available = False
+                    quote = {'symbol': c.symbol, 'con_id': c.conId, 'request_id': req,
+                        'requested_type': requested_type, 'returned_type': returned,
+                        'snapshot_complete': t.snapshotEnd, 'market_timestamp_utc': market_timestamp,
+                        'age_seconds': age, 'field_presence': {k: v is not None for k, v in fields.items()},
+                        'diagnostic_fields_available': available, 'canonical_qualification': 'NOT_PERFORMED',
+                        'completion_reason': reason, **broker_error_facts(t.brokerErrors)}
+                    if put_private is not None:
+                        from src.domain.volume_evidence import native_stock_volume_rejection
+                        volume_sample = client.snapshot_volume_evidence(t)
+                        rejection = native_stock_volume_rejection(
+                            volume_sample, now=now if retry_stale_snapshot else None)
+                        scope = None
+                        if volume_sample and volume_sample.get("request_id") == req and (
+                                volume_sample.get("con_id"), volume_sample.get("symbol"),
+                                volume_sample.get("market_timestamp_utc")) == (c.conId, c.symbol, market_timestamp):
+                            scope = tuple(volume_sample.get(key) for key in
+                                          ("client_id", "connection_epoch", "server_version", "primary_exchange"))
+                        if attempt and scope != retry_scope:
+                            rejection = "ROSS_VOLUME_SCOPE_MISMATCH"
+                        retry = bool(retry_stale_snapshot and not attempt and completed and returned == 'LIVE'
+                            and age is not None and age > max_age and scope is not None
+                            and rejection == "ROSS_VOLUME_STALE_OR_UNTIMED")
+                        if retry:
+                            retry_scope = scope
+                            result['quote_retry'] = {'reason': 'STALE_LAST_TRADE', 'first_age_seconds': age,
+                                'first_native_volume_status': rejection}
+                        else:
+                            put_private("native-volume.json", volume_sample)
+                            result["native_volume_sample_status"] = (
+                                rejection or ("LIVE_TICK8_CAPTURED_UNITS_UNVERIFIED" if available
+                                    else "PAPER_RELEASE_VOLUME_NATIVE_PROBE_INCOMPLETE"))
+                    if not retry:
+                        result['quotes'].append(quote)
+                finally:
+                    try:
+                        client.record_quote_completion(req, reason)
+                    finally:
+                        client.cancelMktData(req)
+                    put('acquisition.json', result)
+                if not retry:
+                    break
             if put_private is not None and result.get("native_volume_sample_status") == "LIVE_TICK8_CAPTURED_UNITS_UNVERIFIED":
                 history = client.reqHistoricalData(c, durationStr="20 D", barSizeSetting="1 day",
                                                   whatToShow="TRADES", useRTH=1, formatDate=1)

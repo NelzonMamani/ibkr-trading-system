@@ -376,6 +376,123 @@ def test_automatic_live_volume_never_pairs_history_for_unqualified_quote(monkeyp
     assert 'native-volume.json' in private and 'volume-probe.json' not in private
 
 
+@pytest.mark.parametrize(('first', 'second', 'attempts', 'history_request'), [
+    ('stale', 'fresh', 2, 2),
+    ('stale', 'stale', 2, None),
+    ('stale', 'delayed', 2, None),
+    ('stale', 'different_epoch', 2, None),
+    ('stale', 'wrong_request', 2, None),
+    ('stale', 'stale_volume', 2, None),
+    ('stale', 'stop', 1, None),
+    ('stale', 'session_closed', 1, None),
+    ('fresh', None, 1, 1),
+    ('delayed', None, 1, None),
+    ('missing_end', None, 1, None),
+    ('missing_fields', None, 1, None),
+    ('broker_error', None, 1, None),
+    ('untimed', None, 1, None),
+    ('future', None, 1, None),
+])
+def test_exact_live_volume_retries_only_a_stale_completed_quote(
+        monkeypatch, first, second, attempts, history_request):
+    from datetime import timedelta
+    from src.config import system_config
+
+    f = Fake()
+    request = f.reqMktData
+    native_samples = []
+    history_targets = []
+
+    def quote(target, **flags):
+        # A retry cannot share the first request's event or subscription.
+        assert not f._market_events
+        assert flags.pop('freeze_on_snapshot_end', False) is bool(f.requests)
+        ticker = request(target, **flags)
+        outcome = (first, second)[ticker.reqId - 1]
+        assert outcome is not None
+        ticker.fixture_outcome = outcome
+        ticker.received = datetime.now(timezone.utc)
+        if outcome in {'stale', 'delayed', 'missing_end', 'missing_fields', 'broker_error', 'future'}:
+            ticker.lastTime -= timedelta(seconds=77)
+        if outcome == 'delayed':
+            ticker.marketDataType = 3
+        elif outcome == 'missing_end':
+            ticker.snapshotEnd = False
+        elif outcome == 'missing_fields':
+            ticker.bid = -1
+        elif outcome == 'broker_error':
+            ticker.brokerErrors = [(354, 'private broker text', None)]
+        elif outcome == 'untimed':
+            ticker.lastTime = None
+        elif outcome == 'future':
+            ticker.lastTime += timedelta(seconds=154)
+        return ticker
+
+    def evidence(ticker):
+        outcome = ticker.fixture_outcome
+        sample = {
+            'source': 'IBKR_NATIVE_TICK_SIZE', 'sdk_distribution': '9.81.1.post1',
+            'session_basis': 'IBKR_CURRENT_TRADING_DAY_CUMULATIVE', 'security_type': 'STK',
+            'currency': 'USD', 'primary_exchange': 'NASDAQ', 'symbol': ticker.contract.symbol,
+            'market_data_status': 'LIVE' if ticker.marketDataType == 1 else 'DELAYED',
+            'tick_type': 8, 'con_id': ticker.contract.conId, 'client_id': 71,
+            'server_version': 157, 'connection_epoch': int(outcome == 'different_epoch'),
+            'request_id': 1 if outcome == 'wrong_request' else ticker.reqId,
+            'market_timestamp_utc': ticker.lastTime.isoformat() if ticker.lastTime else None,
+            'received_at_utc': (ticker.received - timedelta(seconds=77 if outcome == 'stale_volume' else 0)).isoformat(),
+            'broker_error_observed': bool(ticker.brokerErrors),
+            'raw_value': 71600811 + ticker.reqId, 'unit': 'UNKNOWN',
+        }
+        native_samples.append(sample)
+        return sample
+
+    def history(target, **parameters):
+        assert not f._market_events
+        assert parameters == dict(durationStr='20 D', barSizeSetting='1 day',
+                                  whatToShow='TRADES', useRTH=1, formatDate=1)
+        history_targets.append((target.symbol, target.conId))
+        return NS(volume_basis={'unit': 'UNKNOWN'}, raw_source_bars=({'date': '20261019', 'volume': 81234},))
+
+    f.reqMktData = quote
+    f.snapshot_volume_evidence = evidence
+    f.reqHistoricalData = history
+    monkeypatch.setattr(acquisition, 'wait_event', lambda event, timeout: first != 'missing_end')
+    monkeypatch.setattr(system_config, 'get_current_market_session', lambda: 'AH' if second == 'session_closed' else 'RTH')
+    regular, private = {}, {}
+    if second == 'stop':
+        with pytest.raises(acquisition.AcquisitionCancelled), acquisition.acquisition_scope(lambda: bool(f.cancelled)):
+            payload.acquire(f, regular.__setitem__, put_private=private.__setitem__,
+                            requested_type='LIVE', volume_symbol='NATURAL_0')
+        assert f.requests == [('NATURAL_0', 101)] and f.cancelled == [1]
+        assert not f._market_events and not private and not history_targets
+        return
+    if second == 'session_closed':
+        with pytest.raises(RuntimeError, match='Normal configured PRE or RTH required'):
+            payload.acquire(f, regular.__setitem__, put_private=private.__setitem__,
+                            requested_type='LIVE', volume_symbol='NATURAL_0')
+        assert f.requests == [('NATURAL_0', 101)] and f.cancelled == [1]
+        assert not f._market_events and not private and not history_targets
+        return
+    outcome = payload.acquire(f, regular.__setitem__, put_private=private.__setitem__,
+                              requested_type='LIVE', volume_symbol='NATURAL_0')
+    assert f.scans == 0
+    assert f.requests == [('NATURAL_0', 101)] * attempts
+    assert f.cancelled == list(range(1, attempts + 1)) and not f._market_events
+    assert len(outcome['quotes']) == 1 and outcome['quotes'][0]['request_id'] == attempts
+    if attempts == 2:
+        assert outcome['quote_retry']['reason'] == 'STALE_LAST_TRADE'
+        assert outcome['quote_retry']['first_age_seconds'] >= 77
+    else:
+        assert 'quote_retry' not in outcome
+    assert '7160081' not in repr(regular) and 'private broker text' not in repr(regular)
+    if history_request is None:
+        assert not history_targets and 'volume-probe.json' not in private
+    else:
+        assert history_targets == [('NATURAL_0', 101)]
+        assert private['volume-probe.json']['watchlist'] == native_samples[history_request - 1]
+        assert private['volume-probe.json']['watchlist']['request_id'] == history_request
+
+
 @pytest.mark.parametrize('profile', ['quotes', 'final-orders', 'live-volume'])
 @pytest.mark.parametrize('session', ['PRE', 'RTH', 'AH', 'OVN', 'CLOSED'])
 def test_normal_session_admission_is_premarket_only_for_live_volume(profile, session):
