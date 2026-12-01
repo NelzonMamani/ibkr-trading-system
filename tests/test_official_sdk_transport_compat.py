@@ -60,11 +60,11 @@ def prepare(monkeypatch):
             self.events.append(('orders_end',))
         def error(self, request, error_time, code, text, advanced_json=''):
             self.events.append(('error', request, code))
-    def factory(profile='quotes', server_version=219):
+    def factory(profile='quotes', server_version=219, *, volume_tick_strata=False):
         client = Client()
         raw = MemorySocket()
         monkeypatch.setattr(Connection, 'connect', lambda connection: setattr(connection, 'socket', raw))
-        owner = TransportDiagnostic(client, profile=profile)
+        owner = TransportDiagnostic(client, profile=profile, volume_tick_strata=volume_tick_strata)
         original = (sdk.Connection, sdk.decoder.Decoder, sdk.reader.EReader, comm.read_msg)
         owner.__enter__()
         client.conn = sdk.Connection('unused', 0)
@@ -82,13 +82,13 @@ def prepare(monkeypatch):
         assert 'put' not in vars(client.msg_queue) and '_emit' not in vars(client._quote_trace)
 
 
-def request_quote(client):
+def request_quote(client, *, snapshot=True):
     from ibapi.contract import Contract
     contract = Contract()
     contract.conId, contract.symbol, contract.secType = 123, 'SYNTH', 'STK'
     contract.exchange, contract.primaryExchange, contract.currency = 'SMART', 'NASDAQ', 'USD'
-    client._quote_trace.start(41, contract, 'LIVE', '', True, False, [])
-    client.reqMktData(41, contract, '', True, False, [])
+    client._quote_trace.start(41, contract, 'LIVE', '', snapshot, False, [])
+    client.reqMktData(41, contract, '', snapshot, False, [])
     return contract
 
 
@@ -137,11 +137,48 @@ def test_actual_protobuf_send_reader_queue_decoder_and_callbacks(prepare):
     owner.close()
     snapshot = owner.snapshot()
     assert snapshot['coverage_verified'] and snapshot['absence_claims_valid']
+    assert 'volume_tick_counts' not in snapshot
     from src.ibkr.sdk_profile import OFFICIAL_SDK_SOURCE_SHA256
     assert snapshot['source_hashes']['official_sdk_source_tree'] == OFFICIAL_SDK_SOURCE_SHA256
     text = json.dumps(snapshot)
     assert '4.051234' not in text and '1000000.25' not in text
     assert '"size":' not in text and '"price":' not in text
+
+
+def test_stream_counts_volume_ticks_after_other_sizes_and_excludes_foreign_requests(prepare):
+    client, owner, raw = prepare(volume_tick_strata=True)
+    request_quote(client, snapshot=False)
+    serialized = next(row for row in owner.records if row['event'] == 'serialized_quote')
+    assert serialized['schema_verified'] and serialized['fields']['snapshot'] == '0'
+    assert serialized['fields']['regulatory_snapshot'] == '0'
+    payload = b''.join([
+        proto_frame(58, 'MarketDataType', reqId=41, marketDataType=1),
+        proto_frame(2, 'TickSize', reqId=41, tickType=0, size='1234.125'),
+        proto_frame(2, 'TickSize', reqId=42, tickType=8, size='5678.125'),
+        proto_frame(2, 'TickSize', reqId=41, tickType=8, size='9012.125'),
+        proto_frame(2, 'TickSize', reqId=41, tickType=8, size='3456.125'),
+        proto_frame(2, 'TickSize', reqId=41, tickType=74, size='7890.125'),
+    ])
+    drain(client, raw, payload)
+    assert client.events == [('type', 41, 1), ('size', 41, 0), ('size', 42, 8),
+                             ('size', 41, 8), ('size', 41, 8), ('size', 41, 74)]
+    client._quote_trace.finish(41, 'stream_window_complete')
+    owner.close()
+
+    snapshot = owner.snapshot()
+    assert snapshot['coverage_verified'] and snapshot['absence_claims_valid']
+    stages = ('frame_progress', 'queue_put', 'queue_get', 'decoder_entry', 'decoder_return')
+    expected = {tick: {**dict.fromkeys(stages, count), 'decoder_exception': 0}
+                for tick, count in (('8', 2), ('74', 1))}
+    assert snapshot['volume_tick_counts'] == expected
+    sizes = [row for row in snapshot['records'] if row.get('request_id') == 41
+             and row.get('message_id') == 2 and row['event'] in stages]
+    assert {row['event'] for row in sizes} == set(stages)
+    assert all(row['tick_id'] == 0 and row['observations'] == 4 for row in sizes)
+    report = json.dumps(snapshot)
+    assert all(marker not in report for marker in ('1234.125', '5678.125',
+                                                  '9012.125', '3456.125', '7890.125'))
+    assert '"size":' not in report
 
 
 def test_modern_sdk_legacy_decoder_branch_is_observed_without_replacing_dispatch(prepare):

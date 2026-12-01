@@ -48,14 +48,19 @@ if ($automaticVolume.Selected -cne 'live-volume' -or $automaticVolume.Tree -cne 
     ![string]::IsNullOrEmpty($automaticVolume.VolumeSymbol)) {
     throw 'Automatic volume scanner selection binding failed.'
 }
-foreach ($profile in @('quotes', 'final-orders')) {
+$stream = & $binding -ExpectedCommit $pin -DiagnosticProfile 'live-volume-stream' -ExpectedTree $tree
+if ($stream.Selected -cne 'live-volume-stream' -or $stream.Tree -cne $tree -or
+    ![string]::IsNullOrEmpty($stream.VolumeSymbol)) {
+    throw 'SPY stream profile/tree binding failed.'
+}
+foreach ($profile in @('quotes', 'final-orders', 'live-volume-stream')) {
     $rejected = $false
     try {
         & $binding -ExpectedCommit $pin -DiagnosticProfile $profile -ExpectedTree $tree -VolumeSymbol 'SYNTH'
     } catch { $rejected = $true }
     if (!$rejected) { throw "Volume contract accepted outside the volume profile: $profile." }
 }
-foreach ($profile in @('final-orders', 'live-volume')) {
+foreach ($profile in @('final-orders', 'live-volume', 'live-volume-stream')) {
     $rejected = $false
     try {
         if ($profile -ceq 'live-volume') {
@@ -108,8 +113,9 @@ foreach ($command in $commands) {
     $orderArgs = & $onlyArguments -ExpectedCommit $pin -DiagnosticProfile 'final-orders' -ExpectedTree $tree
     $volumeArgs = & $onlyArguments -ExpectedCommit $pin -DiagnosticProfile 'live-volume' -ExpectedTree $tree -VolumeSymbol 'SYNTH'
     $automaticVolumeArgs = & $onlyArguments -ExpectedCommit $pin -DiagnosticProfile 'live-volume' -ExpectedTree $tree
+    $streamArgs = & $onlyArguments -ExpectedCommit $pin -DiagnosticProfile 'live-volume-stream' -ExpectedTree $tree
     if ($quoteArgs.Count -ne 6 -or $orderArgs.Count -ne 8 -or $volumeArgs.Count -ne 9 -or
-        $automaticVolumeArgs.Count -ne 8) { throw 'Child argument count/scope changed.' }
+        $automaticVolumeArgs.Count -ne 8 -or $streamArgs.Count -ne 8) { throw 'Child argument count/scope changed.' }
     if (@($quoteArgs.Values | Where-Object { [string]::IsNullOrEmpty($_) }).Count -ne 0) { throw 'Empty quote argument.' }
     if (@($automaticVolumeArgs.Values | Where-Object { [string]::IsNullOrEmpty($_) }).Count -ne 0) {
         throw 'Automatic volume selection appended an empty contract argument.'
@@ -119,6 +125,17 @@ foreach ($command in $commands) {
         $volumeArgs.Values[-1] -cne 'SYNTH') { throw 'Volume scope/tree/contract absent.' }
     if ($automaticVolumeArgs.Values[-2] -cne 'live-volume' -or
         $automaticVolumeArgs.Values[-1] -cne $tree) { throw 'Automatic volume scope/tree absent.' }
+    if ($streamArgs.Values[-2] -cne 'live-volume-stream' -or
+        $streamArgs.Values[-1] -cne $tree) { throw 'SPY stream scope/tree absent.' }
+}
+$streamTerminal = @($ast.FindAll({ param($n)
+    $n -is [Management.Automation.Language.IfStatementAst] -and
+    $n.Extent.Text.StartsWith("if (`$DiagnosticProfile -eq 'live-volume-stream')") -and
+    $n.Extent.Text.Contains('stream-volume-summary.json')
+}, $true))
+if ($streamTerminal.Count -ne 1 -or $streamTerminal[0].Extent.EndOffset -ge $commands[1].Extent.StartOffset -or
+    !$streamTerminal[0].Extent.Text.Contains('return')) {
+    throw 'SPY stream must return before package or seal.'
 }
 $privateOnly = @($ast.FindAll({ param($n)
     $n -is [Management.Automation.Language.IfStatementAst] -and
