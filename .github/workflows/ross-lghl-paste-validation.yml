@@ -1,0 +1,41 @@
+name: Ross LGHL paste block Windows validation
+on:
+  push:
+    branches:
+      - validation/ross-lghl-paste-20261202
+permissions:
+  contents: read
+jobs:
+  native-windows-powershell-5-1:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.3'
+      - name: Prepare pinned SDK and local-only Git fixture
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = (git rev-parse HEAD^).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'ACCEPTED_PARENT_REQUIRED' }
+          $source = Join-Path $env:USERPROFILE 'PycharmProjectsDec2025\ibkr-trading-system'
+          $null = New-Item -ItemType Directory -Force (Split-Path -Parent $source)
+          git clone --no-checkout --no-hardlinks $env:GITHUB_WORKSPACE $source
+          if ($LASTEXITCODE -ne 0) { throw 'LOCAL_CLONE_FAILED' }
+          git -C $source -c core.longpaths=true checkout --detach $release
+          if ($LASTEXITCODE -ne 0) { throw 'ACCEPTED_CHECKOUT_FAILED' }
+          $null = New-Item -ItemType Directory -Path 'C:\tmp' -Force
+          $sdk = Join-Path 'C:\tmp' ('ross-lg-validate-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
+          $python = (Get-Command python.exe -CommandType Application).Source
+          & $python -I -B (Join-Path $source 'scripts\certification\prepare_official_sdk_environment.py') `
+            --base-python $python --new-root $sdk --requirements (Join-Path $source 'requirements.txt')
+          if ($LASTEXITCODE -ne 0) { throw 'PINNED_SDK_PREPARATION_FAILED' }
+      - name: Run exact single-paste block with capture disabled
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .github\ross-lghl-validation\validate.ps1
