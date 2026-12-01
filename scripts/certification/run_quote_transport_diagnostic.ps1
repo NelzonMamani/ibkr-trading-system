@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedCommit,
-      [ValidateSet('quotes','final-orders','live-volume')][string]$DiagnosticProfile = 'quotes',
+      [ValidateSet('quotes','final-orders','live-volume','live-volume-stream')][string]$DiagnosticProfile = 'quotes',
       [ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedTree,
       [ValidatePattern('^[A-Z][A-Z0-9. -]{0,14}$')][string]$VolumeSymbol,
       [string]$PythonExecutable)
@@ -63,6 +63,7 @@ if ($DiagnosticProfile -ne 'live-volume' -and $VolumeSymbol) {
     $scope = switch ($DiagnosticProfile) {
         'final-orders' { 'FINAL_ORDERS_DIAGNOSTIC_ONLY' }
         'live-volume'  { 'LIVE_VOLUME_DIAGNOSTIC_ONLY' }
+        'live-volume-stream' { 'LIVE_VOLUME_STREAM_DIAGNOSTIC_ONLY' }
         default        { 'QUOTE_DIAGNOSTIC_ONLY' }
     }
     $probe = Invoke-ObservationChild -Python $python `
@@ -75,6 +76,27 @@ if ($DiagnosticProfile -ne 'live-volume' -and $VolumeSymbol) {
     @{ probe_exit=$probe.ExitCode; probe_timed_out=$probe.TimedOut; final_exit=$exitCode;
        scope=$scope; PAPER_READY=$false; PAPER_READINESS_GATE='FAIL' } |
         ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $evidence 'outer-status.json')
+    if ($DiagnosticProfile -eq 'live-volume-stream') {
+        if ($probe.TimedOut) { throw 'The SPY stream diagnostic timed out. Preserve local evidence.' }
+        $privacy = Get-Content -LiteralPath (Join-Path $evidence 'privacy-probe.json') -Raw | ConvertFrom-Json
+        $summaryFile = Get-Item -LiteralPath (Join-Path $evidence 'stream-volume-summary.json')
+        if ($privacy.passed -isnot [bool] -or !$privacy.passed -or $summaryFile.Length -gt 8192) {
+            throw 'The bounded stream summary could not be verified. Preserve local evidence.'
+        }
+        $summary = Get-Content -LiteralPath $summaryFile.FullName -Raw | ConvertFrom-Json
+        if ($summary.probe -cne 'SPY_LIVE_READ_ONLY_STREAM' -or
+            $summary.PAPER_READY -isnot [bool] -or $summary.PAPER_READY) {
+            throw 'The bounded stream summary differs from the requested scope.'
+        }
+        $summary | Add-Member -NotePropertyName exit_code -NotePropertyValue $exitCode
+        $summaryFields = @('probe','symbol','status','sdk','stream_volume_status','requested_type','returned_type',
+            'request_verified','coverage_verified','tick8_path_verified','volume_counts','callback_counts','volume_value_usable',
+            'broker_error_codes','local_cancel_and_retirement_verified','broker_audit_completed','disconnected',
+            'zero_order_mutations','PAPER_READY','exit_code')
+        $summary | Select-Object -Property $summaryFields | ConvertTo-Json -Depth 6 -Compress
+        if ($exitCode -notin @(0,2)) { throw 'The SPY stream diagnostic failed. Preserve local evidence.' }
+        return
+    }
     if ($DiagnosticProfile -eq 'live-volume') {
         Write-Host "Probe effective exit: $exitCode. PAPER_READY=NO."
         Write-Host "Private native volume probe: $root\volume-probe.json. Keep this root on the laptop."

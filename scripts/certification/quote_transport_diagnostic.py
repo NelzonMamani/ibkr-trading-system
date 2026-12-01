@@ -65,6 +65,179 @@ def broker_error_facts(errors):
             "broker_error_codes_unavailable": bool(events and not codes)}
 
 
+def live_stream_paper_scope(client):
+    with client._lock:
+        accounts = tuple(client._managed_accounts)
+        epoch = client._position_connection_epoch
+        if (client.readonly_enabled is not True or not client.is_connected()
+                or client._stop_event.is_set() or not client._managed_accounts_event.is_set()
+                or any(type(value) is not int or value != 71 for value in (client.clientId, client.client_id))
+                or type(epoch) is not int or epoch < 0 or len(accounts) != 1
+                or not isinstance(accounts[0], str) or re.fullmatch(r"DUK?[0-9]+", accounts[0]) is None):
+            raise RuntimeError("LIVE_STREAM_PAPER_SCOPE_UNVERIFIED")
+        return accounts[0], epoch, getattr(client, "_managed_accounts_generation", 0)
+
+
+def _usable_stream_volume(raw):
+    from decimal import Decimal, InvalidOperation
+
+    if type(raw) not in (int, float, str):
+        return False
+    try:
+        value = Decimal(str(raw))
+    except InvalidOperation:
+        return False
+    # Official SDK UNSET_DECIMAL is finite and survives conversion to an int.
+    return value.is_finite() and value >= 0 and value != 2**127 - 1
+
+
+def acquire_live_volume_stream(client, put):
+    """Observe one fixed SPY subscription without minting snapshot or volume authority."""
+    from src.core.acquisition import acquisition_deadline, bounded_timeout, checkpoint
+    from src.ibkr.market_data_client import _returned_market_data_type
+
+    result = {"request_mode": "STREAMING", "selected": [], "quotes": [],
+              "stream_volume_status": "STREAM_INTERRUPTED", "PAPER_READY": False}
+    with acquisition_deadline(time.monotonic() + 25):
+        scope = live_stream_paper_scope(client)
+        contract = client.resolve_contract("SPY").contract
+        if (contract.symbol != "SPY" or contract.secType != "STK" or contract.currency != "USD"
+                or contract.exchange != "SMART" or type(contract.conId) is not int or contract.conId <= 0):
+            raise RuntimeError("LIVE_STREAM_CONTRACT_UNSUPPORTED")
+        result["selected"].append({"symbol": "SPY", "con_id": contract.conId})
+        checkpoint()
+        if live_stream_paper_scope(client) != scope:
+            raise RuntimeError("LIVE_STREAM_PAPER_SCOPE_UNVERIFIED")
+        if client.market_data_type != "LIVE" or getattr(client, "_requested_market_data_type_code", 1) != 1:
+            raise RuntimeError("LIVE_STREAM_MARKET_DATA_TYPE_UNVERIFIED")
+        limit = time.monotonic() + 12
+        ticker = client.reqMktData(contract, genericTickList="", snapshot=False, regulatorySnapshot=False)
+        req = ticker.reqId
+        try:
+            while True:
+                checkpoint()
+                with client._lock:
+                    if live_stream_paper_scope(client) != scope:
+                        raise RuntimeError("LIVE_STREAM_PAPER_SCOPE_UNVERIFIED")
+                    client._raise_if_request_id_conflicted(req)
+                    if req not in client._active_market_req_ids or client._ticker_by_req_id.get(req) is not ticker:
+                        raise RuntimeError("LIVE_STREAM_REQUEST_SCOPE_UNVERIFIED")
+                    remaining = limit - time.monotonic()
+                    returned = _returned_market_data_type(ticker)
+                    tick_type = ticker.volumeTickType
+                    usable = tick_type == 8 and _usable_stream_volume(ticker.volumeRawValue)
+                    live = (returned == "LIVE" and not getattr(ticker, "volumeNonLiveTypeObserved", False)
+                            and not getattr(ticker, "mixedVolumeTickTypes", False))
+                    if ticker.snapshotEnd:
+                        status = "UNEXPECTED_SNAPSHOT_END"
+                    elif ticker.brokerErrors:
+                        status = "LIVE_STREAM_BROKER_ERROR"
+                    elif remaining <= 0:
+                        status = ("LIVE_STREAM_TYPE_UNCONFIRMED" if not live else
+                                  "LIVE_TICK8_TIMING_UNVERIFIED" if usable else
+                                  "LIVE_TICK8_VALUE_UNUSABLE" if tick_type == 8 and not usable else
+                                  "LIVE_TICK8_NOT_OBSERVED")
+                    elif live and usable:
+                        status = "LIVE_TICK8_OBSERVED"
+                    else:
+                        status = None
+                    if status:
+                        result["stream_volume_status"] = status
+                        result["quotes"].append({
+                            "symbol": "SPY", "request_id": req, "requested_type": "LIVE",
+                            "returned_type": returned, "snapshot_complete": ticker.snapshotEnd,
+                            "volume_tick_type": tick_type, "volume_value_usable": usable,
+                            **broker_error_facts(ticker.brokerErrors),
+                        })
+                        client.record_quote_completion(req, status.lower())
+                        break
+                client.waitOnUpdate(timeout=bounded_timeout(min(0.2, remaining)))
+        finally:
+            try:
+                if result["stream_volume_status"] == "STREAM_INTERRUPTED":
+                    client.record_quote_completion(req, "stream_interrupted")
+            finally:
+                client.cancelMktData(req)
+                put("acquisition.json", result)
+    return result
+
+
+def summarize_live_volume_stream(acquisition, transport, quote_trace, report):
+    """Project only fixed diagnostic facts from the one attributed request."""
+    acquisition, transport, quote_trace = acquisition or {}, transport or {}, quote_trace or {}
+    quotes, selected = acquisition.get("quotes", []), acquisition.get("selected", [])
+    quote = quotes[0] if len(quotes) == 1 else {}
+    identity = selected[0] if len(selected) == 1 else {}
+    req = quote.get("request_id")
+    target = transport.get("target_request_id")
+    req_valid = type(req) is int and req > 0 and type(target) is int and req == target
+    wire = [row for row in transport.get("records", []) if row.get("event") == "serialized_quote"]
+    counts = transport.get("counters", {})
+    fields = wire[0].get("fields", {}) if len(wire) == 1 else {}
+    request_verified = bool(req_valid and len(wire) == 1 and wire[0].get("schema_verified") is True
+        and all(fields.get(key) == value for key, value in {
+            "request_id": str(req), "con_id": str(identity.get("con_id")), "symbol": "SPY",
+            "sec_type": "STK", "exchange": "SMART", "currency": "USD",
+            "snapshot": "0", "regulatory_snapshot": "0", "generic_ticks": "",
+        }.items())
+        and counts.get("serialized_quotes_verified") == counts.get("quote_socket_calls") == 1
+        and (counts.get("quote_send_requested") or 0) > 0
+        and counts.get("quote_send_requested") == counts.get("quote_send_returned")
+        and counts.get("short_sends") == counts.get("quote_send_exceptions") == 0)
+    trace = quote_trace.get("requests", {}).get(req, {}) if req_valid else {}
+    cleanup = trace.get("cleanup") or {}
+    def safe_count(mapping, key):
+        value = mapping.get(key)
+        return value if type(value) is int and value >= 0 else None
+    transport_ticks = transport.get("volume_tick_counts", {})
+    tick_counts = trace.get("tick_counts", {})
+    volume_counts = {
+        tick: {stage: safe_count(transport_ticks.get(tick, {}), stage) for stage in (
+            "frame_progress", "queue_put", "queue_get", "decoder_entry", "decoder_return", "decoder_exception",
+        )}
+        for tick in ("8", "74")
+    }
+    callback_counts = {
+        tick: {outcome: (safe_count(tick_counts, f"{tick}:{outcome}") or 0) if trace else None
+               for outcome in ("accepted", "rejected")}
+        for tick in ("8", "74")
+    }
+    coverage = transport.get("coverage_verified") is True
+    # These three stage hooks precede callback delivery. Later queue-put and
+    # decoder-return hooks can legitimately race with the closed observation.
+    tick8_path_verified = (
+        request_verified and coverage
+        and all((volume_counts["8"][stage] or 0) > 0
+                for stage in ("frame_progress", "queue_get", "decoder_entry"))
+        and volume_counts["8"]["decoder_exception"] == 0
+        and (callback_counts["8"]["accepted"] or 0) > 0
+    )
+    status = report.get("status", "FAIL")
+    stream_status = acquisition.get("stream_volume_status", "STREAM_INTERRUPTED")
+    if stream_status == "LIVE_TICK8_OBSERVED" and not tick8_path_verified:
+        stream_status = "LIVE_TICK8_JOINED_EVIDENCE_INCOMPLETE"
+        if status == "DIAGNOSTIC_COMPLETE":
+            status = "DIAGNOSTIC_ONLY"
+    return {
+        "probe": "SPY_LIVE_READ_ONLY_STREAM", "symbol": "SPY",
+        "status": status, "sdk": report.get("sdk"), "stream_volume_status": stream_status,
+        "requested_type": quote.get("requested_type"), "returned_type": quote.get("returned_type"),
+        "request_verified": request_verified,
+        "coverage_verified": coverage, "tick8_path_verified": tick8_path_verified,
+        "volume_counts": volume_counts, "callback_counts": callback_counts,
+        "volume_value_usable": quote.get("volume_value_usable") is True,
+        "broker_error_codes": quote.get("broker_error_codes", []),
+        "local_cancel_and_retirement_verified": (
+            cleanup.get("cancel_outcome") == "SDK_CANCEL_RETURNED_NOT_BROKER_ACK"
+            and all(cleanup.get(key) is False for key in ("active_after", "ticker_present_after", "event_present_after"))
+        ),
+        "broker_audit_completed": report.get("broker_audit_completed") is True,
+        "disconnected": report.get("disconnected") is True,
+        "zero_order_mutations": report.get("zero_order_mutations") is True,
+        "PAPER_READY": False,
+    }
+
+
 def acquire(client, put, *, put_private=None, requested_type="DELAYED", volume_symbol=None):
     from ibapi.scanner import ScannerSubscription
     from src.core.acquisition import acquisition_deadline, checkpoint, wait_event
@@ -236,20 +409,22 @@ def main():
     if (volume_symbol is not None and not re.fullmatch(r"[A-Z][A-Z0-9. -]{0,14}", volume_symbol)) or (
             profile != "live-volume" and volume_symbol):
         raise RuntimeError("PAPER_RELEASE_VOLUME_CALIBRATION_CONTRACT_REQUIRED")
-    if profile not in ('quotes', 'final-orders', 'live-volume'):
+    stream = profile == 'live-volume-stream'
+    if profile not in ('quotes', 'final-orders', 'live-volume', 'live-volume-stream'):
         raise RuntimeError('Unknown diagnostic profile')
     if profile != 'quotes' and (not expected_tree or len(expected_tree) != 40 or
                                      any(c not in '0123456789abcdef' for c in expected_tree)):
         raise RuntimeError('Diagnostic requires explicit reviewed tree')
     scope = {"quotes": "QUOTE_DIAGNOSTIC_ONLY", "final-orders": "FINAL_ORDERS_DIAGNOSTIC_ONLY",
-             "live-volume": "LIVE_VOLUME_DIAGNOSTIC_ONLY"}[profile]
+             "live-volume": "LIVE_VOLUME_DIAGNOSTIC_ONLY",
+             "live-volume-stream": "LIVE_VOLUME_STREAM_DIAGNOSTIC_ONLY"}[profile]
     root = Path(root_text); repo = root/'s'; evidence = root/'e'
     sys.path.insert(0, str(repo)); os.chdir(repo)
     from src.ibkr.evidence_safety import install_console_protection, scan_artifacts, write_json
     def put(name, value):
         write_json(evidence/name, value)
     if phase in ('package', 'seal'):
-        if profile == "live-volume":
+        if profile == "live-volume" or stream:
             raise RuntimeError("Live volume diagnostics are laptop-private")
         # Filesystem only. All quote writers must have exited before this phase.
         proof = json.loads((evidence/'privacy-probe.json').read_text(encoding='utf-8'))
@@ -286,7 +461,7 @@ def main():
     report = {'status': 'FAIL', 'PAPER_READY': False, 'PAPER_READINESS_GATE': 'FAIL', 'scope': scope,
               'accepted': expected, 'operator_sha256': digest(Path(__file__)), 'scanner_attempted': False, 'broker_audit_completed': False,
               'source_state': 'NOT_VERIFIED', 'operator_state': 'NOT_VERIFIED'}
-    diagnostic = None
+    diagnostic = result = transport = quote_trace = stream_scope = None
     client = None; before = None; original = None; original_hash = None; rc = 1
     class SilentConsole:
         def write(self, text):
@@ -295,7 +470,7 @@ def main():
             return len(text)
         def flush(self):
             pass
-    if profile == 'final-orders':
+    if profile == 'final-orders' or stream:
         # This is a dedicated child. Even a failed/late reader must not write
         # private order details after cleanup or during the final privacy scan.
         # The nested context below restores to these silent process-lifetime sinks.
@@ -385,17 +560,29 @@ def main():
                 rc = 0 if complete and transport['coverage_verified'] else 2
                 report['status'] = 'DIAGNOSTIC_COMPLETE' if rc == 0 else 'DIAGNOSTIC_ONLY'
             else:
-                requested_type = "LIVE" if profile == "live-volume" else "DELAYED"
+                if stream:
+                    from src.ibkr.sdk_profile import require_supported_sdk
+                    if require_supported_sdk() != "10.50.2":
+                        raise RuntimeError("LIVE_STREAM_OFFICIAL_SDK_REQUIRED")
+                    report["sdk"] = "10.50.2"
+                requested_type = "LIVE" if profile == "live-volume" or stream else "DELAYED"
                 client = IbkrClient('127.0.0.1', 7497, 71, 5, requested_type, True)
                 from src.ibkr.transport_diagnostic import TransportDiagnostic
-                diagnostic = TransportDiagnostic(client)
+                diagnostic = (TransportDiagnostic(client, volume_tick_strata=True)
+                              if stream else TransportDiagnostic(client))
                 diagnostic.__enter__()
                 with acquisition_scope():
                     client.connect()  # One connection, no manager/reconnect wrapper.
                     diagnostic.record('negotiated', server_version=client.serverVersion())
                     stage('connected_acquisition_begin')
-                    report['scanner_attempted'] = not volume_symbol
-                    if profile == "live-volume":
+                    report['scanner_attempted'] = not stream and not volume_symbol
+                    if stream:
+                        if not wait_event(client._managed_accounts_event, 3):
+                            raise RuntimeError("LIVE_STREAM_PAPER_SCOPE_UNVERIFIED")
+                        stream_scope = live_stream_paper_scope(client)
+                        require_diagnostic_session(profile, get_current_market_session())
+                        result = acquire_live_volume_stream(client, put)
+                    elif profile == "live-volume":
                         result = acquire(client, put, requested_type=requested_type, volume_symbol=volume_symbol,
                                          put_private=lambda name, value: write_json(root/name, value))
                     else:
@@ -405,7 +592,8 @@ def main():
                             "native_volume_sample_status", "ROSS_VOLUME_EVIDENCE_MISSING",
                         )
                 stage('acquisition_finished')
-                complete = bool(result['selected'] and len(result['quotes']) == len(result['selected'])
+                complete = result["stream_volume_status"] == "LIVE_TICK8_OBSERVED" if stream else bool(
+                                    result['selected'] and len(result['quotes']) == len(result['selected'])
                                 and all(q['diagnostic_fields_available']
                                     for q in result['quotes'])
                                 and (profile != "live-volume" or report["native_volume_sample_status"] ==
@@ -424,10 +612,14 @@ def main():
                         client.cancelMktData(req)
                     if not client.is_connected():
                         raise RuntimeError('Final audit requires existing connection; no reconnect')
+                    if stream and live_stream_paper_scope(client) != stream_scope:
+                        raise RuntimeError("LIVE_STREAM_PAPER_SCOPE_UNVERIFIED")
                     client._open_orders_event.clear(); client._open_orders_snapshot = {}
                     client.reqAllOpenOrders()
                     if not wait_event(client._open_orders_event, 5) or not client.is_connected():
                         raise RuntimeError('Final audit openOrderEnd missing/connection lost')
+                    if stream and live_stream_paper_scope(client) != stream_scope:
+                        raise RuntimeError("LIVE_STREAM_PAPER_SCOPE_UNVERIFIED")
                     report['broker_audit_completed'] = True
                     report['open_orders_count'] = len(client._open_orders_snapshot)
                 except BaseException as exc:
@@ -438,10 +630,11 @@ def main():
                         thread = client._thread
                         report['disconnected'] = not client.is_connected() and not (thread and thread.is_alive())
                         with client._quote_trace._lock:
-                            put('quote-trace.json', {'requests': dict(client._quote_trace.requests),
+                            quote_trace = {'requests': dict(client._quote_trace.requests),
                                 'suppressed_logs': client._quote_trace.suppressed_logs,
                                 'evicted_requests': client._quote_trace.evicted_requests,
-                                'unknown_callbacks': dict(client._quote_trace.unknown_callbacks)})
+                                'unknown_callbacks': dict(client._quote_trace.unknown_callbacks)}
+                            put('quote-trace.json', quote_trace)
                         maps = {name: len(getattr(client, name)) for name in
                             ('_active_market_req_ids', '_market_events', '_market_data', '_ticker_by_req_id', '_req_id_by_contract_key')}
                         put('quote-cleanup.json', maps)
@@ -450,7 +643,7 @@ def main():
                     except BaseException as exc:
                         report['disconnect_error_type'] = type(exc).__name__; rc = 1
             if diagnostic is not None:
-                if profile == 'final-orders':
+                if profile == 'final-orders' or stream:
                     try:
                         diagnostic.close()
                         transport = diagnostic.snapshot()
@@ -478,12 +671,24 @@ def main():
                     raise RuntimeError('Operator state comparison incomplete/changed')
                 report['operator_state'] = 'PASS'
                 counts = snapshot(); put('mutation-attempts.json', counts); require_zero_attempts(counts)
+                if stream:
+                    report['zero_order_mutations'] = True
                 final = safety.runtime_inventory(); put('final-runtime-inventory.json', final)
                 if not final['completed'] or final['runtimes']:
                     raise RuntimeError('Final runtime inventory incomplete/nonempty')
                 report['final_inventory_complete_empty'] = True
             except BaseException as exc:
                 report['validation_error_type'] = type(exc).__name__; rc = 1
+            if stream:
+                summary = summarize_live_volume_stream(result, transport, quote_trace, report)
+                if not (summary["request_verified"] and summary["local_cancel_and_retirement_verified"]):
+                    rc = 1
+                elif rc == 0 and summary["status"] == "DIAGNOSTIC_ONLY":
+                    rc = 2
+                if rc == 1:
+                    summary["status"] = "FAIL"
+                report["status"] = summary["status"]
+                put("stream-volume-summary.json", summary)
             report['exit_code'] = rc
             if rc == 1:
                 report['status'] = 'FAIL'

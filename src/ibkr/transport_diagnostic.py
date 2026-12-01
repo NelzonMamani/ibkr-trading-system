@@ -29,6 +29,8 @@ _COUNTERS = ('records_dropped', 'oversize', 'hook_errors', 'send_calls', 'send_r
              'quote_socket_calls', 'quote_send_requested', 'quote_send_returned', 'quote_send_exceptions',
              'background_records_omitted', 'repeated_details_omitted')
 _QUOTE = {1, 2, 4, 46, 57, 58}
+_VOLUME_TICK_STAGES = ('frame_progress', 'queue_put', 'queue_get', 'decoder_entry',
+                       'decoder_return', 'decoder_exception')
 _INT = re.compile(rb'-?[0-9]{1,10}\Z')
 _SAFE = re.compile(r'[A-Za-z0-9 ._/-]{0,64}\Z')
 
@@ -129,9 +131,11 @@ def _modern_message(body, profile='quotes'):
 
 class TransportDiagnostic:
     """64 records x 4096 UTF-8 bytes, fixed saturating counters, no acquisition."""
-    def __init__(self, client, *, profile='quotes'):
+    def __init__(self, client, *, profile='quotes', volume_tick_strata=False):
         if profile not in ('quotes', 'final-orders'):
             raise ValueError('Unknown transport profile')
+        if type(volume_tick_strata) is not bool or (volume_tick_strata and profile != 'quotes'):
+            raise ValueError('Volume tick counts require the quote transport profile')
         self.profile = profile
         self.modern_sdk = False
         self.client = client
@@ -141,6 +145,8 @@ class TransportDiagnostic:
         self.observation_failed = False
         self.records = []
         self.counters = dict.fromkeys(_COUNTERS, 0)
+        self.volume_tick_counts = ({tick: dict.fromkeys(_VOLUME_TICK_STAGES, 0) for tick in (8, 74)}
+                                   if volume_tick_strata else None)
         if profile == 'final-orders':
             self.counters.update(dict.fromkeys(('order_query_calls', 'order_query_returns',
                 'order_query_exceptions', 'order_serialized', 'order_schema_unknown',
@@ -244,6 +250,15 @@ class TransportDiagnostic:
             value = {'event': event, 'seconds': round(time.monotonic()-self.started, 6), **facts}
             encoded = json.dumps(value, ensure_ascii=True, allow_nan=False).encode()
             with self.lock:
+                # Count the two cumulative-volume tick IDs before the ordinary
+                # record sampler groups all size ticks under message ID 2.
+                if (self.volume_tick_counts is not None and self.quote_window
+                        and self.target_request is not None and facts.get('request_id') == self.target_request
+                        and facts.get('kind') == 'QUOTE' and facts.get('message_id') == 2
+                        and facts.get('schema_known') is not False and event in _VOLUME_TICK_STAGES):
+                    stages = self.volume_tick_counts.get(facts.get('tick_id'))
+                    if stages is not None:
+                        stages[event] = min(2**63-1, stages[event] + 1)
                 if len(encoded) > 4096:
                     self.count('oversize')
                     return
@@ -857,6 +872,8 @@ class TransportDiagnostic:
                         'hooks_restored': self.restored, 'reader_stopped': self.reader_stopped,
                         'callback_loop_stopped': self.loop_stopped}
             return {'records': [dict(row) for row in self.records], 'counters': dict(self.counters),
+                    **({'volume_tick_counts': {str(tick): dict(stages) for tick, stages in self.volume_tick_counts.items()}}
+                       if self.volume_tick_counts is not None else {}),
                     'coverage_scope': 'single_target_lifecycle_with_aggregate_stages',
                     'detail_policy': 'background_max_8_samples_target_stages_first_sample_and_counts',
                     'target_request_id': self.target_request,
