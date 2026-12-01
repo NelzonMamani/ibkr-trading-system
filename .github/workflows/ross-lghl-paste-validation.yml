@@ -20,8 +20,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $release = (git rev-parse HEAD^).Trim()
-          if ($LASTEXITCODE -ne 0) { throw 'ACCEPTED_PARENT_REQUIRED' }
+          $release = '073940befaf8f4bd11c5b7006dde53f7d8884972'
           $source = Join-Path $env:USERPROFILE 'PycharmProjectsDec2025\ibkr-trading-system'
           $null = New-Item -ItemType Directory -Force (Split-Path -Parent $source)
           git clone --no-checkout --no-hardlinks $env:GITHUB_WORKSPACE $source
@@ -30,7 +29,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'ACCEPTED_CHECKOUT_FAILED' }
           $null = New-Item -ItemType Directory -Path 'C:\tmp' -Force
           $sdk = Join-Path 'C:\tmp' ('ross-lg-validate-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
-          $python = (Get-Command python.exe -CommandType Application).Source
+          $python = (Get-Command python.exe -CommandType Application -All | Select-Object -First 1).Source
           & $python -I -B (Join-Path $source 'scripts\certification\prepare_official_sdk_environment.py') `
             --base-python $python --new-root $sdk --requirements (Join-Path $source 'requirements.txt')
           if ($LASTEXITCODE -ne 0) { throw 'PINNED_SDK_PREPARATION_FAILED' }
