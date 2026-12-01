@@ -100,6 +100,48 @@ function Get-VolumeQuoteDiagnostics {
     $safe.broker_error_codes = @($codes | Select-Object -Unique)
     [pscustomobject]$safe
 }
+function ConvertTo-VolumeEvidenceTime {
+    param([object]$Value)
+    if ($Value -is [datetimeoffset]) { return $Value }
+    if ($Value -is [datetime]) {
+        # ConvertFrom-Json can promote ISO timestamps. An unspecified kind
+        # has no timezone evidence, and must not inherit the machine timezone.
+        if ($Value.Kind -ne [DateTimeKind]::Unspecified) { [datetimeoffset]::new($Value) }
+        return
+    }
+    if ($Value -isnot [string] -or
+        $Value -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?(Z|[+-][0-9]{2}:[0-9]{2})$') { return }
+    $stamp = [datetimeoffset]::MinValue
+    if ([datetimeoffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::None, [ref]$stamp)) { $stamp }
+}
+function Get-VolumeDisplayInterruptionTime {
+    param([string]$Failure, [string]$Code, [object]$RecordedAt, [object]$NotBefore)
+    if ($Failure -cne 'InvalidOperationException' -or
+        $Code -cnotin @('TWS_DISPLAY_FOREGROUND_CHANGED','TWS_DISPLAY_OBSCURED')) { return }
+    $reported = ConvertTo-VolumeEvidenceTime $RecordedAt
+    $boundary = ConvertTo-VolumeEvidenceTime $NotBefore
+    if ($null -eq $reported -or $null -eq $boundary -or $boundary -gt $reported) { return }
+    $boundary
+}
+function Get-VolumeComparisonFrames {
+    param([object[]]$Manifest, [datetimeoffset]$Received, [Nullable[datetimeoffset]]$Before)
+    if ($null -ne $Before -and $Before -le $Received) { return }
+    $Manifest | ForEach-Object {
+        $row = $_
+        if ($row.file -cnotmatch '^frame-[0-9]{4}\.png$') { return }
+        $began = ConvertTo-VolumeEvidenceTime $row.started_utc
+        $ended = ConvertTo-VolumeEvidenceTime $row.finished_utc
+        if ($null -eq $began -or $null -eq $ended) { return }
+        if ($began -gt $ended -or ($ended - $began).TotalMilliseconds -gt 1000 -or
+            $began -lt $Received.AddSeconds(-15) -or $ended -gt $Received.AddSeconds(15) -or
+            ($null -ne $Before -and $ended -ge $Before)) { return }
+        [pscustomobject]@{
+            row=$row; began=$began; ended=$ended
+            distance=[Math]::Abs(($began - $Received).TotalMilliseconds)
+        }
+    } | Sort-Object distance | Select-Object -First 5
+}
 # Passive OS binding only. No socket is opened to choose the displayed instance.
 $owners = @(Get-VolumeListenerOwners)
 $discovery = Get-Content -LiteralPath (Join-Path $root 'window-discovery.json') -Raw | ConvertFrom-Json
@@ -121,6 +163,7 @@ $probeFailureMessage = $null
 $screenFailure = $null
 $screenFailureCode = $null
 $screenFailureAt = $null
+$screenFailureNotBefore = $null
 $runtimeArguments = @{}
 if ($PythonExecutable) { $runtimeArguments.PythonExecutable = $PythonExecutable }
 try {
@@ -144,6 +187,7 @@ finally {
         $screenFailure = $recorder.Failure
         $screenFailureCode = $recorder.FailureCode
         $screenFailureAt = $recorder.UTCFailureAt
+        $screenFailureNotBefore = $recorder.UTCFailureNotBefore
     }
     finally { $count = $recorder.Count; $recorder.Dispose() }
 }
@@ -199,11 +243,15 @@ $status = [ordered]@{
     source=$ExpectedCommit; frame_count=$count; probe_failure_type=$probeFailure
     probe_failure_code=$probeFailureCode; screen_failure_type=$screenFailure
     screen_failure_code=$screenFailureCode; screen_failure_at_utc=$screenFailureAt
+    screen_failure_not_before_utc=$screenFailureNotBefore
+    late_screen_interruption=$false
     quote_diagnostics_read_state=$quoteReadState; quote_diagnostics=$quoteDiagnostics
     probe_result_status=$probeResultStatus; native_volume_sample_status=$nativeVolumeStatus
     capture_scope='TWS_CLIENT_AREA_NO_REDACTION'; PAPER_READY=$false
 }
-if ($rootLines.Count -eq 1 -and !$probeFailure -and !$screenFailure) {
+$beforeInterruption = Get-VolumeDisplayInterruptionTime -Failure $screenFailure -Code $screenFailureCode `
+    -RecordedAt $screenFailureAt -NotBefore $screenFailureNotBefore
+if ($rootLines.Count -eq 1 -and !$probeFailure -and (!$screenFailure -or $null -ne $beforeInterruption)) {
     $probeRoot = $rootLines[0].Substring('live-volume diagnostic only. Fresh root: '.Length)
     $receipt = Get-Content -LiteralPath (Join-Path $probeRoot 'e\result.json') -Raw | ConvertFrom-Json
     $outer = Get-Content -LiteralPath (Join-Path $probeRoot 'e\outer-status.json') -Raw | ConvertFrom-Json
@@ -219,29 +267,27 @@ if ($rootLines.Count -eq 1 -and !$probeFailure -and !$screenFailure) {
     $probePath = Join-Path $probeRoot 'volume-probe.json'
     $probe = Get-Content -LiteralPath $probePath -Raw | ConvertFrom-Json
     if ($probe.watchlist.symbol -cne $VolumeSymbol) { throw 'CAPTURE_CONTRACT_MISMATCH' }
-    $received = [datetimeoffset]::Parse($probe.watchlist.received_at_utc)
-    $rows = @(Get-Content -LiteralPath (Join-Path $frames 'frames.jsonl') | ForEach-Object {
-        $row = $_ | ConvertFrom-Json
-        $began = [datetimeoffset]::Parse($row.started_utc)
-        $ended = [datetimeoffset]::Parse($row.finished_utc)
-        if ($began -gt $ended -or ($ended - $began).TotalMilliseconds -gt 1000 -or
-            $began -lt $received.AddSeconds(-15) -or $ended -gt $received.AddSeconds(15)) { return }
-        [pscustomobject]@{ row=$row; distance=[Math]::Abs(($began - $received).TotalMilliseconds) }
-    } | Sort-Object distance | Select-Object -First 5)
-    if (!$rows.Count) { throw 'NO_SCREEN_FRAME_NEAR_API_SAMPLE' }
-    $review = Join-Path $root 'review'
-    $null = New-Item -ItemType Directory -Path $review
-    $selected = @(); $index = 0
-    foreach ($item in $rows) {
-        $index++
-        $name = 'comparison-{0:D2}.png' -f $index
-        Copy-Item -LiteralPath (Join-Path $frames $item.row.file) -Destination (Join-Path $review $name)
-        $selected += [ordered]@{ file=$name; started_utc=$item.row.started_utc; finished_utc=$item.row.finished_utc }
+    $received = ConvertTo-VolumeEvidenceTime $probe.watchlist.received_at_utc
+    if ($null -eq $received) { throw 'NATIVE_VOLUME_RECEIPT_TIME_UNVERIFIED' }
+    $manifest = @(Get-Content -LiteralPath (Join-Path $frames 'frames.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    $rows = @(Get-VolumeComparisonFrames -Manifest $manifest -Received $received -Before $beforeInterruption)
+    if (!$rows.Count -and !$screenFailure) { throw 'NO_SCREEN_FRAME_NEAR_API_SAMPLE' }
+    if ($rows.Count) {
+        $review = Join-Path $root 'review'
+        $null = New-Item -ItemType Directory -Path $review
+        $selected = @(); $index = 0
+        foreach ($item in $rows) {
+            $index++
+            $name = 'comparison-{0:D2}.png' -f $index
+            Copy-Item -LiteralPath (Join-Path $frames $item.row.file) -Destination (Join-Path $review $name)
+            $selected += [ordered]@{ file=$name; started_utc=$item.began.ToString('o'); finished_utc=$item.ended.ToString('o') }
+        }
+        @{ schema='ROSS_TWS_VOLUME_REVIEW_V1'; symbol=$VolumeSymbol; capture_scope='TWS_CLIENT_AREA_NO_REDACTION'; api_received_at_utc=$received.ToString('o'); frames=$selected } |
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $review 'review-times.json') -Encoding UTF8
+        $status.status = 'DISPLAY_CAPTURE_COMPLETE_UNITS_UNVERIFIED'
+        $status.late_screen_interruption = $null -ne $beforeInterruption
+        Write-Host ('Review these private TWS client images locally before sharing: ' + $review)
     }
-    @{ schema='ROSS_TWS_VOLUME_REVIEW_V1'; symbol=$VolumeSymbol; capture_scope='TWS_CLIENT_AREA_NO_REDACTION'; api_received_at_utc=$received.ToString('o'); frames=$selected } |
-        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $review 'review-times.json') -Encoding UTF8
-    $status.status = 'DISPLAY_CAPTURE_COMPLETE_UNITS_UNVERIFIED'
-    Write-Host ('Review these private TWS client images locally before sharing: ' + $review)
 }
 $status | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $root 'capture-status.json') -Encoding UTF8
 Write-Host ('Private automatic capture: ' + $root)

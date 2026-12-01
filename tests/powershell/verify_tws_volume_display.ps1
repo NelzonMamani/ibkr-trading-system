@@ -166,6 +166,101 @@ if ($safeQuotes[0].broker_error_codes.Count -ne 32 -or !$safeQuotes[0].broker_er
     throw 'QUOTE_BROKER_CODE_BOUND_NOT_ENFORCED'
 }
 if (@(& $quoteHarness -Acquisition ([pscustomobject]@{ quotes=@() })).Count -ne 0) { throw 'MISSING_QUOTE_RECORD_WAS_INVENTED' }
+
+# Use the actual frame selection and allowlist without a desktop or API call.
+$frameFunctions = @($ast.FindAll({ param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -cin @('ConvertTo-VolumeEvidenceTime','Get-VolumeDisplayInterruptionTime','Get-VolumeComparisonFrames')
+}, $true))
+if ($frameFunctions.Count -ne 3) { throw 'ACTUAL_FRAME_COMPARISON_CONTRACT_NOT_FOUND' }
+$frameHarness = [ScriptBlock]::Create(@'
+param([object[]]$Manifest, [object]$Received, [string]$Failure, [string]$Code,
+    [object]$At, [object]$ReportedAt = $At)
+'@ + "`n" + (($frameFunctions | ForEach-Object { $_.Extent.Text }) -join "`n") + "`n" + @'
+$receivedTime = ConvertTo-VolumeEvidenceTime $Received
+if ($null -eq $receivedTime) { return }
+$before = Get-VolumeDisplayInterruptionTime -Failure $Failure -Code $Code -RecordedAt $ReportedAt -NotBefore $At
+if ($Failure -and $null -eq $before) { return }
+Get-VolumeComparisonFrames -Manifest $Manifest -Received $receivedTime -Before $before
+'@)
+$sample = [datetimeoffset]'2026-12-01T14:40:00.0000000+00:00'
+function New-TestVolumeFrame([string]$File, [double]$StartSeconds, [double]$EndSeconds) {
+    [pscustomobject]@{
+        file=$File
+        started_utc=$sample.AddSeconds($StartSeconds).ToString('o')
+        finished_utc=$sample.AddSeconds($EndSeconds).ToString('o')
+    }
+}
+$manifest = @(
+    (New-TestVolumeFrame 'frame-0000.png' -15 -14.5),
+    (New-TestVolumeFrame 'frame-0001.png' -0.5 -0.25),
+    (New-TestVolumeFrame 'frame-0002.png' 1.5 2),
+    (New-TestVolumeFrame 'frame-0003.png' 2 2.5),
+    (New-TestVolumeFrame 'frame-0004.png' 0.1 1.11),
+    (New-TestVolumeFrame 'frame-0005.png' -15.1 -15),
+    (New-TestVolumeFrame 'frame-0006.png' 0.3 0.2),
+    (New-TestVolumeFrame '..\private.png' 0 0.25)
+)
+$late = $sample.AddSeconds(2).ToString('o')
+$normal = @(& $frameHarness -Manifest $manifest -Received $sample)
+if (($normal.row.file -join ',') -cne 'frame-0001.png,frame-0002.png,frame-0003.png,frame-0000.png') {
+    throw 'UNINTERRUPTED_FRAME_WINDOW_OR_VALIDITY_CHANGED'
+}
+foreach ($code in @('TWS_DISPLAY_FOREGROUND_CHANGED','TWS_DISPLAY_OBSCURED')) {
+    $retained = @(& $frameHarness -Manifest $manifest -Received $sample -Failure 'InvalidOperationException' -Code $code -At $late)
+    if (($retained.row.file -join ',') -cne 'frame-0001.png,frame-0000.png') {
+        throw 'LATE_INTERRUPTION_DID_NOT_RETAIN_ONLY_COMPLETED_FRAMES'
+    }
+}
+foreach ($case in @(
+    @('InvalidOperationException','TWS_DISPLAY_FOREGROUND_CHANGED',$sample.AddTicks(-1).ToString('o')),
+    @('InvalidOperationException','TWS_DISPLAY_FOREGROUND_CHANGED',$sample.ToString('o')),
+    @('InvalidOperationException','TWS_DISPLAY_OBSCURED','2026-12-01T14:40:02'),
+    @('InvalidOperationException','TWS_DISPLAY_WINDOW_MOVED_OR_RESIZED',$late),
+    @('CAPTURE_BYTE_LIMIT','CAPTURE_BYTE_LIMIT',$late),
+    @('IOException','TWS_DISPLAY_FOREGROUND_CHANGED',$late),
+    @('InvalidOperationException','UNKNOWN',$late)
+)) {
+    $retained = @(& $frameHarness -Manifest $manifest -Received $sample -Failure $case[0] -Code $case[1] -At $case[2])
+    if ($retained.Count) { throw 'UNVERIFIED_INTERRUPTION_WAS_ADMITTED' }
+}
+$boundary = @($manifest[2],$manifest[3])
+$retained = @(& $frameHarness -Manifest $boundary -Received $sample -Failure 'InvalidOperationException' -Code 'TWS_DISPLAY_OBSCURED' -At $late)
+if ($retained.Count) { throw 'POST_INTERRUPTION_OR_BOUNDARY_FRAME_ADMITTED' }
+foreach ($unproven in @($null, '2026-12-01T14:40:02', $sample.AddSeconds(3).ToString('o'))) {
+    if (@(& $frameHarness -Manifest $manifest -Received $sample -Failure 'InvalidOperationException' `
+            -Code 'TWS_DISPLAY_OBSCURED' -At $unproven -ReportedAt $late).Count) {
+        throw 'UNVERIFIED_FAILED_READ_START_ADMITTED'
+    }
+}
+
+# Exercise the exact JSON decoder path. PowerShell editions may promote ISO
+# text to a timezone-aware DateTime. One tick is 100 ns.
+$probeFixture = '{"watchlist":{"received_at_utc":"2026-12-01T14:40:00.123456+00:00"}}' | ConvertFrom-Json
+$interruptionFixture = '{"at":"2026-12-01T14:40:00.1234563Z"}' | ConvertFrom-Json
+$decodedManifest = @(
+    ('{"file":"frame-0001.png","started_utc":"2026-12-01T20:10:00.1234561+05:30","finished_utc":"2026-12-01T20:10:00.1234562+05:30"}' | ConvertFrom-Json),
+    ('{"file":"frame-0002.png","started_utc":"2026-12-01T14:40:00.1234561+00:00","finished_utc":"2026-12-01T14:40:00.1234563+00:00"}' | ConvertFrom-Json),
+    ('{"file":"frame-0003.png","started_utc":"2026-12-01T14:40:00.1234561+00:00","finished_utc":"2026-12-01T14:40:00.1234564+00:00"}' | ConvertFrom-Json),
+    ('{"file":"frame-0004.png","started_utc":"2026-12-01T14:40:00.1234561","finished_utc":"2026-12-01T14:40:00.1234562"}' | ConvertFrom-Json)
+)
+$retained = @(& $frameHarness -Manifest $decodedManifest -Received $probeFixture.watchlist.received_at_utc `
+    -Failure 'InvalidOperationException' -Code 'TWS_DISPLAY_FOREGROUND_CHANGED' -At $interruptionFixture.at)
+$expectedStart = [datetimeoffset]'2026-12-01T14:40:00.1234561+00:00'
+if ($retained.Count -ne 1 -or $retained[0].row.file -cne 'frame-0001.png' -or
+    $retained[0].began.UtcDateTime.Ticks -ne $expectedStart.UtcDateTime.Ticks -or
+    $retained[0].ended.UtcDateTime.Ticks -ne $expectedStart.AddTicks(1).UtcDateTime.Ticks) {
+    throw 'JSON_TIMESTAMPS_LOST_TIMEZONE_PRECISION_OR_STRICT_ORDER'
+}
+$naiveProbe = '{"watchlist":{"received_at_utc":"2026-12-01T14:40:00.123456"}}' | ConvertFrom-Json
+if (@(& $frameHarness -Manifest $decodedManifest -Received $naiveProbe.watchlist.received_at_utc).Count) {
+    throw 'JSON_RECEIPT_WITHOUT_TIMEZONE_ADMITTED'
+}
+$naiveInterruption = [datetime]::SpecifyKind($sample.AddSeconds(3).DateTime, [DateTimeKind]::Unspecified)
+if (@(& $frameHarness -Manifest $manifest -Received $sample -Failure 'InvalidOperationException' `
+        -Code 'TWS_DISPLAY_OBSCURED' -At $naiveInterruption).Count) {
+    throw 'UNSPECIFIED_INTERRUPTION_TIMEZONE_ADMITTED'
+}
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -Path (Join-Path $repo 'scripts\certification\TwsVolumeDisplayCapture.cs') -ReferencedAssemblies @(
@@ -249,6 +344,31 @@ public static class SyntheticVolumeFrames {
     }
     public static VolumeDisplayRecorder Slow(string path) {
         return new VolumeDisplayRecorder(path, delegate { Thread.Sleep(500); return new Bitmap(120, 50); });
+    }
+}
+public sealed class InterruptedVolumeSequence : IDisposable {
+    readonly ManualResetEvent permitFailure = new ManualResetEvent(false);
+    public readonly VolumeDisplayRecorder Recorder;
+    public DateTimeOffset DetectedAt;
+    public DateTimeOffset SampleAfterDetection;
+    int reads;
+
+    public InterruptedVolumeSequence(string path) {
+        Recorder = new VolumeDisplayRecorder(path, delegate {
+            if (reads++ == 0) return new Bitmap(120, 50);
+            if (!permitFailure.WaitOne(5000)) throw new InvalidOperationException("Synthetic timing control timed out");
+            DetectedAt = DateTimeOffset.UtcNow;
+            Thread.Sleep(40);
+            SampleAfterDetection = DateTimeOffset.UtcNow;
+            Thread.Sleep(40);
+            throw new InvalidOperationException("TWS_DISPLAY_FOREGROUND_CHANGED");
+        });
+    }
+    public void AllowFailure() { permitFailure.Set(); }
+    public void Dispose() {
+        permitFailure.Set();
+        try { Recorder.Dispose(); }
+        finally { permitFailure.Dispose(); }
     }
 }
 '@
@@ -422,7 +542,8 @@ try {
     $good.Stop(); $before = $good.Count
     Start-Sleep -Milliseconds 600
     $good.Stop()
-    if ($good.Count -ne $before -or $good.Count -lt 1 -or $good.Failure -or $good.FailureCode -or $good.UTCFailureAt) {
+    if ($good.Count -ne $before -or $good.Count -lt 1 -or $good.Failure -or $good.FailureCode -or
+        $good.UTCFailureAt -or $good.UTCFailureNotBefore) {
         throw 'STOP_DID_NOT_JOIN_FRAME_OWNER'
     }
     $rows = @(Get-Content -LiteralPath (Join-Path $goodPath 'frames.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
@@ -442,7 +563,7 @@ try {
     $failed.Stop()
     $failureEnded = [datetimeoffset]::UtcNow
     $failedAt = [datetimeoffset]::Parse($failed.UTCFailureAt)
-    if ($failed.FailureCode -cne 'DISPLAY_CAPTURE_FAILED' -or $failedAt -lt $failureBegan -or
+    if ($failed.FailureCode -cne 'DISPLAY_CAPTURE_FAILED' -or $failed.UTCFailureNotBefore -or $failedAt -lt $failureBegan -or
         $failedAt -gt $failureEnded -or $failedAt.Offset -ne [timespan]::Zero) { throw 'UNKNOWN_CAPTURE_ERROR_NOT_SANITIZED_OR_TIMED' }
     $savedFailureAt = $failed.UTCFailureAt
     $failed.Stop()
@@ -464,9 +585,46 @@ foreach ($code in @('TWS_DISPLAY_IDENTITY_UNAVAILABLE', 'TWS_DISPLAY_MINIMIZED',
             $knownAt -lt $failureBegan -or $knownAt -gt $failureEnded -or $knownAt.Offset -ne [timespan]::Zero) {
             throw 'KNOWN_CAPTURE_FAILURE_CODE_OR_TIME_LOST'
         }
+        if ($code -cin @('TWS_DISPLAY_FOREGROUND_CHANGED', 'TWS_DISPLAY_OBSCURED')) {
+            $lower = [datetimeoffset]::Parse($known.UTCFailureNotBefore)
+            if ($lower -lt $failureBegan -or $lower -gt $knownAt -or $lower.Offset -ne [timespan]::Zero) {
+                throw 'KNOWN_INTERRUPTION_FAILED_READ_START_LOST'
+            }
+        } elseif ($known.UTCFailureNotBefore) { throw 'NON_INTERRUPTION_EXPOSED_FAILED_READ_START' }
         $known.Stop()
     } finally { $known.Dispose() }
 }
+$timingPath = Join-Path $root 'interruption-order'
+$timing = [InterruptedVolumeSequence]::new($timingPath)
+try {
+    if (!$timing.Recorder.Start(3000)) { throw 'INTERRUPTION_TIMING_CONTROL_NOT_READY' }
+    $timing.AllowFailure()
+    $deadline = [datetime]::UtcNow.AddSeconds(3)
+    while (!$timing.Recorder.Failure -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+    $timing.Recorder.Stop()
+    $timingRows = @(Get-Content -LiteralPath (Join-Path $timingPath 'frames.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    if ($timingRows.Count -ne 1 -or $timing.Recorder.Failure -cne 'InvalidOperationException' -or
+        $timing.Recorder.FailureCode -cne 'TWS_DISPLAY_FOREGROUND_CHANGED') {
+        throw 'INTERRUPTION_TIMING_CONTROL_DID_NOT_CAPTURE_AND_FAIL'
+    }
+    $frameEnd = [datetimeoffset]::Parse($timingRows[0].finished_utc)
+    $lower = [datetimeoffset]::Parse($timing.Recorder.UTCFailureNotBefore)
+    $reported = [datetimeoffset]::Parse($timing.Recorder.UTCFailureAt)
+    if ($frameEnd -ge $lower -or $lower -gt $timing.DetectedAt -or
+        $timing.DetectedAt -ge $timing.SampleAfterDetection -or $timing.SampleAfterDetection -ge $reported) {
+        throw 'INTERRUPTION_TIMING_CONTROL_NOT_ORDERED'
+    }
+    $timingArgs = @{
+        Manifest=$timingRows; Failure=$timing.Recorder.Failure; Code=$timing.Recorder.FailureCode
+        At=$timing.Recorder.UTCFailureNotBefore; ReportedAt=$timing.Recorder.UTCFailureAt
+    }
+    if (@(& $frameHarness @timingArgs -Received $timing.SampleAfterDetection).Count) {
+        throw 'LATE_FAILURE_REPORT_RECLASSIFIED_AN_EARLY_INTERRUPTION'
+    }
+    if (@(& $frameHarness @timingArgs -Received $frameEnd).Count -ne 1) {
+        throw 'PROVABLY_LATE_INTERRUPTION_DISCARDED_COMPLETED_FRAME'
+    }
+} finally { $timing.Dispose() }
 $missing = [SyntheticVolumeFrames]::MissingImage((Join-Path $root 'missing-image'))
 try {
     if ($missing.Start(3000) -or $missing.Count -ne 0 -or
@@ -480,4 +638,4 @@ try {
     Start-Sleep -Milliseconds 600
     if ($slow.Count -ne $before) { throw 'TIMED_OUT_OWNER_WROTE_AFTER_JOIN' }
 } finally { $slow.Dispose() }
-Write-Host 'TWS_DISPLAY_CONTROLS_PASSED: no manual-selection entry, listener-PID binding, minimized dynamic-title discovery/restore, full client geometry/pixels/times and caps, passive overlay refusal, private discovery counts, safe probe/capture failure codes and UTC clocks, failed/slow startup, repeated joined stop.'
+Write-Host 'TWS_DISPLAY_CONTROLS_PASSED: no manual-selection entry, listener-PID binding, minimized dynamic-title discovery/restore, full client geometry/pixels/times and caps, passive overlay refusal, private discovery counts, safe probe/capture failure codes and UTC clocks, strict failed-read ordering, failed/slow startup, repeated joined stop.'
