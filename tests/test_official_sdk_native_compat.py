@@ -101,6 +101,86 @@ def test_official_decoder_delivers_fractional_tick_and_scoped_snapshot_end(nativ
 
 
 @modern
+@pytest.mark.parametrize("settled_cash", ["0", "-42.125"])
+def test_official_account_updates_full_wire_and_nonpositive_cash_refusal(native, monkeypatch, settled_cash):
+    from ibapi import comm
+    from ibapi.client import EClient
+    from ibapi.common import PROTOBUF_MSG_ID
+    from ibapi.decoder import Decoder
+    from ibapi.message import OUT
+    from ibapi.protobuf.AccountSummary_pb2 import AccountSummary
+    from ibapi.protobuf.AccountSummaryEnd_pb2 import AccountSummaryEnd
+    from ibapi.protobuf.AccountSummaryRequest_pb2 import AccountSummaryRequest
+    from ibapi.protobuf.AccountUpdateMulti_pb2 import AccountUpdateMulti
+    from ibapi.protobuf.AccountUpdateMultiEnd_pb2 import AccountUpdateMultiEnd
+    from ibapi.protobuf.AccountUpdatesMultiRequest_pb2 import AccountUpdatesMultiRequest
+    from ibapi.protobuf.CancelAccountSummary_pb2 import CancelAccountSummary
+    from ibapi.protobuf.CancelAccountUpdatesMulti_pb2 import CancelAccountUpdatesMulti
+    from ibapi.server_versions import MIN_SERVER_VER_PROTOBUF_ACCOUNTS_POSITIONS
+    from src.core.capital_management_authority import PaperEntryCapital
+
+    timestamp = datetime(2026, 11, 11, 16, 30, tzinfo=timezone.utc)
+
+    class CallbackClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return timestamp.replace(tzinfo=None) if tz is None else timestamp.astimezone(tz)
+
+    monkeypatch.setattr(native_module, "datetime", CallbackClock)
+    account = "DU123456"
+    native.serverVersion_ = MIN_SERVER_VER_PROTOBUF_ACCOUNTS_POSITIONS
+    decoder = Decoder(native, native.serverVersion_)
+    sent = []
+    request_ids = {}
+
+    def send_frame(frame):
+        size, payload, remainder = comm.read_msg(frame)
+        assert size == len(payload) and not remainder
+        message_id = int.from_bytes(payload[:4], "big") - PROTOBUF_MSG_ID
+        body = payload[4:]
+        sent.append(message_id)
+        if message_id == OUT.REQ_ACCOUNT_UPDATES_MULTI:
+            request = AccountUpdatesMultiRequest.FromString(body)
+            assert request.account == account and request.modelCode == ""
+            # The official encoder omits its default-false protobuf boolean.
+            assert not request.HasField("ledgerAndNLV") and request.ledgerAndNLV is False
+            request_ids[OUT.CANCEL_ACCOUNT_UPDATES_MULTI] = request.reqId
+            row = AccountUpdateMulti(reqId=request.reqId, account=account, key="SettledCashByDate-S",
+                                     value=f"20261111:{settled_cash}", currency="USD")
+            decoder.processAccountUpdateMultiMsgProtoBuf(row.SerializeToString())
+            decoder.processAccountUpdateMultiEndMsgProtoBuf(
+                AccountUpdateMultiEnd(reqId=request.reqId).SerializeToString())
+        elif message_id in (OUT.CANCEL_ACCOUNT_UPDATES_MULTI, OUT.CANCEL_ACCOUNT_SUMMARY):
+            message_type = (CancelAccountUpdatesMulti if message_id == OUT.CANCEL_ACCOUNT_UPDATES_MULTI
+                            else CancelAccountSummary)
+            request = message_type.FromString(body)
+            assert "account_currency_query" not in native._request_context_by_req_id[request.reqId]
+            assert request.reqId == request_ids[message_id]
+        else:
+            assert message_id == OUT.REQ_ACCOUNT_SUMMARY
+            request = AccountSummaryRequest.FromString(body)
+            assert request.group == "All"
+            request_ids[OUT.CANCEL_ACCOUNT_SUMMARY] = request.reqId
+            for tag in ("NetLiquidation", "AvailableFunds", "BuyingPower"):
+                row = AccountSummary(reqId=request.reqId, account=account, tag=tag, value="9999", currency="USD")
+                decoder.processAccountSummaryMsgProtoBuf(row.SerializeToString())
+            decoder.processAccountSummaryEndMsgProtoBuf(AccountSummaryEnd(reqId=request.reqId).SerializeToString())
+        return len(frame)
+
+    native.conn = SimpleNamespace(isConnected=lambda: True, sendMsg=send_frame)
+    native.setConnState(EClient.CONNECTED)
+    native.nextValidId(71)
+    native.managedAccounts(account)
+    result = native.account_capital_snapshot(expected_account=account, timeout_seconds=1, require_settled_usd=True)
+    assert sent == [OUT.REQ_ACCOUNT_UPDATES_MULTI, OUT.CANCEL_ACCOUNT_UPDATES_MULTI,
+                    OUT.REQ_ACCOUNT_SUMMARY, OUT.CANCEL_ACCOUNT_SUMMARY]
+    assert result.status == "COMPLETE" and result.currency_evidence.settled_cash == Decimal(settled_cash)
+    capital = PaperEntryCapital(native, account, result, require_settled_usd=True)
+    assert capital.bounded_entry_spend(Decimal("1"), 1, "BUY", now=result.completed_at) == (
+        "PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT", None)
+
+
+@modern
 def test_official_error_decoder_keeps_2176_blocking(native, capsys):
     from ibapi.decoder import Decoder
     from ibapi.protobuf.ErrorMessage_pb2 import ErrorMessage

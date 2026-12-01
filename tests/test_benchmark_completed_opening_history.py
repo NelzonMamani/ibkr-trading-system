@@ -8,6 +8,7 @@ import json
 from types import SimpleNamespace as NS
 
 import pytest
+from ibapi import comm
 from ibapi.client import EClient
 
 from test_history_completion_ownership import (
@@ -63,8 +64,10 @@ def capture(owner, monkeypatch):
     packets = []
     state = NS(owner=owner, client=c, manager=manager, clock=Clock, bars=values,
         packets=packets, finish=True, after_callbacks=None, contract=contract())
-    def wire(message):
-        fields = message.split('\0')
+    def wire(frame):
+        length, message, remainder = comm.read_msg(frame)
+        assert length == len(message) and not remainder
+        fields = message.decode('ascii').split('\0')
         assert fields[0] == '20', 'Only the actual history read encoder is allowed'
         packets.append(fields)
         req = int(fields[1]); owner.sent.append(req)
@@ -74,7 +77,9 @@ def capture(owner, monkeypatch):
             c.historicalDataEnd(req, 'original-sdk-start', 'original-sdk-end')
         if state.after_callbacks:
             state.after_callbacks()
-    monkeypatch.setattr(c, 'sendMsg', wire)
+        return len(frame)
+    # Use the real SDK encoder and framer under either SDK's sendMsg signature.
+    monkeypatch.setattr(c, 'conn', NS(sendMsg=wire))
     state.call = lambda **changes: provider.get_intraday_bars(**dict(dict(symbol='SYNTH',
         completed_opening=True, expected_client=c, expected_connection_epoch=0,
         qualified_contract=state.contract, expected_identity=CandidateIdentity.from_contract(state.contract)), **changes))

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from dataclasses import replace
 from copy import deepcopy
 from src.ibkr.market_data_client import (HistoricalDataResult, historical_result,
-    historical_request_spec, historical_binding_result)
+    historical_request_spec, historical_binding_result, historical_bar_facts)
 from src.market_data.candidate_identity import CandidateIdentity
 
 from src.adapters.brokers.ibkr.ibkr_connection_manager import get_shared_ibkr_connection_manager
@@ -81,8 +81,11 @@ def _normalize_intraday_history(history, *, contract, requested_bars, retain_all
     normalized: list[Candle] = []
     raw_timestamps = []
     selected = tuple(history) if retain_all else tuple(history[-requested_bars:])
-    raw_selected = tuple({key: deepcopy(getattr(bar, key, None))
-        for key in ("date", "open", "high", "low", "close", "volume")} for bar in selected)
+    # Reproject the selected callbacks in the native owner's exact representation.
+    # The completed-context gate still compares them with the retained source rows.
+    raw_selected = (historical_bar_facts(selected) if retain_all else
+        tuple({key: deepcopy(getattr(bar, key, None))
+            for key in ("date", "open", "high", "low", "close", "volume")} for bar in selected))
     for bar in selected:
         try:
             if any(isinstance(getattr(bar,k,None), bool) for k in ("open","high","low","close","volume")):

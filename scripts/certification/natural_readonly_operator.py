@@ -59,11 +59,20 @@ from scripts.certification.pr1040_real_readonly_runtime_observation_adapter impo
 from src.config.config_registry import CONFIG_REGISTRY
 preflight_timing('adapter_and_registry_imports_complete')
 
+def _december_benchmark_review():
+    # The evidence commit precedes the integration that references it.
+    return (
+        'docs/ross/READ_ONLY_BENCHMARK_CALENDAR_REVIEW_20261130.json',
+        'af70a9ab1984bef0a864e39b94730b494a7e6f65',
+        'aa3b2a1d03339b9971b7b740f9fbc83ecd0b6aad',
+        'b02d2a55bd6a46cba8920592d318264cdea22834c1c55fd0b620bd0bb758b613',
+    )
+
 def reviewed_calendar_environment(checkout, enabled, safe_env, source_head):
-    """One fixed reviewed input, admitted only inside this READ_ONLY owner.
+    """Use the built-in reviewed input for this READ_ONLY profile and date.
 
     No caller-supplied calendar/configuration or ambient enrollment authority.
-    Calendar owners must still be identical to those reviewed at PR1226;
+    Calendar owners must still be identical to the receipt's reviewed source;
     the caller separately pins the accepted harness commit passed as expected.
     """
     ordinary = globals().get('ordinary_rth', False)
@@ -76,9 +85,32 @@ def reviewed_calendar_environment(checkout, enabled, safe_env, source_head):
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
     if head != source_head:
         raise SystemExit('Reviewed-calendar source pin differs from the owned checkout.')
-    raw = (checkout/'docs/ross/PR1226_OFFICIAL_CALENDAR_REVIEW_20261114.json').read_bytes()
-    normalized = raw.replace(b'\r\n', b'\n')
+    path = 'docs/ross/PR1226_OFFICIAL_CALENDAR_REVIEW_20261114.json'
+    review_commit = '196c45f0c34749aa17d74c67022656d0e6837f60'
     reviewed_hash = 'd487d73d2e0f9ef44a4345dbf4269da9e945589333c10fface07cc393cab99cd'
+    holidays, half_days = '2026-11-26', '2026-11-27'
+    benchmark = globals().get('benchmark_capture', False)
+    if benchmark:
+        from src.utils.time_utils import to_ny_time
+        benchmark_date = to_ny_time(datetime.now(timezone.utc)).date().isoformat()
+        if benchmark_date > '2026-12-31':
+            raise SystemExit('Benchmark date is outside reviewed calendar coverage.')
+        if benchmark_date >= '2026-12-01':
+            path, review_commit, review_blob, reviewed_hash = _december_benchmark_review()
+            holidays, half_days = '2026-12-25', '2026-12-24'
+            try:
+                git = ['git', '--no-replace-objects']
+                subprocess.check_output([*git, 'merge-base', '--is-ancestor', review_commit, head],
+                    cwd=checkout, stderr=subprocess.DEVNULL)
+                for revision in (review_commit, head):
+                    actual_blob = subprocess.check_output([*git, 'rev-parse', revision+':'+path],
+                        cwd=checkout, text=True, stderr=subprocess.DEVNULL).strip()
+                    if actual_blob != review_blob:
+                        raise SystemExit('December benchmark calendar Git blob differs from reviewed input.')
+            except subprocess.CalledProcessError:
+                raise SystemExit('December benchmark calendar evidence commit is not bound to this checkout.') from None
+    raw = (checkout/path).read_bytes()
+    normalized = raw.replace(b'\r\n', b'\n')
     if b'\r' in normalized or hashlib.sha256(normalized).hexdigest() != reviewed_hash:
         raise SystemExit('Reviewed calendar evidence bytes differ; no admission.')
     reviewed = json.loads(normalized)
@@ -91,12 +123,12 @@ def reviewed_calendar_environment(checkout, enabled, safe_env, source_head):
         if actual != wanted:
             raise SystemExit('Calendar/configuration source owner changed since receipt review.')
     coverage = reviewed['files']['calendar_receipt.json']['utf8']
-    updates = dict(ROSS_NEXT_SESSION_CATALYST_ENABLED='false' if globals().get('benchmark_capture',False) else 'true', MARKET_SESSION_COVERAGE=coverage,
-                   MARKET_HOLIDAYS='2026-11-26', MARKET_HALF_DAYS='2026-11-27', MARKET_EARLY_CLOSE_TIME='13:00')
+    updates = dict(ROSS_NEXT_SESSION_CATALYST_ENABLED='false' if benchmark else 'true', MARKET_SESSION_COVERAGE=coverage,
+                   MARKET_HOLIDAYS=holidays, MARKET_HALF_DAYS=half_days, MARKET_EARLY_CLOSE_TIME='13:00')
     if ordinary:
         updates['ROSS_NEXT_SESSION_CATALYST_ENABLED'] = 'false'
     return updates, {'enabled': enabled,
-        **({'phase': 'RTH'} if ordinary else {}), 'review_commit': '196c45f0c34749aa17d74c67022656d0e6837f60',
+        **({'phase': 'RTH'} if ordinary else {}), 'review_commit': review_commit,
         'reviewed_source': manifest['commit'], 'source_head': head,
         'evidence_sha256': reviewed_hash, 'checkout_bytes_sha256': hashlib.sha256(raw).hexdigest(),
         'calendar_sha256': reviewed['files']['calendar_receipt.json']['sha256']}
