@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from contextlib import ExitStack
 import sys
 from types import SimpleNamespace
 
@@ -7,6 +8,44 @@ import pytest
 from src.config.runtime_config import RunMode
 from src.core import paper_release
 from src.ibkr.position_snapshot import BrokerPositionResult
+from scripts.certification import ross_paper_release_operator as release_operator
+
+
+@pytest.mark.parametrize("change", ["verified", "arguments", "exe", "image", "reused", "exited", "unavailable"])
+def test_windows_venv_redirector_requires_its_own_live_process(monkeypatch, change):
+    venv = r"C:\sdk\venv\Scripts\python.exe"
+    base = r"C:\Python\python.exe"
+    args = ["-I", "-B", "ross_paper_release_operator.py", "--check-only"]
+    child = {"pid": 42, "parent_pid": 41, "creation_token": "windows-filetime:20", "argv": [base, *args]}
+    parent = {"pid": 41, "creation_token": "windows-filetime:10", "argv": [venv, *args]}
+    if change == "arguments":
+        parent["argv"] = [venv, *args[:-1]]
+    if change == "exe":
+        parent["argv"][0] = base
+    if change == "reused":
+        parent["creation_token"] = "windows-filetime:21"
+
+    def read_identity(pid):
+        if change == "unavailable":
+            raise OSError
+        return {41: parent, 42: child}[pid]
+
+    closed = []
+    handle = SimpleNamespace(pid=41, image_path=lambda: base if change == "image" else venv,
+                             poll=lambda: 1 if change == "exited" else None,
+                             close=lambda: closed.append(41))
+
+    def open_handle(pid, token):
+        assert pid == 41 and token == parent["creation_token"]
+        return handle
+
+    monkeypatch.setattr(release_operator, "read_process_identity", read_identity)
+    monkeypatch.setattr(release_operator, "WindowsProcessHandle", open_handle)
+    with ExitStack() as stack:
+        result = release_operator._verified_windows_venv_redirector(stack, 42, venv, base)
+        assert result is (handle if change == "verified" else None)
+        assert not closed
+    assert closed == ([41] if change in {"verified", "image", "exited"} else [])
 
 
 class Client:
