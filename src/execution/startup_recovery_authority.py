@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Any
 
 from src.core.active_trade_registry import ActiveTrade, ActiveTradeRegistry
+from src.execution.execution_providers import IbkrExecutionProvider
 
 
 class RecoveryState(str, Enum):
@@ -90,8 +91,7 @@ class StartupRecoveryAuthority:
         # Recovery can adopt a position and repair its protection. Validate the
         # complete snapshot first because those owners require whole shares.
         try:
-            for position in positions:
-                self._position_quantity(position)
+            open_positions = [position for position in positions if self._position_quantity(position)]
         except (ArithmeticError, TypeError, ValueError):
             return self._fail(
                 "BROKER_POSITION_QUANTITY_UNSUPPORTED",
@@ -134,6 +134,16 @@ class StartupRecoveryAuthority:
                 orders_count=len(broker_orders),
                 lifecycle_result=lifecycle_result,
                 missing_broker_positions=missing_broker_positions,
+            )
+        # A missing lifecycle candidate rules out recovery. A matching symbol
+        # alone provides no account or contract ownership evidence.
+        if (self.run_mode == "LIVE" and isinstance(self.provider, IbkrExecutionProvider)
+                and any(self._position_symbol(position) not in lifecycle_symbols for position in open_positions)):
+            return self._fail(
+                "LIVE_RECOVERY_POSITION_OWNERSHIP_UNVERIFIED",
+                positions_count=len(positions),
+                orders_count=len(broker_orders),
+                lifecycle_result=lifecycle_result,
             )
 
         startup_summary = self.post_fill_lifecycle.startup_safe_state(
