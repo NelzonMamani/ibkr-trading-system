@@ -1,0 +1,211 @@
+{
+  "coverage": {
+    "schema": "market.session_coverage.v1",
+    "authority": "NASDAQ",
+    "source_url": "https://www.nasdaq.com/market-activity/stock-market-holiday-schedule",
+    "version": "official-us-equities-2026-december-ross-paper-v1",
+    "review_reference": "2026-12-01 offline Nasdaq and NYSE U.S. equities schedule review. November 30 is the prior-session anchor.",
+    "days": {
+      "2026-11-30": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-01": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-02": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-03": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-04": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-05": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2026-12-06": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2026-12-07": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-08": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-09": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-10": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-11": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-12": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2026-12-13": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2026-12-14": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-15": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-16": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-17": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-18": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-19": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2026-12-20": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2026-12-21": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-22": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-23": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-24": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "13:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-25": {
+        "status": "CLOSED",
+        "reason": "holiday"
+      },
+      "2026-12-26": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2026-12-27": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2026-12-28": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-29": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-30": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      },
+      "2026-12-31": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "rth_close": "16:00",
+        "opening_end": "10:30"
+      }
+    }
+  },
+  "holidays": "2026-12-25",
+  "half_days": "2026-12-24",
+  "early_close": "13:00"
+}
