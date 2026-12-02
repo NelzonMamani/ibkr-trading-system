@@ -2105,6 +2105,12 @@ try:
                     return
                 if stop_observation == 'wrong-price':
                     supplied_order.auxPrice += 0.01
+                if stop_observation == 'foreign-account':
+                    supplied_order.account = 'DU10002'
+                if stop_observation == 'foreign-client':
+                    supplied_order.clientId += 1
+                if stop_observation == 'foreign-contract':
+                    supplied_contract.conId += 1
             row = NS(orderId=native_id, contract=supplied_contract, order=supplied_order,
                 orderState=NS(status='Submitted'))
             orders.append(row)

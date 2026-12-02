@@ -225,9 +225,17 @@ def _ordinary_facts(reassessment, monkeypatch, tmp_path, *, release=True, candid
     return facts
 
 
+@pytest.mark.parametrize("stop_observation", [
+    "working", "missing", "rejected", "wrong-price", "foreign-account", "foreign-client", "foreign-contract",
+])
 def test_official_sdk_ordinary_micro_ack_fill_pullback_stop_and_replay(
-        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, stop_observation):
     facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="MICRO_PULLBACK")
+    if stop_observation != "working":
+        facts["paper_initial_stop_observation"] = stop_observation
+        ack, filled, repeated, *_ = facts["paper_cycle_steps"]
+        repeated.update(name="REPLAY_WITHOUT_VERIFIED_MICRO_STOP", open_orders=[], executions=filled["executions"])
+        facts["paper_cycle_steps"] = [ack, filled, repeated]
     report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
 
     buy, stop = report["synthetic_memory_dispatches"]
@@ -237,11 +245,13 @@ def test_official_sdk_ordinary_micro_ack_fill_pullback_stop_and_replay(
     assert report["registry_evaluations"] and all(row["result_count"] == 33 for row in report["registry_evaluations"])
     assert report["mutation_attempts"] == dict(place=2, modify=0, cancel=0)
     assert buy["order"]["totalQuantity"] == stop["order"]["totalQuantity"] == 1
+    assert stop["contract"]["conId"] == facts["paper_memory_plan"]["con_id"]
+    assert stop["order"]["account"] == facts["account"]
     assert stop["order"]["auxPrice"] == 10.60
     assert stop["order"]["parentId"] == buy["native_id"]
     assert stop["order"]["orderRef"] == "PROTECT|" + root
 
-    ack, filled, protected, closed, replayed = report["cycles"]
+    ack, filled, *later = report["cycles"]
     request = ack["engine"]["native_orders"][root]["request"]
     assert request["setup_family_id"] == "MICRO_PULLBACK"
     assert not request["relationship_context"]
@@ -253,6 +263,24 @@ def test_official_sdk_ordinary_micro_ack_fill_pullback_stop_and_replay(
     assert risk["decision"]["evaluated_limits"]["capital_source"] == "IBKR_ACCOUNT_CAPITAL"
     assert ack["engine"]["capital_used"] == 0 and not ack["engine"]["position_records"]
     assert filled["engine"]["position_records"][root]["filled_qty"] == 1
+    assert no_external_activity == []
+    if stop_observation != "working":
+        repeated, = later
+        assert not filled["result"] and not repeated["result"]
+        assert filled["engine"]["native_quarantined"] and repeated["engine"]["native_quarantined"]
+        assert not filled["engine"]["protection"][root]["protected"]
+        assert not repeated["engine"]["protection"][root]["protected"]
+        retained = filled["native"]["orders"][root]
+        assert retained["security_id"] == facts["paper_memory_plan"]["con_id"]
+        assert retained["quarantine"] == "CALLBACK_PROCESSING_UNRESOLVED"
+        assert retained["cached_update_in_progress"]["filled"] == 1
+        feedback, = retained["canonical_feedback"]
+        assert feedback["state"] == "PENDING" and not feedback["accounting_complete"]
+        assert not filled["database"]["trade_lifecycle_events"] and not repeated["database"]["trade_lifecycle_events"]
+        assert filled["native"] == repeated["native"]
+        assert report["cleanup"]["paper_before_resource_close"] == report["cleanup"]["paper_after_resource_close"]
+        return
+    protected, closed, replayed = later
     assert filled["engine"]["protection"][root]["protected"]
     assert protected["engine"]["canonical_trades"][root]["quantity_open"] == 1
     assert closed["engine"]["canonical_trades"][root]["quantity_open"] == 0
@@ -261,7 +289,6 @@ def test_official_sdk_ordinary_micro_ack_fill_pullback_stop_and_replay(
     assert len(closed["database"]["trade_lifecycle_events"]) == 2
     assert closed["database"]["trade_lifecycle_events"] == replayed["database"]["trade_lifecycle_events"]
     assert {row["kind"] for row in report["official_decoder_callbacks"]} == {"status", "open", "execution"}
-    assert no_external_activity == []
 
 
 @pytest.mark.parametrize("release", [False, True], ids=["ordinary", "exclusive-release"])

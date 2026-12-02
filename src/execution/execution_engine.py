@@ -2987,18 +2987,19 @@ class ExecutionEngine:
         self._storage_engine._owner_effect_record(binding, phase="PREPARED")
         return binding
 
-    def _qualified_abcd_initial_stop(self, request):
-        return (self.paper_entry_capital_required and request.setup_family_id == "ABCD"
+    def _qualified_initial_stop(self, request):
+        return (self.paper_entry_capital_required and request.setup_family_id in ("ABCD", "MICRO_PULLBACK")
                 and request.quantity == 1 and not request.relationship_context
                 and not request.selected_stop_units)
 
-    def _submit_qualified_abcd_stop(self, parent, **stop_request):
+    def _submit_qualified_initial_stop(self, parent, **stop_request):
         client = self._native_callback_client()
         scope = self._native_scope
         con_id = parent.get("security_id")
+        family = parent["request"]["setup_family_id"]
         if (scope is None or scope[1] is not client or scope[0] != parent.get("account")
                 or type(con_id) is not int or con_id <= 0 or client is None):
-            raise RuntimeError("ABCD_INITIAL_STOP_SCOPE_UNAVAILABLE")
+            raise RuntimeError(f"{family}_INITIAL_STOP_SCOPE_UNAVAILABLE")
         account = scope[0]
         parent_key = parent["request"]["client_order_id"]
         parent_id = int(parent["broker_order_id"])
@@ -3024,7 +3025,7 @@ class ExecutionEngine:
                     or native_order.parentId != parent_id
                     or native_order.action != "SELL" or native_order.totalQuantity != 1
                     or native_order.orderType != "STP" or native_order.auxPrice != stop_price):
-                raise RuntimeError("ABCD_INITIAL_STOP_BINDING_CHANGED")
+                raise RuntimeError(f"{family}_INITIAL_STOP_BINDING_CHANGED")
             native_order.account = account
 
         return self._provider.place_stop_order(
@@ -3181,10 +3182,10 @@ class ExecutionEngine:
             self.position_records[request.client_order_id]["lifecycle"] = protection_result
         elif direction_upper in {"LONG", "BUY"}:
             initial_stop_submitter = None
-            if native_owned is not None and self._qualified_abcd_initial_stop(request):
+            if native_owned is not None and self._qualified_initial_stop(request):
                 from functools import partial
 
-                initial_stop_submitter = partial(self._submit_qualified_abcd_stop, native_owned)
+                initial_stop_submitter = partial(self._submit_qualified_initial_stop, native_owned)
             protection_result = self.post_fill_lifecycle.activate_trade_management_after_fill(
                 trade_id=protection_id,
                 symbol=request.symbol,
@@ -3852,7 +3853,7 @@ class ExecutionEngine:
                         order["last_accounted_entry_fill_at"] = datetime.now(timezone.utc).isoformat()
                     else:
                         life = self.post_fill_lifecycle.get_trade(order.get("protection_trade_id") or order_id)
-                        qualified_stop = self._qualified_abcd_initial_stop(request)
+                        qualified_stop = self._qualified_initial_stop(request)
                         try:
                             inventory = (self._pmh_complete_inventory() if qualified_stop
                                 else list(self._provider.get_open_orders()))
@@ -5541,7 +5542,7 @@ class ExecutionEngine:
         root_id, entry = roots[0]
         request = BrokerOrderRequest(**entry["request"])
         native_id = entry.get("broker_order_id")
-        if not self._qualified_abcd_initial_stop(request) or not native_id:
+        if request.setup_family_id != "ABCD" or not self._qualified_initial_stop(request) or not native_id:
             return False, "PAPER_RELEASE_SHUTDOWN_ENTRY_ID_UNAVAILABLE"
         native_id = int(native_id)
         client = self._native_callback_client()
