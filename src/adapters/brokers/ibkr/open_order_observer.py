@@ -11,9 +11,7 @@ from ibapi import common
 try:
     from ibapi.const import UNSET_DOUBLE, UNSET_LONG
 except ImportError:
-    from ibapi.common import UNSET_DOUBLE
-
-    UNSET_LONG = None
+    from ibapi.common import UNSET_DOUBLE, UNSET_LONG
 
 from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
 from src.core.acquisition import bounded_timeout, checkpoint, wait_event
