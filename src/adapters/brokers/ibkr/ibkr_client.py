@@ -1444,6 +1444,7 @@ class IbkrClient(EWrapper, EClient):
         identities = {row.get("execId") for row in selected
                       if isinstance(row.get("execId"), str)}
         deduped = {}
+        permanent_ids = {}
         # Conflicting use of one execution ID on another order is also visible;
         # do not let a per-order lookup hide a wrong-root execution duplicate.
         for row in all_rows:
@@ -1475,10 +1476,19 @@ class IbkrClient(EWrapper, EClient):
             if normalized["cumQty"] < normalized["shares"]:
                 raise ValueError("NATIVE_EXECUTION_FACTS_INVALID")
             normalized["timestamp_utc"] = self.normalize_native_execution_time(row["time"])
+            perm_id = row.get("permId")
+            if perm_id is not None and (type(perm_id) is not int or not 0 <= perm_id < 2**63 - 1):
+                raise ValueError("NATIVE_EXECUTION_PERMANENT_ID_INVALID")
+            if perm_id and permanent_ids.setdefault(row["execId"], perm_id) != perm_id:
+                raise ValueError("NATIVE_EXECUTION_DUPLICATE_CONFLICT")
             previous = deduped.get(row["execId"])
             if previous is not None and previous != normalized:
                 raise ValueError("NATIVE_EXECUTION_DUPLICATE_CONFLICT")
             deduped[row["execId"]] = normalized
+        for exec_id, perm_id in permanent_ids.items():
+            # A callback without the optional permanent ID cannot erase the
+            # positive ID observed on an otherwise identical execution.
+            deduped[exec_id]["permId"] = perm_id
         return tuple(MappingProxyType(dict(row)) for row in sorted(
             (row for row in deduped.values() if row["orderId"] == order_id),
             key=lambda row: (row["cumQty"], row["execId"])))
@@ -4429,6 +4439,7 @@ class IbkrClient(EWrapper, EClient):
             details = deepcopy({**details,
                 "_native_unsolicited": True,
                 "orderId": order_id,
+                "permId": getattr(execution, "permId", None),
                 "account": getattr(execution, "acctNumber", None),
                 "clientId": getattr(execution, "clientId", None),
                 "conId": getattr(contract, "conId", None),

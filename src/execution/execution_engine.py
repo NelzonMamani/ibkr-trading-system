@@ -2995,7 +2995,8 @@ class ExecutionEngine:
     def _record_abcd_initial_stop_identity(self, parent, stop, inventory, original_scope):
         # Record original broker evidence only. This evidence never adopts a
         # position or grants authority to modify an order on restart.
-        if original_scope is None or original_scope is not self._native_scope:
+        if (parent["request"].get("setup_family_id") != "ABCD"
+                or original_scope is None or original_scope is not self._native_scope):
             return
         account, client, _ = original_scope
         observed_at = datetime.now(timezone.utc)
@@ -3662,6 +3663,12 @@ class ExecutionEngine:
                 row.update(state="UNCERTAIN", reason=str(exc))
         return row
 
+    @staticmethod
+    def _require_execution_permanent_id_match(order, executions):
+        retained = order.get("broker_perm_id")
+        if retained is not None and any(row.get("permId") not in (None, retained) for row in executions):
+            raise ValueError("NATIVE_CANONICAL_EXECUTION_PERMANENT_ID_CONFLICT")
+
     def _drain_native_canonical_feedback(self):
         from decimal import Decimal
         from src.core.engines.trade_lifecycle_engine import LifecycleEvent
@@ -3702,6 +3709,7 @@ class ExecutionEngine:
                 executions = list(getter(int(identity["native_order_id"])))
                 history = sorted((r for r in executions if 0 < r["cumQty"] <= row["total"]),
                     key=lambda r:r["cumQty"])
+                self._require_execution_permanent_id_match(order, history)
                 cursor = 0
                 notional = Decimal(0)
                 gap = False
@@ -3744,12 +3752,15 @@ class ExecutionEngine:
                 before = row["quantity_before"]
                 for execution in relevant:
                     event_identity = dict(identity, con_id=execution["conId"])
+                    metadata = {"feedback_id": row["feedback_id"]}
+                    if order.get("broker_perm_id") is not None and execution.get("permId") == order["broker_perm_id"]:
+                        metadata["broker_perm_id"] = execution["permId"]
                     event = LifecycleEvent(event_id=f"{row['feedback_id']}:{execution['execId']}",
                         lifecycle_trade_id=root_id, symbol=identity["symbol"], side="LONG",
                         event_type=row["event_type"], quantity=int(execution["shares"]),
                         price=float(execution["price"]), timestamp=execution["timestamp_utc"].isoformat(),
                         order_id=identity["native_order_id"], execution_id=execution["execId"],
-                        source="native_cached_fill", metadata={"feedback_id":row["feedback_id"]})
+                        source="native_cached_fill", metadata=metadata)
                     trade = canonical.apply_event(event, strategy_name=identity["strategy_name"],
                         stop_price=row["stop_price"], strict=True, native_identity=event_identity, expected_quantity=before)
                     after = before + event.quantity * (1 if row["event_type"] == "ENTRY_FILL" else -1)
@@ -3827,6 +3838,9 @@ class ExecutionEngine:
             raise ValueError("CACHED_EXECUTION_UPDATE_BINDING_INVALID")
         native_parent, native_life = self._native_protection_owner(order) if plan is None or order.get("protection_parent_order_id") else (None, None)
         if native_parent is not None and total > prior:
+            if order.get("broker_perm_id") is not None:
+                executions = self._native_callback_client().cached_native_executions(int(order["broker_order_id"]))
+                self._require_execution_permanent_id_match(order, executions)
             position = manager.snapshot_positions().get(request.symbol) if manager else None
             registered = self.trade_registry.get_trade(request.symbol, native_parent["request"].get("trader_type") or "UNKNOWN")
             if (position is None or position.relationship_id != (plan.relationship_id if plan is not None else None)

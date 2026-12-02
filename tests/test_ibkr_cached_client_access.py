@@ -143,6 +143,23 @@ def test_native_execution_cache_dedupes_and_orders_real_execution_rows(native_ex
     assert rows[1]['timestamp_utc']>rows[0]['timestamp_utc']
 
 
+@pytest.mark.parametrize("perm_ids", [(810001, 0), (0, 810001), (810001, None)])
+def test_known_execution_permanent_id_survives_an_identical_callback_without_it(native_execution_client, perm_ids):
+    client = native_execution_client
+    for perm_id in perm_ids:
+        client.execDetails(-1, _native_contract(), _native_execution(permId=perm_id))
+    row, = client.cached_native_executions(71)
+    assert row["permId"] == 810001
+
+
+def test_one_execution_with_two_positive_permanent_ids_stays_conflicted(native_execution_client):
+    client = native_execution_client
+    for perm_id in (810001, 810002, None):
+        client.execDetails(-1, _native_contract(), _native_execution(permId=perm_id))
+    with pytest.raises(ValueError, match="NATIVE_EXECUTION_DUPLICATE_CONFLICT"):
+        client.cached_native_executions(71)
+
+
 @pytest.mark.parametrize('changes',[{'price':10.54},{'time':'20261111 09:35:06 UTC'},
     {'acctNumber':'OTHER_ACCOUNT'},{'clientId':998},{'orderId':72}])
 def test_native_execution_cache_conflicting_duplicates_remain_unavailable(native_execution_client,changes):
@@ -160,7 +177,8 @@ def test_native_execution_cache_conflicting_duplicates_remain_unavailable(native
 @pytest.mark.parametrize('changes,contract_changes',[
     ({'execId':''},{}),({'time':None},{}),({'shares':True},{}),({'shares':float('nan')},{}),
     ({'price':float('inf')},{}),({'cumQty':.5},{}),({'acctNumber':''},{}),
-    ({'clientId':True},{}),({'side':'BUY'},{}),({}, {'conId':0}),({}, {'secType':'OPT'})])
+    ({'clientId':True},{}),({'side':'BUY'},{}),({}, {'conId':0}),({}, {'secType':'OPT'}),
+    ({'permId':True},{}),({'permId':-1},{}),({'permId':2**63-1},{})])
 def test_native_execution_cache_rejects_malformed_facts(native_execution_client,changes,contract_changes):
     client=native_execution_client
     client.execDetails(-1,_native_contract(**contract_changes),_native_execution(**changes))

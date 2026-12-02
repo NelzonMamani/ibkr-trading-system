@@ -649,10 +649,11 @@ def validate_pristine_paper_execution_fact(*, actual_client, expected_client, co
     contract = raw['contract']; execution = raw['execution']; status = raw['status']
     require(contract == dict(symbol=plan['symbol'],conId=plan['con_id'],exchange=plan['exchange'],
         currency=plan['currency'],secType='STK'), 'SECURITY')
-    require(set(execution) == {'execId','acctNumber','clientId','side','shares','cumQty',
+    require(set(execution) - {'permId'} == {'execId','acctNumber','clientId','side','shares','cumQty',
         'price','avgPrice','time'} and isinstance(execution['execId'],str) and execution['execId']
         and execution['acctNumber'] == plan['account'] and type(execution['clientId']) is int
-        and execution['clientId'] == plan['client_id'], 'IDENTITY')
+        and execution['clientId'] == plan['client_id']
+        and ('permId' not in execution or type(execution['permId']) is int and execution['permId'] > 0), 'IDENTITY')
     require(type(execution['shares']) is int and type(execution['cumQty']) is int
         and 1 <= execution['shares'] == execution['cumQty'] <= quantity
         and (raw['leg'] == 'stop' or execution['cumQty'] == quantity), 'QUANTITY')
@@ -2242,7 +2243,9 @@ try:
                     for name,value in raw['execution'].items():
                         setattr(execution,name,Decimal(str(value)) if name in {'shares','cumQty'} else value)
                     execution.orderId = bound['native_id']
-                    client.execDetails(-1,contract,execution)
+                    if not (facts.get('paper_stop_status_first') and raw['leg']=='stop'
+                            and step['name']=='LATER_PROTECTIVE_FILL'):
+                        client.execDetails(-1,contract,execution)
                     status = raw['status']
                     client.orderStatus(bound['native_id'],status['status'],status['filled'],
                         status['remaining'],status['avgFillPrice'],bound['native_id'],bound['order']['parentId'],
