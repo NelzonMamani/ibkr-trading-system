@@ -1,0 +1,213 @@
+"""One-shot, nonbinding open-order observation on a dedicated READ_ONLY client."""
+
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+import math
+import threading
+import time
+
+from ibapi import common
+
+try:
+    from ibapi.const import UNSET_DOUBLE, UNSET_LONG
+except ImportError:
+    from ibapi.common import UNSET_DOUBLE
+
+    UNSET_LONG = None
+
+from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
+from src.core.acquisition import bounded_timeout, checkpoint, wait_event
+from src.ibkr.open_order_snapshot import BrokerOpenOrderResult, BrokerOpenOrderRow
+
+
+class AccountOpenOrderObserver(IbkrClient):
+    """Keep account-wide evidence out of the strategy execution callbacks.
+
+    The native open-order stream carries no request ID. Use a fresh observer
+    for each attempt and keep the managed-account scope and connection pinned.
+    Completion reports an observation, never ownership or a right to mutate.
+    """
+
+    def __init__(self, host, port, client_id, snapshot_timeout_seconds):
+        if type(client_id) is not int or client_id <= 0:
+            raise ValueError("Account open-order observation requires a nonzero client ID")
+        self._all_order_attempted = False
+        self._all_order_unsolicited = False
+        self._all_order_capture = None
+        self._all_order_send_thread = None
+        super().__init__(host=host, port=port, client_id=client_id,
+                         snapshot_timeout_seconds=snapshot_timeout_seconds,
+                         market_data_type="DELAYED", readonly_enabled=True)
+
+    @property
+    def readonly_enabled(self):
+        return True
+
+    @readonly_enabled.setter
+    def readonly_enabled(self, value):
+        if value is not True:
+            raise RuntimeError("OPEN_ORDER_OBSERVER_READ_ONLY_REQUIRED")
+
+    def connect(self):
+        if type(self.client_id) is not int or self.client_id <= 0:
+            raise RuntimeError("OPEN_ORDER_OBSERVER_NONZERO_CLIENT_REQUIRED")
+        return super().connect()
+
+    def reqOpenOrders(self):
+        raise RuntimeError("OPEN_ORDER_OBSERVER_NONBINDING_QUERY_REQUIRED")
+
+    def reqAutoOpenOrders(self, autoBind):
+        raise RuntimeError("OPEN_ORDER_OBSERVER_NONBINDING_QUERY_REQUIRED")
+
+    def reqAllOpenOrders(self):
+        raise RuntimeError("OPEN_ORDER_OBSERVER_OWNED_QUERY_REQUIRED")
+
+    def reqOpenOrdersProtoBuf(self, request):
+        raise RuntimeError("OPEN_ORDER_OBSERVER_NONBINDING_QUERY_REQUIRED")
+
+    def reqAutoOpenOrdersProtoBuf(self, request):
+        raise RuntimeError("OPEN_ORDER_OBSERVER_NONBINDING_QUERY_REQUIRED")
+
+    def reqAllOpenOrdersProtoBuf(self, request):
+        if self._all_order_send_thread is not threading.current_thread():
+            raise RuntimeError("OPEN_ORDER_OBSERVER_OWNED_QUERY_REQUIRED")
+        return super().reqAllOpenOrdersProtoBuf(request)
+
+    def account_open_order_snapshot(self, *, expected_account, timeout_seconds=None):
+        checkpoint()
+        if type(expected_account) is not str or not expected_account or expected_account != expected_account.strip():
+            raise ValueError("Explicit account required for open-order observation")
+        timeout = self.snapshot_timeout_seconds if timeout_seconds is None else timeout_seconds
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Bounded open-order timeout required")
+        deadline = time.monotonic() + bounded_timeout(timeout)
+        with self._lock:
+            if self._all_order_attempted:
+                return BrokerOpenOrderResult(status="ALREADY_ATTEMPTED")
+            self._all_order_attempted = True
+            scope = self._order_observer_scope(expected_account)
+            if scope is None or self._all_order_unsolicited:
+                return BrokerOpenOrderResult(status="SCOPE_UNAVAILABLE")
+            checkpoint()
+            if time.monotonic() >= deadline:
+                return BrokerOpenOrderResult(status="TIMEOUT")
+            capture = self._all_order_capture = {
+                "account": expected_account, "scope": scope, "deadline": deadline,
+                "event": threading.Event(), "rows": {}, "status": "PARTIAL", "completed_at": None,
+            }
+            self._all_order_send_thread = threading.current_thread()
+            try:
+                super().reqAllOpenOrders()
+            except BaseException:
+                self._all_order_capture = None
+                raise
+            finally:
+                self._all_order_send_thread = None
+        try:
+            wait_event(capture["event"], max(0, deadline - time.monotonic()))
+            with self._lock:
+                if self._order_observer_scope(expected_account) != scope:
+                    return BrokerOpenOrderResult(status="SCOPE_CHANGED")
+                if capture["status"] != "COMPLETE":
+                    status = "TIMEOUT" if capture["status"] == "PARTIAL" else capture["status"]
+                    return BrokerOpenOrderResult(status=status)
+                return BrokerOpenOrderResult(
+                    rows=tuple(capture["rows"].values()), status="COMPLETE", account=expected_account,
+                    completed_at=capture["completed_at"], scope_identity=scope)
+        finally:
+            with self._lock:
+                self._all_order_capture = None
+
+    def _order_observer_scope(self, account):
+        if (self.readonly_enabled is not True or type(self.client_id) is not int
+                or self.client_id <= 0 or type(self.clientId) is not int or self.clientId != self.client_id
+                or not self._managed_accounts_event.is_set()
+                or self._thread is None or not self._thread.is_alive()):
+            return None
+        return self.account_capital_scope(account)
+
+    def _invalidate_position_queries(self, *, clear_account_scope=True):
+        with self._lock:
+            super()._invalidate_position_queries(clear_account_scope=clear_account_scope)
+            capture = self._all_order_capture
+            if capture is not None:
+                capture["status"] = "SCOPE_CHANGED"
+                capture["event"].set()
+
+    def error(self, reqId, errorCode, errorString, *sdk_callback_tail):
+        # The modern callback puts error time before the code. Since the
+        # order stream has no request ID, any error other than farm notices
+        # leaves the result incomplete.
+        code = errorString if sdk_callback_tail else errorCode
+        with self._lock:
+            capture = self._all_order_capture
+            if (capture is not None and capture["status"] in ("PARTIAL", "COMPLETE")
+                    and code not in (2104, 2106, 2107, 2108, 2158)):
+                capture["status"] = "ERROR"
+                capture["event"].set()
+        super().error(reqId, errorCode, errorString, *sdk_callback_tail)
+
+    def orderStatus(self, *args, **kwargs):
+        # openOrder provides configured size. Don't turn an unrelated status
+        # callback into either an ownership signal or a synthetic remainder.
+        with self._lock:
+            if self._all_order_capture is None:
+                self._all_order_unsolicited = True
+
+    def openOrder(self, orderId, contract, order, orderState):
+        with self._lock:
+            capture = self._all_order_capture
+            if capture is None:
+                self._all_order_unsolicited = True
+                return
+            if capture["status"] == "COMPLETE":
+                capture["status"] = "AMBIGUOUS_ORDER"
+            if capture["status"] != "PARTIAL":
+                return
+            try:
+                row = _open_order_row(orderId, contract, order, orderState)
+                key = ("PERMANENT", row.perm_id) if row.perm_id else ("API", row.client_id, row.order_id)
+                if row.account != capture["account"] or key in capture["rows"]:
+                    raise ValueError
+            except (AttributeError, InvalidOperation, TypeError, ValueError):
+                capture["status"] = "AMBIGUOUS_ORDER"
+                capture["event"].set()
+                return
+            capture["rows"][key] = row
+
+    def openOrderEnd(self):
+        with self._lock:
+            capture = self._all_order_capture
+            if capture is None:
+                self._all_order_unsolicited = True
+            elif capture["status"] == "COMPLETE":
+                capture["status"] = "AMBIGUOUS_ORDER"
+            elif capture["status"] == "PARTIAL":
+                if time.monotonic() >= capture["deadline"]:
+                    capture["status"] = "TIMEOUT"
+                else:
+                    capture["status"] = "COMPLETE"
+                    capture["completed_at"] = datetime.now(timezone.utc)
+                capture["event"].set()
+
+
+def _open_order_row(order_id, contract, order, state):
+    ids = (order_id, order.clientId, order.permId, order.parentId, contract.conId)
+    labels = (order.account, contract.symbol, order.action, order.orderType, state.status)
+    # TWS can assign negative order IDs to manually bound orders.
+    if (any(type(value) is not int or value in (common.UNSET_INTEGER, UNSET_LONG) for value in ids)
+            or order.clientId < 0 or order.permId < 0 or contract.conId <= 0
+            or any(type(value) is not str or not value.strip() for value in labels)
+            or type(order.orderRef) is not str or type(order.totalQuantity) is bool):
+        raise ValueError
+    quantity = Decimal(str(order.totalQuantity))
+    stop = order.auxPrice
+    stop_price = None if stop in (None, UNSET_DOUBLE, 0) else Decimal(str(stop))
+    if (not quantity.is_finite() or quantity <= 0 or quantity == getattr(common, "UNSET_DECIMAL", None)
+            or (stop_price is not None and (not stop_price.is_finite() or stop_price <= 0))):
+        raise ValueError
+    return BrokerOpenOrderRow(
+        account=order.account, con_id=contract.conId, symbol=contract.symbol, order_id=order_id,
+        client_id=order.clientId, perm_id=order.permId, parent_id=order.parentId, order_ref=order.orderRef,
+        action=order.action, order_type=order.orderType, status=state.status,
+        total_quantity=quantity, stop_price=stop_price)
