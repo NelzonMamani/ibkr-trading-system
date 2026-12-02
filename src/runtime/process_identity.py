@@ -69,6 +69,9 @@ def _kernel32():
     api.OpenProcess.restype = wintypes.HANDLE
     api.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
     api.GetProcessTimes.restype = wintypes.BOOL
+    api.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    api.QueryFullProcessImageNameW.restype = wintypes.BOOL
     api.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     api.GetExitCodeProcess.restype = wintypes.BOOL
     api.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
@@ -156,6 +159,15 @@ class WindowsProcessHandle:
         if self.poll() is not None:
             raise RuntimeError("Process exited during parent inspection")
         return int(parent)
+
+    def image_path(self):
+        from ctypes import wintypes
+
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = wintypes.DWORD(len(buffer))
+        if not self.api.QueryFullProcessImageNameW(self.handle, 0, buffer, ctypes.byref(length)) or not length.value:
+            raise OSError("Windows process image unavailable")
+        return buffer.value
 
     def wait(self, timeout):
         deadline = time.monotonic() + timeout
