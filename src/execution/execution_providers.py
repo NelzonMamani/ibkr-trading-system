@@ -344,6 +344,7 @@ class IbkrExecutionProvider(ExecutionProvider):
             order = getattr(row, "order", None)
             order_state = getattr(row, "orderState", None)
             order_ref = str(getattr(order, "orderRef", "") or "")
+            perm_id = getattr(order, "permId", None)
             trade_id = order_ref.split("|", 1)[1] if order_ref.startswith("PROTECT|") else ""
             snapshots.append(
                 OrderSnapshot(
@@ -365,6 +366,7 @@ class IbkrExecutionProvider(ExecutionProvider):
                         "order_ref": order_ref,
                         "con_id": getattr(contract, "conId", None),
                         "native_quantity": getattr(order, "totalQuantity", None),
+                        **({"perm_id": perm_id} if type(perm_id) is int and 0 < perm_id < 2**63 - 1 else {}),
                         **({"account": order.account} if hasattr(order, "account") else {}),
                         **({"client_id": order.clientId} if hasattr(order, "clientId") else {}),
                     },

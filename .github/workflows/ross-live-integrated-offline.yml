@@ -1,0 +1,47 @@
+name: Ross integrated Live prerequisites on Windows
+on:
+  push:
+    branches:
+      - validation/ross-live-prerequisites
+permissions:
+  contents: read
+jobs:
+  official-sdk-integrated:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.3'
+      - name: Prepare pinned official SDK
+        id: sdk
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $null = New-Item -ItemType Directory -Path 'C:\tmp' -Force
+          $sdk = Join-Path 'C:\tmp' ('ross-live-integrated-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+          $base = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+          & $base -I -B scripts\certification\prepare_official_sdk_environment.py `
+            --base-python $base --new-root $sdk --requirements (Join-Path $PWD 'requirements.txt')
+          if ($LASTEXITCODE -ne 0) { throw 'SDK_BOOTSTRAP_FAILED' }
+          $receipt = Get-Content -LiteralPath (Join-Path $sdk 'sdk-environment.json') -Raw | ConvertFrom-Json
+          if ($receipt.sdk_version -cne '10.50.2' -or $receipt.sdk_profile_verified -ne $true) {
+              throw 'SDK_PROFILE_UNVERIFIED'
+          }
+          ('python=' + $receipt.python) | Out-File -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Exercise integrated observer, reconnect, journal and cold inspection
+        shell: powershell
+        env:
+          SDK_PYTHON: ${{ steps.sdk.outputs.python }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PYTHONPATH = (Join-Path $PWD 'tests\offline') + ';' + $PWD
+          & $env:SDK_PYTHON -m pytest -q tests\test_account_open_order_observer.py `
+            tests\test_live_restart_ownership.py tests\test_official_sdk_paper_lifecycle.py `
+            tests\test_official_sdk_native_compat.py tests\test_official_sdk_profile_and_guards.py `
+            tests\test_startup_recovery_and_stop_protection.py tests\test_cli_diagnostics_tools.py `
+            tests\test_ross_paper_release.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
