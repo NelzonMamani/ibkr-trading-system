@@ -149,6 +149,12 @@ $serializedQuotes = $safeQuotes | ConvertTo-Json -Depth 6 -Compress
 if ($serializedQuotes -match 'DU_SYNTHETIC_PRIVATE|SECOND_PRIVATE_QUOTE|Synthetic private|con_id|local-file|message') {
     throw 'PRIVATE_QUOTE_PAYLOAD_EXPOSED'
 }
+foreach ($reason in @('stream_fresh_sample','stream_nonlive')) {
+    $quoteFixture.quotes[0].completion_reason = $reason
+    $streamQuote = @(& $quoteHarness -Acquisition $quoteFixture)[0]
+    if ($streamQuote.extraction_read_state -cne 'READ' -or $streamQuote.completion_reason -cne $reason -or
+        $streamQuote.snapshot_complete -ne $false) { throw 'STREAM_QUOTE_DIAGNOSTIC_NOT_PRESERVED' }
+}
 $badQuote = $quoteFixture.quotes[0]
 $badQuote.requested_type = 'Synthetic private requested type'
 $badQuote.broker_error_codes = @($true, '354', -2147483649L, 2147483648L, 354)

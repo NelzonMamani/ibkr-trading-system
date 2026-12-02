@@ -28,7 +28,7 @@ class MemorySocket:
 
 
 @pytest.fixture
-def prepare(monkeypatch):
+def prepare(monkeypatch, tmp_path):
     from ibapi import client as sdk, comm
     from ibapi.wrapper import EWrapper
     from ibapi.connection import Connection
@@ -60,8 +60,13 @@ def prepare(monkeypatch):
             self.events.append(('orders_end',))
         def error(self, request, error_time, code, text, advanced_json=''):
             self.events.append(('error', request, code))
-    def factory(profile='quotes', server_version=219, quote_request_limit=1):
-        client = Client()
+    def factory(profile='quotes', server_version=219, quote_request_limit=1, *, native=False):
+        if native:
+            from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
+            monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH', str(tmp_path / 'order-id.json'))
+            client = IbkrClient('127.0.0.1', 7497, 71, 5, 'LIVE', True)
+        else:
+            client = Client()
         raw = MemorySocket()
         monkeypatch.setattr(Connection, 'connect', lambda connection: setattr(connection, 'socket', raw))
         owner = TransportDiagnostic(client, profile=profile, quote_request_limit=quote_request_limit)
@@ -82,11 +87,16 @@ def prepare(monkeypatch):
         assert 'put' not in vars(client.msg_queue) and '_emit' not in vars(client._quote_trace)
 
 
-def request_quote(client, request_id=41, *, register=True):
+def quote_contract():
     from ibapi.contract import Contract
     contract = Contract()
     contract.conId, contract.symbol, contract.secType = 123, 'SYNTH', 'STK'
     contract.exchange, contract.primaryExchange, contract.currency = 'SMART', 'NASDAQ', 'USD'
+    return contract
+
+
+def request_quote(client, request_id=41, *, register=True):
+    contract = quote_contract()
     if register:
         client._quote_trace.start(request_id, contract, 'LIVE', '', True, False, [])
     client.reqMktData(request_id, contract, '', True, False, [])
@@ -101,6 +111,17 @@ def drain(client, raw, payload):
     reader.join(2)
     assert not reader.is_alive()
     client._run_loop()
+
+
+def dispatch_proto_frames(client, pending):
+    from ibapi import comm
+
+    while pending:
+        _, body, pending = comm.read_msg(pending)
+        client.msg_queue.put(body)
+        queued = client.msg_queue.get_nowait()
+        message_id = int.from_bytes(queued[:4], 'big') - 200
+        client.decoder.processProtoBuf(queued[4:], message_id)
 
 
 def test_actual_protobuf_send_reader_queue_decoder_and_callbacks(prepare):
@@ -146,8 +167,6 @@ def test_actual_protobuf_send_reader_queue_decoder_and_callbacks(prepare):
 
 
 def test_two_sequential_snapshots_preserve_bounded_transport_coverage(prepare):
-    from ibapi import comm
-
     client, owner, raw = prepare(quote_request_limit=2)
     for request_id in (41, 42):
         request_quote(client, request_id)
@@ -159,12 +178,7 @@ def test_two_sequential_snapshots_preserve_bounded_transport_coverage(prepare):
         ])
         # Keep the same memory connection across both requests while exercising
         # the SDK framing, queue hooks, and real decoder for each quote.
-        while pending:
-            _, body, pending = comm.read_msg(pending)
-            client.msg_queue.put(body)
-            queued = client.msg_queue.get_nowait()
-            message_id = int.from_bytes(queued[:4], 'big') - 200
-            client.decoder.processProtoBuf(queued[4:], message_id)
+        dispatch_proto_frames(client, pending)
         assert ('end', request_id) in client.events
         assert ('size', request_id, 8) in client.events
         client._quote_trace.finish(request_id, 'snapshot_end')
@@ -187,6 +201,70 @@ def test_two_sequential_snapshots_preserve_bounded_transport_coverage(prepare):
         stages = {row['event'] for row in observation['records'] if row.get('request_id') == request_id}
         assert {'serialized_quote', 'socket_send', 'frame_progress', 'queue_put', 'queue_get',
                 'decoder_entry', 'decoder_return', 'wrapper_completion', 'wrapper_cleanup'} <= stages
+    evidence = json.dumps(observation)
+    assert '4.051234' not in evidence and '1000000.25' not in evidence
+
+
+def test_native_live_stream_keeps_transport_bounded_and_cancels_once(prepare):
+    from ibapi import comm
+    from ibapi.common import PROTOBUF_MSG_ID
+    from ibapi.message import OUT
+    from ibapi.protobuf.CancelMarketData_pb2 import CancelMarketData
+
+    client, owner, raw = prepare(quote_request_limit=2, native=True)
+    ticker = client.reqMktData(quote_contract(), snapshot=False)
+    request_id = ticker.reqId
+    updates = 96
+    dispatch_proto_frames(client, b''.join((
+        proto_frame(58, 'MarketDataType', reqId=request_id, marketDataType=1),
+        *(proto_frame(1, 'TickPrice', reqId=request_id, tickType=tick, price=4.051234,
+                      size='0.5', attrMask=0) for tick in (1, 2, 9)),
+    )))
+    for update in range(updates):
+        dispatch_proto_frames(client, b''.join((
+            proto_frame(1, 'TickPrice', reqId=request_id, tickType=4, price=4.051234,
+                        size='0.5', attrMask=0),
+            proto_frame(46, 'TickString', reqId=request_id, tickType=45, value=str(1796230800 + update)),
+            proto_frame(2, 'TickSize', reqId=request_id, tickType=8, size='1000000.25'),
+        )))
+    assert ticker.marketDataTypeConfirmed and ticker.marketDataType == 1
+    assert ticker.volumeTickType == 8 and ticker.timestampInput['tick_type'] == 45
+    assert not ticker.snapshotEnd
+
+    client.record_quote_completion(request_id, 'stream_fresh_sample')
+    client.cancelMktData(request_id)
+    assert request_id not in client._active_market_req_ids
+    assert request_id not in client._ticker_by_req_id and request_id not in client._market_events
+    assert request_id not in client._request_type_by_req_id
+    request = client._quote_trace.requests[request_id]
+    for tick in (4, 8, 45):
+        assert request['tick_counts'][f'{tick}:accepted'] == updates
+    assert request['cleanup'] == {
+        'cancel_outcome': 'SDK_CANCEL_RETURNED_NOT_BROKER_ACK',
+        'active_after': False,
+        'ticker_present_after': False,
+        'event_present_after': False,
+        'broker_cancel_acknowledged': False,
+    }
+
+    client.disconnect()
+    owner.close()
+    observation = owner.snapshot()
+    assert len(raw.sent) == 2  # One stream acquisition and its local cancellation.
+    size, body, remaining = comm.read_msg(raw.sent[1])
+    assert not remaining and size == len(body)
+    assert int.from_bytes(body[:4], 'big') == OUT.CANCEL_MKT_DATA + PROTOBUF_MSG_ID
+    assert CancelMarketData.FromString(body[4:]).reqId == request_id
+
+    assert observation['coverage_verified'], observation['counters']
+    assert observation['target_request_ids'] == [request_id]
+    counters = observation['counters']
+    assert counters['quote_socket_calls'] == counters['serialized_quotes_verified'] == 1
+    assert counters['decoder_entry'] == counters['decoder_return'] == 3 * updates + 4
+    assert counters['records_dropped'] == 0
+    assert len(observation['records']) < 64
+    serialized = next(row for row in observation['records'] if row['event'] == 'serialized_quote')
+    assert serialized['fields']['snapshot'] == serialized['fields']['regulatory_snapshot'] == '0'
     evidence = json.dumps(observation)
     assert '4.051234' not in evidence and '1000000.25' not in evidence
 

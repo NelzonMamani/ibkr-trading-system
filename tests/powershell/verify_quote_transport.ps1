@@ -7,17 +7,22 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Resolve-Path $entry).Path, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count -ne 0) { throw 'Quote diagnostic entry has syntax errors.' }
 $parameterNames = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath } | Sort-Object)
-if (($parameterNames -join ',') -cne 'DiagnosticProfile,ExpectedCommit,ExpectedTree,PythonExecutable,VolumeSymbol') {
-    throw 'Expected source/profile/tree/contract parameters and the optional explicit Python runtime.'
+if (($parameterNames -join ',') -cne 'DiagnosticProfile,ExpectedCommit,ExpectedTree,LiveVolumeStream,PythonExecutable,VolumeSymbol') {
+    throw 'Expected source/profile/tree/contract parameters and optional stream and Python runtime inputs.'
 }
-# Bind only the actual parameter block and pre-body guard, never invoke entry.
-$guard = ($ast.EndBlock.Statements[0..1] | ForEach-Object { $_.Extent.Text }) -join "`n"
+# Bind only the actual parameter block and pre-body guards, never invoke entry.
+$guardNodes = @($ast.EndBlock.Statements[0..2])
+if (@($guardNodes | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] }).Count -ne 3) {
+    throw 'Expected only the three parameter guards before the operator body.'
+}
+$guard = ($guardNodes | ForEach-Object { $_.Extent.Text }) -join "`n"
 $binding = [ScriptBlock]::Create($ast.ParamBlock.Extent.Text + "`n" + $guard +
-    "`n[pscustomobject]@{ Selected=`$DiagnosticProfile; Tree=`$ExpectedTree; VolumeSymbol=`$VolumeSymbol; PythonExecutable=`$PythonExecutable }")
+    "`n[pscustomobject]@{ Selected=`$DiagnosticProfile; Tree=`$ExpectedTree; VolumeSymbol=`$VolumeSymbol; PythonExecutable=`$PythonExecutable; LiveVolumeStream=[bool]`$LiveVolumeStream }")
 $pin = 'a' * 40
 $tree = 'b' * 40
 $defaults = & $binding -ExpectedCommit $pin
 if ($defaults.Selected -cne 'quotes') { throw 'Default quote profile changed.' }
+if ($defaults.LiveVolumeStream) { throw 'Default quote profile opted into the live stream.' }
 if (![string]::IsNullOrEmpty($defaults.PythonExecutable)) { throw 'Explicit Python unexpectedly became mandatory/defaulted.' }
 $runtimeFixture = 'C:\tmp\official-sdk-fixture\venv\Scripts\python.exe'
 $runtimeBinding = & $binding -ExpectedCommit $pin -DiagnosticProfile 'live-volume' -ExpectedTree $tree -PythonExecutable $runtimeFixture
@@ -47,6 +52,19 @@ $automaticVolume = & $binding -ExpectedCommit $pin -DiagnosticProfile 'live-volu
 if ($automaticVolume.Selected -cne 'live-volume' -or $automaticVolume.Tree -cne $tree -or
     ![string]::IsNullOrEmpty($automaticVolume.VolumeSymbol)) {
     throw 'Automatic volume scanner selection binding failed.'
+}
+if ($order.LiveVolumeStream -or $volume.LiveVolumeStream -or $automaticVolume.LiveVolumeStream) {
+    throw 'Existing diagnostic profiles enabled streaming without an explicit switch.'
+}
+$stream = & $binding -ExpectedCommit $pin -DiagnosticProfile 'live-volume' -ExpectedTree $tree `
+    -VolumeSymbol 'SYNTH' -LiveVolumeStream
+if (!$stream.LiveVolumeStream -or $stream.Selected -cne 'live-volume' -or $stream.Tree -cne $tree -or
+    $stream.VolumeSymbol -cne 'SYNTH') { throw 'Exact-contract live stream binding failed.' }
+foreach ($profile in @('quotes', 'final-orders', 'live-volume')) {
+    $rejected = $false
+    try { & $binding -ExpectedCommit $pin -DiagnosticProfile $profile -ExpectedTree $tree -LiveVolumeStream }
+    catch { $rejected = $true }
+    if (!$rejected) { throw "Stream accepted without the exact-contract live-volume profile: $profile." }
 }
 foreach ($profile in @('quotes', 'final-orders')) {
     $rejected = $false
@@ -85,8 +103,13 @@ $volumeSelection = @($ast.FindAll({ param($n)
     $n -is [Management.Automation.Language.IfStatementAst] -and
     $n.Extent.Text.Contains('$profileArgs += @($VolumeSymbol)')
 }, $true))
-if ($assignments.Count -ne 3 -or $selection.Count -ne 1 -or $volumeSelection.Count -ne 1) {
-    throw 'Explicit profile or volume contract argument array missing.'
+$streamSelection = @($ast.FindAll({ param($n)
+    $n -is [Management.Automation.Language.IfStatementAst] -and
+    $n.Extent.Text -ceq 'if ($LiveVolumeStream) { $profileArgs += @(''live-stream'') }'
+}, $true))
+if ($assignments.Count -ne 4 -or $selection.Count -ne 1 -or $volumeSelection.Count -ne 1 -or
+    $streamSelection.Count -ne 1) {
+    throw 'Explicit profile, volume contract or stream argument array missing.'
 }
 $commands = @($ast.FindAll({ param($n)
     $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Invoke-ObservationChild'
@@ -103,6 +126,7 @@ foreach ($command in $commands) {
     $onlyArguments = [ScriptBlock]::Create($ast.ParamBlock.Extent.Text + "`n" + $guard + "`n" +
         '$pin=$ExpectedCommit; $payload="payload"; $root="root";' + "`n" +
         $assignments[0].Extent.Text + "`n" + $selection[0].Extent.Text + "`n" + $volumeSelection[0].Extent.Text + "`n" +
+        $streamSelection[0].Extent.Text + "`n" +
         '$values=' + $expression + '; [pscustomobject]@{Values=$values; Count=$values.Count}')
     $quoteArgs = & $onlyArguments -ExpectedCommit $pin
     $orderArgs = & $onlyArguments -ExpectedCommit $pin -DiagnosticProfile 'final-orders' -ExpectedTree $tree
@@ -119,6 +143,17 @@ foreach ($command in $commands) {
         $volumeArgs.Values[-1] -cne 'SYNTH') { throw 'Volume scope/tree/contract absent.' }
     if ($automaticVolumeArgs.Values[-2] -cne 'live-volume' -or
         $automaticVolumeArgs.Values[-1] -cne $tree) { throw 'Automatic volume scope/tree absent.' }
+    foreach ($arguments in @($quoteArgs, $orderArgs, $volumeArgs, $automaticVolumeArgs)) {
+        if ($arguments.Values -ccontains 'live-stream') { throw 'Stream token leaked into default child arguments.' }
+    }
+    if ($command.Extent.StartOffset -eq $commands[0].Extent.StartOffset) {
+        $streamArgs = & $onlyArguments -ExpectedCommit $pin -DiagnosticProfile 'live-volume' -ExpectedTree $tree `
+            -VolumeSymbol 'SYNTH' -LiveVolumeStream
+        if ($streamArgs.Count -ne 10 -or $streamArgs.Values[3] -cne 'probe' -or
+            ($streamArgs.Values[-4..-1] -join ',') -cne "live-volume,$tree,SYNTH,live-stream") {
+            throw 'Live stream probe argument route changed.'
+        }
+    }
 }
 $privateOnly = @($ast.FindAll({ param($n)
     $n -is [Management.Automation.Language.IfStatementAst] -and

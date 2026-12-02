@@ -65,10 +65,155 @@ def broker_error_facts(errors):
             "broker_error_codes_unavailable": bool(events and not codes)}
 
 
-def acquire(client, put, *, put_private=None, requested_type="DELAYED", volume_symbol=None):
+def _resolve_volume_contract(client, symbol):
+    contract = client.resolve_contract(symbol).contract
+    if (contract.symbol != symbol or contract.secType != "STK" or contract.currency != "USD"
+            or type(contract.conId) is not int or contract.conId <= 0):
+        raise RuntimeError("PAPER_RELEASE_VOLUME_CALIBRATION_CONTRACT_UNSUPPORTED")
+    return contract
+
+
+def _quote_fields(ticker):
+    from src.ibkr.market_data_client import _clean
+
+    fields = {key: _clean(getattr(ticker, key, None)) for key in ('bid', 'ask', 'last', 'close', 'volume')}
+    return {key: value if value is not None and (value >= 0 if key == 'volume' else value > 0) else None
+            for key, value in fields.items()}
+
+
+def _finish_volume_probe(client, contract, result, volume_sample, put, put_private):
+    if result.get("native_volume_sample_status") != "LIVE_TICK8_CAPTURED_UNITS_UNVERIFIED":
+        return
+    history = client.reqHistoricalData(contract, durationStr="20 D", barSizeSetting="1 day",
+                                       whatToShow="TRADES", useRTH=1, formatDate=1)
+    if history.volume_basis is None:
+        result["native_volume_sample_status"] = "PAPER_RELEASE_VOLUME_HISTORICAL_PROBE_UNVERIFIED"
+    else:
+        put_private("volume-probe.json", {
+            "watchlist": volume_sample,
+            "history": {**history.volume_basis,
+                        "bars": [[row["date"], row["volume"]] for row in history.raw_source_bars]},
+        })
+    put('acquisition.json', result)
+
+
+def _stream_callback_refusal(ticker, trace):
+    if ticker.brokerErrors or trace['callbacks'].get('error:accepted'):
+        return 'broker_error'
+    if (getattr(ticker, 'volumeNonLiveTypeObserved', False)
+            or any(trace['tick_counts'].get(f'{tick}:accepted') for tick in (*range(66, 77), 88))):
+        return 'stream_nonlive'
+    return None
+
+
+def _acquire_live_volume_stream(client, put, put_private, symbol):
+    """One owned stream, stopped before requesting the comparison history."""
+    from src.config.system_config import get_current_market_session
+    from src.core.acquisition import acquisition_deadline, checkpoint, wait_event
+    from src.domain.volume_evidence import US_PRIMARY_EXCHANGES, native_stock_volume_rejection
+    from src.ibkr.market_data_client import _copy_snapshot_ticker, _returned_market_data_type
+
+    result = {'scan_outcome': 'UNAVAILABLE', 'selected': [], 'quotes': [], 'PAPER_READY': False,
+              'volume_acquisition': 'LIVE_STREAM'}
+    with acquisition_deadline(time.monotonic() + 65):
+        contract = _resolve_volume_contract(client, symbol)
+        if contract.primaryExchange not in US_PRIMARY_EXCHANGES:
+            raise RuntimeError("PAPER_RELEASE_VOLUME_CALIBRATION_CONTRACT_UNSUPPORTED")
+        result['selected'].append({'symbol': symbol, 'con_id': contract.conId})
+        require_diagnostic_session('live-volume', get_current_market_session())
+        deadline = time.monotonic() + 40
+        requested_at = datetime.now(timezone.utc)
+        ticker = client.reqMktData(contract, genericTickList='', snapshot=False, regulatorySnapshot=False)
+        req = ticker.reqId
+        sample = None
+        reason = 'interrupted'
+        try:
+            while True:
+                checkpoint()
+                with client._lock, client._quote_trace._lock:
+                    client._raise_if_request_id_conflicted(req)
+                    if (not client.is_connected() or req not in client._active_market_req_ids
+                            or client._ticker_by_req_id.get(req) is not ticker
+                            or client._request_type_by_req_id.get(req) != 'MARKET_DATA'):
+                        raise RuntimeError('Live volume stream ownership lost')
+                    client._market_update_event.clear()
+                    observed = _copy_snapshot_ticker(ticker)
+                    refusal = _stream_callback_refusal(observed, client._quote_trace.requests[req])
+                    now = datetime.now(timezone.utc)
+                if observed.snapshotEnd:
+                    raise RuntimeError('Unexpected snapshot end on live volume stream')
+
+                fields = _quote_fields(observed)
+                precision = observed.timestampInput
+                stamp = observed.lastTime
+                has_trade_time = (isinstance(stamp, datetime) and stamp.utcoffset() is not None
+                                  and precision.get('tick_type') == 45
+                                  and precision.get('decoded_utc') == stamp.isoformat())
+                sample = client.snapshot_volume_evidence(observed)
+                rejection = native_stock_volume_rejection(
+                    sample, client_id=client.client_id, connection_epoch=client._position_connection_epoch,
+                    con_id=contract.conId, symbol=symbol, now=now)
+                if refusal:
+                    rejection = 'ROSS_VOLUME_DATA_NOT_LIVE'
+                elif rejection is None:
+                    received = datetime.fromisoformat(sample['received_at_utc'])
+                    if sample['request_id'] != req or sample['server_version'] != client.serverVersion():
+                        rejection = 'ROSS_VOLUME_SCOPE_MISMATCH'
+                    elif not has_trade_time or stamp < requested_at or received < stamp:
+                        rejection = 'ROSS_VOLUME_STALE_OR_UNTIMED'
+                remaining = deadline - time.monotonic()
+                if remaining > 0 and rejection is None and all(value is not None for value in fields.values()):
+                    require_diagnostic_session('live-volume', get_current_market_session())
+                    reason = 'stream_fresh_sample'
+                    break
+                if refusal or remaining <= 0:
+                    reason = refusal or 'timeout'
+                    break
+                wait_event(client._market_update_event, min(0.1, remaining))
+
+            available = reason == 'stream_fresh_sample'
+            result['quotes'].append({
+                'symbol': symbol, 'con_id': contract.conId, 'request_id': req,
+                'requested_type': 'LIVE', 'returned_type': _returned_market_data_type(observed),
+                'snapshot_complete': False, 'market_timestamp_utc': stamp.isoformat() if has_trade_time else None,
+                'age_seconds': (now - stamp).total_seconds() if has_trade_time else None,
+                'field_presence': {key: value is not None for key, value in fields.items()},
+                'diagnostic_fields_available': available, 'canonical_qualification': 'NOT_PERFORMED',
+                'completion_reason': reason, **broker_error_facts(observed.brokerErrors),
+            })
+            result['native_volume_sample_status'] = ('LIVE_TICK8_CAPTURED_UNITS_UNVERIFIED' if available else
+                rejection or 'PAPER_RELEASE_VOLUME_NATIVE_PROBE_INCOMPLETE')
+            put_private('native-volume.json', sample)
+        finally:
+            try:
+                client.record_quote_completion(req, reason)
+            finally:
+                client.cancelMktData(req)
+            put('acquisition.json', result)
+        with client._lock, client._quote_trace._lock:
+            trace = client._quote_trace.requests[req]
+            cleanup = trace.get('cleanup') or {}
+            if (cleanup.get('cancel_outcome') != 'SDK_CANCEL_RETURNED_NOT_BROKER_ACK'
+                    or any(cleanup.get(key) is not False for key in
+                           ('active_after', 'ticker_present_after', 'event_present_after'))):
+                raise RuntimeError('Live volume stream retirement unverified')
+            if available and trace['callbacks'].get('error:accepted'):
+                raise RuntimeError('Owned broker error before stream retirement')
+            if available and _stream_callback_refusal(ticker, trace):
+                raise RuntimeError('Nonlive callbacks before stream retirement')
+        _finish_volume_probe(client, contract, result, sample, put, put_private)
+    return result
+
+
+def acquire(client, put, *, put_private=None, requested_type="DELAYED", volume_symbol=None,
+            live_volume_stream=False):
+    if live_volume_stream:
+        if not volume_symbol or requested_type != 'LIVE' or put_private is None:
+            raise RuntimeError('Live volume stream requires one explicit calibration contract')
+        return _acquire_live_volume_stream(client, put, put_private, volume_symbol)
     from ibapi.scanner import ScannerSubscription
     from src.core.acquisition import acquisition_deadline, checkpoint, wait_event
-    from src.ibkr.market_data_client import _clean, _returned_market_data_type, _resolve_snapshot_timestamp
+    from src.ibkr.market_data_client import _returned_market_data_type, _resolve_snapshot_timestamp
     from src.config.config_resolver import get_config
     subscription = ScannerSubscription()
     subscription.instrument, subscription.locationCode, subscription.scanCode = 'STK', 'STK.US.MAJOR', 'TOP_PERC_GAIN'
@@ -78,10 +223,7 @@ def acquire(client, put, *, put_private=None, requested_type="DELAYED", volume_s
     # Reserve one additional snapshot wait only for the explicit calibration contract.
     with acquisition_deadline(time.monotonic() + (37 if retry_stale_snapshot else 25)):
         if volume_symbol:
-            contract = client.resolve_contract(volume_symbol).contract
-            if (contract.symbol != volume_symbol or contract.secType != "STK"
-                    or contract.currency != "USD" or type(contract.conId) is not int or contract.conId <= 0):
-                raise RuntimeError("PAPER_RELEASE_VOLUME_CALIBRATION_CONTRACT_UNSUPPORTED")
+            contract = _resolve_volume_contract(client, volume_symbol)
             selected = [contract]
             result["selected"].append({"symbol": volume_symbol, "con_id": contract.conId})
         else:
@@ -146,10 +288,7 @@ def acquire(client, put, *, put_private=None, requested_type="DELAYED", volume_s
                     from types import SimpleNamespace
                     t = SimpleNamespace(**t)
                     reason = 'snapshot_end' if t.snapshotEnd else 'broker_error' if t.brokerErrors else 'timeout'
-                    fields = {k: _clean(getattr(t, k, None)) for k in ('bid', 'ask', 'last', 'close', 'volume')}
-                    for k, value in fields.items():
-                        if value is not None and (value < 0 if k == 'volume' else value <= 0):
-                            fields[k] = None
+                    fields = _quote_fields(t)
                     stamp = _resolve_snapshot_timestamp(t)
                     market_timestamp = stamp.isoformat() if stamp else None
                     age = (now - stamp).total_seconds() if stamp else None
@@ -202,18 +341,8 @@ def acquire(client, put, *, put_private=None, requested_type="DELAYED", volume_s
                     put('acquisition.json', result)
                 if not retry:
                     break
-            if put_private is not None and result.get("native_volume_sample_status") == "LIVE_TICK8_CAPTURED_UNITS_UNVERIFIED":
-                history = client.reqHistoricalData(c, durationStr="20 D", barSizeSetting="1 day",
-                                                  whatToShow="TRADES", useRTH=1, formatDate=1)
-                if history.volume_basis is None:
-                    result["native_volume_sample_status"] = "PAPER_RELEASE_VOLUME_HISTORICAL_PROBE_UNVERIFIED"
-                else:
-                    put_private("volume-probe.json", {
-                        "watchlist": volume_sample,
-                        "history": {**history.volume_basis,
-                                    "bars": [[row["date"], row["volume"]] for row in history.raw_source_bars]},
-                    })
-                put('acquisition.json', result)
+            if put_private is not None:
+                _finish_volume_probe(client, c, result, volume_sample, put, put_private)
     return result
 
 
@@ -263,11 +392,15 @@ def main():
             return 2
         print("PAPER_RELEASE_VOLUME_CALIBRATION_PREPARED")
         return 0
-    if len(args) not in (3, 5, 6):
+    if len(args) not in (3, 5, 6, 7):
         raise RuntimeError('Expected phase/root/commit and optional explicit profile/tree/volume symbol')
     phase, root_text, expected = args[:3]
     profile, expected_tree = args[3:5] if len(args) >= 5 else ('quotes', None)
-    volume_symbol = args[5] if len(args) == 6 else None
+    volume_symbol = args[5] if len(args) >= 6 else None
+    live_volume_stream = len(args) == 7
+    if live_volume_stream and (args[6] != 'live-stream' or phase != 'probe'
+                               or profile != 'live-volume' or not volume_symbol):
+        raise RuntimeError('Live volume stream requires one explicit calibration contract')
     if (volume_symbol is not None and not re.fullmatch(r"[A-Z][A-Z0-9. -]{0,14}", volume_symbol)) or (
             profile != "live-volume" and volume_symbol):
         raise RuntimeError("PAPER_RELEASE_VOLUME_CALIBRATION_CONTRACT_REQUIRED")
@@ -433,6 +566,7 @@ def main():
                     report['scanner_attempted'] = not volume_symbol
                     if profile == "live-volume":
                         result = acquire(client, put, requested_type=requested_type, volume_symbol=volume_symbol,
+                                         live_volume_stream=live_volume_stream,
                                          put_private=lambda name, value: write_json(root/name, value))
                     else:
                         result = acquire(client, put)
@@ -499,6 +633,10 @@ def main():
                 else:
                     diagnostic.close()
                     transport = diagnostic.snapshot()
+                    if live_volume_stream:
+                        transport['coverage_verified'] = (transport['coverage_verified']
+                            and len(transport['target_request_ids']) == transport['counters']['quote_socket_calls'] == 1)
+                        transport['absence_claims_valid'] = False
                 put('transport-diagnostic.json', transport)
                 if not transport['coverage_verified']:
                     report['transport_evidence_incomplete'] = True

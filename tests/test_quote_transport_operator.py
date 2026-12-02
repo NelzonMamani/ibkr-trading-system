@@ -495,6 +495,155 @@ def test_exact_live_volume_retries_only_a_stale_completed_quote(
         assert private['volume-probe.json']['watchlist']['request_id'] == history_request
 
 
+@pytest.mark.parametrize('case', [
+    'fresh', 'stale_repeat', 'before_subscription', 'volume_before_trade', 'delayed_callback',
+    'broker_error', 'late_broker_error', 'unexpected_snapshot_end', 'stop', 'cancel_error',
+])
+def test_exact_live_volume_stream_waits_for_a_fresh_owned_trade(monkeypatch, tmp_path, case):
+    from datetime import timedelta
+    from decimal import Decimal
+    from ibapi.client import EClient
+    from src.adapters.brokers.ibkr import ibkr_client as adapter
+    from src.config import system_config
+    from src.ibkr import market_data_client
+
+    start = datetime(2026, 12, 2, 17, tzinfo=timezone.utc)
+    clock = [0.0]
+    stop_requested = [False]
+    requests, cancelled, history = [], [], []
+
+    class ClockDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(start.timestamp() + clock[0], tz)
+
+    for module in (adapter, market_data_client, payload):
+        monkeypatch.setattr(module, 'datetime', ClockDatetime)
+    monkeypatch.setattr(acquisition.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(system_config, 'get_current_market_session', lambda: 'RTH')
+    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH', str(tmp_path / 'order-id.json'))
+
+    target = Contract()
+    target.symbol, target.conId, target.secType = 'LGHL', 101, 'STK'
+    target.currency, target.exchange, target.primaryExchange = 'USD', 'SMART', 'NASDAQ'
+    client = adapter.IbkrClient('127.0.0.1', 7497, 71, 5, 'LIVE', True)
+    monkeypatch.setattr(client, 'is_connected', lambda: True)
+    monkeypatch.setattr(client, 'serverVersion', lambda: 157)
+
+    def resolve(symbol):
+        assert symbol == 'LGHL'
+        return NS(contract=target)
+
+    def send(self, request, contract, generic, snapshot, regulatory, options):
+        assert self is client and contract is target and not requests
+        assert (generic, snapshot, regulatory, options) == ('', False, False, [])
+        requests.append(request)
+        client.marketDataType(request, 1)
+        for kind, value in [(1, 4), (2, 4.1), (4, 4.05), (9, 3.9)]:
+            client.tickPrice(request, kind, value, None)
+        client.tickSize(request, 8, Decimal(71600811))
+        client.tickString(request, 45, str(start.timestamp() - (1 if case == 'before_subscription' else 41)))
+
+    def cancel(self, request):
+        assert self is client and request == requests[0]
+        cancelled.append(request)
+        if case == 'cancel_error':
+            raise RuntimeError('fixture market cancellation failure')
+
+    def wait(event, timeout):
+        assert event is client._market_update_event and 0 <= timeout <= 0.1
+        was = clock[0]
+        clock[0] += timeout
+        if was < 2 <= clock[0]:
+            request = requests[0]
+            if case == 'stop':
+                stop_requested[0] = True
+            elif case == 'broker_error':
+                client.error(request, 354, 'private broker text')
+            elif case == 'unexpected_snapshot_end':
+                client.tickSnapshotEnd(request)
+            elif case not in {'stale_repeat', 'before_subscription'}:
+                if case == 'delayed_callback':
+                    client.tickPrice(request, 66, 4, None)
+                client.tickString(request, 45, str(start.timestamp() + 1))
+                if case != 'volume_before_trade':
+                    client.tickSize(request, 8, Decimal(71600812))
+            else:
+                client.tickString(request, 45, str(start.timestamp() - (1 if case == 'before_subscription' else 41)))
+        return True
+
+    def bars(contract, **parameters):
+        assert contract is target and cancelled == requests and len(requests) == 1
+        assert not client._active_market_req_ids and not client._market_events
+        assert parameters == dict(durationStr='20 D', barSizeSetting='1 day',
+                                  whatToShow='TRADES', useRTH=1, formatDate=1)
+        history.append(contract)
+        return NS(volume_basis={'unit': 'UNKNOWN'}, raw_source_bars=({'date': '20261201', 'volume': 81234},))
+
+    monkeypatch.setattr(client, 'resolve_contract', resolve)
+    monkeypatch.setattr(client, 'reqScannerData', lambda *args: pytest.fail('Exact stream must not scan'))
+    monkeypatch.setattr(client, 'reqHistoricalData', bars)
+    monkeypatch.setattr(EClient, 'reqMktData', send)
+    monkeypatch.setattr(EClient, 'cancelMktData', cancel)
+    monkeypatch.setattr(acquisition, 'wait_event', wait)
+    if case == 'late_broker_error':
+        record_completion = client.record_quote_completion
+
+        def finish(request, reason):
+            assert reason == 'stream_fresh_sample'
+            record_completion(request, reason)
+            client.error(request, 354, 'private broker text')
+
+        monkeypatch.setattr(client, 'record_quote_completion', finish)
+    regular, private = {}, {}
+
+    def acquire():
+        return payload.acquire(client, regular.__setitem__, put_private=private.__setitem__,
+                               requested_type='LIVE', volume_symbol='LGHL', live_volume_stream=True)
+
+    if case == 'stop':
+        with pytest.raises(acquisition.AcquisitionCancelled), acquisition.acquisition_scope(lambda: stop_requested[0]):
+            acquire()
+    elif case in {'cancel_error', 'late_broker_error', 'unexpected_snapshot_end'}:
+        expected = {'cancel_error': 'fixture market cancellation failure',
+                    'late_broker_error': 'Owned broker error before stream retirement',
+                    'unexpected_snapshot_end': 'Unexpected snapshot end on live volume stream'}
+        with pytest.raises(RuntimeError, match=expected[case]):
+            acquire()
+    else:
+        outcome = acquire()
+        assert outcome['quotes'][0]['snapshot_complete'] is False
+        assert outcome['quotes'][0]['diagnostic_fields_available'] is (case == 'fresh')
+        assert (outcome['native_volume_sample_status'] == 'LIVE_TICK8_CAPTURED_UNITS_UNVERIFIED') is (case == 'fresh')
+
+    assert 2 <= clock[0] <= 40.1
+    assert len(requests) == 1
+    assert cancelled == ([] if case == 'unexpected_snapshot_end' else requests)
+    assert not client._active_market_req_ids and not client._market_events
+    assert '716008' not in repr(regular) and 'private broker text' not in repr(regular)
+    if case == 'fresh':
+        assert history == [target]
+        watch = private['volume-probe.json']['watchlist']
+        assert watch['tick_type'] == 8 and watch['request_id'] == requests[0]
+        assert watch['con_id'] == 101 and watch['raw_value'] == 71600812
+        assert watch['market_timestamp_utc'] == (start + timedelta(seconds=1)).isoformat()
+        assert private['volume-probe.json']['history']['bars'] == [['20261201', 81234]]
+    else:
+        assert not history and 'volume-probe.json' not in private
+
+
+@pytest.mark.parametrize(('symbol', 'requested_type', 'private_sink'), [
+    (None, 'LIVE', True), ('LGHL', 'DELAYED', True), ('LGHL', 'LIVE', False),
+])
+def test_live_volume_stream_requires_explicit_live_private_contract(symbol, requested_type, private_sink):
+    client = Fake()
+    with pytest.raises(RuntimeError):
+        payload.acquire(client, lambda *args: None,
+                        put_private=(lambda *args: None) if private_sink else None,
+                        requested_type=requested_type, volume_symbol=symbol, live_volume_stream=True)
+    assert not client.scans and not client.requests and not client.cancelled
+
+
 @pytest.mark.parametrize('profile', ['quotes', 'final-orders', 'live-volume'])
 @pytest.mark.parametrize('session', ['PRE', 'RTH', 'AH', 'OVN', 'CLOSED'])
 def test_normal_session_admission_is_premarket_only_for_live_volume(profile, session):

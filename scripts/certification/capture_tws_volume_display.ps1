@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedCommit,
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedTree,
     [ValidatePattern('^[A-Z][A-Z0-9. -]{0,14}$')][string]$VolumeSymbol = 'LGHL',
-    [string]$PythonExecutable
+    [string]$PythonExecutable,
+    [switch]$LiveVolumeStream
 )
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or
@@ -66,7 +67,7 @@ function Get-VolumeQuoteDiagnostics {
         if ($quote.$name -cin @('LIVE','FROZEN','DELAYED','DELAYED_FROZEN','UNKNOWN')) { $safe[$name] = $quote.$name }
         elseif ($null -ne $quote.$name) { $safe.extraction_read_state = 'INVALID' }
     }
-    if ($quote.completion_reason -cin @('snapshot_end','broker_error','timeout','interrupted')) {
+    if ($quote.completion_reason -cin @('snapshot_end','stream_fresh_sample','stream_nonlive','broker_error','timeout','interrupted')) {
         $safe.completion_reason = $quote.completion_reason
     } elseif ($null -ne $quote.completion_reason) { $safe.extraction_read_state = 'INVALID' }
     foreach ($name in @('snapshot_complete','diagnostic_fields_available',
@@ -173,7 +174,7 @@ try {
     # Retain partial output too if the existing bounded probe refuses.
     & (Join-Path $PSScriptRoot 'run_quote_transport_diagnostic.ps1') `
         -ExpectedCommit $ExpectedCommit -ExpectedTree $ExpectedTree `
-        -DiagnosticProfile live-volume -VolumeSymbol $VolumeSymbol @runtimeArguments 6>&1 |
+        -DiagnosticProfile live-volume -VolumeSymbol $VolumeSymbol -LiveVolumeStream:$LiveVolumeStream @runtimeArguments 6>&1 |
         ForEach-Object { $output.Add([string]$_); Write-Host ([string]$_) }
     $currentOwners = @(Get-VolumeListenerOwners)
     if ($currentOwners.Count -ne 1 -or [uint32]$currentOwners[0] -ne $listenerOwner) { throw 'PAPER_API_LISTENER_CHANGED_DURING_CAPTURE' }
@@ -249,6 +250,7 @@ $status = [ordered]@{
     probe_result_status=$probeResultStatus; native_volume_sample_status=$nativeVolumeStatus
     capture_scope='TWS_CLIENT_AREA_NO_REDACTION'; PAPER_READY=$false
 }
+if ($LiveVolumeStream) { $status['volume_acquisition'] = 'LIVE_STREAM' }
 $beforeInterruption = Get-VolumeDisplayInterruptionTime -Failure $screenFailure -Code $screenFailureCode `
     -RecordedAt $screenFailureAt -NotBefore $screenFailureNotBefore
 if ($rootLines.Count -eq 1 -and !$probeFailure -and (!$screenFailure -or $null -ne $beforeInterruption)) {
