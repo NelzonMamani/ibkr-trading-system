@@ -423,7 +423,8 @@ def main():
                 requested_type = "LIVE" if profile == "live-volume" else "DELAYED"
                 client = IbkrClient('127.0.0.1', 7497, 71, 5, requested_type, True)
                 from src.ibkr.transport_diagnostic import TransportDiagnostic
-                diagnostic = TransportDiagnostic(client)
+                diagnostic = TransportDiagnostic(client,
+                    quote_request_limit=2 if profile == 'live-volume' and volume_symbol else 1)
                 diagnostic.__enter__()
                 with acquisition_scope():
                     client.connect()  # One connection, no manager/reconnect wrapper.

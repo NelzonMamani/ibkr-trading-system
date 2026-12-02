@@ -60,11 +60,11 @@ def prepare(monkeypatch):
             self.events.append(('orders_end',))
         def error(self, request, error_time, code, text, advanced_json=''):
             self.events.append(('error', request, code))
-    def factory(profile='quotes', server_version=219):
+    def factory(profile='quotes', server_version=219, quote_request_limit=1):
         client = Client()
         raw = MemorySocket()
         monkeypatch.setattr(Connection, 'connect', lambda connection: setattr(connection, 'socket', raw))
-        owner = TransportDiagnostic(client, profile=profile)
+        owner = TransportDiagnostic(client, profile=profile, quote_request_limit=quote_request_limit)
         original = (sdk.Connection, sdk.decoder.Decoder, sdk.reader.EReader, comm.read_msg)
         owner.__enter__()
         client.conn = sdk.Connection('unused', 0)
@@ -82,13 +82,14 @@ def prepare(monkeypatch):
         assert 'put' not in vars(client.msg_queue) and '_emit' not in vars(client._quote_trace)
 
 
-def request_quote(client):
+def request_quote(client, request_id=41, *, register=True):
     from ibapi.contract import Contract
     contract = Contract()
     contract.conId, contract.symbol, contract.secType = 123, 'SYNTH', 'STK'
     contract.exchange, contract.primaryExchange, contract.currency = 'SMART', 'NASDAQ', 'USD'
-    client._quote_trace.start(41, contract, 'LIVE', '', True, False, [])
-    client.reqMktData(41, contract, '', True, False, [])
+    if register:
+        client._quote_trace.start(request_id, contract, 'LIVE', '', True, False, [])
+    client.reqMktData(request_id, contract, '', True, False, [])
     return contract
 
 
@@ -142,6 +143,91 @@ def test_actual_protobuf_send_reader_queue_decoder_and_callbacks(prepare):
     text = json.dumps(snapshot)
     assert '4.051234' not in text and '1000000.25' not in text
     assert '"size":' not in text and '"price":' not in text
+
+
+def test_two_sequential_snapshots_preserve_bounded_transport_coverage(prepare):
+    from ibapi import comm
+
+    client, owner, raw = prepare(quote_request_limit=2)
+    for request_id in (41, 42):
+        request_quote(client, request_id)
+        pending = b''.join([
+            proto_frame(58, 'MarketDataType', reqId=request_id, marketDataType=1),
+            proto_frame(1, 'TickPrice', reqId=request_id, tickType=4, price=4.051234, size='0.5', attrMask=0),
+            proto_frame(2, 'TickSize', reqId=request_id, tickType=8, size='1000000.25'),
+            proto_frame(57, 'TickSnapshotEnd', reqId=request_id),
+        ])
+        # Keep the same memory connection across both requests while exercising
+        # the SDK framing, queue hooks, and real decoder for each quote.
+        while pending:
+            _, body, pending = comm.read_msg(pending)
+            client.msg_queue.put(body)
+            queued = client.msg_queue.get_nowait()
+            message_id = int.from_bytes(queued[:4], 'big') - 200
+            client.decoder.processProtoBuf(queued[4:], message_id)
+        assert ('end', request_id) in client.events
+        assert ('size', request_id, 8) in client.events
+        client._quote_trace.finish(request_id, 'snapshot_end')
+        client._quote_trace.cleanup(request_id, 'NOT_SENT_ALREADY_COMPLETE',
+                                    active=False, ticker_present=False, event_present=False)
+
+    client.disconnect()
+    owner.close()
+    observation = owner.snapshot()
+    assert observation['coverage_verified'], observation['counters']
+    assert not observation['absence_claims_valid']
+    assert observation['target_request_id'] == 41
+    assert observation['target_request_ids'] == [41, 42]
+    assert observation['coverage_scope'] != 'single_target_lifecycle_with_aggregate_stages'
+    counts = observation['counters']
+    assert counts['serialized_quotes_verified'] == counts['quote_socket_calls'] == len(raw.sent) == 2
+    assert counts['queue_put'] == counts['queue_get'] == counts['decoder_entry'] == counts['decoder_return'] == 8
+    assert counts['records_dropped'] == 0
+    for request_id in (41, 42):
+        stages = {row['event'] for row in observation['records'] if row.get('request_id') == request_id}
+        assert {'serialized_quote', 'socket_send', 'frame_progress', 'queue_put', 'queue_get',
+                'decoder_entry', 'decoder_return', 'wrapper_completion', 'wrapper_cleanup'} <= stages
+    evidence = json.dumps(observation)
+    assert '4.051234' not in evidence and '1000000.25' not in evidence
+
+
+@pytest.mark.parametrize('invalid_sequence', [
+    'overlap', 'missing_cleanup', 'missing_completion', 'unclean_retirement', 'unknown_retirement',
+    'reused_id', 'third_request',
+])
+def test_bounded_snapshot_retry_refuses_unverified_lifecycles(prepare, invalid_sequence):
+    client, owner, raw = prepare(quote_request_limit=2)
+    request_quote(client, 41)
+    if invalid_sequence not in ('overlap', 'missing_completion'):
+        client._quote_trace.finish(41, 'snapshot_end')
+    if invalid_sequence not in ('overlap', 'missing_cleanup'):
+        active_after = {'unclean_retirement': True, 'unknown_retirement': None}.get(invalid_sequence, False)
+        client._quote_trace.cleanup(41, 'NOT_SENT_ALREADY_COMPLETE', active=active_after,
+                                    ticker_present=False, event_present=False)
+    request_quote(client, 41 if invalid_sequence == 'reused_id' else 42)
+    if invalid_sequence == 'third_request':
+        client._quote_trace.finish(42, 'snapshot_end')
+        client._quote_trace.cleanup(42, 'NOT_SENT_ALREADY_COMPLETE',
+                                    active=False, ticker_present=False, event_present=False)
+        request_quote(client, 43)
+
+    client.disconnect()
+    owner.close()
+    observation = owner.snapshot()
+    assert not observation['coverage_verified'] and not observation['absence_claims_valid']
+    assert observation['target_request_ids'] == ([41, 42] if invalid_sequence == 'third_request' else [41])
+    assert len(raw.sent) == (3 if invalid_sequence == 'third_request' else 2)
+
+
+def test_bounded_snapshot_retry_cannot_cover_a_quote_without_wrapper_registration(prepare):
+    client, owner, raw = prepare(quote_request_limit=2)
+    request_quote(client, register=False)
+    client.disconnect()
+    owner.close()
+    observation = owner.snapshot()
+    assert observation['target_request_ids'] == []
+    assert observation['counters']['serialized_quotes_verified'] == len(raw.sent) == 1
+    assert not observation['coverage_verified'] and not observation['absence_claims_valid']
 
 
 def test_modern_sdk_legacy_decoder_branch_is_observed_without_replacing_dispatch(prepare):
