@@ -2097,6 +2097,8 @@ try:
             supplied_order.clientId = paper_plan['client_id']
             if role == 'stop':
                 stop_observation = facts.get('paper_initial_stop_observation', 'working')
+                if 'paper_initial_stop_perm_id' in facts:
+                    supplied_order.permId = facts['paper_initial_stop_perm_id']
                 if stop_observation == 'missing':
                     return
                 if stop_observation == 'rejected':
@@ -2105,6 +2107,10 @@ try:
                     return
                 if stop_observation == 'wrong-price':
                     supplied_order.auxPrice += 0.01
+                if stop_observation == 'wrong-client':
+                    supplied_order.clientId += 1
+                if stop_observation == 'wrong-contract':
+                    supplied_contract.conId += 1
             row = NS(orderId=native_id, contract=supplied_contract, order=supplied_order,
                 orderState=NS(status='Submitted'))
             orders.append(row)
