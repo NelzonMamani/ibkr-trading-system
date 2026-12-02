@@ -1,13 +1,17 @@
-"""Read-only reconciliation of an already captured native LIVE restart case."""
+"""Read-only capture and reconciliation for one native LIVE restart case."""
 
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
+import math
 from sqlite3 import Error as SQLiteError
+import time
 
 from src.adapters.brokers.ibkr.ibkr_client import ExecutionQueryResult, IbkrClient, ScopedExecution
+from src.adapters.brokers.ibkr.open_order_observer import AccountOpenOrderObserver
 from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
+from src.core.acquisition import AcquisitionDeadlineExceeded, acquisition_deadline, checkpoint
 from src.core.engines.trade_lifecycle_engine import TradeLifecycleEngine
 from src.ibkr.open_order_snapshot import BrokerOpenOrderResult, BrokerOpenOrderRow
 from src.ibkr.position_snapshot import BrokerPositionResult
@@ -24,10 +28,27 @@ class LiveRestartInspection:
 
     status: str
     reason: str
+    working_stop_quantity_verified: bool = False
+
+
+@dataclass(frozen=True)
+class _RestartBasis:
+    owner: dict
+    fills: tuple[dict, ...]
+    quantity: int
+    stop_price: Decimal
+    stop_order_id: int
+    stop_perm_id: int
 
 
 class _Refusal(ValueError):
     pass
+
+
+_EVIDENCE_ERRORS = (AttributeError, InvalidOperation, KeyError, OSError, RuntimeError,
+                    SQLiteError, TypeError, ValueError, OverflowError)
+_IDENTITY_MATCH = LiveRestartInspection(
+    "IDENTITY_MATCH_INSPECTION_ONLY", "LIVE_DURABLE_ENTRY_AND_STOP_IDENTITY_MATCH")
 
 
 def _require(condition, reason):
@@ -48,10 +69,7 @@ def _fresh(completed_at, now, max_age):
             and 0 <= (now - completed_at).total_seconds() <= max_age)
 
 
-def _verified_committed_entry(storage, account, trading_day_for):
-    # The accounting projection and its retained orders must come from the
-    # same existing read transaction. Never recover a TradeLifecycleEngine.
-    durable = storage.fetch_committed_lifecycle_accounting(run_mode="LIVE")
+def _verified_committed_entry(durable, account, trading_day_for):
     states = durable["native_states"]
     _require(len(states) == 1, "LIVE_NATIVE_JOURNAL_UNAVAILABLE")
     state, = states
@@ -135,6 +153,15 @@ def _retained_stop(orders, parent, owner, quantity):
     return native_id, perm_id
 
 
+def _verified_restart_basis(durable, account, trading_day_for):
+    # The canonical accounting projection and retained orders use the same
+    # existing read transaction. No lifecycle state is restored.
+    orders, parent, owner, trade, fills = _verified_committed_entry(durable, account, trading_day_for)
+    quantity = trade["quantity_open"]
+    stop_id, perm_id = _retained_stop(orders, parent, owner, quantity)
+    return _RestartBasis(owner, tuple(fills), quantity, Decimal(str(trade["stop_price"])), stop_id, perm_id)
+
+
 def _verify_entry_reobservation(executions, owner, fills, scope, now, max_age):
     native_id = int(owner["native_order_id"])
     _require(isinstance(executions, ExecutionQueryResult) and executions.status == "COMPLETE"
@@ -171,67 +198,158 @@ def _verify_entry_reobservation(executions, owner, fills, scope, now, max_age):
                  and stamp <= executions.completed_at, "LIVE_ENTRY_EXECUTION_FACT_CONFLICT")
 
 
+def _valid_scope(scope):
+    return (type(scope) is tuple and len(scope) == 3
+            and all(type(value) is int and value >= 0 for value in scope) and scope[0] > 0)
+
+
+def _require_account(account):
+    _require(type(account) is str and bool(account) and account == account.strip(),
+             "LIVE_INSPECTION_SCOPE_REQUIRED")
+
+
+def _position_scope(position, account, now, max_age):
+    _require(isinstance(position, BrokerPositionResult) and position.status == "COMPLETE"
+             and position.account == account and _valid_scope(position.scope_identity)
+             and _fresh(position.completed_at, now, max_age), "LIVE_POSITION_SNAPSHOT_UNVERIFIED")
+    return position.scope_identity
+
+
+def _verify_position(position, basis, scope):
+    owner = basis.owner
+    _require(scope[0] == owner["client_id"], "LIVE_OBSERVER_CLIENT_CONFLICT")
+    _require(len(position.rows) == 1, "LIVE_SINGLE_POSITION_AND_STOP_REQUIRED")
+    held, = position.rows
+    _require(held.account == owner["account"] and held.symbol == held.contract.symbol == owner["symbol"]
+             and held.contract.secType == "STK" and type(held.contract.conId) is int
+             and held.contract.conId == owner["con_id"] and Decimal(str(held.position)) == basis.quantity,
+             "LIVE_BROKER_POSITION_OWNERSHIP_CONFLICT")
+
+
+def _verify_open_order(open_orders, basis, scope, now, max_age):
+    owner = basis.owner
+    _require(type(open_orders) is BrokerOpenOrderResult and open_orders.status == "COMPLETE"
+             and open_orders.account == owner["account"] and _valid_scope(open_orders.scope_identity)
+             and open_orders.scope_identity == scope and type(open_orders.rows) is tuple
+             and all(type(row) is BrokerOpenOrderRow for row in open_orders.rows)
+             and _fresh(open_orders.completed_at, now, max_age), "LIVE_ALL_ORDER_SNAPSHOT_UNVERIFIED")
+    _require(len(open_orders.rows) == 1, "LIVE_SINGLE_POSITION_AND_STOP_REQUIRED")
+    stop, = open_orders.rows
+    _require(stop.account == owner["account"] and stop.symbol == owner["symbol"]
+             and all(type(value) is int for value in (stop.con_id, stop.client_id, stop.order_id,
+                                                       stop.perm_id, stop.parent_id))
+             and stop.con_id == owner["con_id"] and stop.client_id == owner["client_id"]
+             and stop.order_id == basis.stop_order_id and stop.perm_id == basis.stop_perm_id
+             and stop.parent_id == int(owner["native_order_id"])
+             and stop.order_ref == "PROTECT|" + owner["root_order_id"]
+             and stop.action == "SELL" and stop.order_type == "STP" and stop.status.upper() in _WORKING
+             and isinstance(stop.total_quantity, Decimal) and stop.total_quantity == basis.quantity
+             and isinstance(stop.stop_price, Decimal) and stop.stop_price == basis.stop_price,
+             "LIVE_BROKER_STOP_OWNERSHIP_CONFLICT")
+    if stop.filled_quantity is None and stop.remaining_quantity is None:
+        return False
+    _require(type(stop.filled_quantity) is Decimal and type(stop.remaining_quantity) is Decimal
+             and stop.filled_quantity == 0 and stop.remaining_quantity == basis.quantity,
+             "LIVE_WORKING_STOP_QUANTITY_CONFLICT")
+    return True
+
+
 def inspect_live_restart_ownership(
     storage, *, expected_account: str, position: BrokerPositionResult,
     open_orders: BrokerOpenOrderResult, entry_executions: ExecutionQueryResult, now: datetime,
     trading_day_for=None,
 ) -> LiveRestartInspection:
-    """Compare a single fully filled Ross long and one original stop.
+    """Inspect an already captured single long and original stop.
 
-    The caller supplies captures from one quiescent read-only session with the
-    retained nonzero client ID. A match identifies the durable fills and the
-    loaded stop order. Account activity outside the scoped execution query,
-    live remaining quantity and permission to adopt or mutate are outside
-    this inspection.
+    Use captures from one quiescent read-only session with the retained nonzero
+    client ID. The inspection matches the durable fills and the loaded stop.
+    It neither establishes lifetime broker coverage nor grants authority to
+    adopt or mutate. Known working stop quantity must cover the held shares.
     """
     try:
-        _require(isinstance(now, datetime) and now.utcoffset() is not None
-                 and isinstance(expected_account, str) and bool(expected_account)
-                 and expected_account == expected_account.strip(), "LIVE_INSPECTION_SCOPE_REQUIRED")
+        _require_account(expected_account)
+        _require(isinstance(now, datetime) and now.utcoffset() is not None, "LIVE_INSPECTION_SCOPE_REQUIRED")
         max_age = get_ibkr_snapshot_max_age_seconds()
-        _require(isinstance(position, BrokerPositionResult), "LIVE_POSITION_SNAPSHOT_UNVERIFIED")
-        scope = position.scope_identity
-        _require(position.status == "COMPLETE" and position.account == expected_account
-                 and isinstance(scope, tuple) and len(scope) == 3
-                 and all(type(value) is int and value >= 0 for value in scope) and scope[0] > 0
-                 and _fresh(position.completed_at, now, max_age), "LIVE_POSITION_SNAPSHOT_UNVERIFIED")
-        _require(type(open_orders) is BrokerOpenOrderResult, "LIVE_ALL_ORDER_SNAPSHOT_UNVERIFIED")
-        order_scope = open_orders.scope_identity
-        _require(open_orders.status == "COMPLETE" and open_orders.account == expected_account
-                 and isinstance(open_orders.rows, tuple)
-                 and all(type(row) is BrokerOpenOrderRow for row in open_orders.rows)
-                 and isinstance(order_scope, tuple) and all(type(value) is int for value in order_scope)
-                 and order_scope == scope and _fresh(open_orders.completed_at, now, max_age),
-                 "LIVE_ALL_ORDER_SNAPSHOT_UNVERIFIED")
-        _require(len(position.rows) == len(open_orders.rows) == 1, "LIVE_SINGLE_POSITION_AND_STOP_REQUIRED")
-
-        orders, parent, owner, trade, fills = _verified_committed_entry(storage, expected_account, trading_day_for)
-        quantity = trade["quantity_open"]
-        _require(scope[0] == owner["client_id"], "LIVE_OBSERVER_CLIENT_CONFLICT")
-        held, = position.rows
-        _require(held.account == expected_account and held.symbol == held.contract.symbol == owner["symbol"]
-                 and held.contract.secType == "STK" and type(held.contract.conId) is int
-                 and held.contract.conId == owner["con_id"]
-                 and Decimal(str(held.position)) == quantity,
-                 "LIVE_BROKER_POSITION_OWNERSHIP_CONFLICT")
-
-        stop_id, stop_perm_id = _retained_stop(orders, parent, owner, quantity)
-        stop, = open_orders.rows
-        _require(stop.account == expected_account and stop.symbol == owner["symbol"]
-                 and all(type(value) is int for value in (stop.con_id, stop.client_id, stop.order_id, stop.perm_id,
-                                                           stop.parent_id))
-                 and stop.con_id == owner["con_id"] and stop.client_id == owner["client_id"]
-                 and stop.order_id == stop_id and stop.perm_id == stop_perm_id
-                 and stop.parent_id == int(owner["native_order_id"])
-                 and stop.order_ref == "PROTECT|" + owner["root_order_id"]
-                 and stop.action == "SELL" and stop.order_type == "STP" and stop.status.upper() in _WORKING
-                 and isinstance(stop.total_quantity, Decimal) and stop.total_quantity == quantity
-                 and isinstance(stop.stop_price, Decimal) and stop.stop_price == Decimal(str(trade["stop_price"])),
-                 "LIVE_BROKER_STOP_OWNERSHIP_CONFLICT")
-        _verify_entry_reobservation(entry_executions, owner, fills, scope, now, max_age)
+        scope = _position_scope(position, expected_account, now, max_age)
+        durable = storage.fetch_committed_lifecycle_accounting(run_mode="LIVE")
+        basis = _verified_restart_basis(durable, expected_account, trading_day_for)
+        _verify_position(position, basis, scope)
+        working_quantity = _verify_open_order(open_orders, basis, scope, now, max_age)
+        _verify_entry_reobservation(entry_executions, basis.owner, basis.fills, scope, now, max_age)
     except _Refusal as exc:
         return LiveRestartInspection("REFUSED", str(exc))
-    except (AttributeError, InvalidOperation, KeyError, OSError, RuntimeError, SQLiteError, TypeError, ValueError,
-            OverflowError):
+    except _EVIDENCE_ERRORS:
         return LiveRestartInspection("REFUSED", "LIVE_INSPECTION_EVIDENCE_INVALID")
-    return LiveRestartInspection("IDENTITY_MATCH_INSPECTION_ONLY", "LIVE_DURABLE_ENTRY_AND_STOP_IDENTITY_MATCH")
+    return replace(_IDENTITY_MATCH, working_stop_quantity_verified=working_quantity)
+
+
+def capture_live_restart_ownership(
+    storage, *, observer: AccountOpenOrderObserver, expected_account: str,
+    timeout_seconds: float | None = None, trading_day_for=None,
+) -> LiveRestartInspection:
+    """Collect all three snapshots in order from one dedicated read-only client.
+
+    The caller owns the connected observer exclusively for this attempt and
+    keeps the account quiescent. The observer's existing nonbinding all-order
+    request is single use. This function does not connect or adopt positions,
+    and uses the same bounded inspection contract as the offline comparison.
+    """
+    try:
+        _require_account(expected_account)
+        _require(type(observer) is AccountOpenOrderObserver and observer.readonly_enabled is True,
+                 "LIVE_DEDICATED_OBSERVER_REQUIRED")
+        scope = observer._order_observer_scope(expected_account)
+        _require(_valid_scope(scope), "LIVE_OBSERVER_SCOPE_UNAVAILABLE")
+        max_age = get_ibkr_snapshot_max_age_seconds()
+        timeout = observer.snapshot_timeout_seconds if timeout_seconds is None else timeout_seconds
+        _require(type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0 and max_age > 0,
+                 "LIVE_CAPTURE_TIMEOUT_INVALID")
+
+        def require_same_observer():
+            checkpoint()
+            _require(observer._order_observer_scope(expected_account) == scope, "LIVE_OBSERVER_SCOPE_CHANGED")
+
+        with acquisition_deadline(time.monotonic() + min(timeout, max_age)):
+            durable = storage.fetch_committed_lifecycle_accounting(run_mode="LIVE")
+            basis = _verified_restart_basis(durable, expected_account, trading_day_for)
+            owner = basis.owner
+            _require(scope[0] == owner["client_id"], "LIVE_OBSERVER_CLIENT_CONFLICT")
+
+            started_at = datetime.now(timezone.utc)
+            require_same_observer()
+            position = observer.position_snapshot()
+            require_same_observer()
+            current_scope = _position_scope(position, expected_account, datetime.now(timezone.utc), max_age)
+            _require(current_scope == scope and position.completed_at >= started_at,
+                     "LIVE_POSITION_SNAPSHOT_UNVERIFIED")
+            _verify_position(position, basis, scope)
+
+            started_at = datetime.now(timezone.utc)
+            open_orders = observer.account_open_order_snapshot(expected_account=expected_account)
+            require_same_observer()
+            working_quantity = _verify_open_order(open_orders, basis, scope, datetime.now(timezone.utc), max_age)
+            _require(open_orders.completed_at >= started_at, "LIVE_ALL_ORDER_SNAPSHOT_UNVERIFIED")
+
+            started_at = datetime.now(timezone.utc)
+            executions = observer.execution_snapshot(
+                account=expected_account, order_id=int(owner["native_order_id"]),
+                con_id=owner["con_id"], symbol=owner["symbol"], side="BUY")
+            require_same_observer()
+            now = datetime.now(timezone.utc)
+            _verify_entry_reobservation(executions, owner, basis.fills, scope, now, max_age)
+            _require(executions.completed_at >= started_at, "LIVE_ENTRY_EXECUTION_QUERY_UNVERIFIED")
+
+            checkpoint()
+            _require(storage.fetch_committed_lifecycle_accounting(run_mode="LIVE") == durable,
+                     "LIVE_COMMITTED_JOURNAL_CHANGED_DURING_CAPTURE")
+            require_same_observer()
+            now = datetime.now(timezone.utc)
+            _require(all(_fresh(result.completed_at, now, max_age) for result in (position, open_orders, executions)),
+                     "LIVE_CAPTURE_EVIDENCE_STALE")
+    except _Refusal as exc:
+        return LiveRestartInspection("REFUSED", str(exc))
+    except AcquisitionDeadlineExceeded:
+        return LiveRestartInspection("REFUSED", "LIVE_CAPTURE_DEADLINE_REACHED")
+    except _EVIDENCE_ERRORS:
+        return LiveRestartInspection("REFUSED", "LIVE_INSPECTION_EVIDENCE_INVALID")
+    return replace(_IDENTITY_MATCH, working_stop_quantity_verified=working_quantity)

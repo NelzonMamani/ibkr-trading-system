@@ -1,7 +1,8 @@
 """One-shot, nonbinding open-order observation on a dedicated READ_ONLY client."""
 
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, Inexact, InvalidOperation, localcontext
 import math
 import threading
 import time
@@ -13,9 +14,24 @@ try:
 except ImportError:
     from ibapi.common import UNSET_DOUBLE, UNSET_LONG
 
+try:
+    from ibapi.protobuf.OrderStatus_pb2 import OrderStatus
+except ImportError:
+    OrderStatus = None
+
 from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
 from src.core.acquisition import bounded_timeout, checkpoint, wait_event
 from src.ibkr.open_order_snapshot import BrokerOpenOrderResult, BrokerOpenOrderRow
+
+
+@dataclass(frozen=True)
+class _OrderStatusQuantities:
+    order_id: int
+    client_id: int
+    parent_id: int
+    status: str
+    filled: Decimal
+    remaining: Decimal
 
 
 class AccountOpenOrderObserver(IbkrClient):
@@ -92,6 +108,7 @@ class AccountOpenOrderObserver(IbkrClient):
             capture = self._all_order_capture = {
                 "account": expected_account, "scope": scope, "deadline": deadline,
                 "event": threading.Event(), "rows": {}, "status": "PARTIAL", "completed_at": None,
+                "quantities": {},
             }
             self._all_order_send_thread = threading.current_thread()
             try:
@@ -110,7 +127,9 @@ class AccountOpenOrderObserver(IbkrClient):
                     status = "TIMEOUT" if capture["status"] == "PARTIAL" else capture["status"]
                     return BrokerOpenOrderResult(status=status)
                 return BrokerOpenOrderResult(
-                    rows=tuple(capture["rows"].values()), status="COMPLETE", account=expected_account,
+                    rows=tuple(_attach_status_quantities(row, capture["quantities"])
+                               for row in capture["rows"].values()),
+                    status="COMPLETE", account=expected_account,
                     completed_at=capture["completed_at"], scope_identity=scope)
         finally:
             with self._lock:
@@ -145,12 +164,37 @@ class AccountOpenOrderObserver(IbkrClient):
                 capture["event"].set()
         super().error(reqId, errorCode, errorString, *sdk_callback_tail)
 
-    def orderStatus(self, *args, **kwargs):
-        # openOrder provides configured size. Don't turn an unrelated status
-        # callback into either an ownership signal or a synthetic remainder.
+    def orderStatus(self, orderId, status, filled, remaining, avgFillPrice,
+                    permId, parentId, lastFillPrice, clientId, whyHeld, mktCapPrice=None):
+        self._record_status_quantities(permId, orderId, clientId, parentId, status, filled, remaining)
+
+    def orderStatusProtoBuf(self, message):
+        if OrderStatus is None or type(message) is not OrderStatus or not message.HasField("permId"):
+            return
+        # The SDK's scalar projection may substitute defaults for absent fields.
+        # Only the raw message can attest the presence of zero or another value.
+        values = [getattr(message, field) if message.HasField(field) else None
+                  for field in ("orderId", "clientId", "parentId", "status", "filled", "remaining")]
+        self._record_status_quantities(message.permId, *values, wire_present=True)
+
+    def _record_status_quantities(self, perm_id, order_id, client_id, parent_id, status,
+                                  filled, remaining, *, wire_present=False):
         with self._lock:
-            if self._all_order_capture is None:
+            capture = self._all_order_capture
+            if capture is None:
                 self._all_order_unsolicited = True
+                return
+            if type(perm_id) is not int or not 0 < perm_id < UNSET_LONG:
+                return
+            facts = (_status_quantities(order_id, client_id, parent_id, status, filled, remaining)
+                     if capture["status"] == "PARTIAL" else None)
+            previous, raw_seen, scalar_seen = capture["quantities"].get(perm_id, (facts, False, False))
+            # An identical replay is harmless. A disagreement stays unknown,
+            # including when another callback follows the end marker. The SDK
+            # normally emits a matching scalar callback after the raw message.
+            capture["quantities"][perm_id] = (
+                facts if facts == previous else None, raw_seen or wire_present, scalar_seen or not wire_present,
+            )
 
     def openOrder(self, orderId, contract, order, orderState):
         with self._lock:
@@ -187,6 +231,40 @@ class AccountOpenOrderObserver(IbkrClient):
                     capture["status"] = "COMPLETE"
                     capture["completed_at"] = datetime.now(timezone.utc)
                 capture["event"].set()
+
+
+def _status_quantities(order_id, client_id, parent_id, status, filled, remaining):
+    if (any(type(value) is not int or value in (common.UNSET_INTEGER, UNSET_LONG)
+            for value in (order_id, client_id, parent_id))
+            or client_id < 0 or type(status) is not str or not status.strip()
+            or type(filled) is bool or type(remaining) is bool):
+        return None
+    try:
+        filled = Decimal(str(filled))
+        remaining = Decimal(str(remaining))
+    except InvalidOperation:
+        return None
+    unset = getattr(common, "UNSET_DECIMAL", None)
+    if any(not value.is_finite() or value < 0 or value == unset for value in (filled, remaining)):
+        return None
+    return _OrderStatusQuantities(order_id, client_id, parent_id, status.strip().upper(), filled, remaining)
+
+
+def _attach_status_quantities(row, observations):
+    facts, raw_seen, scalar_seen = observations.get(row.perm_id, (None, False, False))
+    if (not (raw_seen and scalar_seen) or facts is None
+            or (facts.order_id, facts.client_id, facts.parent_id, facts.status)
+            != (row.order_id, row.client_id, row.parent_id, row.status.strip().upper())):
+        return row
+    try:
+        with localcontext() as context:
+            context.prec = max(context.prec, len(row.total_quantity.as_tuple().digits))
+            context.traps[Inexact] = True
+            if facts.filled + facts.remaining != row.total_quantity:
+                return row
+    except DecimalException:
+        return row
+    return replace(row, filled_quantity=facts.filled, remaining_quantity=facts.remaining)
 
 
 def _open_order_row(order_id, contract, order, state):

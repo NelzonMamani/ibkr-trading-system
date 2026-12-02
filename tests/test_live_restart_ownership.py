@@ -9,14 +9,20 @@ from types import SimpleNamespace
 import pytest
 from ibapi.client import EClient
 from ibapi.contract import Contract
+from ibapi.execution import Execution
 from ibapi.order import Order
 from ibapi.order_state import OrderState
 
 from src.adapters.brokers.ibkr.ibkr_client import ExecutionQueryResult, IbkrClient, ScopedExecution
 from src.adapters.brokers.ibkr import open_order_observer
 from src.config.config_resolver import set_config_overrides
+from src.core.acquisition import bounded_timeout
 from src.core.engines.trade_lifecycle_engine import LifecycleEvent, TradeLifecycleEngine
-from src.execution.live_restart_ownership import LiveRestartInspection, inspect_live_restart_ownership
+from src.execution.live_restart_ownership import (
+    LiveRestartInspection,
+    capture_live_restart_ownership,
+    inspect_live_restart_ownership,
+)
 from src.ibkr.open_order_snapshot import BrokerOpenOrderResult, BrokerOpenOrderRow
 from src.ibkr.position_snapshot import BrokerPositionResult
 from src.storage.sqlite_store import SQLiteStore
@@ -165,6 +171,26 @@ def test_live_restart_refuses_incomplete_or_foreign_order_snapshot(live_restart_
     assert inspect_live_restart_ownership(store, **evidence) == LiveRestartInspection("REFUSED", reason)
 
 
+@pytest.mark.parametrize(("filled", "remaining", "matched"), [
+    (Decimal("0"), Decimal("1"), True),
+    (Decimal("0.25"), Decimal("0.75"), False),
+    (Decimal("1"), Decimal("0"), False),
+    (None, Decimal("1"), False),
+])
+def test_live_restart_checks_reported_working_stop_coverage(live_restart_case, filled, remaining, matched):
+    store, _, evidence = live_restart_case
+    orders = evidence["open_orders"]
+    stop, = orders.rows
+    evidence["open_orders"] = replace(
+        orders, rows=(replace(stop, filled_quantity=filled, remaining_quantity=remaining),))
+    verdict = inspect_live_restart_ownership(store, **evidence)
+    if matched:
+        assert verdict.status == "IDENTITY_MATCH_INSPECTION_ONLY"
+        assert verdict.working_stop_quantity_verified
+    else:
+        assert verdict == LiveRestartInspection("REFUSED", "LIVE_WORKING_STOP_QUANTITY_CONFLICT")
+
+
 @pytest.mark.parametrize("field,value", [
     ("account", "U20002"), ("con_id", 124), ("perm_id", 9032), ("client_id", 0), ("order_id", 103),
     ("perm_id", Decimal("9031")), ("total_quantity", True),
@@ -258,3 +284,148 @@ def test_live_restart_fails_closed_when_store_read_unavailable(live_restart_case
     monkeypatch.setattr(store, "fetch_committed_lifecycle_accounting", unavailable)
     assert inspect_live_restart_ownership(store, **evidence) == LiveRestartInspection(
         "REFUSED", "LIVE_INSPECTION_EVIDENCE_INVALID")
+
+
+@pytest.fixture
+def restart_observer():
+    observer = open_order_observer.AccountOpenOrderObserver("127.0.0.1", 7496, _SCOPE[0], 5)
+    observer.connState = EClient.CONNECTED
+    observer.conn = SimpleNamespace(isConnected=lambda: True)
+    observer.clientId = observer.client_id
+    observer._thread = SimpleNamespace(is_alive=lambda: True)
+    observer._position_transport_available = True
+    observer._position_connection_epoch = _SCOPE[1]
+    observer._managed_accounts_generation = _SCOPE[2] - 1
+    observer.managedAccounts(_ACCOUNT)
+    return observer
+
+
+@pytest.fixture
+def live_restart_capture_case(restart_observer, live_restart_case, monkeypatch, request):
+    store, _, _ = live_restart_case
+    observer = restart_observer
+    case = getattr(request, "param", "normal")
+    sent = []
+
+    def note(kind):
+        sent.append(kind)
+        assert 0 <= bounded_timeout(5) < 1
+
+    contract = Contract()
+    contract.conId, contract.symbol, contract.secType = 123, "JPM", "STK"
+
+    def positions_reply(req_id, account, model_code):
+        assert (account, model_code) == (_ACCOUNT, "")
+        note("positions")
+        if case == "timeout":
+            return
+        observer.positionMulti(req_id, account, model_code, contract, Decimal("2" if case == "foreign" else "1"), 10.5)
+        observer.positionMultiEnd(req_id)
+
+    def orders_reply(client):
+        assert client is observer
+        note("orders")
+        stop = Order()
+        stop.action, stop.orderType, stop.auxPrice, stop.totalQuantity = "SELL", "STP", 10., Decimal("1")
+        stop.clientId, stop.parentId, stop.permId = _SCOPE[0], 101, 9032 if case == "wrong_stop" else 9031
+        stop.account, stop.orderRef = _ACCOUNT, f"PROTECT|{_ROOT}"
+        state = OrderState()
+        state.status = "Submitted"
+        observer.openOrder(102, contract, stop, state)
+        observer.openOrderEnd()
+        if case == "generation_change":
+            observer.managedAccounts("U20002")
+            observer.managedAccounts(_ACCOUNT)
+
+    def execution_reply(req_id, request_filter):
+        note("execution")
+        assert (request_filter.clientId, request_filter.acctCode, request_filter.symbol) == (_SCOPE[0], _ACCOUNT, "JPM")
+        execution = Execution()
+        execution.orderId, execution.clientId, execution.acctNumber = 101, _SCOPE[0], _ACCOUNT
+        execution.side, execution.time, execution.execId = "BOT", _FILLED_AT.isoformat(), "fixture-execution"
+        execution.shares, execution.cumQty, execution.price, execution.avgPrice = Decimal("1"), Decimal("1"), 10.5, 10.5
+        observer.execDetails(req_id, contract, execution)
+        observer.execDetailsEnd(req_id)
+
+    monkeypatch.setattr(observer, "reqPositionsMulti", positions_reply)
+    monkeypatch.setattr(observer, "cancelPositionsMulti", lambda _: sent.append("retire_positions"))
+    monkeypatch.setattr(EClient, "reqAllOpenOrders", orders_reply)
+    monkeypatch.setattr(observer, "reqExecutions", execution_reply)
+    monkeypatch.setattr(observer, "serverVersion", lambda: 180)
+    return store, observer, sent
+
+
+def test_restart_capture_uses_one_observer_and_existing_read_only_queries(live_restart_capture_case, monkeypatch):
+    store, observer, sent = live_restart_capture_case
+    read = store.fetch_committed_lifecycle_accounting
+    durable = read(run_mode="LIVE")
+    changes = store.connection.total_changes
+
+    def mark_read(*, run_mode):
+        assert run_mode == "LIVE"
+        sent.append("read_journal")
+        return read(run_mode=run_mode)
+
+    monkeypatch.setattr(store, "fetch_committed_lifecycle_accounting", mark_read)
+    assert capture_live_restart_ownership(store, observer=observer, expected_account=_ACCOUNT, timeout_seconds=.5) == (
+        LiveRestartInspection("IDENTITY_MATCH_INSPECTION_ONLY", "LIVE_DURABLE_ENTRY_AND_STOP_IDENTITY_MATCH"))
+    assert sent == ["read_journal", "positions", "retire_positions", "orders", "execution", "read_journal"]
+    assert read(run_mode="LIVE") == durable
+    assert store.connection.total_changes == changes
+    assert not store.connection.in_transaction
+    assert observer.cached_open_order_rows() == ()
+    assert not observer._position_queries
+
+
+@pytest.mark.parametrize(("live_restart_capture_case", "reason", "requests"), [
+    ("foreign", "LIVE_BROKER_POSITION_OWNERSHIP_CONFLICT", ["positions", "retire_positions"]),
+    ("wrong_stop", "LIVE_BROKER_STOP_OWNERSHIP_CONFLICT", ["positions", "retire_positions", "orders"]),
+    ("generation_change", "LIVE_OBSERVER_SCOPE_CHANGED", ["positions", "retire_positions", "orders"]),
+    ("timeout", "LIVE_CAPTURE_DEADLINE_REACHED", ["positions", "retire_positions"]),
+], indirect=["live_restart_capture_case"])
+def test_restart_capture_refuses_before_further_reads(live_restart_capture_case, reason, requests):
+    store, observer, sent = live_restart_capture_case
+    result = capture_live_restart_ownership(store, observer=observer, expected_account=_ACCOUNT, timeout_seconds=.5)
+    assert result == LiveRestartInspection("REFUSED", reason)
+    assert sent == requests
+
+
+def test_restart_capture_refuses_changed_committed_state(live_restart_capture_case, monkeypatch):
+    store, observer, sent = live_restart_capture_case
+    read = store.fetch_committed_lifecycle_accounting
+
+    def observe_change(*, run_mode):
+        evidence = read(run_mode=run_mode)
+        if sent:
+            evidence["native_states"] = []
+        return evidence
+
+    monkeypatch.setattr(store, "fetch_committed_lifecycle_accounting", observe_change)
+    result = capture_live_restart_ownership(store, observer=observer, expected_account=_ACCOUNT, timeout_seconds=.5)
+    assert result == LiveRestartInspection("REFUSED", "LIVE_COMMITTED_JOURNAL_CHANGED_DURING_CAPTURE")
+    assert sent == ["positions", "retire_positions", "orders", "execution"]
+
+
+def test_restart_capture_refuses_replayed_position(live_restart_capture_case, monkeypatch):
+    store, observer, sent = live_restart_capture_case
+    original = observer.position_snapshot
+
+    def old_position():
+        result = original()
+        return replace(result, completed_at=result.completed_at - timedelta(seconds=1))
+
+    monkeypatch.setattr(observer, "position_snapshot", old_position)
+    result = capture_live_restart_ownership(store, observer=observer, expected_account=_ACCOUNT, timeout_seconds=.5)
+    assert result == LiveRestartInspection("REFUSED", "LIVE_POSITION_SNAPSHOT_UNVERIFIED")
+    assert sent == ["positions", "retire_positions"]
+
+
+def test_restart_capture_refuses_wrong_current_client_or_unavailable_journal(live_restart_capture_case, monkeypatch):
+    store, observer, sent = live_restart_capture_case
+    observer.clientId = observer.client_id = 99
+    result = capture_live_restart_ownership(store, observer=observer, expected_account=_ACCOUNT, timeout_seconds=.5)
+    assert result == LiveRestartInspection("REFUSED", "LIVE_OBSERVER_CLIENT_CONFLICT")
+    monkeypatch.setattr(store, "fetch_committed_lifecycle_accounting", lambda **_: {"native_states": []})
+    result = capture_live_restart_ownership(store, observer=observer, expected_account=_ACCOUNT, timeout_seconds=.5)
+    assert result == LiveRestartInspection("REFUSED", "LIVE_NATIVE_JOURNAL_UNAVAILABLE")
+    assert sent == []

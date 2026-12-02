@@ -79,6 +79,8 @@ def test_nonbinding_native_query_preserves_client_and_permanent_identity(observe
     assert result.rows[0].con_id == 101 and result.rows[0].parent_id == 7
     assert result.rows[0].total_quantity == Decimal("1")
     assert result.rows[0].stop_price == Decimal("10.25")
+    assert result.rows[0].filled_quantity is None
+    assert result.rows[0].remaining_quantity is None
     assert observer.cached_open_order_rows() == ()
     with pytest.raises(FrozenInstanceError):
         result.rows[0].order_id = 99
@@ -159,3 +161,67 @@ def test_observer_cannot_bind_orders_or_turn_into_an_execution_client(observer):
     observer.client_id = 0
     with pytest.raises(RuntimeError, match="NONZERO_CLIENT_REQUIRED"):
         observer.connect()
+
+
+@pytest.mark.parametrize("case", [
+    "present", "zero-filled", "duplicate", "missing-filled", "missing-remaining",
+    "wrong-client", "wrong-parent", "wrong-perm", "other-status", "wrong-total",
+    "conflicting-duplicate", "conflicting-scalar", "decimal-excess", "raw-only", "late",
+])
+def test_native_status_requires_same_read_and_explicit_wire_quantities(observer, monkeypatch, case):
+    from ibapi.decoder import Decoder
+
+    proto = pytest.importorskip("ibapi.protobuf.OrderStatus_pb2")
+    decoder = Decoder(observer, 200)
+    facts = dict(orderId=8, clientId=71, parentId=7, permId=1008,
+                 status="PreSubmitted", filled="0.25", remaining="0.75")
+    if case == "zero-filled":
+        facts.update(filled="0", remaining="1")
+    if case == "missing-filled":
+        del facts["filled"]
+    if case == "missing-remaining":
+        del facts["remaining"]
+    if case == "wrong-client":
+        facts["clientId"] = 9
+    if case == "wrong-parent":
+        facts["parentId"] = 6
+    if case == "wrong-perm":
+        facts["permId"] = 2008
+    if case == "other-status":
+        facts["status"] = "Submitted"
+    if case == "wrong-total":
+        facts["remaining"] = "0.5"
+    if case == "decimal-excess":
+        facts.update(filled="1e-40", remaining="1")
+
+    def reply(client):
+        # Use the installed SDK decoder, including its actual copied scalar
+        # callback and the SDK's default substitution on missing fields.
+        client.openOrder(*order_row())
+        if case == "late":
+            client.openOrderEnd()
+        decode = decoder.processOrderStatusMsgProtoBuf
+        message = proto.OrderStatus(**facts)
+        if case == "raw-only":
+            client.orderStatusProtoBuf(message)
+        else:
+            decode(message.SerializeToString())
+        if case == "duplicate":
+            decode(proto.OrderStatus(**facts).SerializeToString())
+        if case == "conflicting-duplicate":
+            decode(proto.OrderStatus(**{**facts, "filled": "0.5", "remaining": "0.5"}).SerializeToString())
+            decode(proto.OrderStatus(**facts).SerializeToString())
+        if case == "conflicting-scalar":
+            client.orderStatus(8, "PreSubmitted", 0, 1, 0, 1008, 7, 0, 71, "")
+        if case != "late":
+            client.openOrderEnd()
+
+    monkeypatch.setattr(EClient, "reqAllOpenOrders", reply)
+    snapshot = observer.account_open_order_snapshot(expected_account="U100")
+
+    assert snapshot.status == "COMPLETE"
+    row, = snapshot.rows
+    assert row.total_quantity == Decimal("1")
+    expected = {"present": ("0.25", "0.75"), "duplicate": ("0.25", "0.75"), "zero-filled": ("0", "1")}.get(case)
+    pair = (row.filled_quantity, row.remaining_quantity)
+    assert pair == ((None, None) if expected is None else tuple(map(Decimal, expected)))
