@@ -128,11 +128,19 @@ def _modern_message(body, profile='quotes'):
 
 
 class TransportDiagnostic:
-    """64 records x 4096 UTF-8 bytes, fixed saturating counters, no acquisition."""
-    def __init__(self, client, *, profile='quotes'):
+    """Bounded records and saturating counters, no acquisition."""
+    def __init__(self, client, *, profile='quotes', quote_request_limit=1):
         if profile not in ('quotes', 'final-orders'):
             raise ValueError('Unknown transport profile')
+        if type(quote_request_limit) is not int or quote_request_limit not in (1, 2):
+            raise ValueError('Invalid quote request limit')
+        if profile == 'final-orders' and quote_request_limit != 1:
+            raise ValueError('Quote retries require quote transport observation')
         self.profile = profile
+        self.quote_request_limit = quote_request_limit
+        # Increase the total detail budget only for the two-request diagnostic.
+        self.record_limit = 8 + 56 * quote_request_limit
+        self.detail_limit = self.record_limit - 8
         self.modern_sdk = False
         self.client = client
         self.order_window = False
@@ -162,6 +170,7 @@ class TransportDiagnostic:
         self.started = time.monotonic()
         self.quote_window = False
         self.target_request = None
+        self.quote_requests = {}
         self.background_records = 0
         self.aggregates = {}
         self.reader = None
@@ -248,10 +257,10 @@ class TransportDiagnostic:
                     self.count('oversize')
                     return
                 # Startup/global traffic has aggregate counters but at most eight
-                # samples. The remaining 56 slots belong to the one target's
-                # lifecycle, including completion/cleanup. Never evict evidence.
+                # samples. Reserve the rest for target lifecycles, including
+                # completion and cleanup. Never evict evidence.
                 target = self.order_window if self.profile == 'final-orders' else (self.target_request is not None and
-                          (facts.get('request_id') == self.target_request or
+                          (facts.get('request_id') in self.quote_requests or
                            (self.quote_window and 'request_id' not in facts) or
                            event in ('quote_window_start', 'quote_window_end')))
                 aggregate_events = {'socket_recv', 'recvmsg_return', 'frame_progress',
@@ -277,11 +286,11 @@ class TransportDiagnostic:
                 if len(encoded) > 4096:
                     self.count('oversize')
                     return
-                if not target and (self.background_records >= 8 or len(self.records) >= 56):
+                if not target and (self.background_records >= 8 or len(self.records) >= self.detail_limit):
                     self.count('background_records_omitted')
                     return
                 final_event = event in ('wrapper_completion', 'quote_window_end', 'wrapper_cleanup', 'order_query_end', 'order_cleanup', 'end_callback', 'reader_exit', 'loop_exit', 'audit_finalization', 'socket_close_entry', 'socket_close_return', 'socket_close_failure')
-                if len(self.records) == 64 or (target and not final_event and len(self.records) >= 56):
+                if len(self.records) >= self.record_limit or (target and not final_event and len(self.records) >= self.detail_limit):
                     self.count('records_dropped')
                     return
                 self.records.append(value)
@@ -391,8 +400,7 @@ class TransportDiagnostic:
         safe = {name: scrub_text(value) if _SAFE.fullmatch(value) else 'OMITTED_UNSAFE_OR_OVERLONG'
                 for name, value in values.items()}
         self.count('serialized_quotes_verified')
-        self.record('serialized_quote', schema_verified=True, server_version=self.client.serverVersion(),
-                    fields=safe, bytes=wire_size)
+        self._record_serialized_quote(request.reqId, safe, wire_size)
         return {'message_id': 1, 'request_id': request.reqId}
 
     def _wire_legacy(self, frame, wire_size=None):
@@ -450,9 +458,14 @@ class TransportDiagnostic:
             # Overlong/unsafe strings are omitted in full, never truncated.
             safe[name] = scrub_text(value) if _SAFE.fullmatch(value) else 'OMITTED_UNSAFE_OR_OVERLONG'
         self.count('serialized_quotes_verified')
-        self.record('serialized_quote', schema_verified=True, server_version=version,
-                    fields=safe, bytes=wire_size)
-        return {'message_id': 1, 'request_id': _integer(pairs['request_id'])}
+        request_id = _integer(pairs['request_id'])
+        self._record_serialized_quote(request_id, safe, wire_size)
+        return {'message_id': 1, 'request_id': request_id}
+
+    def _record_serialized_quote(self, request_id, fields, wire_size):
+        correlation = {'request_id': request_id} if self.quote_request_limit == 2 else {}
+        self.record('serialized_quote', schema_verified=True, server_version=self.client.serverVersion(),
+                    fields=fields, bytes=wire_size, **correlation)
 
     def __enter__(self):
         from ibapi import client as sdk, connection, decoder, reader, comm, wrapper
@@ -683,26 +696,44 @@ class TransportDiagnostic:
                 self.record('hooks_installed')
                 return self
             trace = self.client._quote_trace
-            def emit(event, req_id, facts):
-                # Trace fields are already privacy bounded; retain only safe facts.
-                allowed = ('kind', 'reason', 'outcome', 'requested_type',
-                           'returned_type', 'snapshot', 'regulatory_snapshot', 'owner', 'tick_type',
-                           'cancel_outcome', 'active_after', 'ticker_present_after', 'event_present_after')
-                if event == 'request' and owner.target_request is None:
-                    owner.target_request = req_id
-                elif event == 'request' and req_id != owner.target_request:
-                    owner._safe('count', 'hook_errors')  # This capture supports one target only.
-                owner._safe('record', 'wrapper_'+event, request_id=req_id, **{k: v for k, v in facts.items() if k in allowed})
-                if event == 'completion':
-                    owner._safe('record', 'quote_window_end', counters=dict(owner.counters))
-                    owner.quote_window = False
-            self.patch(trace, '_emit', emit)
+            self.patch(trace, '_emit', self._quote_trace_event)
             self.installed = True
             self.record('hooks_installed')
             return self
         except BaseException:
             self.close()
             raise
+
+    def _quote_trace_event(self, event, req_id, facts):
+        # Trace fields are already privacy bounded; retain only safe facts.
+        allowed = ('kind', 'reason', 'outcome', 'requested_type',
+                   'returned_type', 'snapshot', 'regulatory_snapshot', 'owner', 'tick_type',
+                   'cancel_outcome', 'active_after', 'ticker_present_after', 'event_present_after')
+        with self.lock:
+            if event == 'request':
+                if not self.quote_requests:
+                    self.target_request = req_id
+                    self.quote_requests[req_id] = 'OPEN'
+                elif self.quote_request_limit == 2:
+                    if (len(self.quote_requests) == 1 and req_id not in self.quote_requests
+                            and self.quote_requests[self.target_request] == 'RETIRED'):
+                        self.quote_requests[req_id] = 'OPEN'
+                    else:
+                        self.count('hook_errors')
+                elif req_id != self.target_request:
+                    self.count('hook_errors')
+            self.record('wrapper_'+event, request_id=req_id,
+                        **{k: v for k, v in facts.items() if k in allowed})
+            if event == 'completion':
+                if self.quote_request_limit == 1 or self.quote_requests.get(req_id) == 'OPEN':
+                    if self.quote_request_limit == 2:
+                        self.quote_requests[req_id] = 'COMPLETED'
+                    self.record('quote_window_end', counters=dict(self.counters))
+                    self.quote_window = False
+            if (event == 'cleanup' and self.quote_requests.get(req_id) == 'COMPLETED'
+                    and all(facts.get(key) is False for key in
+                            ('active_after', 'ticker_present_after', 'event_present_after'))):
+                self.quote_requests[req_id] = 'RETIRED'
 
     def _install_order_wrappers(self):
         owner = self
@@ -856,6 +887,20 @@ class TransportDiagnostic:
                         'unknowns': ['broker_receipt_and_processing_not_proven_by_local_send'] + [name+'_not_observed' for name, key in stages if not self.counters[key]],
                         'hooks_restored': self.restored, 'reader_stopped': self.reader_stopped,
                         'callback_loop_stopped': self.loop_stopped}
+            retry_facts = {}
+            if self.quote_request_limit == 2:
+                request_ids = list(self.quote_requests)
+                serialized = [row.get('request_id') for row in self.records
+                              if row['event'] == 'serialized_quote']
+                full_sends = [row.get('request_id') for row in self.records
+                              if row['event'] == 'socket_send' and row.get('message_id') == 1
+                              and 0 < row['requested'] == row['returned']]
+                coverage = bool(coverage and serialized == full_sends == request_ids
+                                and self.counters['serialized_quotes_verified'] ==
+                                    self.counters['quote_socket_calls'] == len(request_ids)
+                                and all(state == 'RETIRED' for state in self.quote_requests.values()))
+                retry_facts = {'coverage_scope': 'up_to_two_sequential_target_lifecycles_with_aggregate_stages',
+                               'target_request_ids': request_ids}
             return {'records': [dict(row) for row in self.records], 'counters': dict(self.counters),
                     'coverage_scope': 'single_target_lifecycle_with_aggregate_stages',
                     'detail_policy': 'background_max_8_samples_target_stages_first_sample_and_counts',
@@ -864,7 +909,8 @@ class TransportDiagnostic:
                     'hooks_restored': self.restored, 'hooks_installed_completely': self.installed,
                     'coverage_verified': coverage,
                     'absence_claims_valid': (coverage and self.counters['serialized_quotes_verified'] == 1
-                                            and self.counters['quote_socket_calls'] == 1)}
+                                            and self.counters['quote_socket_calls'] == 1),
+                    **retry_facts}
 
 
 def _os_error_category(exc, attribute):
