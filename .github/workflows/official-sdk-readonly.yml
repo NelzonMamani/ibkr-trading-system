@@ -59,6 +59,7 @@ jobs:
           & $receipt.python -m pytest -q tests\test_official_sdk_environment.py `
               tests\test_official_sdk_profile_and_guards.py tests\test_official_sdk_native_compat.py `
               tests\test_official_sdk_transport_compat.py tests\test_official_sdk_paper_orders.py `
+              tests\test_quote_transport_operator.py::test_exact_live_volume_retries_only_a_stale_completed_quote `
               tests\test_official_sdk_commission_presence.py tests\test_official_sdk_paper_lifecycle.py `
               tests\test_official_sdk_local_fee_settlement.py `
               tests\test_completed_daily_volume.py `
