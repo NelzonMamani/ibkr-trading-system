@@ -187,9 +187,9 @@ def _official_child_source(source):
     return source
 
 
-def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts):
+def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, adapt_source=_official_child_source):
     import test_startup_recovery_and_stop_protection as joined
-    source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    source = adapt_source(joined._NATIVE_CORE_COLD_START_CHILD)
     monkeypatch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", source)
     database = tmp_path / "official-ordinary.sqlite3"
     shutil.copyfile(runtime_schema_template, database)
@@ -238,13 +238,18 @@ def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
     report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
     buy, stop = report["synthetic_memory_dispatches"]
     root = buy["root_id"]
+    pending = buy["committed_before_ack"]["orders"][root]
+    assert pending["allocated_native_order_id"] == str(buy["native_id"])
+    assert pending["broker_order_id"] is None and pending["status"] == "DISPATCH_UNCERTAIN"
     assert [row["role"] for row in report["official_encoded_orders"]] == ["entry", "stop"]
     assert [row["method"] for row in report["sdk_attempts"]] == ["placeOrder", "placeOrder"]
     assert report["mutation_attempts"] == dict(place=2, modify=0, cancel=0)
     assert buy["order"]["totalQuantity"] == stop["order"]["totalQuantity"] == 1
     assert stop["order"]["auxPrice"] == 10.35 and stop["order"]["parentId"] == buy["native_id"]
     ack, filled, *later = report["cycles"]
-    request = ack["engine"]["native_orders"][root]["request"]
+    acknowledged = ack["engine"]["native_orders"][root]
+    assert acknowledged["broker_order_id"] == acknowledged["allocated_native_order_id"]
+    request = acknowledged["request"]
     assert request["setup_family_id"] == "ABCD" and request["stop_loss_price"] == 10.35
     assert request["take_profit_price"] is None
     assert ack["engine"]["capital_used"] == 0 and not ack["engine"]["position_records"]
@@ -266,6 +271,42 @@ def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
     assert len(closed["database"]["trade_lifecycle_events"]) == 2
     assert closed["database"]["trade_lifecycle_events"] == replayed["database"]["trade_lifecycle_events"]
     assert {row["kind"] for row in report["official_decoder_callbacks"]} == {"status", "open", "execution"}
+    assert no_external_activity == []
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong-id"])
+def test_official_sdk_ambiguous_entry_retains_allocated_id_without_binding_response(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, fault):
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
+    facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:1]
+    facts["paper_entry_response_fault"] = fault
+    def with_response_fault(source):
+        return _replace_once(_official_child_source(source), "        official_memory_exchange = memory_place_order", """
+        official_memory_exchange = memory_place_order
+        from src.brokers.ibkr_live_broker import IbkrLiveBroker
+        original_place_order = IbkrLiveBroker.place_order
+        def incomplete_place_order(owner, request, **kwargs):
+            result = original_place_order(owner, request, **kwargs)
+            if facts['paper_entry_response_fault'] == 'missing':
+                raise OSError('synthetic missing native handoff response')
+            result.ibkr_order_id += 1
+            return result
+        IbkrLiveBroker.place_order = incomplete_place_order
+""")
+
+    report = _run_modern_tape(
+        monkeypatch, tmp_path, runtime_schema_template, facts, adapt_source=with_response_fault)
+    entry, = report["synthetic_memory_dispatches"]
+    root = entry["root_id"]
+    cycle, = report["cycles"]
+    state = cycle["engine"]
+    pending = state["native_orders"][root]
+    assert pending["allocated_native_order_id"] == str(entry["native_id"])
+    assert pending["broker_order_id"] is None and pending["status"] == "DISPATCH_UNCERTAIN"
+    assert state["capital_used"] == 0 and not state["position_records"] and not state["registry"]
+    assert state["native_quarantined"] is (fault == "wrong-id")
+    if fault == "wrong-id":
+        assert pending["unresolved_update"]["orderId"] == str(entry["native_id"] + 1)
     assert no_external_activity == []
 
 
