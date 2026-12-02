@@ -1,0 +1,51 @@
+name: Ross LGHL paste block Windows validation
+on:
+  push:
+    branches:
+      - validation/ross-lghl-paste-1270
+permissions:
+  contents: read
+jobs:
+  native-windows-powershell-5-1:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      ROSS_LGHL_RELEASE_COMMIT: 'cbb692dbd93afc77b43c25284744de86ef1f8723'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.3'
+      - name: Prepare pinned SDK and local-only Git fixture
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = $env:ROSS_LGHL_RELEASE_COMMIT
+          if ($release -cnotmatch '^[0-9a-f]{40}$') { throw 'ROSS_RELEASE_PIN_REQUIRED' }
+          $source = Join-Path $env:USERPROFILE 'PycharmProjectsDec2025\ibkr-trading-system'
+          $null = New-Item -ItemType Directory -Force (Split-Path -Parent $source)
+          git clone --no-checkout --no-hardlinks $env:GITHUB_WORKSPACE $source
+          if ($LASTEXITCODE -ne 0) { throw 'LOCAL_CLONE_FAILED' }
+          git -C $source -c core.longpaths=true checkout --detach $release
+          if ($LASTEXITCODE -ne 0) { throw 'ACCEPTED_CHECKOUT_FAILED' }
+          $null = New-Item -ItemType Directory -Path 'C:\tmp' -Force
+          $sdk = Join-Path 'C:\tmp' ('ross-lg-validate-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
+          $python = (Get-Command python.exe -CommandType Application -All | Select-Object -First 1).Source
+          & $python -I -B (Join-Path $source 'scripts\certification\prepare_official_sdk_environment.py') `
+            --base-python $python --new-root $sdk --requirements (Join-Path $source 'requirements.txt')
+          if ($LASTEXITCODE -ne 0) { throw 'PINNED_SDK_PREPARATION_FAILED' }
+      - name: Validate exact launcher bytes with capture disabled
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'ROSS_LGHL_READ_ONLY_CAPTURE_WINDOW_CHECK_1270.ps1'
+          $launcher = Join-Path $env:RUNNER_TEMP $name
+          $git = (Get-Command git.exe -CommandType Application -All | Select-Object -First 1).Source
+          $python = (Get-Command python.exe -CommandType Application -All | Select-Object -First 1).Source
+          $copy = 'import pathlib, subprocess, sys; pathlib.Path(sys.argv[1]).write_bytes(subprocess.check_output(sys.argv[2:]))'
+          & $python -I -B -c $copy $launcher $git -C $env:GITHUB_WORKSPACE cat-file blob "HEAD:.github/ross-lghl-validation/$name"
+          if ($LASTEXITCODE -ne 0) { throw 'EXACT_LAUNCHER_BYTES_UNAVAILABLE' }
+          & .github\ross-lghl-validation\validate.ps1 -LauncherPath $launcher
