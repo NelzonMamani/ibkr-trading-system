@@ -2819,6 +2819,19 @@ def test_standalone_profit_completed_milestone_equality_qualifies(reassessment,m
     assert life.filled_qty==0
 
 
+def test_hod_profit_completed_close_and_live_bid_equal_exact_decimal_milestone(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity):
+    h, request, life = one_share_profit_case(
+        reassessment, monkeypatch, tmp_path, capsys, family='HOD_BREAK', fault='equality')
+    assert life.avg_fill_price == 10.34 and request.stop_loss_price == 10.20
+    assert len(h.failure_conversions) == 1, h.profit_observations[-1]
+    dispatch = h.failure_owner['pmh_failure_exit']
+    assert dispatch['milestone'] == dispatch['close'] == dispatch['profit_quote']['bid'] == 10.62
+    finish_failure_fill(h, life, capsys)
+    assert life.filled_qty == 0 and life.exited_qty == 1
+    assert len(h.failure_conversions) == 1
+
+
 def test_standalone_profit_quote_acquired_after_cycle_start_is_current(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life=one_share_profit_case(reassessment,monkeypatch,tmp_path,capsys,fault='quote_latency')
     assert len(h.failure_conversions)==1, h.profit_observations[-1]
