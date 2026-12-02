@@ -3,10 +3,14 @@ param([Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$Ex
       [ValidateSet('quotes','final-orders','live-volume')][string]$DiagnosticProfile = 'quotes',
       [ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedTree,
       [ValidatePattern('^[A-Z][A-Z0-9. -]{0,14}$')][string]$VolumeSymbol,
-      [string]$PythonExecutable)
+      [string]$PythonExecutable,
+      [switch]$LiveVolumeStream)
 if ($DiagnosticProfile -ne 'quotes' -and !$ExpectedTree) { throw 'This profile requires the reviewed tree.' }
 if ($DiagnosticProfile -ne 'live-volume' -and $VolumeSymbol) {
     throw 'An exact US stock symbol applies only to the live-volume profile.'
+}
+if ($LiveVolumeStream -and ($DiagnosticProfile -ne 'live-volume' -or !$VolumeSymbol)) {
+    throw 'The live volume stream requires the live-volume profile and an exact symbol.'
 }
 & {
     $ErrorActionPreference = 'Stop'
@@ -60,6 +64,7 @@ if ($DiagnosticProfile -ne 'live-volume' -and $VolumeSymbol) {
     $profileArgs = @()
     if ($DiagnosticProfile -ne 'quotes') { $profileArgs = @($DiagnosticProfile,$ExpectedTree) }
     if ($DiagnosticProfile -eq 'live-volume' -and $VolumeSymbol) { $profileArgs += @($VolumeSymbol) }
+    if ($LiveVolumeStream) { $profileArgs += @('live-stream') }
     $scope = switch ($DiagnosticProfile) {
         'final-orders' { 'FINAL_ORDERS_DIAGNOSTIC_ONLY' }
         'live-volume'  { 'LIVE_VOLUME_DIAGNOSTIC_ONLY' }
