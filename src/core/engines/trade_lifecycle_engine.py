@@ -790,6 +790,7 @@ class TradeLifecycleEngine:
                 and parent.get("protection_parent_order_id") is None
                 and order.get("protection_parent_order_id") == (containing_root if child else None)
                 and str(order["broker_order_id"]) == binding["native_order_id"]
+                and (not child or str(parent["broker_order_id"]) != binding["native_order_id"])
                 and order["mode"] == parent["mode"] == "LIVE"
                 and order["account"] == parent["account"] == binding["account"]
                 and order["symbol"] == parent["symbol"] == request["symbol"].upper() == binding["symbol"]
@@ -829,10 +830,11 @@ class TradeLifecycleEngine:
                     require(root_valid, "COMMITTED_FINANCIAL_WITNESS_ROOT_INVALID")
                     if containing_root in live_roots:
                         continue
-                    frames = order.get("canonical_feedback") or []
-                    if run_mode == "LIVE" and not isinstance(frames, list):
+                    frames = order.get("canonical_feedback")
+                    if run_mode == "LIVE" and frames is not None and not isinstance(frames, list):
                         errors[containing_root] = "COMMITTED_LIVE_WITNESS_FRAMES_INVALID"
                         continue
+                    frames = frames or []
                     if order.get("filled", 0) and not frames:
                         errors[containing_root] = "COMMITTED_FINANCIAL_WITNESS_MISSING"
                     for frame in frames:
