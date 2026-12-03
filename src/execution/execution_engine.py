@@ -61,6 +61,12 @@ from src.models.risk_decision import DECISION_ARTIFACT_MISSING
 from src.sim.price_feed import DeterministicPriceFeed, PriceFeed
 
 
+def _valid_native_order_allocation(order_id):
+    from ibapi.common import UNSET_INTEGER
+
+    return type(order_id) is int and 0 < order_id < UNSET_INTEGER
+
+
 def _p02_detach(value):
     if isinstance(value, dict):
         return MappingProxyType({key: _p02_detach(item) for key, item in value.items()})
@@ -1047,7 +1053,7 @@ class ExecutionEngine:
         # Existing test/legacy boundary compatibility, not the live manager API.
         return client if client is not None else getattr(manager, "optional_client", None)
 
-    def _retain_native_request(self, request, *, security_id=None) -> dict:
+    def _retain_native_request(self, request, *, security_id=None, allocated_native_order_id=None) -> dict:
         self._load_native_orders()
         scope = self._native_scope
         client = self._native_callback_client()
@@ -1060,6 +1066,15 @@ class ExecutionEngine:
         if (not decision or request.client_order_id in self._native_orders or request.quantity <= 0
                 or request.relationship_context or request.direction.upper() not in {"LONG", "BUY"}):
             raise RuntimeError("NATIVE_ORDER_BINDING_INVALID")
+        native_entry = self.paper_entry_capital_required
+        allocated = None
+        if native_entry or allocated_native_order_id is not None:
+            if not _valid_native_order_allocation(allocated_native_order_id):
+                raise RuntimeError("NATIVE_ORDER_ALLOCATION_INVALID")
+            allocated = str(allocated_native_order_id)
+            if any(allocated in (owner.get("allocated_native_order_id"), str(owner.get("broker_order_id")))
+                   for owner in self._selected_order_records().values()):
+                raise RuntimeError("NATIVE_ORDER_ALLOCATION_CONFLICT")
         order = {"request": asdict(request), "decision_id": decision, "account": scope[0],
             "mode": self.run_mode.value, "symbol": request.symbol.upper(), "side": request.direction.upper(), "requested": request.quantity, "filled": 0, "notional": 0.,
             "terminal": False, "status": "DISPATCH_UNCERTAIN", "broker_order_id": None,
@@ -1067,7 +1082,11 @@ class ExecutionEngine:
             "native_connection_epoch": getattr(client, "_position_connection_epoch", None)}
         if type(security_id) is int and security_id > 0:
             order["security_id"] = security_id
-        if self.paper_entry_capital_required:
+        if allocated is not None:
+            # Preserve the exact attempted identity across an interrupted send.
+            # Only the response/callback path binds the broker order separately.
+            order["allocated_native_order_id"] = allocated
+        if native_entry:
             order["native_account_scope_generation"] = self._native_position_scope_identity[2]
         self._native_orders[request.client_order_id] = order
         self._save_native_orders()  # Before dispatch; lost ack never implies absence.
@@ -2732,7 +2751,7 @@ class ExecutionEngine:
                     before_dispatch = str(exc)
                     raise
 
-            def commit(client, _order_id, contract, native_order):
+            def commit(client, order_id, contract, native_order):
                 nonlocal before_dispatch, dispatch_committed, standalone
                 try:
                     self._check_native_paper_entry(request, paper_entry_risk, client, contract, native_order)
@@ -2743,7 +2762,8 @@ class ExecutionEngine:
                 # Any failure after this point remains uncertain.
                 dispatch_committed = True
                 if retain_standalone:
-                    standalone = self._retain_native_request(request, security_id=contract.conId)
+                    standalone = self._retain_native_request(
+                        request, security_id=contract.conId, allocated_native_order_id=order_id)
                     self._check_native_paper_entry(request, paper_entry_risk, client, contract, native_order)
                 if consume_release is not None:
                     consume_release()
@@ -2804,6 +2824,10 @@ class ExecutionEngine:
                     self._native_quarantined = True
                     raise ValueError("NATIVE_ORDER_ID_INVALID")
                 native = str(native)
+                allocated = standalone.get("allocated_native_order_id")
+                if allocated is not None and native != allocated:
+                    self._quarantine_native_update(standalone, {"orderId": native})
+                    raise ValueError("NATIVE_ORDER_ALLOCATION_CONFLICT")
                 if any(o is not standalone and o.get("broker_order_id") == native for o in self._native_orders.values()):
                     self._native_quarantined = True
                     raise ValueError("NATIVE_ORDER_ID_CONFLICT")
@@ -4046,6 +4070,10 @@ class ExecutionEngine:
                     or original.get("unit_client_id") != client.client_id):
                 raise RuntimeError("RELATIONSHIP_UNIT_ORIGINAL_CLIENT_CHANGED")
         committed = self._selected_committed_order(order_id)
+        allocated = order.get("allocated_native_order_id")
+        if (allocated != committed.get("allocated_native_order_id")
+                or (allocated is not None and order.get("broker_order_id") not in (None, allocated))):
+            raise ValueError("NATIVE_ORDER_RETAINED_BINDING_CHANGED")
         if any(order.get(key) != committed.get(key) for key in
                ("request", "decision_id", "account", "mode", "symbol", "side", "broker_order_id", "requested", "action", "owner_effect_version",
                 "protection_parent_order_id", "protection_trade_id", "security_id", "last_accounted_entry_fill_at", "last_accounted_exit_fill_at", "pmh_failure_exit", "pmh_management_expired", "close_role", "unit_profit_exit", "unit_amendment", "unit_close_coverage_confirmed", "unit_connection_epoch", "unit_client_id", "unit_initial_protection_profile", "stop_price_revision", "native_client_id", "native_connection_epoch", "native_account_scope_generation", "canonical_feedback", "shutdown_cancel_sent", "pending_initial_stop_identity", "broker_perm_id")):
