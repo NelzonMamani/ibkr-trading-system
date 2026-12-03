@@ -779,7 +779,37 @@ class TradeLifecycleEngine:
                 and row.get("run_mode") in {"SIM", "PAPER", "LIVE", "READ_ONLY"}
                 and row.get("event_replay_mode") in {"OFF", "CYCLE", "RUN"},
                 "COMMITTED_RUN_SCOPE_UNAVAILABLE")
+
+        def live_witness(orders, containing_root, order_id, order, frame, binding):
+            # The frame cannot choose the owner of the order that contains it.
+            parent = orders[containing_root]
+            request = order["request"]
+            child = order_id != containing_root
+            direction = {"SELL"} if child else {"BUY", "LONG"}
+            require(binding["root_order_id"] == containing_root
+                and parent.get("protection_parent_order_id") is None
+                and order.get("protection_parent_order_id") == (containing_root if child else None)
+                and str(order["broker_order_id"]) == binding["native_order_id"]
+                and order["mode"] == parent["mode"] == "LIVE"
+                and order["account"] == parent["account"] == binding["account"]
+                and order["symbol"] == parent["symbol"] == request["symbol"].upper() == binding["symbol"]
+                and request["client_order_id"] == order_id and request["strategy_name"] == binding["strategy"]
+                and order["side"] in direction and request["direction"].upper() in direction
+                and (not child or order.get("protection_trade_id", containing_root) == containing_root)
+                and all(type(parent[key]) is int and parent[key] == binding[facet]
+                        for key, facet in (("security_id", "con_id"), ("native_client_id", "client_id"),
+                                           ("native_connection_epoch", "connection_epoch"))),
+                "COMMITTED_LIVE_WITNESS_ORDER_CONFLICT")
+            role = "ENTRY_FILL" if not child else (
+                "STOP_EXIT" if request["order_type"] == "STP" else "PARTIAL_EXIT")
+            require(frame.get("event_type", role) == role, "COMMITTED_LIVE_WITNESS_ROLE_CONFLICT")
+            perm_id = order.get("broker_perm_id") if role == "STOP_EXIT" else None
+            require(perm_id is None or type(perm_id) is int and 0 < perm_id < 2**63 - 1,
+                "COMMITTED_LIVE_WITNESS_PERMANENT_ID_INVALID")
+            return role, perm_id
+
         expected, expected_bindings = {}, {}
+        live_witnesses = {}
         for state in durable["native_states"]:
             try:
                 payload = json.loads(state["reason"])
@@ -787,27 +817,54 @@ class TradeLifecycleEngine:
                     and payload.get("mode") == run_mode and isinstance(payload.get("orders"), dict),
                     "COMMITTED_NATIVE_WITNESS_INVALID")
                 for order_id, order in payload["orders"].items():
-                    root = order.get("protection_parent_order_id") or order_id
-                    require(isinstance(root,str) and root and root == root.strip(),
-                        "COMMITTED_FINANCIAL_WITNESS_ROOT_INVALID")
-                    if root in live_roots:
+                    if run_mode == "LIVE" and not isinstance(order, dict):
+                        errors[order_id] = "COMMITTED_LIVE_WITNESS_ORDER_INVALID"
+                        continue
+                    containing_root = order.get("protection_parent_order_id") or order_id
+                    root_valid = (isinstance(containing_root, str) and containing_root
+                                  and containing_root == containing_root.strip())
+                    if run_mode == "LIVE" and not root_valid:
+                        errors[order_id] = "COMMITTED_FINANCIAL_WITNESS_ROOT_INVALID"
+                        continue
+                    require(root_valid, "COMMITTED_FINANCIAL_WITNESS_ROOT_INVALID")
+                    if containing_root in live_roots:
                         continue
                     frames = order.get("canonical_feedback") or []
+                    if run_mode == "LIVE" and not isinstance(frames, list):
+                        errors[containing_root] = "COMMITTED_LIVE_WITNESS_FRAMES_INVALID"
+                        continue
                     if order.get("filled", 0) and not frames:
-                        errors[root] = "COMMITTED_FINANCIAL_WITNESS_MISSING"
+                        errors[containing_root] = "COMMITTED_FINANCIAL_WITNESS_MISSING"
                     for frame in frames:
-                        binding = self._native_identity(frame.get("identity"))
-                        root = binding["root_order_id"]
-                        expected.setdefault(root, set())
-                        ids = frame.get("applied_execution_ids")
-                        require(isinstance(ids,list) and ids and all(isinstance(value,str) and value for value in ids),
-                            "COMMITTED_FINANCIAL_WITNESS_EXECUTIONS_MISSING")
-                        expected[root].update(ids)
-                        for execution_id in ids:
-                            old = expected_bindings.setdefault(root, {}).setdefault(execution_id,binding)
-                            require(old == binding,"COMMITTED_FINANCIAL_WITNESS_IDENTITY_CONFLICT")
-                        if frame.get("state") != "COMPLETE" or frame.get("accounting_complete") is not True:
-                            errors[root] = "COMMITTED_FINANCIAL_WITNESS_INCOMPLETE"
+                        try:
+                            binding = self._native_identity(frame.get("identity"))
+                            root = binding["root_order_id"]
+                            ids = frame.get("applied_execution_ids")
+                            require(isinstance(ids, list) and ids
+                                and all(isinstance(value, str) and value for value in ids),
+                                "COMMITTED_FINANCIAL_WITNESS_EXECUTIONS_MISSING")
+                            if run_mode == "LIVE":
+                                witness = live_witness(payload["orders"], containing_root, order_id,
+                                                       order, frame, binding)
+                                for execution_id in ids:
+                                    key = (root, execution_id)
+                                    if key in live_witnesses:
+                                        # Keep the conflicted key present so a later
+                                        # duplicate cannot revive its witness.
+                                        live_witnesses[key] = None
+                                        errors[root] = "COMMITTED_LIVE_WITNESS_DUPLICATE"
+                                    else:
+                                        live_witnesses[key] = witness
+                            expected.setdefault(root, set()).update(ids)
+                            for execution_id in ids:
+                                old = expected_bindings.setdefault(root, {}).setdefault(execution_id, binding)
+                                require(old == binding, "COMMITTED_FINANCIAL_WITNESS_IDENTITY_CONFLICT")
+                            if frame.get("state") != "COMPLETE" or frame.get("accounting_complete") is not True:
+                                errors[root] = "COMMITTED_FINANCIAL_WITNESS_INCOMPLETE"
+                        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                            if run_mode != "LIVE":
+                                raise
+                            errors[containing_root] = str(exc)
             except Exception as exc:
                 errors["native_state"] = str(exc)
         groups, fee_rows, seen = {}, [], {}
@@ -856,6 +913,13 @@ class TradeLifecycleEngine:
                         and str(event["order_id"]) == binding["native_order_id"], "COMMITTED_IDENTITY_CONFLICT")
                     require(expected_bindings.get(root,{}).get(event["execution_id"],binding) == binding,
                         "COMMITTED_FINANCIAL_WITNESS_IDENTITY_CONFLICT")
+                    if run_mode == "LIVE":
+                        witness = live_witnesses.get((root, event["execution_id"]))
+                        require(witness is not None, "COMMITTED_LIVE_WITNESS_REQUIRED")
+                        role, perm_id = witness
+                        require(event["event_type"] == role, "COMMITTED_LIVE_WITNESS_ROLE_CONFLICT")
+                        require(perm_id is None or type(metadata.get("broker_perm_id")) is int
+                            and metadata["broker_perm_id"] == perm_id, "COMMITTED_LIVE_WITNESS_PERMANENT_ID_CONFLICT")
                     owner = {key:value for key,value in binding.items() if key != "native_order_id"}
                     require(identity in (None, owner), "COMMITTED_OWNER_CONFLICT")
                     require(isinstance(event["event_id"], str) and event["event_id"]
