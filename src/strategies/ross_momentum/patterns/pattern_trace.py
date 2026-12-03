@@ -176,7 +176,8 @@ def _session_thresholds(session: str) -> tuple[float, float]:
 
 
 def _is_rth_session(session: str) -> bool:
-    return session in {"RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE", "REG", "REGULAR", "POWER_HOUR", "LATE"}
+    # Core can supply its strategy phases instead of scanner session labels.
+    return normalize_session_label(session) in {"RTH_OPEN", "RTH_MID", "RTH_LATE", "OPENING_0_30", "MORNING"}
 
 
 def _resolve_float_millions(symbol: str, row: Any, quality_flags: list[str]) -> float | None:
@@ -688,7 +689,7 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
         _safe_float(_get_value(row, "pm_low")),
         premarket_low,
     )
-    established_hod = _established_rth_hod(rth_reference_candles, observed_at_utc) if session in {"RTH_OPEN", "RTH_MID", "RTH_LATE"} else None
+    established_hod = _established_rth_hod(rth_reference_candles, observed_at_utc) if _is_rth_session(session) else None
     # Reuse the SAME already-validated completed RTH reference. No new fetch,
     # repeated validation or legacy HOD/Key-level reinterpretation.
     rth_open_price = rth_open_timestamp = None
@@ -777,7 +778,7 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
 def _fetch_runtime_timeframe_bars(symbol: str, *, observed_at_utc: datetime | None = None,
         session_label: str | None = None) -> dict[str, list[Candle]]:
     minute_limit = 50
-    if observed_at_utc is not None and normalize_session_label(str(session_label or "")) in {"RTH_OPEN", "RTH_MID", "RTH_LATE"}:
+    if observed_at_utc is not None and _is_rth_session(str(session_label or "")):
         local = to_ny_time(observed_at_utc)
         if time(9, 30) <= local.time() < time(16):
             start = local.replace(hour=9, minute=30, second=0, microsecond=0)

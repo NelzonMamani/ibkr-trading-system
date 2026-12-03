@@ -337,6 +337,28 @@ def test_permanent_stop_identity_requires_an_abcd_parent(family):
         assert "pending_initial_stop_identity" not in parent
 
 
+def test_official_sdk_ordinary_hod_reaches_entry_in_core_morning_session(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="HOD_BREAK")
+    facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:1]
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+
+    assert len(report["synthetic_memory_dispatches"]) == 1
+    entry, = report["synthetic_memory_dispatches"]
+    admission, = report["risk_evaluations"]
+    artifact, = report["decision_artifacts"]
+    ack, = report["cycles"]
+    request = ack["native"]["orders"][entry["root_id"]]["request"]
+    assert artifact["session_phase"] == "MORNING"
+    assert admission["decision"]["allowed"] and request["setup_family_id"] == "HOD_BREAK"
+    intent = admission["intent"]
+    assert intent["entry_price"] == 10.30
+    assert intent["setup_metadata"]["source_metadata"]["level_source"] == "RTH"
+    assert request["stop_loss_price"] == request["invalidation_level"] == 10.20
+    assert entry["order"]["totalQuantity"] == 1 and report["mutation_attempts"] == dict(place=1, modify=0, cancel=0)
+    assert no_external_activity == []
+
+
 @pytest.mark.parametrize("release", [False, True], ids=["ordinary", "exclusive-release"])
 @pytest.mark.parametrize("stop_observation", [
     "working", "missing-perm-id", "missing", "rejected", "wrong-price", "wrong-client", "wrong-contract",
