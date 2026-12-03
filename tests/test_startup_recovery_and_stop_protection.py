@@ -2031,7 +2031,7 @@ try:
                     return
                 if stop_observation == 'rejected':
                     client.orderStatus(native_id, 'Inactive', 0, native.totalQuantity,
-                        0., native_id, native.parentId, 0., paper_plan['client_id'], '', 0.)
+                        0., 0, native.parentId, 0., paper_plan['client_id'], '', 0.)
                     return
                 if stop_observation == 'wrong-price':
                     supplied_order.auxPrice += 0.01
@@ -2043,7 +2043,7 @@ try:
                 orderState=NS(status='Submitted'))
             orders.append(row)
             client.openOrder(native_id, supplied_contract, supplied_order, row.orderState)
-            client.orderStatus(native_id, 'Submitted', 0, native.totalQuantity, 0., native_id, native.parentId,
+            client.orderStatus(native_id, 'Submitted', 0, native.totalQuantity, 0., 0, native.parentId,
                 0., paper_plan['client_id'], '', 0.)
         client.placeOrder = MethodType(memory_place_order,client)
 
@@ -2247,8 +2247,10 @@ try:
                             and step['name']=='LATER_PROTECTIVE_FILL'):
                         client.execDetails(-1,contract,execution)
                     status = raw['status']
+                    status_perm_id = (facts.get('paper_first_stop_fill_status_perm_id', 0)
+                        if raw['leg']=='stop' and step['name']=='LATER_PROTECTIVE_FILL' else 0)
                     client.orderStatus(bound['native_id'],status['status'],status['filled'],
-                        status['remaining'],status['avgFillPrice'],bound['native_id'],bound['order']['parentId'],
+                        status['remaining'],status['avgFillPrice'],status_perm_id,bound['order']['parentId'],
                         status['avgFillPrice'],raw['execution']['clientId'],'',0.)
                     report['paper_execution_callbacks'].append(dict(leg=raw['leg'],native_id=bound['native_id'],
                         root_id=bound['root_id'],parent_id=bound['order']['parentId'],execution=plain(execution)))

@@ -3785,6 +3785,13 @@ class ExecutionEngine:
     def _consume_cached_order(self, plan, order_id, order, facts, result_processor):
         manager = getattr(self, "relationship_manager", None)
         save = manager._save_relationship_state if plan is not None else self._save_native_orders
+        retained_perm_id = order.get("broker_perm_id")
+        status_perm_id = facts.get("status_perm_id")
+        if retained_perm_id is not None and (
+                facts.get("status_perm_id_conflict") is True or
+                (status_perm_id is not None and
+                 (type(status_perm_id) is not int or status_perm_id != retained_perm_id))):
+            raise ValueError("NATIVE_CACHED_ORDER_STATUS_PERMANENT_ID_CONFLICT")
         # Validate cumulative native evidence before any accounting or
         # protection side effects. Do not truncate fractional quantities
         # or turn a missing/invalid average price into a zero-price fill.
