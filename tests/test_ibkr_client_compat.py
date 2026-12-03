@@ -1198,7 +1198,7 @@ def test_abcd_stop_rechecks_local_scope_under_dispatch_lock(
         "symbol": "SYNTH", "broker_order_id": "70", "native_client_id": client.client_id,
         "native_connection_epoch": client._position_connection_epoch,
         "native_account_scope_generation": client._managed_accounts_generation,
-        "request": {"client_order_id": "entry", "stop_loss_price": 10.35},
+        "request": {"client_order_id": "entry", "stop_loss_price": 10.35, "setup_family_id": "ABCD"},
     }
     engine._native_scope = (account, client, datetime.now(timezone.utc))
     engine._native_orders = {"entry": parent}
@@ -1232,10 +1232,10 @@ def test_abcd_stop_rechecks_local_scope_under_dispatch_lock(
                    trade_id="entry", parent_order_id="70")
     if invalidation:
         with pytest.raises(RuntimeError, match="ABCD_INITIAL_STOP_BINDING_CHANGED"):
-            engine._submit_qualified_abcd_stop(parent, **request)
+            engine._submit_qualified_initial_stop(parent, **request)
         assert sent == []
     else:
-        engine._submit_qualified_abcd_stop(parent, **request)
+        engine._submit_qualified_initial_stop(parent, **request)
         assert sent == [(71, 901, account, 70, 10.35, True)]
 
 

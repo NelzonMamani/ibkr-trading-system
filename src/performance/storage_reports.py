@@ -3,10 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import math
 import os
 from typing import Any, Iterable
 
 from src.storage.sqlite_store import SQLiteStore
+
+
+_AMOUNT_BASIS = "stored_trade_outcome_fields"
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,7 @@ def generate_reports_from_storage(
         "run_id": run_id,
         "report_type": report_type,
         "generated_from": "storage",
+        "amount_basis": _AMOUNT_BASIS,
         "as_of": run_started,
         "summary": summary,
         "by_strategy": _build_buckets(trades, "strategy_name"),
@@ -80,14 +85,24 @@ def _normalize_trade_outcomes(rows: Iterable[dict[str, Any]]) -> list[dict[str, 
                 "symbol": row.get("symbol") or "UNKNOWN",
                 "trader_type": row.get("trader_type") or "UNKNOWN",
                 "strategy_name": row.get("strategy_name") or "UNKNOWN",
-                "gross_realised_pnl": float(row.get("gross_realised_pnl") or 0.0),
-                "commission": float(row.get("commission") or 0.0),
-                "net_realised_pnl": float(row.get("net_realised_pnl") or 0.0),
+                "gross_realised_pnl": _finite_amount(row.get("gross_realised_pnl")),
+                "commission": _finite_amount(row.get("commission")),
+                "net_realised_pnl": _finite_amount(row.get("net_realised_pnl")),
                 "outcome": row.get("outcome") or "UNKNOWN",
                 "closed_at": row.get("closed_at"),
             }
         )
     return trades
+
+
+def _finite_amount(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return amount if math.isfinite(amount) else None
 
 
 def _latest_snapshot(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
@@ -104,63 +119,45 @@ def _latest_snapshot(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
         return None
 
 
-def _summarize_trades(trades: list[dict[str, Any]]) -> dict[str, float | int]:
+def _summarize_trades(trades: list[dict[str, Any]]) -> dict[str, Any]:
     total = len(trades)
     wins = sum(1 for trade in trades if trade.get("outcome") == "WIN")
     losses = sum(1 for trade in trades if trade.get("outcome") == "LOSS")
     flats = sum(1 for trade in trades if trade.get("outcome") == "FLAT")
-    gross_pnl = sum(trade.get("gross_realised_pnl", 0.0) for trade in trades)
-    total_commissions = sum(trade.get("commission", 0.0) for trade in trades)
-    net_pnl = sum(trade.get("net_realised_pnl", 0.0) for trade in trades)
-    win_rate = (wins / total) if total else 0.0
-    avg_pnl = (net_pnl / total) if total else 0.0
+
+    gross_amounts = [trade["gross_realised_pnl"] for trade in trades if trade["gross_realised_pnl"] is not None]
+    commissions = [trade["commission"] for trade in trades if trade["commission"] is not None]
+    recorded_net = [trade for trade in trades if trade["net_realised_pnl"] is not None]
+    net_amounts = [trade["net_realised_pnl"] for trade in recorded_net if trade["commission"] is not None]
+
+    def complete_total(amounts: list[float]) -> float | None:
+        return _finite_amount(sum(amounts, 0.0)) if len(amounts) == total else None
+
+    net_pnl = complete_total(net_amounts)
     return {
         "total_trades": total,
         "wins": wins,
         "losses": losses,
         "flats": flats,
-        "win_rate": win_rate,
-        "gross_pnl": gross_pnl,
-        "total_commissions": total_commissions,
+        "win_rate": wins / total if total else 0.0,
+        "gross_pnl": complete_total(gross_amounts),
+        "total_commissions": complete_total(commissions),
         "net_pnl": net_pnl,
-        "avg_pnl_per_trade": avg_pnl,
+        "avg_pnl_per_trade": None if net_pnl is None else net_pnl / max(total, 1),
+        "amount_coverage": {
+            "gross": len(gross_amounts),
+            "commission": len(commissions),
+            "net_recorded": len(recorded_net),
+            "net_with_commission": len(net_amounts),
+        },
     }
 
 
-def _build_buckets(trades: list[dict[str, Any]], key: str) -> dict[str, dict[str, float | int]]:
-    buckets: dict[str, dict[str, float | int]] = {}
+def _build_buckets(trades: list[dict[str, Any]], key: str) -> dict[str, dict[str, Any]]:
+    buckets: dict[str, list[dict[str, Any]]] = {}
     for trade in trades:
-        bucket_key = trade.get(key, "UNKNOWN")
-        bucket = buckets.setdefault(
-            bucket_key,
-            {
-                "total_trades": 0,
-                "wins": 0,
-                "losses": 0,
-                "flats": 0,
-                "gross_pnl": 0.0,
-                "total_commissions": 0.0,
-                "net_pnl": 0.0,
-                "win_rate": 0.0,
-                "avg_pnl_per_trade": 0.0,
-            },
-        )
-        bucket["total_trades"] += 1
-        bucket["gross_pnl"] += trade.get("gross_realised_pnl", 0.0)
-        bucket["total_commissions"] += trade.get("commission", 0.0)
-        bucket["net_pnl"] += trade.get("net_realised_pnl", 0.0)
-        outcome = trade.get("outcome")
-        if outcome == "WIN":
-            bucket["wins"] += 1
-        elif outcome == "LOSS":
-            bucket["losses"] += 1
-        elif outcome == "FLAT":
-            bucket["flats"] += 1
-    for bucket in buckets.values():
-        total = bucket["total_trades"]
-        bucket["win_rate"] = (bucket["wins"] / total) if total else 0.0
-        bucket["avg_pnl_per_trade"] = (bucket["net_pnl"] / total) if total else 0.0
-    return buckets
+        buckets.setdefault(trade.get(key, "UNKNOWN"), []).append(trade)
+    return {bucket: _summarize_trades(rows) for bucket, rows in buckets.items()}
 
 
 def _grouped_report(trades: list[dict[str, Any]], period: str) -> dict[str, dict[str, Any]]:
@@ -189,12 +186,20 @@ def _grouped_report(trades: list[dict[str, Any]], period: str) -> dict[str, dict
     return report
 
 
-def _format_summary_text(label: str, summary: dict[str, float | int]) -> str:
+def _format_summary_text(label: str, summary: dict[str, Any]) -> str:
+    net = summary["net_pnl"]
+    average = summary["avg_pnl_per_trade"]
+    net_label = "UNKNOWN" if net is None else f"{net:.2f}"
+    average_label = "UNKNOWN" if average is None else f"{average:.2f}"
+    total = summary["total_trades"]
+    coverage = summary["amount_coverage"]
     return (
-        f"{label} | total={summary['total_trades']} "
+        f"{label} | total={total} "
         f"wins={summary['wins']} losses={summary['losses']} "
         f"flats={summary['flats']} win_rate={summary['win_rate']:.2f} "
-        f"net_pnl={summary['net_pnl']:.2f} avg_pnl={summary['avg_pnl_per_trade']:.2f}"
+        f"net_pnl={net_label} avg_pnl={average_label} net_coverage={coverage['net_with_commission']}/{total} "
+        f"gross_coverage={coverage['gross']}/{total} commission_coverage={coverage['commission']}/{total} "
+        f"amount_basis={_AMOUNT_BASIS}"
     )
 
 

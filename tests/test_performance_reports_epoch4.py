@@ -5,6 +5,8 @@ from pathlib import Path
 import sys
 from uuid import uuid4
 
+import pytest
+
 repo_root = Path(__file__).resolve().parents[1]
 sys.path.append(str(repo_root))
 sys.path.append(str(repo_root / "src"))
@@ -145,7 +147,56 @@ def test_performance_reports_epoch4_from_storage(tmp_path):
     assert payload["summary"]["total_trades"] == 2
     assert payload["summary"]["wins"] == 1
     assert payload["summary"]["losses"] == 1
+    assert payload["summary"]["gross_pnl"] == pytest.approx(1.0)
+    assert payload["summary"]["total_commissions"] == pytest.approx(0.2)
+    assert payload["summary"]["net_pnl"] == pytest.approx(0.8)
     assert payload["exit_category_distribution"]["EXIT_TARGET"] == 1
     assert payload["rule_adherence"]["stop_loss_violations"] == 0
 
     store.close()
+
+
+@pytest.mark.parametrize(("gross", "fee", "net", "gross_count", "fee_count", "net_count"), [
+    (2.0, None, 2.0, 2, 1, 2),
+    (2.0, 0.1, None, 2, 2, 1),
+    (float("inf"), "unavailable", float("inf"), 1, 1, 1),
+])
+def test_storage_report_distinguishes_missing_amounts_from_known_zero(
+        tmp_path, gross, fee, net, gross_count, fee_count, net_count):
+    first_day = "2026-12-01T15:00:00+00:00"
+    next_day = "2026-12-02T15:00:00+00:00"
+    store = SQLiteStore(str(tmp_path / "reports.db"))
+    try:
+        store.initialize_schema()
+        store.insert_run({"run_id": "paper", "run_mode": "PAPER", "started_at_utc": first_day})
+        store.insert_trade_outcomes([
+            dict(trade_outcome_id="zero", run_id="paper", strategy_name="Known",
+                 trader_type="MANUAL", closed_at=first_day, outcome="FLAT",
+                 gross_realised_pnl=0, commission=0, net_realised_pnl=0),
+            dict(trade_outcome_id="partial", run_id="paper", strategy_name="Incomplete",
+                 trader_type="AUTOMATED", closed_at=next_day, outcome="WIN",
+                 gross_realised_pnl=gross, commission=fee, net_realised_pnl=net),
+        ])
+        artifacts = generate_reports_from_storage(store, "paper", "daily", output_dir=str(tmp_path / "reports"))
+    finally:
+        store.close()
+
+    payload = json.loads(Path(artifacts.json_path).read_text(encoding="utf-8"))
+    summary = payload["summary"]
+    assert summary["total_trades"] == 2
+    assert summary["gross_pnl"] == (2.0 if gross_count == 2 else None)
+    assert summary["total_commissions"] == (0.1 if fee_count == 2 else None)
+    assert summary["net_pnl"] is summary["avg_pnl_per_trade"] is None
+    assert payload["amount_basis"] == "stored_trade_outcome_fields"
+    assert summary["amount_coverage"] == dict(gross=gross_count, commission=fee_count,
+                                              net_recorded=net_count, net_with_commission=1)
+    known = payload["by_strategy"]["Known"]
+    assert known["gross_pnl"] == known["total_commissions"] == known["net_pnl"] == known["avg_pnl_per_trade"] == 0.0
+    assert known["amount_coverage"] == dict(gross=1, commission=1, net_recorded=1, net_with_commission=1)
+    incomplete = payload["by_strategy"]["Incomplete"]
+    assert incomplete["net_pnl"] is None
+    assert incomplete["amount_coverage"]["net_with_commission"] == 0
+    assert payload["by_trader_type"]["AUTOMATED"] == incomplete
+    assert payload["periods"]["2026-12-01"]["summary"] == known
+    assert payload["periods"]["2026-12-02"]["summary"] == incomplete
+    assert "net_pnl=UNKNOWN avg_pnl=UNKNOWN net_coverage=1/2" in Path(artifacts.text_path).read_text(encoding="utf-8")

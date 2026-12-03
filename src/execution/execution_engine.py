@@ -2994,15 +2994,20 @@ class ExecutionEngine:
         self._storage_engine._owner_effect_record(binding, phase="PREPARED")
         return binding
 
-    def _qualified_abcd_initial_stop(self, request):
-        return (self.paper_entry_capital_required and request.setup_family_id == "ABCD"
-                and request.quantity == 1 and not request.relationship_context
-                and not request.selected_stop_units)
+    def _qualified_initial_stop(self, request):
+        return (
+            self.paper_entry_capital_required
+            and request.setup_family_id in ("ABCD", "MICRO_PULLBACK", "HOD_BREAK", "FIRST_PULLBACK", "KEY_LEVEL_BREAK")
+            and request.quantity == 1
+            and not request.relationship_context
+            and not request.selected_stop_units
+        )
 
     def _record_abcd_initial_stop_identity(self, parent, stop, inventory, original_scope):
         # Record original broker evidence only. This evidence never adopts a
         # position or grants authority to modify an order on restart.
-        if original_scope is None or original_scope is not self._native_scope:
+        if (parent["request"].get("setup_family_id") != "ABCD"
+                or original_scope is None or original_scope is not self._native_scope):
             return
         account, client, _ = original_scope
         observed_at = datetime.now(timezone.utc)
@@ -3031,13 +3036,14 @@ class ExecutionEngine:
             "stop_price": float(stop.metadata["stop_price"]),
         })
 
-    def _submit_qualified_abcd_stop(self, parent, **stop_request):
+    def _submit_qualified_initial_stop(self, parent, **stop_request):
         client = self._native_callback_client()
         scope = self._native_scope
         con_id = parent.get("security_id")
+        family = parent["request"]["setup_family_id"]
         if (scope is None or scope[1] is not client or scope[0] != parent.get("account")
                 or type(con_id) is not int or con_id <= 0 or client is None):
-            raise RuntimeError("ABCD_INITIAL_STOP_SCOPE_UNAVAILABLE")
+            raise RuntimeError(f"{family}_INITIAL_STOP_SCOPE_UNAVAILABLE")
         account = scope[0]
         parent_key = parent["request"]["client_order_id"]
         parent_id = int(parent["broker_order_id"])
@@ -3063,7 +3069,7 @@ class ExecutionEngine:
                     or native_order.parentId != parent_id
                     or native_order.action != "SELL" or native_order.totalQuantity != 1
                     or native_order.orderType != "STP" or native_order.auxPrice != stop_price):
-                raise RuntimeError("ABCD_INITIAL_STOP_BINDING_CHANGED")
+                raise RuntimeError(f"{family}_INITIAL_STOP_BINDING_CHANGED")
             native_order.account = account
 
         return self._provider.place_stop_order(
@@ -3220,10 +3226,10 @@ class ExecutionEngine:
             self.position_records[request.client_order_id]["lifecycle"] = protection_result
         elif direction_upper in {"LONG", "BUY"}:
             initial_stop_submitter = None
-            if native_owned is not None and self._qualified_abcd_initial_stop(request):
+            if native_owned is not None and self._qualified_initial_stop(request):
                 from functools import partial
 
-                initial_stop_submitter = partial(self._submit_qualified_abcd_stop, native_owned)
+                initial_stop_submitter = partial(self._submit_qualified_initial_stop, native_owned)
             protection_result = self.post_fill_lifecycle.activate_trade_management_after_fill(
                 trade_id=protection_id,
                 symbol=request.symbol,
@@ -3669,6 +3675,12 @@ class ExecutionEngine:
                 row.update(state="UNCERTAIN", reason=str(exc))
         return row
 
+    @staticmethod
+    def _require_execution_permanent_id_match(order, executions):
+        retained = order.get("broker_perm_id")
+        if retained is not None and any(row.get("permId") not in (None, retained) for row in executions):
+            raise ValueError("NATIVE_CANONICAL_EXECUTION_PERMANENT_ID_CONFLICT")
+
     def _drain_native_canonical_feedback(self):
         from decimal import Decimal
         from src.core.engines.trade_lifecycle_engine import LifecycleEvent
@@ -3709,6 +3721,7 @@ class ExecutionEngine:
                 executions = list(getter(int(identity["native_order_id"])))
                 history = sorted((r for r in executions if 0 < r["cumQty"] <= row["total"]),
                     key=lambda r:r["cumQty"])
+                self._require_execution_permanent_id_match(order, history)
                 cursor = 0
                 notional = Decimal(0)
                 gap = False
@@ -3751,12 +3764,15 @@ class ExecutionEngine:
                 before = row["quantity_before"]
                 for execution in relevant:
                     event_identity = dict(identity, con_id=execution["conId"])
+                    metadata = {"feedback_id": row["feedback_id"]}
+                    if order.get("broker_perm_id") is not None and execution.get("permId") == order["broker_perm_id"]:
+                        metadata["broker_perm_id"] = execution["permId"]
                     event = LifecycleEvent(event_id=f"{row['feedback_id']}:{execution['execId']}",
                         lifecycle_trade_id=root_id, symbol=identity["symbol"], side="LONG",
                         event_type=row["event_type"], quantity=int(execution["shares"]),
                         price=float(execution["price"]), timestamp=execution["timestamp_utc"].isoformat(),
                         order_id=identity["native_order_id"], execution_id=execution["execId"],
-                        source="native_cached_fill", metadata={"feedback_id":row["feedback_id"]})
+                        source="native_cached_fill", metadata=metadata)
                     trade = canonical.apply_event(event, strategy_name=identity["strategy_name"],
                         stop_price=row["stop_price"], strict=True, native_identity=event_identity, expected_quantity=before)
                     after = before + event.quantity * (1 if row["event_type"] == "ENTRY_FILL" else -1)
@@ -3781,6 +3797,28 @@ class ExecutionEngine:
     def _consume_cached_order(self, plan, order_id, order, facts, result_processor):
         manager = getattr(self, "relationship_manager", None)
         save = manager._save_relationship_state if plan is not None else self._save_native_orders
+        retained_perm_id = order.get("broker_perm_id")
+        protection_root = order.get("protection_parent_order_id")
+        if retained_perm_id is not None and protection_root:
+            # An order ID is client-scoped. An absent permId cannot make a
+            # same-number status from another client or parent ours.
+            owners = self._native_orders if plan is None else plan.orders
+            parent = owners.get(protection_root, {})
+            scope = (facts.get("status_client_id"), facts.get("status_connection_epoch"),
+                     facts.get("status_account_generation"))
+            parent_id = facts.get("status_parent_id")
+            if (any(type(value) is not int or value < 0 for value in scope) or scope[0] == 0
+                    or type(parent_id) is not int or parent_id <= 0
+                    or str(parent_id) != str(parent.get("broker_order_id"))
+                    or scope != (parent.get("native_client_id"), parent.get("native_connection_epoch"),
+                                 parent.get("native_account_scope_generation"))):
+                raise ValueError("NATIVE_CACHED_STOP_STATUS_OWNER_CONFLICT")
+        status_perm_id = facts.get("status_perm_id")
+        if retained_perm_id is not None and (
+                facts.get("status_perm_id_conflict") is True or
+                (status_perm_id is not None and
+                 (type(status_perm_id) is not int or status_perm_id != retained_perm_id))):
+            raise ValueError("NATIVE_CACHED_ORDER_STATUS_PERMANENT_ID_CONFLICT")
         # Validate cumulative native evidence before any accounting or
         # protection side effects. Do not truncate fractional quantities
         # or turn a missing/invalid average price into a zero-price fill.
@@ -3834,6 +3872,9 @@ class ExecutionEngine:
             raise ValueError("CACHED_EXECUTION_UPDATE_BINDING_INVALID")
         native_parent, native_life = self._native_protection_owner(order) if plan is None or order.get("protection_parent_order_id") else (None, None)
         if native_parent is not None and total > prior:
+            if order.get("broker_perm_id") is not None:
+                executions = self._native_callback_client().cached_native_executions(int(order["broker_order_id"]))
+                self._require_execution_permanent_id_match(order, executions)
             position = manager.snapshot_positions().get(request.symbol) if manager else None
             registered = self.trade_registry.get_trade(request.symbol, native_parent["request"].get("trader_type") or "UNKNOWN")
             if (position is None or position.relationship_id != (plan.relationship_id if plan is not None else None)
@@ -3891,7 +3932,7 @@ class ExecutionEngine:
                         order["last_accounted_entry_fill_at"] = datetime.now(timezone.utc).isoformat()
                     else:
                         life = self.post_fill_lifecycle.get_trade(order.get("protection_trade_id") or order_id)
-                        qualified_stop = self._qualified_abcd_initial_stop(request)
+                        qualified_stop = self._qualified_initial_stop(request)
                         stop_scope = self._native_scope if qualified_stop else None
                         confirmed_stop = None
                         try:
@@ -5596,7 +5637,7 @@ class ExecutionEngine:
         root_id, entry = roots[0]
         request = BrokerOrderRequest(**entry["request"])
         native_id = entry.get("broker_order_id")
-        if not self._qualified_abcd_initial_stop(request) or not native_id:
+        if request.setup_family_id != "ABCD" or not self._qualified_initial_stop(request) or not native_id:
             return False, "PAPER_RELEASE_SHUTDOWN_ENTRY_ID_UNAVAILABLE"
         native_id = int(native_id)
         client = self._native_callback_client()
