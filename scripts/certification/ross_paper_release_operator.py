@@ -1,11 +1,12 @@
 """Offline planning and bounded invocation of the ordinary Core PAPER runtime."""
 
 import argparse
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.certification.pr1090_terminal_observation_supervisor import runtime_inventory
 from src.config.config_registry import CONFIG_REGISTRY
 from src.ibkr.evidence_safety import write_json
+from src.runtime.process_identity import WindowsProcessHandle, read_process_identity
 
 _DURATION_SECONDS = 900
 _STATE_FILES = ("ibkr_system.db", "order-id.json", "submission-guard.json")
@@ -46,10 +48,40 @@ def require_calibrated_sdk(calibration):
         raise RuntimeError("PAPER_RELEASE_VOLUME_SDK_MISMATCH")
 
 
+def _verified_windows_venv_redirector(stack, pid, executable, base_executable):
+    try:
+        current = read_process_identity(pid)
+        parent = read_process_identity(current["parent_pid"])
+        if (ntpath.normcase(parent["argv"][0]) != ntpath.normcase(executable)
+                or ntpath.normcase(current["argv"][0]) not in {
+                    ntpath.normcase(executable), ntpath.normcase(base_executable)}
+                or not current["argv"][1:]
+                or current["argv"][1:] != parent["argv"][1:]
+                or int(parent["creation_token"].removeprefix("windows-filetime:"))
+                > int(current["creation_token"].removeprefix("windows-filetime:"))):
+            return None
+        handle = WindowsProcessHandle(parent["pid"], parent["creation_token"])
+        stack.callback(handle.close)
+        if handle.poll() is None and ntpath.normcase(handle.image_path()) == ntpath.normcase(executable):
+            return handle
+    except (OSError, RuntimeError, TypeError, ValueError, IndexError, KeyError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def _require_exclusive_process():
-    inventory = runtime_inventory(include_controllers=True, owned_pids=(os.getpid(),))
-    if not inventory["completed"] or inventory["runtimes"]:
-        raise _ReleaseInputError("PAPER_RELEASE_EXCLUSIVE_PROCESS_CHECK_FAILED")
+    pid = os.getpid()
+    with ExitStack() as stack:
+        redirector = None
+        if os.name == "nt" and sys.prefix != sys.base_prefix:
+            # CPython's Windows venv launcher stays alive with this invocation's
+            # argv. Keep its verified process object through the census.
+            redirector = _verified_windows_venv_redirector(stack, pid, sys.executable, sys._base_executable)
+        owned = (pid,) if redirector is None else (pid, redirector.pid)
+        inventory = runtime_inventory(include_controllers=True, owned_pids=owned)
+        if (not inventory["completed"] or inventory["runtimes"]
+                or (redirector is not None and redirector.poll() is not None)):
+            raise _ReleaseInputError("PAPER_RELEASE_EXCLUSIVE_PROCESS_CHECK_FAILED")
 
 
 def _load_reviewed_calendar(calendar, calendar_sha256):

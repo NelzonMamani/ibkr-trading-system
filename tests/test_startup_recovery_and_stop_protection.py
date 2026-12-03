@@ -141,6 +141,79 @@ def test_startup_recovery_flags_unprotected_position_and_skips_restore(capsys) -
         set_config_overrides(None)
 
 
+@pytest.mark.parametrize("retained", [False, True], ids=["empty-lifecycle", "other-symbol-retained"])
+def test_native_live_startup_does_not_adopt_personal_position_with_manual_stop(retained):
+    from copy import deepcopy
+
+    from ibapi.contract import Contract
+    from ibapi.order import Order
+    from ibapi.order_state import OrderState
+
+    from src.config.runtime_config import RunMode
+    from src.core.active_trade_registry import ActiveTradeRegistry
+    from src.execution.execution_providers import IbkrExecutionProvider
+    from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
+    from src.execution.startup_recovery_authority import StartupRecoveryAuthority
+
+    contract = Contract()
+    contract.symbol = "TSLA"
+    contract.conId = 76792991
+    contract.secType = "STK"
+    contract.currency = "USD"
+    position = SimpleNamespace(account="U_TEST", contract=contract, symbol=contract.symbol, position=2, avgCost=180.0)
+
+    manual_stop = Order()
+    manual_stop.account = position.account
+    manual_stop.clientId = 0
+    manual_stop.permId = 4001
+    manual_stop.action = "SELL"
+    manual_stop.orderType = "STP"
+    manual_stop.totalQuantity = 2
+    manual_stop.auxPrice = 175.0
+    status = OrderState()
+    status.status = "Submitted"
+    order = SimpleNamespace(orderId=401, contract=contract, order=manual_stop, orderState=status)
+
+    def mutation_forbidden(*args, **kwargs):
+        pytest.fail("ordinary LIVE startup attempted to mutate an unowned position or order")
+
+    positions, orders, durable = [position], [order], []
+    if retained:
+        owned_position = deepcopy(position)
+        owned_position.symbol = owned_position.contract.symbol = "MSFT"
+        owned_position.contract.conId = 272093
+        owned_order = deepcopy(order)
+        owned_order.orderId = 402
+        owned_order.contract = owned_position.contract
+        owned_order.order.clientId = 71
+        owned_order.order.orderRef = "PROTECT|owned-1"
+        positions.append(owned_position)
+        orders.append(owned_order)
+        durable.append(SimpleNamespace(symbol="MSFT", lifecycle_trade_id="owned-1", stop_price=175.0))
+
+    registry = ActiveTradeRegistry()
+    broker = SimpleNamespace(positions=lambda: positions, open_orders=lambda: orders,
+                             place_order=mutation_forbidden, cancel_order=mutation_forbidden)
+    provider = IbkrExecutionProvider(broker, registry, run_mode=RunMode.LIVE)
+    provider.place_stop_order = mutation_forbidden
+    provider.cancel = mutation_forbidden
+    lifecycle = PostFillLifecycleEngine(run_mode="LIVE", execution_provider=provider)
+    lifecycle_store = SimpleNamespace(recover_open_state=lambda: {"open_loaded": len(durable)},
+                                      get_open_lifecycle_trades=lambda: durable)
+    startup = StartupRecoveryAuthority(run_mode="LIVE", provider=provider,
+                                       post_fill_lifecycle=lifecycle, trade_registry=registry,
+                                       trade_lifecycle_engine=lifecycle_store)
+
+    result = startup.run()
+
+    assert lifecycle.get_trade("recovery:TSLA") is None
+    assert lifecycle.get_trade("owned-1") is None
+    assert registry.snapshot() == []
+    assert result.stops_adopted == 0
+    assert not result.complete
+    assert result.reason == "LIVE_RECOVERY_POSITION_OWNERSHIP_UNVERIFIED"
+
+
 @pytest.mark.parametrize("quantity", [Decimal("0.1"), Decimal("-0.25"), Decimal("1.1")])
 def test_startup_recovery_does_not_adopt_or_repair_a_fractional_snapshot(quantity, monkeypatch):
     from src.core.active_trade_registry import ActiveTradeRegistry

@@ -261,6 +261,57 @@ def test_official_constructor_rejects_nonpaper_execution_mode(monkeypatch, mode)
 
 
 @modern
+@pytest.mark.parametrize("changed", ["runtime_mode", "endpoint", "read_only"])
+@pytest.mark.parametrize("acquire", ["connect", "ensure_connection"])
+def test_official_native_connect_rechecks_current_scope(monkeypatch, tmp_path, changed, acquire):
+    from ibapi.client import EClient
+    from src.config import runtime_config
+
+    mode = "LIVE" if changed == "read_only" else "PAPER"
+    port = 7496 if changed == "read_only" else 7497
+    monkeypatch.setattr(runtime_config, "_resolve_runtime_authority", lambda: (mode, True))
+    monkeypatch.setenv("IBKR_ORDER_ID_STATE_PATH", str(tmp_path / "order-id.json"))
+    client = native_module.IbkrClient("127.0.0.1", port, 71, 1, "LIVE", changed == "read_only")
+    if changed == "runtime_mode":
+        mode = "LIVE"
+    elif changed == "endpoint":
+        client.port = 7496
+    else:
+        client.readonly_enabled = False
+
+    def unexpected_connect(*args):
+        pytest.fail("Unverified scope reached the SDK socket entrypoint")
+
+    monkeypatch.setattr(EClient, "connect", unexpected_connect)
+    with pytest.raises(RuntimeError, match="IBKR_OFFICIAL_SDK_PAPER_SCOPE_UNVERIFIED"):
+        getattr(client, acquire)()
+    assert client._commission_connection_attempts == 0
+    assert client._thread is None
+
+
+@modern
+@pytest.mark.parametrize("mode,port,read_only", [("LIVE", 7496, True), ("PAPER", 7497, False)])
+def test_official_native_connect_hands_the_reviewed_scope_to_sdk(
+        monkeypatch, tmp_path, mode, port, read_only):
+    from ibapi.client import EClient
+    from src.config import runtime_config
+
+    monkeypatch.setattr(runtime_config, "_resolve_runtime_authority", lambda: (mode, not read_only))
+    monkeypatch.setenv("IBKR_ORDER_ID_STATE_PATH", str(tmp_path / "order-id.json"))
+    sdk_calls = []
+    monkeypatch.setattr(EClient, "connect", lambda _, host, port, client_id: sdk_calls.append(
+        (host, port, client_id)))
+    monkeypatch.setattr(native_module.IbkrClient, "_run_loop", lambda owner: owner._connection_event.set())
+    monkeypatch.setattr(native_module.IbkrClient, "reqMarketDataType", lambda *args: None)
+    client = native_module.IbkrClient("127.0.0.1", port, 71, 1, "LIVE", read_only)
+    try:
+        client.connect()
+        assert sdk_calls == [("127.0.0.1", port, 71)]
+    finally:
+        client.disconnect()
+
+
+@modern
 @pytest.mark.parametrize("warning", [False, True])
 @pytest.mark.parametrize("raw", ["9007199254740993", "123.0000000000000000001"])
 def test_official_historical_decoder_requires_end_and_retains_exact_volume(native, monkeypatch, warning, raw):

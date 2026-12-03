@@ -1198,8 +1198,15 @@ class ExecutionEngine:
         # it BEFORE generic recovery can adopt protection or rebuild financial
         # projections from external flat/incomplete facts. A real Core owns a
         # storage engine; storage/read/JSON errors must not become empty state.
-        if (self.run_mode == RunMode.PAPER and self._provider is not None
-                and self._provider.is_live() and self._storage_engine is not None):
+        store = self._storage_engine
+        live_sqlite_journal = (
+            self.run_mode == RunMode.LIVE
+            and isinstance(self._provider, IbkrExecutionProvider)
+            and getattr(store, "enabled", False)
+            and getattr(store, "backend", None) == "sqlite"
+        )
+        if ((self.run_mode == RunMode.PAPER or live_sqlite_journal) and self._provider is not None
+                and self._provider.is_live() and store is not None):
             try:
                 self._load_native_orders()
             except RuntimeError as exc:
