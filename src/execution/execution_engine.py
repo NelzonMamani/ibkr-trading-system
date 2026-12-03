@@ -3094,7 +3094,7 @@ class ExecutionEngine:
             self.paper_entry_capital_required
             and request.setup_family_id in (
                 "ABCD", "MICRO_PULLBACK", "HOD_BREAK", "FIRST_PULLBACK", "KEY_LEVEL_BREAK",
-                "OPENING_RANGE_BREAKOUT", "OPENING_DRIVE",
+                "OPENING_RANGE_BREAKOUT", "OPENING_DRIVE", "CONSOLIDATION_BREAKOUT", "FLAT_TOP_BREAKOUT",
             )
             and request.quantity == 1
             and not request.relationship_context

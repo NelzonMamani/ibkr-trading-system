@@ -682,9 +682,11 @@ def test_official_sdk_ordinary_first_and_key_require_the_owned_structural_stop(
 @pytest.mark.parametrize("candidate,entry_price,stop_price,fill_price,objective", [
     ("OPENING_RANGE_BREAKOUT", 10.30, 9.95, 10.42, "Continuation above the completed opening-range high."),
     ("OPENING_DRIVE", 10.60, 10.47, 10.62, "Continuation of the confirmed opening drive."),
-], ids=["orb", "opening-drive"])
+    ("CONSOLIDATION_BREAKOUT", 10.30, 10.21, 10.43, "Range expansion"),
+    ("FLAT_TOP_BREAKOUT", 10.20, 9.99, 10.27, "Measured range expansion above flat-top resistance"),
+], ids=["orb", "opening-drive", "consolidation", "flat-top"])
 @pytest.mark.parametrize("stop_observation", ["working", "missing", "foreign-account", "foreign-client", "foreign-contract"])
-def test_official_sdk_ordinary_opening_setups_require_the_owned_structural_stop(
+def test_official_sdk_ordinary_breakouts_require_the_owned_structural_stop(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity,
         stop_observation, candidate, entry_price, stop_price, fill_price, objective):
     report = _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_schema_template,
