@@ -1053,7 +1053,72 @@ class ExecutionEngine:
         # Existing test/legacy boundary compatibility, not the live manager API.
         return client if client is not None else getattr(manager, "optional_client", None)
 
-    def _retain_native_request(self, request, *, security_id=None, allocated_native_order_id=None) -> dict:
+    def _native_entry_dispatch_fingerprint(self, request, client, order_id, contract, order) -> str:
+        """Freeze a finalized standalone entry descriptor for local journaling."""
+        from ibapi.common import UNSET_INTEGER
+
+        from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
+
+        scope, identity = self._native_scope, self._native_position_scope_identity
+        if (self.run_mode not in {RunMode.PAPER, RunMode.LIVE}
+                or get_config("RUN_MODE_EFFECTIVE") != self.run_mode.value
+                or not isinstance(client, IbkrClient) or self._native_callback_client() is not client
+                or scope is None or scope[1] is not client
+                or not self._paper_order_scope_fresh(scope, datetime.now(timezone.utc))
+                or not _valid_native_order_allocation(order_id)
+                or type(identity) is not tuple or len(identity) != 3
+                or any(type(part) is not int or part < 0 for part in identity)
+                or identity[0] >= UNSET_INTEGER
+                or client.account_capital_scope(scope[0], request_ids=(order_id,)) != identity):
+            raise RuntimeError("NATIVE_ENTRY_DISPATCH_SCOPE_UNVERIFIED")
+        try:
+            descriptors = IbkrClient.local_native_order_fingerprint(contract, order)
+            if (not self._prospective_decisions_by_order_id.get(request.client_order_id)
+                    or type(request.quantity) is not int or request.quantity <= 0
+                    or request.direction.upper() not in {"LONG", "BUY"} or request.relationship_context
+                    or contract.symbol != request.symbol.upper() or contract.secType != "STK"
+                    or contract.currency != "USD" or type(contract.conId) is not int
+                    or not 0 <= contract.conId < UNSET_INTEGER
+                    or order.account != scope[0] or order.orderRef != request.client_order_id
+                    or order.action != "BUY" or isinstance(order.totalQuantity, bool)
+                    or order.totalQuantity != request.quantity or order.orderType != request.order_type):
+                raise ValueError("Standalone native descriptor does not match the scoped request")
+            if self.run_mode == RunMode.LIVE:
+                limit, stop = Decimal(str(request.limit_price)), Decimal(str(request.stop_loss_price))
+                if (request.strategy_name not in {"RossMomentumStrategyV1", "ross_momentum"}
+                        or request.setup_family_id != "ABCD" or request.quantity != 1 or contract.conId <= 0
+                        or identity[0] <= 0
+                        or request.order_type != "LMT" or request.selected_stop_units
+                        or contract.exchange != "SMART" or order.tif != "DAY" or order.outsideRth is not False
+                        or order.parentId != 0 or order.transmit is not True or request.take_profit_price is not None
+                        or not (limit.is_finite() and stop.is_finite() and 0 < stop < limit)
+                        or Decimal(str(order.lmtPrice)) != limit):
+                    raise ValueError("Unsupported one-share Live entry descriptor")
+            facts = (self.run_mode.value, scope[0], scope[2].isoformat(), identity, order_id,
+                     self._prospective_decisions_by_order_id[request.client_order_id],
+                     json.dumps(asdict(request), sort_keys=True, allow_nan=False), descriptors)
+        except (AttributeError, InvalidOperation, RuntimeError, TypeError, ValueError) as exc:
+            raise RuntimeError("NATIVE_ENTRY_DISPATCH_DESCRIPTOR_UNVERIFIED") from exc
+        return hashlib.sha256(repr(facts).encode("utf-8")).hexdigest()
+
+    def _commit_native_entry_dispatch(self, request, client, order_id, contract, order, prepared) -> dict:
+        # The existing native final admission invokes this under the client
+        # lock. A durable request record conveys no broker or fill authority.
+        current = self._native_entry_dispatch_fingerprint
+        if type(prepared) is not str or current(request, client, order_id, contract, order) != prepared:
+            raise RuntimeError("NATIVE_ENTRY_DISPATCH_PREPARATION_CHANGED")
+        retained = self._retain_native_request(request, security_id=contract.conId,
+            allocated_native_order_id=order_id, dispatch_fingerprint=prepared)
+        try:
+            if current(request, client, order_id, contract, order) != prepared:
+                raise RuntimeError("NATIVE_ENTRY_DISPATCH_PREPARATION_CHANGED")
+        except RuntimeError:
+            self._quarantine_native_update(retained)
+            raise
+        return retained
+
+    def _retain_native_request(self, request, *, security_id=None,
+                               allocated_native_order_id=None, dispatch_fingerprint=None) -> dict:
         self._load_native_orders()
         scope = self._native_scope
         client = self._native_callback_client()
@@ -1086,7 +1151,9 @@ class ExecutionEngine:
             # Preserve the exact attempted identity across an interrupted send.
             # Only the response/callback path binds the broker order separately.
             order["allocated_native_order_id"] = allocated
-        if native_entry:
+        if dispatch_fingerprint is not None:
+            order["native_dispatch_fingerprint"] = dispatch_fingerprint
+        if native_entry or dispatch_fingerprint is not None:
             order["native_account_scope_generation"] = self._native_position_scope_identity[2]
         self._native_orders[request.client_order_id] = order
         self._save_native_orders()  # Before dispatch; lost ack never implies absence.
@@ -2738,15 +2805,19 @@ class ExecutionEngine:
         before_dispatch = None
         dispatch_committed = False
         consume_release = None
+        prepared_dispatch = None
         if paper_entry:
-            def prepare(client, _order_id, contract, native_order):
-                nonlocal before_dispatch, consume_release
+            def prepare(client, order_id, contract, native_order):
+                nonlocal before_dispatch, consume_release, prepared_dispatch
                 try:
                     self._check_native_paper_entry(request, paper_entry_risk, client, contract, native_order, prepare=True)
                     guard = getattr(self, "paper_release_guard", None)
                     if guard is not None:
                         consume_release = guard(
                             request, client, contract, native_order, datetime.now(timezone.utc))
+                    if retain_standalone:
+                        prepared_dispatch = self._native_entry_dispatch_fingerprint(
+                            request, client, order_id, contract, native_order)
                 except RuntimeError as exc:
                     before_dispatch = str(exc)
                     raise
@@ -2762,8 +2833,8 @@ class ExecutionEngine:
                 # Any failure after this point remains uncertain.
                 dispatch_committed = True
                 if retain_standalone:
-                    standalone = self._retain_native_request(
-                        request, security_id=contract.conId, allocated_native_order_id=order_id)
+                    standalone = self._commit_native_entry_dispatch(
+                        request, client, order_id, contract, native_order, prepared_dispatch)
                     self._check_native_paper_entry(request, paper_entry_risk, client, contract, native_order)
                 if consume_release is not None:
                     consume_release()
@@ -4072,6 +4143,7 @@ class ExecutionEngine:
         committed = self._selected_committed_order(order_id)
         allocated = order.get("allocated_native_order_id")
         if (allocated != committed.get("allocated_native_order_id")
+                or order.get("native_dispatch_fingerprint") != committed.get("native_dispatch_fingerprint")
                 or (allocated is not None and order.get("broker_order_id") not in (None, allocated))):
             raise ValueError("NATIVE_ORDER_RETAINED_BINDING_CHANGED")
         if any(order.get(key) != committed.get(key) for key in
