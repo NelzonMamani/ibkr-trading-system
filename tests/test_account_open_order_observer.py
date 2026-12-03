@@ -167,6 +167,7 @@ def test_observer_cannot_bind_orders_or_turn_into_an_execution_client(observer):
     "present", "zero-filled", "duplicate", "missing-filled", "missing-remaining",
     "wrong-client", "wrong-parent", "wrong-perm", "other-status", "wrong-total",
     "conflicting-duplicate", "conflicting-scalar", "decimal-excess", "raw-only", "late",
+    "unidentified-conflict", "unidentified-duplicate", "unidentified-only", "different-owner",
 ])
 def test_native_status_requires_same_read_and_explicit_wire_quantities(observer, monkeypatch, case):
     from ibapi.decoder import Decoder
@@ -175,7 +176,7 @@ def test_native_status_requires_same_read_and_explicit_wire_quantities(observer,
     decoder = Decoder(observer, 200)
     facts = dict(orderId=8, clientId=71, parentId=7, permId=1008,
                  status="PreSubmitted", filled="0.25", remaining="0.75")
-    if case == "zero-filled":
+    if case in ("zero-filled", "unidentified-conflict", "different-owner"):
         facts.update(filled="0", remaining="1")
     if case == "missing-filled":
         del facts["filled"]
@@ -187,6 +188,8 @@ def test_native_status_requires_same_read_and_explicit_wire_quantities(observer,
         facts["parentId"] = 6
     if case == "wrong-perm":
         facts["permId"] = 2008
+    if case == "unidentified-only":
+        del facts["permId"]
     if case == "other-status":
         facts["status"] = "Submitted"
     if case == "wrong-total":
@@ -213,6 +216,15 @@ def test_native_status_requires_same_read_and_explicit_wire_quantities(observer,
             decode(proto.OrderStatus(**facts).SerializeToString())
         if case == "conflicting-scalar":
             client.orderStatus(8, "PreSubmitted", 0, 1, 0, 1008, 7, 0, 71, "")
+        if case in ("unidentified-conflict", "unidentified-duplicate"):
+            unidentified = {key: value for key, value in facts.items() if key != "permId"}
+            if case == "unidentified-conflict":
+                unidentified.update(status="Filled", filled="1", remaining="0")
+            decode(proto.OrderStatus(**unidentified).SerializeToString())
+            # Repeating the original attested value must not erase a dispute.
+            decode(proto.OrderStatus(**facts).SerializeToString())
+        if case == "different-owner":
+            decode(proto.OrderStatus(**{**facts, "permId": 2008}).SerializeToString())
         if case != "late":
             client.openOrderEnd()
 
@@ -222,6 +234,7 @@ def test_native_status_requires_same_read_and_explicit_wire_quantities(observer,
     assert snapshot.status == "COMPLETE"
     row, = snapshot.rows
     assert row.total_quantity == Decimal("1")
-    expected = {"present": ("0.25", "0.75"), "duplicate": ("0.25", "0.75"), "zero-filled": ("0", "1")}.get(case)
+    expected = {"present": ("0.25", "0.75"), "duplicate": ("0.25", "0.75"),
+                "unidentified-duplicate": ("0.25", "0.75"), "zero-filled": ("0", "1")}.get(case)
     pair = (row.filled_quantity, row.remaining_quantity)
     assert pair == ((None, None) if expected is None else tuple(map(Decimal, expected)))

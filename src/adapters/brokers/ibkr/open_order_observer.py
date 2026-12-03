@@ -108,7 +108,7 @@ class AccountOpenOrderObserver(IbkrClient):
             capture = self._all_order_capture = {
                 "account": expected_account, "scope": scope, "deadline": deadline,
                 "event": threading.Event(), "rows": {}, "status": "PARTIAL", "completed_at": None,
-                "quantities": {},
+                "quantities": {}, "status_by_api": {},
             }
             self._all_order_send_thread = threading.current_thread()
             try:
@@ -127,7 +127,7 @@ class AccountOpenOrderObserver(IbkrClient):
                     status = "TIMEOUT" if capture["status"] == "PARTIAL" else capture["status"]
                     return BrokerOpenOrderResult(status=status)
                 return BrokerOpenOrderResult(
-                    rows=tuple(_attach_status_quantities(row, capture["quantities"])
+                    rows=tuple(_attach_status_quantities(row, capture["quantities"], capture["status_by_api"])
                                for row in capture["rows"].values()),
                     status="COMPLETE", account=expected_account,
                     completed_at=capture["completed_at"], scope_identity=scope)
@@ -169,13 +169,14 @@ class AccountOpenOrderObserver(IbkrClient):
         self._record_status_quantities(permId, orderId, clientId, parentId, status, filled, remaining)
 
     def orderStatusProtoBuf(self, message):
-        if OrderStatus is None or type(message) is not OrderStatus or not message.HasField("permId"):
+        if OrderStatus is None or type(message) is not OrderStatus:
             return
         # The SDK's scalar projection may substitute defaults for absent fields.
         # Only the raw message can attest the presence of zero or another value.
         values = [getattr(message, field) if message.HasField(field) else None
                   for field in ("orderId", "clientId", "parentId", "status", "filled", "remaining")]
-        self._record_status_quantities(message.permId, *values, wire_present=True)
+        perm_id = message.permId if message.HasField("permId") else None
+        self._record_status_quantities(perm_id, *values, wire_present=True)
 
     def _record_status_quantities(self, perm_id, order_id, client_id, parent_id, status,
                                   filled, remaining, *, wire_present=False):
@@ -185,9 +186,21 @@ class AccountOpenOrderObserver(IbkrClient):
                 self._all_order_unsolicited = True
                 return
             if type(perm_id) is not int or not 0 < perm_id < UNSET_LONG:
-                return
+                perm_id = None
+            api_identity = _status_api_identity(order_id, client_id, parent_id)
             facts = (_status_quantities(order_id, client_id, parent_id, status, filled, remaining)
-                     if capture["status"] == "PARTIAL" else None)
+                     if api_identity is not None and capture["status"] == "PARTIAL" else None)
+            if api_identity is not None:
+                previous_id, previous_facts = capture["status_by_api"].get(api_identity, (perm_id, facts))
+                # An unresolved callback can disprove working size through
+                # its exact API identity. It can never attest a permanent ID.
+                same_owner = perm_id is None or previous_id is None or perm_id == previous_id
+                capture["status_by_api"][api_identity] = (
+                    previous_id if previous_id is not None else perm_id,
+                    facts if same_owner and facts == previous_facts else None,
+                )
+            if perm_id is None:
+                return
             previous, raw_seen, scalar_seen = capture["quantities"].get(perm_id, (facts, False, False))
             # An identical replay is harmless. A disagreement stays unknown,
             # including when another callback follows the end marker. The SDK
@@ -233,10 +246,16 @@ class AccountOpenOrderObserver(IbkrClient):
                 capture["event"].set()
 
 
+def _status_api_identity(order_id, client_id, parent_id):
+    identity = (order_id, client_id, parent_id)
+    if (any(type(value) is not int or value in (common.UNSET_INTEGER, UNSET_LONG) for value in identity)
+            or client_id < 0):
+        return None
+    return identity
+
+
 def _status_quantities(order_id, client_id, parent_id, status, filled, remaining):
-    if (any(type(value) is not int or value in (common.UNSET_INTEGER, UNSET_LONG)
-            for value in (order_id, client_id, parent_id))
-            or client_id < 0 or type(status) is not str or not status.strip()
+    if (type(status) is not str or not status.strip()
             or type(filled) is bool or type(remaining) is bool):
         return None
     try:
@@ -250,9 +269,11 @@ def _status_quantities(order_id, client_id, parent_id, status, filled, remaining
     return _OrderStatusQuantities(order_id, client_id, parent_id, status.strip().upper(), filled, remaining)
 
 
-def _attach_status_quantities(row, observations):
+def _attach_status_quantities(row, observations, api_observations):
     facts, raw_seen, scalar_seen = observations.get(row.perm_id, (None, False, False))
+    api_identity = (row.order_id, row.client_id, row.parent_id)
     if (not (raw_seen and scalar_seen) or facts is None
+            or api_observations.get(api_identity) != (row.perm_id, facts)
             or (facts.order_id, facts.client_id, facts.parent_id, facts.status)
             != (row.order_id, row.client_id, row.parent_id, row.status.strip().upper())):
         return row
