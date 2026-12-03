@@ -3095,6 +3095,7 @@ class ExecutionEngine:
             and request.setup_family_id in (
                 "ABCD", "MICRO_PULLBACK", "HOD_BREAK", "FIRST_PULLBACK", "KEY_LEVEL_BREAK",
                 "OPENING_RANGE_BREAKOUT", "OPENING_DRIVE", "CONSOLIDATION_BREAKOUT", "FLAT_TOP_BREAKOUT",
+                "CUP_HANDLE", "EMA_PULLBACK", "VWAP_PULLBACK", "TREND_CONTINUATION_STAIR_STEP",
             )
             and request.quantity == 1
             and not request.relationship_context
