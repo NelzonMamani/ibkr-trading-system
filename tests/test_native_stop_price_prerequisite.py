@@ -1490,6 +1490,9 @@ def _pristine_native_quote_facts(h, monkeypatch, row):
         currency=supplied.contract.currency,instrument_type=supplied.contract.secType,
         local_symbol=supplied.contract.localSymbol), transport
 
+_CONTINUATION_SOURCE_FAMILIES = {'CUP_HANDLE', 'EMA_PULLBACK', 'VWAP_PULLBACK', 'TREND_CONTINUATION_STAIR_STEP'}
+
+
 def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candidate='PMH'):
     """Reuse raw source observations; child owners determine selection and admission."""
     import json
@@ -1530,6 +1533,12 @@ def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candida
         from test_joined_core_pmh_readonly import flat_top_joined
         raw_facts = flat_top_joined
         last, previous, bid, ask = 10.27, 9.2, 10.26, 10.28
+    elif candidate in _CONTINUATION_SOURCE_FAMILIES:
+        from test_joined_core_pmh_readonly import (cup_joined, indicator_pullback_joined,
+            stair_step_joined, vwap_pullback_joined)
+        raw_facts = {'CUP_HANDLE': cup_joined, 'EMA_PULLBACK': indicator_pullback_joined,
+            'VWAP_PULLBACK': vwap_pullback_joined, 'TREND_CONTINUATION_STAIR_STEP': stair_step_joined}[candidate]
+        last = previous = bid = ask = None
     else:
         raw_facts = pmh_joined
         last, previous, bid, ask = 10.53, 9.4, 10.52, 10.54
@@ -1542,10 +1551,12 @@ def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candida
     # from a desired percentage/RVOL score: PMH PAPER's previous9.4 and the
     # PR1051 external provider's explicit ADV200000/window20.
     external_rows = deepcopy(h.rows)
+    row = external_rows['JPM']
+    if candidate in _CONTINUATION_SOURCE_FAMILIES:
+        last, previous, bid, ask = (row[key] for key in ('last_price', 'prev_close', 'bid', 'ask'))
     raw_provider = _RuntimeProvider([dict(symbol='JPM',last=last,prev_close=previous,
         bid=bid,ask=ask,volume=2_000_000,avg_volume=200_000,float_shares=8_000_000)])
     quote = h.c.provider.refresh_quote('JPM')
-    row = external_rows['JPM']
     adv,window = raw_provider.get_average_daily_volume('JPM',20)
     stats = raw_provider.get_intraday_stats('JPM')
     row.update(prev_close=raw_provider.get_previous_rth_close('JPM'),
@@ -3016,16 +3027,27 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
         entry_price, stop_price, fill_price, stop_fill_price = (10.30, 10.21, 10.43, 10.20)
     elif candidate == 'FLAT_TOP_BREAKOUT':
         entry_price, stop_price, fill_price, stop_fill_price = (10.20, 9.99, 10.27, 9.98)
+    elif candidate == 'CUP_HANDLE':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.54, 10.30, 10.55, 10.29)
+    elif candidate == 'EMA_PULLBACK':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.50, 10.29, 10.53, 10.28)
+    elif candidate == 'VWAP_PULLBACK':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.76, 10.23, 10.80, 10.22)
+    elif candidate == 'TREND_CONTINUATION_STAIR_STEP':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.64, 10.34, 10.68, 10.33)
     else:
         entry_price, stop_price, fill_price, stop_fill_price = (10.3, 10.2897, 10.53, 10.28)
     facts['paper_memory_plan']=dict(account=account,client_id=999,epoch=0,symbol='JPM',
         con_id=123,currency='USD',exchange='SMART',entry_price=entry_price,stop_price=stop_price,
         fill_price=fill_price,stop_fill_price=stop_fill_price)
     if candidate in {'ABCD', 'MICRO_PULLBACK', 'HOD_BREAK', 'FIRST_PULLBACK', 'OPENING_RANGE_BREAKOUT',
-                     'OPENING_DRIVE', 'CONSOLIDATION_BREAKOUT', 'FLAT_TOP_BREAKOUT'}:
+                     'OPENING_DRIVE', 'CONSOLIDATION_BREAKOUT', 'FLAT_TOP_BREAKOUT',
+                     'CUP_HANDLE', 'EMA_PULLBACK', 'VWAP_PULLBACK'}:
         facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=stop_price)
     elif candidate == 'KEY_LEVEL_BREAK':
         facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=entry_price)
+    elif candidate == 'TREND_CONTINUATION_STAIR_STEP':
+        facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=10.24)
     if bounded_entry:
         facts['paper_memory_plan'].update(entry_order_type='LMT', entry_spend=11.50)
     stamp=datetime.fromisoformat(facts['now'])
@@ -3060,6 +3082,10 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
     if candidate == 'OPENING_RANGE_BREAKOUT':
         source = facts['candidate_observations']['JPM']
         facts['paper_cycle_steps'][0]['market_quote'].update(bid=source['bid'], ask=source['ask'])
+    elif candidate in _CONTINUATION_SOURCE_FAMILIES:
+        source = facts['candidate_observations']['JPM']
+        facts['paper_cycle_steps'][0]['market_quote'].update(
+            last_price=source['last_price'], bid=source['bid'], ask=source['ask'])
     return facts
 
 

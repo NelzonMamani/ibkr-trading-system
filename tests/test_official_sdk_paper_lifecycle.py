@@ -679,19 +679,28 @@ def test_official_sdk_ordinary_first_and_key_require_the_owned_structural_stop(
         no_external_activity, stop_observation, candidate, entry_price, stop_price, invalidation)
 
 
-@pytest.mark.parametrize("candidate,entry_price,stop_price,fill_price,objective", [
-    ("OPENING_RANGE_BREAKOUT", 10.30, 9.95, 10.42, "Continuation above the completed opening-range high."),
-    ("OPENING_DRIVE", 10.60, 10.47, 10.62, "Continuation of the confirmed opening drive."),
-    ("CONSOLIDATION_BREAKOUT", 10.30, 10.21, 10.43, "Range expansion"),
-    ("FLAT_TOP_BREAKOUT", 10.20, 9.99, 10.27, "Measured range expansion above flat-top resistance"),
-], ids=["orb", "opening-drive", "consolidation", "flat-top"])
+@pytest.mark.parametrize("candidate,entry_price,stop_price,invalidation,fill_price,session_phase,objective", [
+    ("OPENING_RANGE_BREAKOUT", 10.30, 9.95, 9.95, 10.42, "OPENING_0_30",
+     "Continuation above the completed opening-range high."),
+    ("OPENING_DRIVE", 10.60, 10.47, 10.47, 10.62, "OPENING_0_30", "Continuation of the confirmed opening drive."),
+    ("CONSOLIDATION_BREAKOUT", 10.30, 10.21, 10.21, 10.43, "OPENING_0_30", "Range expansion"),
+    ("FLAT_TOP_BREAKOUT", 10.20, 9.99, 9.99, 10.27, "OPENING_0_30", "Measured range expansion above flat-top resistance"),
+    ("CUP_HANDLE", 10.54, 10.30, 10.30, 10.55, "OPENING_0_30",
+     "Continuation above the measured cup resistance after handle confirmation."),
+    ("EMA_PULLBACK", 10.50, 10.29, 10.29, 10.53, "MORNING",
+     "Continuation after the confirmed pullback and reclaim of EMA support."),
+    ("VWAP_PULLBACK", 10.76, 10.23, 10.23, 10.80, "MORNING",
+     "Continuation after the confirmed pullback and reclaim of VWAP."),
+    ("TREND_CONTINUATION_STAIR_STEP", 10.64, 10.34, 10.24, 10.68, "MORNING",
+     "Continuation of the confirmed stair-step trend."),
+], ids=["orb", "opening-drive", "consolidation", "flat-top", "cup-handle", "ema", "vwap", "stair-step"])
 @pytest.mark.parametrize("stop_observation", ["working", "missing", "foreign-account", "foreign-client", "foreign-contract"])
-def test_official_sdk_ordinary_breakouts_require_the_owned_structural_stop(
+def test_official_sdk_ordinary_standalone_requires_the_owned_structural_stop(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity,
-        stop_observation, candidate, entry_price, stop_price, fill_price, objective):
+        stop_observation, candidate, entry_price, stop_price, invalidation, fill_price, session_phase, objective):
     report = _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_schema_template,
-        no_external_activity, stop_observation, candidate, entry_price, stop_price, stop_price,
-        session_phase="OPENING_0_30")
+        no_external_activity, stop_observation, candidate, entry_price, stop_price, invalidation,
+        session_phase=session_phase)
     ack, filled, *_ = report["cycles"]
     entry = report["synthetic_memory_dispatches"][0]
     root = entry["root_id"]
