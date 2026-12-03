@@ -310,6 +310,41 @@ def test_official_sdk_ambiguous_entry_retains_allocated_id_without_binding_respo
     assert no_external_activity == []
 
 
+@pytest.mark.parametrize("valid", [True, False], ids=["last-encodable", "sdk-unset-sentinel"])
+def test_official_sdk_native_order_allocation_boundary(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, valid):
+    from ibapi.common import UNSET_INTEGER
+
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
+    facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:1]
+    allocated = UNSET_INTEGER - 1 if valid else UNSET_INTEGER
+    facts["paper_entry_allocation_boundary"] = allocated
+
+    def with_native_allocation(source):
+        return _replace_once(
+            _official_child_source(source), "        official_memory_exchange = memory_place_order",
+            "        official_memory_exchange = memory_place_order\n"
+            "        client.reserve_order_id = lambda: facts['paper_entry_allocation_boundary']",
+        )
+
+    report = _run_modern_tape(
+        monkeypatch, tmp_path, runtime_schema_template, facts, adapt_source=with_native_allocation)
+    cycle, = report["cycles"]
+    state = cycle["engine"]
+    if valid:
+        entry, = report["synthetic_memory_dispatches"]
+        assert entry["native_id"] == allocated
+        retained = entry["committed_before_ack"]["orders"][entry["root_id"]]
+        assert retained["allocated_native_order_id"] == str(allocated)
+        assert retained["broker_order_id"] is None
+    else:
+        assert report["sdk_attempts"] == report["official_encoded_orders"] == []
+        assert not any(row["mutation"] for row in report["wire_attempts"])
+        assert state["native_state"] is None and state["native_orders"] == {}
+        assert report["native_after_cycle"] is None
+    assert not state["position_records"] and not state["registry"] and no_external_activity == []
+
+
 @pytest.mark.parametrize("outcome", ["cancelled", "fill_during_cancel", "missing_terminal", "wrong_client_cancel"])
 def test_official_sdk_controlled_shutdown_requires_confirmed_cancel_or_owned_protection(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, outcome):

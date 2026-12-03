@@ -61,6 +61,12 @@ from src.models.risk_decision import DECISION_ARTIFACT_MISSING
 from src.sim.price_feed import DeterministicPriceFeed, PriceFeed
 
 
+def _valid_native_order_allocation(order_id):
+    from ibapi.common import UNSET_INTEGER
+
+    return type(order_id) is int and 0 < order_id < UNSET_INTEGER
+
+
 def _p02_detach(value):
     if isinstance(value, dict):
         return MappingProxyType({key: _p02_detach(item) for key, item in value.items()})
@@ -1063,7 +1069,7 @@ class ExecutionEngine:
         native_entry = self.paper_entry_capital_required
         allocated = None
         if native_entry or allocated_native_order_id is not None:
-            if type(allocated_native_order_id) is not int or not 0 < allocated_native_order_id < 2 ** 31:
+            if not _valid_native_order_allocation(allocated_native_order_id):
                 raise RuntimeError("NATIVE_ORDER_ALLOCATION_INVALID")
             allocated = str(allocated_native_order_id)
             if any(allocated in (owner.get("allocated_native_order_id"), str(owner.get("broker_order_id")))
