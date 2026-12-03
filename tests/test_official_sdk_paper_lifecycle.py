@@ -406,13 +406,31 @@ def test_official_sdk_controlled_shutdown_requires_confirmed_cancel_or_owned_pro
 ])
 def test_official_sdk_ordinary_hod_requires_the_owned_structural_stop(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, stop_observation):
-    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="HOD_BREAK")
+    _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_schema_template,
+        no_external_activity, stop_observation, "HOD_BREAK", 10.30, 10.20, 10.20)
+
+
+@pytest.mark.parametrize("candidate,entry_price,stop_price,invalidation", [
+    ("FIRST_PULLBACK", 10.42, 10.15, 10.15),
+    ("KEY_LEVEL_BREAK", 11.00, 10.88, 11.00),
+], ids=["first-pullback", "key-level"])
+@pytest.mark.parametrize("stop_observation", ["working", "foreign-account", "foreign-contract"])
+def test_official_sdk_ordinary_first_and_key_require_the_owned_structural_stop(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity,
+        stop_observation, candidate, entry_price, stop_price, invalidation):
+    _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_schema_template,
+        no_external_activity, stop_observation, candidate, entry_price, stop_price, invalidation)
+
+
+def _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_schema_template,
+        no_external_activity, stop_observation, candidate, entry_price, stop_price, invalidation):
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate=candidate)
     monkeypatch.setenv("FORCE_SESSION", "RTH_OPEN")
     facts["paper_initial_stop_perm_id"] = 540_000_123
     if stop_observation != "working":
         facts["paper_initial_stop_observation"] = stop_observation
         ack, filled, repeated, *_ = facts["paper_cycle_steps"]
-        repeated.update(name="REPLAY_WITHOUT_VERIFIED_HOD_STOP", open_orders=[], executions=filled["executions"])
+        repeated.update(name="REPLAY_WITHOUT_VERIFIED_STANDALONE_STOP", open_orders=[], executions=filled["executions"])
         facts["paper_cycle_steps"] = [ack, filled, repeated]
     report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
 
@@ -421,11 +439,13 @@ def test_official_sdk_ordinary_hod_requires_the_owned_structural_stop(
     ack, filled, *later = report["cycles"]
     assert report["decision_artifacts"][0]["session_phase"] == "RTH_OPEN"
     request = ack["native"]["orders"][root]["request"]
-    assert request["setup_family_id"] == "HOD_BREAK" and request["invalidation_level"] == 10.20
+    assert request["setup_family_id"] == candidate and request["invalidation_level"] == invalidation
+    risk = report["risk_evaluations"][0]
+    assert risk["decision"]["allowed"] and risk["intent"]["entry_price"] == entry_price
     assert request["quantity"] == stop["order"]["totalQuantity"] == 1
     assert stop["contract"]["conId"] == facts["paper_memory_plan"]["con_id"]
     assert stop["order"]["account"] == facts["account"]
-    assert stop["order"]["auxPrice"] == 10.20
+    assert request["stop_loss_price"] == stop["order"]["auxPrice"] == stop_price
     assert stop["order"]["parentId"] == entry["native_id"]
     assert stop["order"]["orderRef"] == "PROTECT|" + root
     assert report["mutation_attempts"] == dict(place=2, modify=0, cancel=0)
