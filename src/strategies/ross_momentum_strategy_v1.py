@@ -2912,7 +2912,10 @@ class RossMomentumStrategyV1(BaseStrategy):
 
     def _session_guard_passed(self, *, symbol: str, pattern: str, session_label: str) -> bool:
         allowed_sessions = self._session_allowlist_by_pattern.get(pattern)
-        actual_session = "REGULAR" if session_label in {"REG", "RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE", "REGULAR"} else session_label
+        regular = session_label in {"REG", "RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE", "REGULAR"}
+        if pattern == "P_ORB":
+            regular = regular or session_label in {"OPENING_0_30", "MORNING"}
+        actual_session = "REGULAR" if regular else session_label
         if not allowed_sessions:
             passed = True
         else:

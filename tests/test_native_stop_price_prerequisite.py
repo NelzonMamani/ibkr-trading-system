@@ -1514,6 +1514,10 @@ def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candida
         from test_joined_core_pmh_readonly import key_joined
         raw_facts = key_joined
         last, previous, bid, ask = 11.02, 9.8, 11.01, 11.03
+    elif candidate == 'OPENING_RANGE_BREAKOUT':
+        from test_joined_core_pmh_readonly import orb_joined
+        raw_facts = orb_joined
+        last, previous, bid, ask = 10.42, 9.3, 10.4175, 10.4225
     else:
         raw_facts = pmh_joined
         last, previous, bid, ask = 10.53, 9.4, 10.52, 10.54
@@ -2992,12 +2996,14 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
         entry_price, stop_price, fill_price, stop_fill_price = (10.42, 10.15, 10.55, 10.14)
     elif candidate == 'KEY_LEVEL_BREAK':
         entry_price, stop_price, fill_price, stop_fill_price = (11.00, 10.88, 11.02, 10.87)
+    elif candidate == 'OPENING_RANGE_BREAKOUT':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.30, 9.95, 10.42, 9.94)
     else:
         entry_price, stop_price, fill_price, stop_fill_price = (10.3, 10.2897, 10.53, 10.28)
     facts['paper_memory_plan']=dict(account=account,client_id=999,epoch=0,symbol='JPM',
         con_id=123,currency='USD',exchange='SMART',entry_price=entry_price,stop_price=stop_price,
         fill_price=fill_price,stop_fill_price=stop_fill_price)
-    if candidate in {'ABCD', 'MICRO_PULLBACK', 'HOD_BREAK', 'FIRST_PULLBACK'}:
+    if candidate in {'ABCD', 'MICRO_PULLBACK', 'HOD_BREAK', 'FIRST_PULLBACK', 'OPENING_RANGE_BREAKOUT'}:
         facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=stop_price)
     elif candidate == 'KEY_LEVEL_BREAK':
         facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=entry_price)
@@ -3032,6 +3038,9 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
         # time advances without renewing the economic fill timestamp.
         step('FLAT_DUPLICATE_REPLAY',4,owned=False,open_orders=[],executions=[protective],last=stop_fill_price),
     ]
+    if candidate == 'OPENING_RANGE_BREAKOUT':
+        source = facts['candidate_observations']['JPM']
+        facts['paper_cycle_steps'][0]['market_quote'].update(bid=source['bid'], ask=source['ask'])
     return facts
 
 

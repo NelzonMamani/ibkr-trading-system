@@ -6,7 +6,7 @@ No prepared Focus, PatternResult, canonical contract, artifact or RiskDecision.
 """
 from copy import deepcopy
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from types import SimpleNamespace as NS
 import pytest
 
@@ -1030,11 +1030,14 @@ def test_joined_flat_top_keeps_genuine_key_competition(reassessment,monkeypatch,
 
 def orb_joined(reassessment,monkeypatch,tmp_path,*,position_case='complete_empty',news_fault='none',peer=False,market_fault='none',runtime_options=None):
     from test_orb_pattern import _base_inputs
-    # Use the native fixed UTC opening window; external clock precedes news/cache
+    from src.utils.time_utils import to_ny_time
+    # Use the exchange opening window; external clock precedes news/cache
     # acquisition too. No prepared range, MACD, PatternResult or selected family.
+    observed = to_ny_time(reassessment.life.clock.current).replace(
+        hour=9, minute=36, second=30, microsecond=0).astimezone(timezone.utc)
     h=pmh_joined(reassessment,monkeypatch,tmp_path,position_case=position_case,
-        news_fault=news_fault,peer=peer,clock_time=(14,36,30),runtime_options=runtime_options)
-    h.orb_pre_history=True
+        news_fault=news_fault,peer=peer,clock_time=(observed.hour, observed.minute, observed.second),
+        runtime_options=runtime_options)
     monkeypatch.setattr('src.strategies.common.patterns.pattern_orb._ORB_RANGE_LOCK',{})
     rows=[(10.,10.05,9.98,10.,900)]*44+[
         (b.open,b.high,b.low,b.close,b.volume) for b in _base_inputs().candles]
@@ -1042,10 +1045,10 @@ def orb_joined(reassessment,monkeypatch,tmp_path,*,position_case='complete_empty
     h.streams.clear()
     for tf,step in (('1m',60),('5m',300)):
         h.streams[tf]=_candles(rows,step_seconds=step,end=end-timedelta(seconds=step))
-    from src.utils.time_utils import to_ny_time
     pre_peak=to_ny_time(h.life.clock.current).replace(hour=9,minute=29,second=0,microsecond=0).astimezone(timezone.utc)
     # The existing external PRE12 declaration now has a completed minute
     # witness; its overlapping context bar must describe the same tape.
+    h.streams['1m']=[replace(b,high=12.,low=9.8) if b.timestamp==pre_peak else b for b in h.streams['1m']]
     h.streams['5m']=[replace(b,high=max(b.high,12.),low=min(b.low,9.8))
         if b.timestamp<=pre_peak<b.timestamp+timedelta(minutes=5) else b for b in h.streams['5m']]
     h.streams['10s']=_candles([(10.23,10.29,10.22,10.26,100)]*29+
@@ -1093,6 +1096,8 @@ def orb_joined(reassessment,monkeypatch,tmp_path,*,position_case='complete_empty
 @pytest.mark.parametrize('position_case',['complete_empty','complete_matched'])
 @pytest.mark.parametrize('market_fault',['none','forming_execution','zero_volume_execution'])
 def test_joined_orb_native_selected_handoff(reassessment,monkeypatch,tmp_path,capsys,position_case,market_fault):
+    from src.utils.time_utils import to_ny_time
+
     h=orb_joined(reassessment,monkeypatch,tmp_path,position_case=position_case,market_fault=market_fault)
     out=cycles(h,capsys)
     source,results=h.registry_batches[-1]
@@ -1118,7 +1123,7 @@ def test_joined_orb_native_selected_handoff(reassessment,monkeypatch,tmp_path,ca
     assert len(h.strategy._pattern_registry.patterns)==33
     assert [p.pattern_id for p in h.strategy._pattern_registry.patterns]==[
         p.pattern_id for p in RossPatternRegistry().patterns]
-    opening=[b for b in source.candles if b.timestamp.hour==14 and 30<=b.timestamp.minute<=34]
+    opening=[b for b in source.candles if time(9,30)<=to_ny_time(b.timestamp).time()<time(9,35)]
     assert len(opening)==5 and all(b.timestamp+timedelta(minutes=1)<=source.observed_at_utc for b in opening)
     assert (max(b.high for b in opening),min(b.low for b in opening))==(10.3,9.95)
     assert source.candles[-1].close>orb.trigger_level and source.candles[-1].volume>sum(b.volume for b in source.candles[:5])/5
