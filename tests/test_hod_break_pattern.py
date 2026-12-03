@@ -274,19 +274,20 @@ def test_hod_preserves_native_liquidity_trend_volume_and_shape_laws():
 
 
 @pytest.mark.parametrize('fault',['none','gap','duplicate','short','old','delayed','invalid_early_ohlc'])
-def test_runtime_acquisition_keeps_full_rth_reference_separate_from_rolling_inputs(monkeypatch,fault):
+@pytest.mark.parametrize('session,elapsed',[('RTH_MID',185),('MORNING',90)])
+def test_runtime_acquisition_keeps_full_rth_reference_separate_from_rolling_inputs(monkeypatch,fault,session,elapsed):
     from dataclasses import replace
     from datetime import datetime,timedelta,timezone
     from src.strategies.ross_momentum.patterns import pattern_trace as trace
     start=datetime(2026,10,20,13,30,tzinfo=timezone.utc)
-    now=start+timedelta(minutes=185,seconds=30)
+    now=start+timedelta(minutes=elapsed,seconds=30)
     fetch_clock=[now]
     class Clock(datetime):
         @classmethod
         def now(cls,tz=None):return fetch_clock[0]
     monkeypatch.setattr(trace,'datetime',Clock)
     base=_inputs().candles[-1]
-    bars=[replace(base,timestamp=start+timedelta(minutes=i)) for i in range(186)]
+    bars=[replace(base,timestamp=start+timedelta(minutes=i)) for i in range(elapsed+1)]
     bars[3]=replace(bars[3],high=12.)
     bars[-1]=replace(bars[-1],high=99.) # Forming source cannot establish HOD.
     calls=[]
@@ -307,7 +308,7 @@ def test_runtime_acquisition_keeps_full_rth_reference_separate_from_rolling_inpu
     row=dict(last_price=10.52,volume=1000000,prior_close=9.8,float_millions=8.,rvol=3.,
         bid=10.51,ask=10.53,spread=.02)
     inputs,_=trace.build_runtime_pattern_inputs(symbol='HODH',row=row,snapshot=None,
-        session_label='RTH_MID',session_phase='RTH_MID')
+        session_label=session,session_phase=session)
     assert inputs is not None and inputs.observed_at_utc==now
     assert inputs.levels.established_rth_hod==(12. if fault in {'none','delayed'} else None)
     assert len(inputs.candles)==50
@@ -319,13 +320,13 @@ def test_runtime_acquisition_keeps_full_rth_reference_separate_from_rolling_inpu
         assert not rejected.detected and rejected.rejection_reason=='FUTURE_CANDLE_DATA'
     assert [tf for tf,_ in calls]==['10s','1m','5m']
     assert calls[0][1]==120 and calls[2][1]==50
-    assert calls[1][1]>=186 and calls[1][1]<=392
+    assert elapsed+1<=calls[1][1]<=392
     if fault=='none':
         # Identical external rolling tail, real builder: only the separately
         # authorized complete-RTH reference may change, never legacy geometry.
         fault='short'
         rolling,_=trace.build_runtime_pattern_inputs(symbol='HODH',row=row,snapshot=None,
-            session_label='RTH_MID',session_phase='RTH_MID')
+            session_label=session,session_phase=session)
         assert inputs.levels.rth_open_price==bars[0].open
         assert inputs.levels.rth_open_timestamp==start
         assert rolling.levels.rth_open_price is rolling.levels.rth_open_timestamp is None
@@ -342,7 +343,10 @@ def test_runtime_acquisition_keeps_full_rth_reference_separate_from_rolling_inpu
 
 @pytest.mark.parametrize('stamp,session,expected',[
     ('2026-10-20T13:29:59+00:00','PRE',50),
+    ('2026-10-20T15:00:00+00:00',123,50),
     ('2026-10-20T13:30:00+00:00','RTH_OPEN',50),
+    ('2026-10-20T13:45:00+00:00','OPENING_0_30',50),
+    ('2026-10-20T15:00:00+00:00','MORNING',92),
     ('2026-10-20T14:30:01+00:00','RTH_MID',62),
     ('2026-11-06T15:30:01+00:00','RTH_MID',62), # NY winter offset.
     ('2026-11-06T20:59:59+00:00','RTH_LATE',391),
