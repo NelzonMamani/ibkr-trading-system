@@ -214,6 +214,21 @@ def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, a
     report = joined.run_native_core_cold_start(database, path, tmp_path / "official-child")
     summary = {key: report.get(key) for key in (
         "constructor_exception", "harness_exception", "cycle_exception", "stage", "evidence_dir")}
+    if report.get("harness_exception") or report.get("cycle_exception"):
+        summary["focus"] = [row.get("selection") for row in report.get("focus_selections", [])]
+        summary["patterns"] = [
+            (result.get("setup_id"), result.get("detected"), result.get("rejection_reason"))
+            for row in report.get("registry_evaluations", [])[:1]
+            for result in row["results"]
+            if result.get("detected") or result.get("setup_id") == "P_ORB"
+        ]
+        summary["risk"] = [
+            (row["intent"].get("setup_family_id"), row["decision"].get("reason_code"))
+            for row in report.get("risk_evaluations", [])
+        ]
+        summary["trace"] = [line for line in report.get("stdout", "").splitlines()
+            if line.startswith(("[ROSS][V1]", "[PIPELINE][RISK_OUTPUT]", "[EXECUTION][ORDER_", "[SETUP][OUTPUT]"))][-14:]
+        pytest.fail(repr(summary), pytrace=False)
     assert report["constructor_complete"] and not report.get("harness_exception"), summary
     assert not report.get("cycle_exception"), summary
     assert not report["network_attempts"] and not report.get("native_curl_denials"), summary
