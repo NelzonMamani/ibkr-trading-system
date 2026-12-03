@@ -1244,6 +1244,17 @@ class IbkrClient(EWrapper, EClient):
             raise TypeError("IBKR_LEGACY_ORDER_CANCEL_ARGUMENT_UNSUPPORTED")
         return super().reqGlobalCancel()
 
+    @staticmethod
+    def _verify_sdk_connection(host, port, readonly_enabled) -> None:
+        if _sdk_distribution_version("ibapi") != "10.50.2":
+            return
+        from src.ibkr.sdk_profile import require_sdk_paper_connection, require_supported_sdk
+
+        if readonly_enabled is True:
+            require_supported_sdk()
+        else:
+            require_sdk_paper_connection(host, port)
+
     def __init__(
         self,
         host: str,
@@ -1255,11 +1266,7 @@ class IbkrClient(EWrapper, EClient):
     ):
         # Mutable modern clients require an explicit local PAPER endpoint. Every
         # mutation additionally verifies the connected account and existing gates.
-        if _sdk_distribution_version("ibapi") == "10.50.2":
-            from src.ibkr.sdk_profile import require_sdk_paper_connection, require_supported_sdk
-            require_supported_sdk()
-            if readonly_enabled is not True:
-                require_sdk_paper_connection(host, port)
+        self._verify_sdk_connection(host, port, readonly_enabled)
         lifetime = self._initialize_local_source_lifetime()
         EWrapper.__init__(self)
         EClient.__init__(self, wrapper=self)
@@ -1444,6 +1451,7 @@ class IbkrClient(EWrapper, EClient):
         identities = {row.get("execId") for row in selected
                       if isinstance(row.get("execId"), str)}
         deduped = {}
+        permanent_ids = {}
         # Conflicting use of one execution ID on another order is also visible;
         # do not let a per-order lookup hide a wrong-root execution duplicate.
         for row in all_rows:
@@ -1475,10 +1483,19 @@ class IbkrClient(EWrapper, EClient):
             if normalized["cumQty"] < normalized["shares"]:
                 raise ValueError("NATIVE_EXECUTION_FACTS_INVALID")
             normalized["timestamp_utc"] = self.normalize_native_execution_time(row["time"])
+            perm_id = row.get("permId")
+            if perm_id is not None and (type(perm_id) is not int or not 0 <= perm_id < 2**63 - 1):
+                raise ValueError("NATIVE_EXECUTION_PERMANENT_ID_INVALID")
+            if perm_id and permanent_ids.setdefault(row["execId"], perm_id) != perm_id:
+                raise ValueError("NATIVE_EXECUTION_DUPLICATE_CONFLICT")
             previous = deduped.get(row["execId"])
             if previous is not None and previous != normalized:
                 raise ValueError("NATIVE_EXECUTION_DUPLICATE_CONFLICT")
             deduped[row["execId"]] = normalized
+        for exec_id, perm_id in permanent_ids.items():
+            # A callback without the optional permanent ID cannot erase the
+            # positive ID observed on an otherwise identical execution.
+            deduped[exec_id]["permId"] = perm_id
         return tuple(MappingProxyType(dict(row)) for row in sorted(
             (row for row in deduped.values() if row["orderId"] == order_id),
             key=lambda row: (row["cumQty"], row["execId"])))
@@ -1600,14 +1617,18 @@ class IbkrClient(EWrapper, EClient):
 
     # --- Connection management ---
     def connect(self) -> None:  # type: ignore[override]
-        if not self.host or self.port is None or int(self.port) <= 0:
+        host, port = self.host, self.port
+        if not host or port is None or int(port) <= 0:
             raise RuntimeError(
                 "INVALID_RETRY_CONFIGURATION: host/port must be configured before IBKR connect"
             )
+        # Construction does not authorize a later connection. Revalidate the
+        # endpoint passed to the SDK and current runtime mode on every attempt.
+        self._verify_sdk_connection(host, port, self.readonly_enabled)
 
         print(
             "[IBKR][CLIENT] connect "
-            f"host={self.host} port={self.port} client_id={self.client_id} "
+            f"host={host} port={port} client_id={self.client_id} "
             f"timeout={self.snapshot_timeout_seconds} market_data_type={self.market_data_type} "
             f"readonly={self.readonly_enabled}"
         )
@@ -1628,7 +1649,7 @@ class IbkrClient(EWrapper, EClient):
             if getattr(self, "_commission_connection_attempts", None) != 1:
                 self._commission_zero_disabled = True
         try:
-            super().connect(self.host, self.port, int(self.client_id))
+            super().connect(host, port, int(self.client_id))
         except BaseException:
             self._commission_zero_disabled = True
             raise
@@ -4318,7 +4339,24 @@ class IbkrClient(EWrapper, EClient):
         with self._lock:
             if status_scope != (self._position_connection_epoch, getattr(self, "_managed_accounts_generation", 0)):
                 return
-            existing = self._order_status.get(orderId, {})
+            existing = dict(self._order_status.get(orderId, {}))
+            known_perm_id = existing.pop("status_perm_id", None)
+            perm_id_conflict = existing.pop("status_perm_id_conflict", False)
+            if (existing.get("status_client_id"), existing.get("status_parent_id"),
+                    existing.get("status_connection_epoch"), existing.get("status_account_generation")) != (
+                    clientId, parentId, *status_scope):
+                known_perm_id, perm_id_conflict = None, False
+            if type(permId) is int and 0 < permId < 2**63 - 1:
+                perm_id_conflict = perm_id_conflict or known_perm_id not in (None, permId)
+                known_perm_id = known_perm_id if known_perm_id is not None else permId
+            elif permId is not None and not (type(permId) is int and permId in (0, 2**63 - 1)):
+                perm_id_conflict = True
+            # An omitted ID (including the SDK's unset sentinel) cannot erase
+            # positive or contradictory evidence from the same callback owner.
+            if known_perm_id is not None:
+                existing["status_perm_id"] = known_perm_id
+            if perm_id_conflict:
+                existing["status_perm_id_conflict"] = True
             # Intake owns whole-share validation. Truncation here would conceal a
             # fractional or malformed callback before that owner can reject it.
             self._order_status[orderId] = {
@@ -4429,6 +4467,7 @@ class IbkrClient(EWrapper, EClient):
             details = deepcopy({**details,
                 "_native_unsolicited": True,
                 "orderId": order_id,
+                "permId": getattr(execution, "permId", None),
                 "account": getattr(execution, "acctNumber", None),
                 "clientId": getattr(execution, "clientId", None),
                 "conId": getattr(contract, "conId", None),

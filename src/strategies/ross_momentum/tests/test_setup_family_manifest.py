@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 from src.setup_engine.registry import CANONICAL_SETUP_REGISTRY, SetupImplementationStatus
 from src.strategies.common.candles.candle_types import Candle
@@ -10,6 +11,21 @@ from src.strategies.strategy_contracts import SessionContext
 
 def _candles(vals: list[tuple[float,float,float,float,int]]) -> list[Candle]:
     return [Candle(open=o, high=h, low=l, close=c, volume=v) for o,h,l,c,v in vals]
+
+
+def _clocked_source(
+    base: PatternInputs, rows: list[tuple[float, float, float, float, int]], *, forming_tail: bool = False,
+) -> PatternInputs:
+    opening = datetime(2026, 10, 20, 13, 30, tzinfo=timezone.utc)
+    candles = [Candle(*row, timestamp=opening + timedelta(minutes=i)) for i, row in enumerate(rows)]
+    return replace(
+        base, candles=candles, session_context=SessionContext.REGULAR,
+        observed_at_utc=candles[-1].timestamp + timedelta(seconds=30 if forming_tail else 60),
+        timeframe_provenance={"1m": "PRESENT"},
+    )
+
+
+_MEASURED_FORMATIONS = {"ASCENDING_TRIANGLE", "PENNANT", "RANGE_BREAK"}
 
 
 def _inputs(setup_id: str, positive: bool) -> PatternInputs:
@@ -42,18 +58,55 @@ def _inputs(setup_id: str, positive: bool) -> PatternInputs:
         'MOMENTUM_RECLAIM': replace(base, candles=_candles([(10.3,10.34,10.2,10.22,900),(10.22,10.24,10.08,10.12,880),(10.12,10.18,10.05,10.08,850),(10.08,10.36,10.06,10.33,1200)]), indicators=IndicatorSet(ema9=10.2, ema20=10.1, vwap=10.18)),
         'PREMARKET_HIGH_BREAK': replace(base, candles=_candles([(10.2,10.25,10.15,10.22,900),(10.22,10.7,10.2,10.66,1300)])),
         'PARABOLIC_EXHAUSTION': replace(base, candles=_candles([(10,10.2,9.98,10.18,900),(10.18,10.45,10.16,10.4,1000),(10.4,10.78,10.38,10.7,1200),(10.7,11.2,10.68,11.05,1500),(11.05,11.8,11.0,11.65,1900),(11.65,12.4,11.5,11.75,3200)])),
-        'GAP_FILL': replace(base, candles=_candles([(10.5,10.52,10.2,10.28,900),(10.28,10.3,9.78,9.9,1100),(9.9,10.0,9.76,9.88,1000),(9.88,10.18,9.86,10.12,1400),(10.12,10.35,10.1,10.3,1300)])),
+        'GAP_FILL': _clocked_source(base, [
+            (10.5, 10.52, 10.2, 10.28, 900), (10.28, 10.3, 9.78, 9.9, 1100),
+            (9.9, 10.0, 9.76, 9.88, 1000), (9.88, 10.18, 9.86, 10.12, 1400),
+            (10.12, 10.35, 10.1, 10.3, 1300),
+        ]),
         'GAP_CONTINUATION': replace(base, candles=_candles([(10,10.1,9.95,10.0,900),(10.0,10.4,9.98,10.35,1000),(10.35,10.7,10.3,10.65,1500),(10.65,10.85,10.6,10.8,1700)])),
         'OPENING_DRIVE': replace(base, session_context=SessionContext.REGULAR, session_phase='RTH_OPEN', candles=_candles([(10,10.1,9.98,10.05,900),(10.05,10.12,10.0,10.08,900),(10.08,10.18,10.05,10.16,910),(10.16,10.25,10.12,10.22,920),(10.22,10.35,10.2,10.32,1100)])),
         'OPENING_FAKEOUT': replace(base, session_context=SessionContext.REGULAR, candles=_candles([(10,10.1,9.95,10.02,900),(10.02,10.12,9.98,10.08,910),(10.08,10.16,10.02,10.1,920),(10.1,10.18,10.04,10.12,930),(10.12,10.2,10.06,10.15,940),(10.15,10.42,10.0,10.1,1300)])),
         'CONSOLIDATION_BREAKOUT': replace(base, candles=_candles([(10,10.4,9.98,10.3,1200),(10.3,10.42,10.28,10.36,1000),(10.36,10.38,10.31,10.35,850),(10.35,10.39,10.32,10.36,840),(10.36,10.4,10.33,10.37,830),(10.37,10.39,10.34,10.38,820),(10.38,10.4,10.35,10.39,810),(10.4,10.55,10.39,10.53,1400)])),
-        'FLAT_TOP_BREAKOUT': replace(base, candles=_candles([(10,10.18,10.10,10.15,800),(10.15,10.19,10.11,10.16,820),(10.16,10.18,10.12,10.15,840),(10.15,10.19,10.12,10.16,860),(10.16,10.26,10.15,10.25,1100)])),
-        'ASCENDING_TRIANGLE': replace(base, candles=_candles([(10.0,10.15,9.98,10.08,800),(10.08,10.2,10.04,10.14,820),(10.14,10.2,10.1,10.16,830),(10.16,10.22,10.12,10.18,840),(10.18,10.3,10.16,10.28,1100)])),
-        'PENNANT': replace(base, candles=_candles([(10,10.45,9.98,10.38,1200),(10.38,10.4,10.25,10.32,900),(10.32,10.36,10.24,10.3,850),(10.3,10.34,10.26,10.31,840),(10.31,10.5,10.3,10.48,1300)])),
-        'RANGE_BREAK': replace(base, candles=_candles([(10,10.12,9.98,10.02,800),(10.02,10.1,10.0,10.04,810),(10.04,10.11,10.01,10.05,820),(10.05,10.12,10.02,10.06,830),(10.06,10.2,10.05,10.18,1100)])),
-        'HOD_BREAK': replace(base, session_context=SessionContext.REGULAR, candles=_candles([(10.0,10.2,9.98,10.12,800),(10.12,10.45,10.10,10.40,900),(10.40,10.80,10.74,10.76,1000),(10.76,10.88,10.75,10.84,950),(10.84,10.90,10.80,10.86,900),(10.86,10.92,10.84,10.90,1400)]), levels=LevelSet(premarket_high=10.5, hod=10.92, hod_source='RTH', prior_close=9.8), indicators=IndicatorSet(ema9=10.70, ema20=10.55, vwap=10.60)),
+        'FLAT_TOP_BREAKOUT': _clocked_source(base, [
+            (10.02, 10.18, 9.99, 10.14, 1000), (10.14, 10.19, 10.05, 10.16, 1050),
+            (10.16, 10.20, 10.08, 10.17, 1020), (10.17, 10.19, 10.10, 10.18, 1100),
+            (10.18, 10.30, 10.14, 10.27, 1600),
+        ]),
+        'ASCENDING_TRIANGLE': _clocked_source(base, [
+            (10.30, 10.44, 10.10, 10.35, 1100), (10.30, 10.43, 10.04, 10.35, 1100),
+            (10.30, 10.44, 10.17, 10.35, 1100), (10.30, 10.43, 10.12, 10.35, 1100),
+            (10.30, 10.44, 10.24, 10.35, 1100), (10.30, 10.43, 10.20, 10.35, 1100),
+            (10.30, 10.44, 10.28, 10.40, 1100), (10.40, 10.50, 10.39, 10.48, 1600),
+        ], forming_tail=True),
+        'PENNANT': _clocked_source(base, [
+            (10.0, 10.20, 9.98, 10.18, 1600), (10.18, 10.48, 10.16, 10.45, 1800),
+            (10.45, 10.80, 10.43, 10.76, 2000), (10.70, 10.76, 10.40, 10.58, 900),
+            (10.58, 10.70, 10.45, 10.61, 800), (10.61, 10.65, 10.48, 10.56, 700),
+            (10.56, 10.61, 10.50, 10.58, 650), (10.58, 10.59, 10.52, 10.56, 600),
+            (10.56, 10.67, 10.55, 10.63, 1600),
+        ], forming_tail=True),
+        'RANGE_BREAK': _clocked_source(base, [
+            (10.25, 10.44, 10.04, 10.35, 1200), (10.35, 10.43, 10.05, 10.25, 1100),
+            (10.25, 10.44, 10.04, 10.36, 1000), (10.36, 10.43, 10.05, 10.26, 900),
+            (10.26, 10.44, 10.04, 10.35, 1000), (10.35, 10.43, 10.05, 10.40, 1100),
+            (10.40, 10.50, 10.39, 10.48, 1600),
+        ], forming_tail=True),
+        'HOD_BREAK': _clocked_source(replace(base,
+            levels=LevelSet(premarket_high=10.1, hod=10.52, hod_source='RTH', prior_close=9.9),
+            indicators=IndicatorSet(ema9=10.45, ema20=10.36, vwap=10.41),
+        ), [
+            (10.20, 10.28, 10.18, 10.26, 1000), (10.26, 10.36, 10.24, 10.34, 1100),
+            (10.34, 10.44, 10.34, 10.40, 1200), (10.40, 10.50, 10.39, 10.46, 1300),
+            (10.46, 10.51, 10.44, 10.50, 1250), (10.49, 10.52, 10.47, 10.51, 1400),
+        ]),
         'EMA_PULLBACK': replace(base, candles=_candles([(10,10.1,9.98,10.02,800),(10.02,10.18,10.0,10.16,850),(10.16,10.32,10.14,10.30,900),(10.30,10.34,10.18,10.22,760),(10.22,10.28,10.12,10.18,720),(10.18,10.36,10.16,10.34,1100)]), indicators=IndicatorSet(ema9=10.24, ema20=10.16, vwap=10.18, ema9_prev=10.20, ema20_prev=10.13)),
-        'VWAP_PULLBACK': replace(base, candles=_candles([(10.0,10.08,9.98,10.06,900),(10.06,10.24,10.04,10.22,1100),(10.22,10.54,10.2,10.5,1650),(10.5,10.56,10.3,10.22,900),(10.22,10.38,10.2,10.22,850),(10.22,10.58,10.21,10.52,1500)]), indicators=IndicatorSet(ema9=10.48, ema20=10.32, vwap=10.25)),
+        'VWAP_PULLBACK': _clocked_source(replace(base,
+            indicators=IndicatorSet(ema9=10.48, ema20=10.32, vwap=10.35),
+        ), [
+            (10.00, 10.08, 9.98, 10.06, 900), (10.06, 10.24, 10.04, 10.22, 1100),
+            (10.22, 10.54, 10.20, 10.50, 1650), (10.50, 10.56, 10.30, 10.33, 900),
+            (10.33, 10.38, 10.29, 10.34, 850), (10.34, 10.58, 10.33, 10.52, 1500),
+        ]),
         'THREE_BAR_PULLBACK': replace(base, candles=_candles([(10,10.18,9.98,10.16,900),(10.16,10.17,10.1,10.12,820),(10.12,10.13,10.05,10.08,800),(10.08,10.09,10.02,10.04,790),(10.04,10.22,10.03,10.2,1200)])),
         'TREND_CONTINUATION_STAIR_STEP': replace(base, candles=_candles([(10,10.1,9.99,10.04,800),(10.04,10.2,10.03,10.16,850),(10.16,10.18,10.1,10.12,820),(10.12,10.25,10.1,10.22,900),(10.22,10.35,10.2,10.32,1100)])),
         'SECOND_PULLBACK': replace(base, candles=_candles([(10,10.18,9.98,10.16,900),(10.16,10.14,10.06,10.08,820),(10.08,10.24,10.07,10.2,900),(10.2,10.18,10.1,10.12,800),(10.12,10.3,10.11,10.28,1200)])),
@@ -64,6 +117,9 @@ def _inputs(setup_id: str, positive: bool) -> PatternInputs:
         return candidate
     if setup_id == "ABCD":
         return replace(candidate, candles=candidate.candles[:5])
+    if setup_id in _MEASURED_FORMATIONS:
+        # A forming tail never counts toward the required completed formation.
+        return replace(candidate, candles=candidate.candles[:-2])
     return replace(candidate, candles=candidate.candles[:-1])
 
 

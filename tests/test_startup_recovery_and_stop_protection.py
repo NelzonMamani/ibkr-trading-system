@@ -722,10 +722,11 @@ def validate_pristine_paper_execution_fact(*, actual_client, expected_client, co
     contract = raw['contract']; execution = raw['execution']; status = raw['status']
     require(contract == dict(symbol=plan['symbol'],conId=plan['con_id'],exchange=plan['exchange'],
         currency=plan['currency'],secType='STK'), 'SECURITY')
-    require(set(execution) == {'execId','acctNumber','clientId','side','shares','cumQty',
+    require(set(execution) - {'permId'} == {'execId','acctNumber','clientId','side','shares','cumQty',
         'price','avgPrice','time'} and isinstance(execution['execId'],str) and execution['execId']
         and execution['acctNumber'] == plan['account'] and type(execution['clientId']) is int
-        and execution['clientId'] == plan['client_id'], 'IDENTITY')
+        and execution['clientId'] == plan['client_id']
+        and ('permId' not in execution or type(execution['permId']) is int and execution['permId'] > 0), 'IDENTITY')
     require(type(execution['shares']) is int and type(execution['cumQty']) is int
         and 1 <= execution['shares'] == execution['cumQty'] <= quantity
         and (raw['leg'] == 'stop' or execution['cumQty'] == quantity), 'QUANTITY')
@@ -2097,19 +2098,27 @@ try:
             supplied_order.clientId = paper_plan['client_id']
             if role == 'stop':
                 stop_observation = facts.get('paper_initial_stop_observation', 'working')
+                if 'paper_initial_stop_perm_id' in facts:
+                    supplied_order.permId = facts['paper_initial_stop_perm_id']
                 if stop_observation == 'missing':
                     return
                 if stop_observation == 'rejected':
                     client.orderStatus(native_id, 'Inactive', 0, native.totalQuantity,
-                        0., native_id, native.parentId, 0., paper_plan['client_id'], '', 0.)
+                        0., 0, native.parentId, 0., paper_plan['client_id'], '', 0.)
                     return
                 if stop_observation == 'wrong-price':
                     supplied_order.auxPrice += 0.01
+                if stop_observation == 'foreign-account':
+                    supplied_order.account = 'DU10002'
+                if stop_observation in {'foreign-client', 'wrong-client'}:
+                    supplied_order.clientId += 1
+                if stop_observation in {'foreign-contract', 'wrong-contract'}:
+                    supplied_contract.conId += 1
             row = NS(orderId=native_id, contract=supplied_contract, order=supplied_order,
                 orderState=NS(status='Submitted'))
             orders.append(row)
             client.openOrder(native_id, supplied_contract, supplied_order, row.orderState)
-            client.orderStatus(native_id, 'Submitted', 0, native.totalQuantity, 0., native_id, native.parentId,
+            client.orderStatus(native_id, 'Submitted', 0, native.totalQuantity, 0., 0, native.parentId,
                 0., paper_plan['client_id'], '', 0.)
         client.placeOrder = MethodType(memory_place_order,client)
 
@@ -2309,11 +2318,20 @@ try:
                     for name,value in raw['execution'].items():
                         setattr(execution,name,Decimal(str(value)) if name in {'shares','cumQty'} else value)
                     execution.orderId = bound['native_id']
-                    client.execDetails(-1,contract,execution)
+                    if not (facts.get('paper_stop_status_first') and raw['leg']=='stop'
+                            and step['name']=='LATER_PROTECTIVE_FILL'):
+                        client.execDetails(-1,contract,execution)
                     status = raw['status']
+                    first_stop_status = raw['leg']=='stop' and step['name']=='LATER_PROTECTIVE_FILL'
+                    status_perm_id = facts.get('paper_first_stop_fill_status_perm_id', 0) if first_stop_status else 0
+                    status_parent_id = bound['order']['parentId']
+                    status_client_id = raw['execution']['clientId']
+                    if first_stop_status:
+                        status_parent_id = facts.get('paper_first_stop_fill_status_parent_id', status_parent_id)
+                        status_client_id = facts.get('paper_first_stop_fill_status_client_id', status_client_id)
                     client.orderStatus(bound['native_id'],status['status'],status['filled'],
-                        status['remaining'],status['avgFillPrice'],bound['native_id'],bound['order']['parentId'],
-                        status['avgFillPrice'],raw['execution']['clientId'],'',0.)
+                        status['remaining'],status['avgFillPrice'],status_perm_id,status_parent_id,
+                        status['avgFillPrice'],status_client_id,'',0.)
                     report['paper_execution_callbacks'].append(dict(leg=raw['leg'],native_id=bound['native_id'],
                         root_id=bound['root_id'],parent_id=bound['order']['parentId'],execution=plain(execution)))
                 for raw_fee in step.get('commissions',[]):
