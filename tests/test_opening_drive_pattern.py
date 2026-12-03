@@ -83,3 +83,13 @@ def test_opening_drive_accepts_only_existing_opening_phase_aliases() -> None:
         result = detect_opening_drive(SimpleNamespace(**{**base.__dict__, 'session_phase': phase}))
         assert not result.detected and result.rejection_reason == 'invalid_phase'
         assert result.target_suggestion is None
+
+
+def test_opening_drive_confirmation_recognizes_the_core_opening_phase() -> None:
+    from src.strategies.ross_momentum_strategy_v1 import RossMomentumStrategyV1
+
+    strategy = RossMomentumStrategyV1()
+    for session in ("RTH_OPEN", "OPENING_0_30"):
+        assert strategy._session_guard_passed(symbol="TEST", pattern="P_OPENING_DRIVE", session_label=session)
+    for session in ("PRE", "AH", "MORNING", "UNKNOWN"):
+        assert not strategy._session_guard_passed(symbol="TEST", pattern="P_OPENING_DRIVE", session_label=session)
