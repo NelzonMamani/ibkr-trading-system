@@ -3776,6 +3776,18 @@ class ExecutionEngine:
         if retained is not None and any(row.get("permId") not in (None, retained) for row in executions):
             raise ValueError("NATIVE_CANONICAL_EXECUTION_PERMANENT_ID_CONFLICT")
 
+    @staticmethod
+    def _require_execution_account_scope_match(root, client, executions):
+        if "native_account_scope_generation" not in root:
+            return  # Older owners without a captured account scope are unaffected.
+        generation = root["native_account_scope_generation"]
+        scope = (root["native_client_id"], root["native_connection_epoch"], generation)
+        if (any(type(value) is not int or value < 0 for value in scope)
+                or client.account_capital_scope(root["account"]) != scope
+                or any(type(row.get("account_scope_generation")) is not int
+                       or row["account_scope_generation"] != generation for row in executions)):
+            raise ValueError("NATIVE_EXECUTION_ACCOUNT_SCOPE_CONFLICT")
+
     def _drain_native_canonical_feedback(self):
         from decimal import Decimal
         from src.core.engines.trade_lifecycle_engine import LifecycleEvent
@@ -3854,6 +3866,7 @@ class ExecutionEngine:
                     raise ValueError("NATIVE_CANONICAL_EXECUTION_DELTA_BOUNDARY_CONFLICT")
                 if row["quantity_before"] is None:
                     raise ValueError("NATIVE_CANONICAL_PRIOR_QUANTITY_UNAVAILABLE")
+                self._require_execution_account_scope_match(root, client, history)
                 row.update(state="IN_PROGRESS", reason=None)
                 save()  # Separate durable native boundary, not a cross-owner transaction.
                 before = row["quantity_before"]
@@ -3968,8 +3981,10 @@ class ExecutionEngine:
         native_parent, native_life = self._native_protection_owner(order) if plan is None or order.get("protection_parent_order_id") else (None, None)
         if native_parent is not None and total > prior:
             if order.get("broker_perm_id") is not None:
-                executions = self._native_callback_client().cached_native_executions(int(order["broker_order_id"]))
+                client = self._native_callback_client()
+                executions = client.cached_native_executions(int(order["broker_order_id"]))
                 self._require_execution_permanent_id_match(order, executions)
+                self._require_execution_account_scope_match(native_parent, client, executions)
             position = manager.snapshot_positions().get(request.symbol) if manager else None
             registered = self.trade_registry.get_trade(request.symbol, native_parent["request"].get("trader_type") or "UNKNOWN")
             if (position is None or position.relationship_id != (plan.relationship_id if plan is not None else None)

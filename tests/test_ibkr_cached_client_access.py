@@ -269,6 +269,91 @@ def test_native_execution_cache_does_not_rebase_callback_epoch(native_execution_
     assert client.cached_native_executions(71)[0]['connection_epoch']==epoch
 
 
+def test_native_execution_cache_does_not_rebase_callback_account_generation(
+        native_execution_client, monkeypatch):
+    client = native_execution_client
+    original = client.account_capital_scope("SYNTHETIC_TEST")
+    observe = client._observe_order_id
+
+    def rotate_after_callback_scope(order_id):
+        observe(order_id)
+        client.managedAccounts("OTHER_ACCOUNT")
+        client.managedAccounts("SYNTHETIC_TEST")
+
+    monkeypatch.setattr(client, "_observe_order_id", rotate_after_callback_scope)
+    client.execDetails(-1, _native_contract(), _native_execution())
+    current = client.account_capital_scope("SYNTHETIC_TEST")
+    assert current[:2] == original[:2] and current[2] > original[2]
+    row, = client.cached_native_executions(71)
+    assert row["account_scope_generation"] == original[2]
+
+
+@pytest.mark.parametrize("stale", ["callback", "retained-owner"])
+def test_native_canonical_feedback_refuses_a_stale_account_generation(native_execution_client, stale):
+    from src.execution.execution_engine import ExecutionEngine
+
+    client = native_execution_client
+    original = client.account_capital_scope("SYNTHETIC_TEST")
+    client.execDetails(-1, _native_contract(), _native_execution())
+    client.managedAccounts("OTHER_ACCOUNT")
+    client.managedAccounts("SYNTHETIC_TEST")
+    current = client.account_capital_scope("SYNTHETIC_TEST")
+    owner = current if stale == "callback" else original
+    feedback = dict(ordinal=1, feedback_id="synthetic-feedback", state="PENDING",
+        accounting_complete=True, total=1, prior=0, prior_notional="0", notional="10.53",
+        quantity_before=0, quantity_after=1, event_type="ENTRY_FILL", stop_price=10.4,
+        applied_execution_ids=[], identity=dict(root_order_id="owned", native_order_id="71",
+            account="SYNTHETIC_TEST", client_id=owner[0], connection_epoch=owner[1],
+            symbol="JPM", strategy_name="ross_momentum"))
+    order = dict(security_id=123, account="SYNTHETIC_TEST", native_client_id=owner[0],
+        native_connection_epoch=owner[1], native_account_scope_generation=owner[2], canonical_feedback=[feedback])
+    uncertain = []
+
+    def fail(*args, **kwargs):
+        pytest.fail("A stale account scope cannot write a canonical fill")
+
+    canonical = NS(require_native_feedback=fail, apply_event=fail,
+        mark_native_feedback_uncertain=lambda *args: uncertain.append(args))
+    engine = NS(_native_orders={"owned": order}, _trade_lifecycle_engine=canonical,
+        _native_feedback_orders=lambda: [(None, "owned", order)], _native_callback_client=lambda: client,
+        _save_native_orders=lambda: None,
+        _require_execution_permanent_id_match=ExecutionEngine._require_execution_permanent_id_match,
+        _require_execution_account_scope_match=ExecutionEngine._require_execution_account_scope_match)
+    ExecutionEngine._drain_native_canonical_feedback(engine)
+    assert feedback["state"] == "UNCERTAIN" and not feedback["applied_execution_ids"]
+    assert uncertain == [(feedback["feedback_id"], "ValueError:NATIVE_EXECUTION_ACCOUNT_SCOPE_CONFLICT")]
+
+
+def test_retained_stop_rejects_stale_execution_before_reducing_position(native_execution_client):
+    from src.execution.execution_engine import ExecutionEngine
+
+    client = native_execution_client
+    client.execDetails(-1, _native_contract(), _native_execution(side="SLD", permId=810001))
+    client.managedAccounts("OTHER_ACCOUNT")
+    client.managedAccounts("SYNTHETIC_TEST")
+    current = client.account_capital_scope("SYNTHETIC_TEST")
+    parent = dict(account="SYNTHETIC_TEST", broker_order_id="70", native_client_id=current[0],
+        native_connection_epoch=current[1], native_account_scope_generation=current[2])
+    order = dict(symbol="JPM", broker_order_id="71", broker_perm_id=810001,
+        protection_parent_order_id="entry", status="SUBMITTED", requested=1, filled=0,
+        notional=0., terminal=False, request=dict(client_order_id="stop", symbol="JPM",
+            direction="SELL", quantity=1, order_type="STP"))
+    client.orderStatus(71, "Filled", 1, 0, 10.53, 810001, 70, 10.53, current[0], "", 0.)
+
+    def fail(*args, **kwargs):
+        pytest.fail("A stale stop execution cannot reach position accounting")
+
+    engine = NS(_native_orders={"entry": parent}, _native_callback_client=lambda: client,
+        _native_protection_owner=lambda _: (parent, NS()), position_records={},
+        relationship_manager=NS(snapshot_positions=fail), _save_native_orders=fail,
+        VALID_CACHED_IBKR_STATUSES=ExecutionEngine.VALID_CACHED_IBKR_STATUSES,
+        _require_execution_permanent_id_match=ExecutionEngine._require_execution_permanent_id_match,
+        _require_execution_account_scope_match=ExecutionEngine._require_execution_account_scope_match)
+    with pytest.raises(ValueError, match="NATIVE_EXECUTION_ACCOUNT_SCOPE_CONFLICT"):
+        ExecutionEngine._consume_cached_order(engine, None, "stop", order, client.cached_order_status(71), fail)
+    assert order["filled"] == 0
+
+
 def test_native_execution_time_accepts_aware_datetime_only():
     from datetime import datetime,timedelta,timezone
     stamp=datetime(2026,11,11,4,35,5,tzinfo=timezone(timedelta(hours=-5)))
