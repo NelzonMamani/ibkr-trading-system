@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib
+import json
+import sys
 
 import pytest
 
@@ -40,6 +42,40 @@ def test_cli_entrypoints_run_without_crash() -> None:
     assert scanner.main(["--dry-run"]) == 0
     assert pipeline.main(["--symbol", "AAPL", "--dry-run"]) == 0
     assert readiness.main(["--dry-run"]) == 0
+
+
+def test_legacy_ross_execution_proof_refuses_live_before_symbol_selection(monkeypatch, tmp_path, capsys):
+    proof = importlib.import_module("verification_scripts.ross_live_execution_proof_pipeline")
+    out = tmp_path / "reports"
+
+    def unexpected_selection(_args):
+        pytest.fail("Unsupported LIVE mode must stop before symbol selection")
+
+    monkeypatch.setenv("ENABLE_TEST_PIPELINE", "true")
+    monkeypatch.setenv("TEST_PIPELINE_MODE", "LIVE")
+    monkeypatch.setattr(sys, "argv", ["ross_live_execution_proof_pipeline.py", "--from-watchlist"])
+    monkeypatch.setattr(proof, "OUT_DIR", out)
+    monkeypatch.setattr(proof, "_choose_symbol", unexpected_selection)
+
+    assert proof.main() == 2
+    assert "TEST_PIPELINE_MODE must be DRY_RUN" in capsys.readouterr().out
+    assert not out.exists()
+
+
+def test_legacy_ross_execution_proof_dry_run_skips_broker_checks(monkeypatch, tmp_path):
+    proof = importlib.import_module("verification_scripts.ross_live_execution_proof_pipeline")
+    out = tmp_path / "reports"
+    monkeypatch.setenv("ENABLE_TEST_PIPELINE", "true")
+    monkeypatch.setenv("TEST_PIPELINE_MODE", "DRY_RUN")
+    monkeypatch.setattr(sys, "argv", ["ross_live_execution_proof_pipeline.py", "--symbol", "AAPL"])
+    monkeypatch.setattr(proof, "OUT_DIR", out)
+
+    assert proof.main() == 0
+    path, = out.glob("*.json")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["pass"] and report["mode"] == "DRY_RUN"
+    steps = {step["step"]: step["status"] for step in report["steps"]}
+    assert steps["broker_ack"] == steps["fill_capture"] == "SKIP"
 
 
 @pytest.mark.parametrize("sdk,release_blocker", [
