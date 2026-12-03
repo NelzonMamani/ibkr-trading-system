@@ -1470,6 +1470,11 @@ class IbkrClient(EWrapper, EClient):
                 "execId", "time", "orderId", "account", "clientId", "conId",
                 "symbol", "secType", "side", "shares", "price", "cumQty", "avgPrice",
                 "connection_epoch")}
+            if "account_scope_generation" in row:
+                generation = row["account_scope_generation"]
+                if type(generation) is not int or generation < 0:
+                    raise ValueError("NATIVE_EXECUTION_ACCOUNT_GENERATION_INVALID")
+                normalized["account_scope_generation"] = generation
             try:
                 for key in ("shares", "price", "cumQty", "avgPrice"):
                     if isinstance(row[key], bool):
@@ -4419,6 +4424,7 @@ class IbkrClient(EWrapper, EClient):
             if reqId != -1 and getattr(self, "_request_type_by_req_id", {}).get(reqId) != "EXECUTIONS":
                 return
             unsolicited_epoch = self._position_connection_epoch if reqId == -1 else None
+            unsolicited_generation = getattr(self, "_managed_accounts_generation", 0) if reqId == -1 else None
         if getattr(execution, "orderId", None) is not None:
             self._observe_order_id(int(execution.orderId))
         if not hasattr(self, "_exec_details_count"):
@@ -4479,7 +4485,8 @@ class IbkrClient(EWrapper, EClient):
                 "side": getattr(execution, "side", None),
                 "cumQty": getattr(execution, "cumQty", None),
                 "avgPrice": getattr(execution, "avgPrice", None),
-                "connection_epoch": unsolicited_epoch})
+                "connection_epoch": unsolicited_epoch,
+                "account_scope_generation": unsolicited_generation})
         with self._lock:
             self._exec_details_by_order.setdefault(order_id, []).append(details)
         self._executions_snapshot.append(
