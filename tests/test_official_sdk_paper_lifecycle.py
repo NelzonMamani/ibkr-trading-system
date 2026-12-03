@@ -215,7 +215,6 @@ def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, a
     summary = {key: report.get(key) for key in (
         "constructor_exception", "harness_exception", "cycle_exception", "stage", "evidence_dir")}
     if report.get("harness_exception") or report.get("cycle_exception"):
-        summary["focus"] = [row.get("selection") for row in report.get("focus_selections", [])]
         summary["patterns"] = [
             (result.get("setup_id"), result.get("detected"), result.get("rejection_reason"))
             for row in report.get("registry_evaluations", [])[:1]

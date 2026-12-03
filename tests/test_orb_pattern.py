@@ -196,6 +196,15 @@ def test_orb_measures_the_new_york_open_without_supplied_levels(start, detected)
         assert result.rejection_reason == "missing_opening_range_timestamps"
 
 
+@pytest.mark.parametrize("session,allowed", [
+    ("OPENING_0_30", True), ("MORNING", True), ("RTH_OPEN", True),
+    ("PRE", False), ("AH", False), ("UNKNOWN", False),
+])
+def test_orb_confirmation_recognizes_core_regular_session_labels(session, allowed):
+    strategy = RossMomentumStrategyV1()
+    assert strategy._session_guard_passed(symbol="ORB", pattern="P_ORB", session_label=session) is allowed
+
+
 def test_orb_trade_structure_requires_canonical_orh_orl() -> None:
     pattern = type("Pattern", (), {"pattern_id": "P_ORB"})()
     trade = RossMomentumStrategyV1._build_trade_from_pattern(
