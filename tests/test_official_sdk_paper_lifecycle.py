@@ -399,3 +399,60 @@ def test_official_sdk_controlled_shutdown_requires_confirmed_cancel_or_owned_pro
         assert any(row["receipt"]["gate"] == "PAPER_RELEASE_SHUTDOWN_CALLBACK_SCOPE_CONFLICT"
                    for row in shutdown["holds"])
     assert no_external_activity == []
+
+
+@pytest.mark.parametrize("stop_observation", [
+    "working", "missing", "rejected", "wrong-price", "foreign-account", "foreign-client", "foreign-contract",
+])
+def test_official_sdk_ordinary_hod_requires_the_owned_structural_stop(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, stop_observation):
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="HOD_BREAK")
+    monkeypatch.setenv("FORCE_SESSION", "RTH_OPEN")
+    facts["paper_initial_stop_perm_id"] = 540_000_123
+    if stop_observation != "working":
+        facts["paper_initial_stop_observation"] = stop_observation
+        ack, filled, repeated, *_ = facts["paper_cycle_steps"]
+        repeated.update(name="REPLAY_WITHOUT_VERIFIED_HOD_STOP", open_orders=[], executions=filled["executions"])
+        facts["paper_cycle_steps"] = [ack, filled, repeated]
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+
+    entry, stop = report["synthetic_memory_dispatches"]
+    root = entry["root_id"]
+    ack, filled, *later = report["cycles"]
+    assert report["decision_artifacts"][0]["session_phase"] == "RTH_OPEN"
+    request = ack["native"]["orders"][root]["request"]
+    assert request["setup_family_id"] == "HOD_BREAK" and request["invalidation_level"] == 10.20
+    assert request["quantity"] == stop["order"]["totalQuantity"] == 1
+    assert stop["contract"]["conId"] == facts["paper_memory_plan"]["con_id"]
+    assert stop["order"]["account"] == facts["account"]
+    assert stop["order"]["auxPrice"] == 10.20
+    assert stop["order"]["parentId"] == entry["native_id"]
+    assert stop["order"]["orderRef"] == "PROTECT|" + root
+    assert report["mutation_attempts"] == dict(place=2, modify=0, cancel=0)
+    assert filled["engine"]["position_records"][root]["filled_qty"] == 1
+    assert no_external_activity == []
+
+    retained = filled["native"]["orders"][root]
+    assert retained["security_id"] == facts["paper_memory_plan"]["con_id"]
+    if stop_observation != "working":
+        repeated, = later
+        assert not filled["result"] and filled["engine"]["native_quarantined"]
+        assert not filled["engine"]["protection"][root]["protected"]
+        assert retained["quarantine"] == "CALLBACK_PROCESSING_UNRESOLVED"
+        assert retained["cached_update_in_progress"]["filled"] == 1
+        feedback, = retained["canonical_feedback"]
+        assert feedback["state"] == "PENDING" and not feedback["accounting_complete"]
+        assert not filled["database"]["trade_lifecycle_events"]
+        assert not repeated["result"] and repeated["native"] == filled["native"]
+        assert report["cleanup"]["paper_before_resource_close"] == report["cleanup"]["paper_after_resource_close"]
+        return
+
+    protected, closed, replayed = later
+    assert filled["engine"]["protection"][root]["protected"]
+    stop_key = f"{root}:stop:{stop['native_id']}"
+    assert "broker_perm_id" not in protected["native"]["orders"][stop_key]
+    assert protected["engine"]["canonical_trades"][root]["quantity_open"] == 1
+    assert closed["engine"]["canonical_trades"][root]["quantity_open"] == 0
+    events = closed["database"]["trade_lifecycle_events"]
+    assert [event["event_type"] for event in events] == ["ENTRY_FILL", "STOP_EXIT"]
+    assert replayed["database"]["trade_lifecycle_events"] == events

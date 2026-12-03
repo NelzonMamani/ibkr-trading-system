@@ -2995,7 +2995,7 @@ class ExecutionEngine:
         return binding
 
     def _qualified_initial_stop(self, request):
-        return (self.paper_entry_capital_required and request.setup_family_id in ("ABCD", "MICRO_PULLBACK")
+        return (self.paper_entry_capital_required and request.setup_family_id in ("ABCD", "MICRO_PULLBACK", "HOD_BREAK")
                 and request.quantity == 1 and not request.relationship_context
                 and not request.selected_stop_units)
 
