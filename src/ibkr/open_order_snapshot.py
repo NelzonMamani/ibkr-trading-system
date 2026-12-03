@@ -20,6 +20,9 @@ class BrokerOpenOrderRow:
     status: str
     total_quantity: Decimal
     stop_price: Decimal | None
+    # Optional wire-confirmed quantities for the exact row during this read.
+    filled_quantity: Decimal | None = None
+    remaining_quantity: Decimal | None = None
 
 
 @dataclass(frozen=True)
