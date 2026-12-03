@@ -1244,6 +1244,17 @@ class IbkrClient(EWrapper, EClient):
             raise TypeError("IBKR_LEGACY_ORDER_CANCEL_ARGUMENT_UNSUPPORTED")
         return super().reqGlobalCancel()
 
+    @staticmethod
+    def _verify_sdk_connection(host, port, readonly_enabled) -> None:
+        if _sdk_distribution_version("ibapi") != "10.50.2":
+            return
+        from src.ibkr.sdk_profile import require_sdk_paper_connection, require_supported_sdk
+
+        if readonly_enabled is True:
+            require_supported_sdk()
+        else:
+            require_sdk_paper_connection(host, port)
+
     def __init__(
         self,
         host: str,
@@ -1255,11 +1266,7 @@ class IbkrClient(EWrapper, EClient):
     ):
         # Mutable modern clients require an explicit local PAPER endpoint. Every
         # mutation additionally verifies the connected account and existing gates.
-        if _sdk_distribution_version("ibapi") == "10.50.2":
-            from src.ibkr.sdk_profile import require_sdk_paper_connection, require_supported_sdk
-            require_supported_sdk()
-            if readonly_enabled is not True:
-                require_sdk_paper_connection(host, port)
+        self._verify_sdk_connection(host, port, readonly_enabled)
         lifetime = self._initialize_local_source_lifetime()
         EWrapper.__init__(self)
         EClient.__init__(self, wrapper=self)
@@ -1600,14 +1607,18 @@ class IbkrClient(EWrapper, EClient):
 
     # --- Connection management ---
     def connect(self) -> None:  # type: ignore[override]
-        if not self.host or self.port is None or int(self.port) <= 0:
+        host, port = self.host, self.port
+        if not host or port is None or int(port) <= 0:
             raise RuntimeError(
                 "INVALID_RETRY_CONFIGURATION: host/port must be configured before IBKR connect"
             )
+        # Construction does not authorize a later connection. Revalidate the
+        # endpoint passed to the SDK and current runtime mode on every attempt.
+        self._verify_sdk_connection(host, port, self.readonly_enabled)
 
         print(
             "[IBKR][CLIENT] connect "
-            f"host={self.host} port={self.port} client_id={self.client_id} "
+            f"host={host} port={port} client_id={self.client_id} "
             f"timeout={self.snapshot_timeout_seconds} market_data_type={self.market_data_type} "
             f"readonly={self.readonly_enabled}"
         )
@@ -1628,7 +1639,7 @@ class IbkrClient(EWrapper, EClient):
             if getattr(self, "_commission_connection_attempts", None) != 1:
                 self._commission_zero_disabled = True
         try:
-            super().connect(self.host, self.port, int(self.client_id))
+            super().connect(host, port, int(self.client_id))
         except BaseException:
             self._commission_zero_disabled = True
             raise

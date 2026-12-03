@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib
 
+import pytest
+
 
 def test_diagnostics_modules_import() -> None:
     assert importlib.import_module("src.cli.ibkr_scanner_diagnostics") is not None
@@ -38,3 +40,66 @@ def test_cli_entrypoints_run_without_crash() -> None:
     assert scanner.main(["--dry-run"]) == 0
     assert pipeline.main(["--symbol", "AAPL", "--dry-run"]) == 0
     assert readiness.main(["--dry-run"]) == 0
+
+
+@pytest.mark.parametrize("sdk,release_blocker", [
+    ("10.50.2", "OFFICIAL_SDK_LIVE_ORDERS_PAPER_ONLY"),
+    ("9.81.1.post1", "LIVE_ORDER_WRITABILITY_NOT_EXERCISED"),
+    (None, "IBKR_SDK_PROFILE_UNVERIFIED"),
+])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_live_readiness_reports_diagnostics_separately_from_write_proof(
+        monkeypatch, capsys, sdk, release_blocker, dry_run) -> None:
+    from src.cli import live_readiness_check as readiness
+
+    def sdk_profile():
+        if sdk is None:
+            raise RuntimeError("IBKR_SDK_PROFILE_UNVERIFIED")
+        return sdk
+
+    def scanner(*, dry_run):
+        return {
+            "broker": {"connection": "DRY_RUN" if dry_run else "ACTIVE"},
+            "scanner": {"scanner_operational": True, "returned_symbols": 1},
+        }
+
+    def pipeline(*, symbol, dry_run, execute_live, dangerous_submit_live_order):
+        assert execute_live is dangerous_submit_live_order is False
+        return {
+            "hydration": "SUCCESS",
+            "pattern": {"detected_patterns": ["ABCD"]},
+            "strategy": {"strategies_evaluated": ["ross_momentum"]},
+            "risk": {"first_decision_result": "ALLOW"},
+            "execution": {"order_would_be_placed": True},
+        }
+
+    monkeypatch.setattr(readiness, "require_supported_sdk", sdk_profile, raising=False)
+    monkeypatch.setattr(readiness, "run_diagnostics", scanner)
+    monkeypatch.setattr(readiness, "run_pipeline", pipeline)
+
+    assert readiness.main(["--dry-run"] if dry_run else []) == (0 if dry_run else 1)
+    output = capsys.readouterr().out
+    assert "diagnostics_operational=True" in output
+    assert "live_order_writability_verified=False" in output
+    assert "overall_ready=False" in output
+    assert f"live_release_blocker={release_blocker}" in output
+
+
+def test_live_readiness_reports_native_profile_refusal_without_unfinished_sweep(monkeypatch, capsys):
+    from src.cli import live_readiness_check as readiness
+
+    def denied_pipeline(**kwargs):
+        raise RuntimeError("IBKR_OFFICIAL_SDK_PAPER_SCOPE_UNVERIFIED")
+
+    monkeypatch.setattr(readiness, "require_supported_sdk", lambda: "10.50.2", raising=False)
+    monkeypatch.setattr(readiness, "run_diagnostics", lambda **kwargs: {
+        "broker": {"connection": "FAILED"},
+        "scanner": {"scanner_operational": False, "returned_symbols": 0},
+    })
+    monkeypatch.setattr(readiness, "run_pipeline", denied_pipeline)
+
+    assert readiness.main([]) == 1
+    output = capsys.readouterr().out
+    assert "diagnostics_operational=False" in output
+    assert "overall_ready=False" in output
+    assert "live_release_blocker=OFFICIAL_SDK_LIVE_ORDERS_PAPER_ONLY" in output
