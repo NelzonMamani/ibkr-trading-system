@@ -444,6 +444,33 @@ def test_status_first_callback_respects_retained_protective_permanent_id(
     assert no_external_activity == []
 
 
+@pytest.mark.parametrize("facet, foreign_value", [("client_id", 777), ("parent_id", 0)])
+def test_status_first_stop_fill_rejects_foreign_callback_owner(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, facet, foreign_value):
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
+    facts["paper_stop_status_first"] = True
+    facts["paper_initial_stop_perm_id"] = 540_000_123
+    facts["paper_first_stop_fill_status_perm_id"] = 0
+    facts[f"paper_first_stop_fill_status_{facet}"] = foreign_value
+    facts["paper_order_status_protobuf"] = True
+    for step in facts["paper_cycle_steps"][3:]:
+        step["executions"][0]["execution"]["permId"] = 540_000_123
+
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    entry, stop = report["synthetic_memory_dispatches"]
+    root = entry["root_id"]
+    stop_key = f"{root}:stop:{stop['native_id']}"
+    _, _, protected, status_only, execution_arrived = report["cycles"]
+    assert protected["native"]["orders"][stop_key]["broker_perm_id"] == 540_000_123
+    for cycle in (status_only, execution_arrived):
+        assert cycle["engine"]["post_fill"][root]["filled_qty"] == 1
+        assert cycle["engine"]["native_quarantined"]
+        assert cycle["native"]["orders"][stop_key]["filled"] == 0
+        assert [event["event_type"] for event in cycle["database"]["trade_lifecycle_events"]] == ["ENTRY_FILL"]
+    assert report["mutation_attempts"] == dict(place=2, modify=0, cancel=0)
+    assert no_external_activity == []
+
+
 @pytest.mark.parametrize("outcome", ["cancelled", "fill_during_cancel", "missing_terminal", "wrong_client_cancel"])
 def test_official_sdk_controlled_shutdown_requires_confirmed_cancel_or_owned_protection(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, outcome):

@@ -2320,11 +2320,16 @@ try:
                             and step['name']=='LATER_PROTECTIVE_FILL'):
                         client.execDetails(-1,contract,execution)
                     status = raw['status']
-                    status_perm_id = (facts.get('paper_first_stop_fill_status_perm_id', 0)
-                        if raw['leg']=='stop' and step['name']=='LATER_PROTECTIVE_FILL' else 0)
+                    first_stop_status = raw['leg']=='stop' and step['name']=='LATER_PROTECTIVE_FILL'
+                    status_perm_id = facts.get('paper_first_stop_fill_status_perm_id', 0) if first_stop_status else 0
+                    status_parent_id = bound['order']['parentId']
+                    status_client_id = raw['execution']['clientId']
+                    if first_stop_status:
+                        status_parent_id = facts.get('paper_first_stop_fill_status_parent_id', status_parent_id)
+                        status_client_id = facts.get('paper_first_stop_fill_status_client_id', status_client_id)
                     client.orderStatus(bound['native_id'],status['status'],status['filled'],
-                        status['remaining'],status['avgFillPrice'],status_perm_id,bound['order']['parentId'],
-                        status['avgFillPrice'],raw['execution']['clientId'],'',0.)
+                        status['remaining'],status['avgFillPrice'],status_perm_id,status_parent_id,
+                        status['avgFillPrice'],status_client_id,'',0.)
                     report['paper_execution_callbacks'].append(dict(leg=raw['leg'],native_id=bound['native_id'],
                         root_id=bound['root_id'],parent_id=bound['order']['parentId'],execution=plain(execution)))
                 for raw_fee in step.get('commissions',[]):

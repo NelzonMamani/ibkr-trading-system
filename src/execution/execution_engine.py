@@ -3793,6 +3793,21 @@ class ExecutionEngine:
         manager = getattr(self, "relationship_manager", None)
         save = manager._save_relationship_state if plan is not None else self._save_native_orders
         retained_perm_id = order.get("broker_perm_id")
+        protection_root = order.get("protection_parent_order_id")
+        if retained_perm_id is not None and protection_root:
+            # An order ID is client-scoped. An absent permId cannot make a
+            # same-number status from another client or parent ours.
+            owners = self._native_orders if plan is None else plan.orders
+            parent = owners.get(protection_root, {})
+            scope = (facts.get("status_client_id"), facts.get("status_connection_epoch"),
+                     facts.get("status_account_generation"))
+            parent_id = facts.get("status_parent_id")
+            if (any(type(value) is not int or value < 0 for value in scope) or scope[0] == 0
+                    or type(parent_id) is not int or parent_id <= 0
+                    or str(parent_id) != str(parent.get("broker_order_id"))
+                    or scope != (parent.get("native_client_id"), parent.get("native_connection_epoch"),
+                                 parent.get("native_account_scope_generation"))):
+                raise ValueError("NATIVE_CACHED_STOP_STATUS_OWNER_CONFLICT")
         status_perm_id = facts.get("status_perm_id")
         if retained_perm_id is not None and (
                 facts.get("status_perm_id_conflict") is True or
