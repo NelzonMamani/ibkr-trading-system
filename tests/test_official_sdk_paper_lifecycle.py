@@ -227,7 +227,10 @@ def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, a
             for row in report.get("risk_evaluations", [])
         ]
         summary["trace"] = [line for line in report.get("stdout", "").splitlines()
-            if line.startswith(("[ROSS][V1]", "[PIPELINE][RISK_OUTPUT]", "[EXECUTION][ORDER_", "[SETUP][OUTPUT]"))][-14:]
+            if line.startswith(("[ROSS][CANONICAL_PATTERN_TRIGGER", "[ROSS][DECISION_ENGINE]", "[ROSS][CONFIRM]",
+                "[ROSS][PATTERN_INPUT][TIMEFRAMES]", "[ROSS][PATTERN_INPUT][QUALITY]", "[TRIGGER][REJECT]",
+                "[DATA_CONTRACT_BLOCK]", "[ROSS][SETUP_REJECT]", "[PIPELINE][RISK_OUTPUT]",
+                "[EXECUTION][ORDER_", "[TRADE_INTENT][SKIP]"))][-36:]
         pytest.fail(repr(summary), pytrace=False)
     assert report["constructor_complete"] and not report.get("harness_exception"), summary
     assert not report.get("cycle_exception"), summary
