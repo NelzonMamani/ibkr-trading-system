@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from importlib.metadata import version
 from types import SimpleNamespace
 
+from ibapi.common import UNSET_INTEGER
 from ibapi.contract import Contract
 from ibapi.order import Order
 import pytest
@@ -77,6 +78,32 @@ def test_live_pre_dispatch_record_survives_single_inert_send_without_ack(live_en
     assert record["native_dispatch_fingerprint"] == prepared
     assert record["filled"] == 0 and not engine.position_records and not engine.trade_registry.snapshot()
     assert storage.fetch_management_state("execution.native_orders.v1:LIVE") == durable
+
+
+@pytest.mark.parametrize("field, reason", [
+    ("order_id", "NATIVE_ENTRY_DISPATCH_SCOPE_UNVERIFIED"),
+    ("client_id", "NATIVE_ENTRY_DISPATCH_SCOPE_UNVERIFIED"),
+    ("contract_id", "NATIVE_ENTRY_DISPATCH_DESCRIPTOR_UNVERIFIED"),
+])
+def test_live_pre_dispatch_rejects_sdk_unset_identity(live_entry, monkeypatch, field, reason):
+    engine, storage, (request, client, order_id, contract, order) = live_entry
+
+    def prepare(value):
+        selected_order_id = order_id
+        if field == "order_id":
+            selected_order_id = value
+        elif field == "contract_id":
+            contract.conId = value
+        else:
+            monkeypatch.setattr(client, "client_id", value)
+            engine.bind_native_order_scope(account=order.account, client=client,
+                as_of=datetime.now(timezone.utc), scope_identity=client.account_capital_scope(order.account))
+        return engine._native_entry_dispatch_fingerprint(request, client, selected_order_id, contract, order)
+
+    assert prepare(UNSET_INTEGER - 1)
+    with pytest.raises(RuntimeError, match=reason):
+        prepare(UNSET_INTEGER)
+    assert storage.fetch_management_state("execution.native_orders.v1:LIVE") is None
 
 
 @pytest.mark.parametrize("fault", ["scope", "descriptor", "storage", "competing-writer", "post-commit"])

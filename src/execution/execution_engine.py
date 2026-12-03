@@ -61,6 +61,12 @@ from src.models.risk_decision import DECISION_ARTIFACT_MISSING
 from src.sim.price_feed import DeterministicPriceFeed, PriceFeed
 
 
+def _valid_native_order_allocation(order_id):
+    from ibapi.common import UNSET_INTEGER
+
+    return type(order_id) is int and 0 < order_id < UNSET_INTEGER
+
+
 def _p02_detach(value):
     if isinstance(value, dict):
         return MappingProxyType({key: _p02_detach(item) for key, item in value.items()})
@@ -1049,6 +1055,8 @@ class ExecutionEngine:
 
     def _native_entry_dispatch_fingerprint(self, request, client, order_id, contract, order) -> str:
         """Freeze a finalized standalone entry descriptor for local journaling."""
+        from ibapi.common import UNSET_INTEGER
+
         from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
 
         scope, identity = self._native_scope, self._native_position_scope_identity
@@ -1057,9 +1065,10 @@ class ExecutionEngine:
                 or not isinstance(client, IbkrClient) or self._native_callback_client() is not client
                 or scope is None or scope[1] is not client
                 or not self._paper_order_scope_fresh(scope, datetime.now(timezone.utc))
-                or type(order_id) is not int or not 0 < order_id < 2 ** 31
+                or not _valid_native_order_allocation(order_id)
                 or type(identity) is not tuple or len(identity) != 3
                 or any(type(part) is not int or part < 0 for part in identity)
+                or identity[0] >= UNSET_INTEGER
                 or client.account_capital_scope(scope[0], request_ids=(order_id,)) != identity):
             raise RuntimeError("NATIVE_ENTRY_DISPATCH_SCOPE_UNVERIFIED")
         try:
@@ -1068,7 +1077,8 @@ class ExecutionEngine:
                     or type(request.quantity) is not int or request.quantity <= 0
                     or request.direction.upper() not in {"LONG", "BUY"} or request.relationship_context
                     or contract.symbol != request.symbol.upper() or contract.secType != "STK"
-                    or contract.currency != "USD" or type(contract.conId) is not int or contract.conId < 0
+                    or contract.currency != "USD" or type(contract.conId) is not int
+                    or not 0 <= contract.conId < UNSET_INTEGER
                     or order.account != scope[0] or order.orderRef != request.client_order_id
                     or order.action != "BUY" or isinstance(order.totalQuantity, bool)
                     or order.totalQuantity != request.quantity or order.orderType != request.order_type):
@@ -1124,7 +1134,7 @@ class ExecutionEngine:
         native_entry = self.paper_entry_capital_required
         allocated = None
         if native_entry or allocated_native_order_id is not None:
-            if type(allocated_native_order_id) is not int or not 0 < allocated_native_order_id < 2 ** 31:
+            if not _valid_native_order_allocation(allocated_native_order_id):
                 raise RuntimeError("NATIVE_ORDER_ALLOCATION_INVALID")
             allocated = str(allocated_native_order_id)
             if any(allocated in (owner.get("allocated_native_order_id"), str(owner.get("broker_order_id")))
