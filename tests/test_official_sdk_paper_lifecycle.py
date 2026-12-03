@@ -662,10 +662,34 @@ def test_official_sdk_ordinary_first_and_key_require_the_owned_structural_stop(
         no_external_activity, stop_observation, candidate, entry_price, stop_price, invalidation)
 
 
+@pytest.mark.parametrize("stop_observation", ["working", "missing", "foreign-account", "foreign-client", "foreign-contract"])
+def test_official_sdk_ordinary_orb_requires_the_owned_structural_stop(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, stop_observation):
+    report = _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_schema_template,
+        no_external_activity, stop_observation, "OPENING_RANGE_BREAKOUT", 10.30, 9.95, 9.95,
+        session_phase="OPENING_0_30")
+    ack = report["cycles"][0]
+    entry = report["synthetic_memory_dispatches"][0]
+    root = entry["root_id"]
+    owner = ack["native"]["orders"][root]
+    assert owner["allocated_native_order_id"] == owner["broker_order_id"] == str(entry["native_id"])
+    assert owner["filled"] == 0 and not ack["engine"]["position_records"]
+    assert owner["request"]["target_model"] == "Continuation above the completed opening-range high."
+    assert owner["request"]["take_profit_price"] is None
+    if stop_observation == "working":
+        closed, replayed = report["cycles"][-2:]
+        assert closed["engine"]["capital_used"] == replayed["engine"]["capital_used"] == 0
+        assert closed["engine"]["capital_reserved"] == replayed["engine"]["capital_reserved"] == 0
+
+
 def _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_schema_template,
-        no_external_activity, stop_observation, candidate, entry_price, stop_price, invalidation):
+        no_external_activity, stop_observation, candidate, entry_price, stop_price, invalidation,
+        *, session_phase="RTH_OPEN"):
     facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate=candidate)
-    monkeypatch.setenv("FORCE_SESSION", "RTH_OPEN")
+    if session_phase == "RTH_OPEN":
+        monkeypatch.setenv("FORCE_SESSION", "RTH_OPEN")
+    else:
+        monkeypatch.delenv("FORCE_SESSION", raising=False)
     facts["paper_initial_stop_perm_id"] = 540_000_123
     if stop_observation != "working":
         facts["paper_initial_stop_observation"] = stop_observation
@@ -677,7 +701,7 @@ def _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_s
     entry, stop = report["synthetic_memory_dispatches"]
     root = entry["root_id"]
     ack, filled, *later = report["cycles"]
-    assert report["decision_artifacts"][0]["session_phase"] == "RTH_OPEN"
+    assert report["decision_artifacts"][0]["session_phase"] == session_phase
     request = ack["native"]["orders"][root]["request"]
     assert request["setup_family_id"] == candidate and request["invalidation_level"] == invalidation
     risk = report["risk_evaluations"][0]
@@ -705,7 +729,7 @@ def _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_s
         assert not filled["database"]["trade_lifecycle_events"]
         assert not repeated["result"] and repeated["native"] == filled["native"]
         assert report["cleanup"]["paper_before_resource_close"] == report["cleanup"]["paper_after_resource_close"]
-        return
+        return report
 
     protected, closed, replayed = later
     assert filled["engine"]["protection"][root]["protected"]
@@ -716,3 +740,4 @@ def _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_s
     events = closed["database"]["trade_lifecycle_events"]
     assert [event["event_type"] for event in events] == ["ENTRY_FILL", "STOP_EXIT"]
     assert replayed["database"]["trade_lifecycle_events"] == events
+    return report

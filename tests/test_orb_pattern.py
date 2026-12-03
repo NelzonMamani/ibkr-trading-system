@@ -178,6 +178,24 @@ def test_orb_rejects_when_opening_window_timestamps_missing() -> None:
     assert result.rejection_reason == "missing_opening_range_timestamps"
 
 
+@pytest.mark.parametrize("start,detected", [
+    (datetime(2026, 3, 30, 13, 30, tzinfo=timezone.utc), True),
+    (datetime(2026, 11, 3, 14, 30, tzinfo=timezone.utc), True),
+    (datetime(2026, 3, 30, 14, 30, tzinfo=timezone.utc), False),
+], ids=["daylight-open", "standard-open", "daylight-one-hour-late"])
+def test_orb_measures_the_new_york_open_without_supplied_levels(start, detected):
+    _ORB_RANGE_LOCK.clear()
+    inputs = _base_inputs()
+    candles = [replace(bar, timestamp=start + timedelta(minutes=index))
+        for index, bar in enumerate(inputs.candles)]
+    result = detect_orb(replace(inputs, candles=candles, levels=replace(inputs.levels, key_levels={})))
+    assert result.detected is detected
+    if detected:
+        assert (result.trigger_level, result.stop_level, result.invalidation_level) == (10.30, 9.95, 9.95)
+    else:
+        assert result.rejection_reason == "missing_opening_range_timestamps"
+
+
 def test_orb_trade_structure_requires_canonical_orh_orl() -> None:
     pattern = type("Pattern", (), {"pattern_id": "P_ORB"})()
     trade = RossMomentumStrategyV1._build_trade_from_pattern(
