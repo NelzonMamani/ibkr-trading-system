@@ -1,8 +1,8 @@
-name: Ross LGHL paste block Windows validation
+name: Ross exact-candidate paste block Windows validation
 on:
   push:
     branches:
-      - validation/ross-lghl-stream-1271
+      - validation/ross-exact-candidate-stream-1271
 permissions:
   contents: read
 jobs:
@@ -41,11 +41,11 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $name = 'ROSS_LGHL_READ_ONLY_CAPTURE_STREAM_1271.ps1'
+          $name = 'ROSS_EXACT_CANDIDATE_READ_ONLY_CAPTURE_STREAM_1271.ps1'
           $launcher = Join-Path $env:RUNNER_TEMP $name
           $git = (Get-Command git.exe -CommandType Application -All | Select-Object -First 1).Source
           $python = (Get-Command python.exe -CommandType Application -All | Select-Object -First 1).Source
           $copy = 'import pathlib, subprocess, sys; pathlib.Path(sys.argv[1]).write_bytes(subprocess.check_output(sys.argv[2:]))'
           & $python -I -B -c $copy $launcher $git -C $env:GITHUB_WORKSPACE cat-file blob "HEAD:.github/ross-lghl-validation/$name"
           if ($LASTEXITCODE -ne 0) { throw 'EXACT_LAUNCHER_BYTES_UNAVAILABLE' }
-          & .github\ross-lghl-validation\validate.ps1 -LauncherPath $launcher
+          & .github\ross-lghl-validation\validate-candidate.ps1 -LauncherPath $launcher
