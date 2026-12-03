@@ -2107,9 +2107,11 @@ try:
                     return
                 if stop_observation == 'wrong-price':
                     supplied_order.auxPrice += 0.01
-                if stop_observation == 'wrong-client':
+                if stop_observation == 'foreign-account':
+                    supplied_order.account = 'DU10002'
+                if stop_observation in {'foreign-client', 'wrong-client'}:
                     supplied_order.clientId += 1
-                if stop_observation == 'wrong-contract':
+                if stop_observation in {'foreign-contract', 'wrong-contract'}:
                     supplied_contract.conId += 1
             row = NS(orderId=native_id, contract=supplied_contract, order=supplied_order,
                 orderState=NS(status='Submitted'))
