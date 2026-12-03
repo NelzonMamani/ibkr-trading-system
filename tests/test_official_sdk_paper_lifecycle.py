@@ -36,6 +36,17 @@ official_pending_write = []
 
 def official_order_status(*values):
     from ibapi.decoder import Decoder
+    if facts.get('paper_order_status_protobuf'):
+        from ibapi.protobuf.OrderStatus_pb2 import OrderStatus
+        message = OrderStatus(orderId=values[0], status=values[1], filled=str(values[2]),
+            remaining=str(values[3]), avgFillPrice=values[4], parentId=values[6],
+            lastFillPrice=values[7], clientId=values[8], whyHeld=values[9], mktCapPrice=values[10])
+        if values[5] != 2**63 - 1:
+            message.permId = values[5]
+        Decoder(client,221).processOrderStatusMsgProtoBuf(message.SerializeToString())
+        report['official_decoder_callbacks'].append(dict(kind='status',order_id=values[0],
+            format='protobuf',has_perm_id=message.HasField('permId')))
+        return
     # The supplied handshake180 uses the official legacy-format decoder.
     Decoder(client,180).processOrderStatusMsg(iter(str(value).encode() for value in values))
     report['official_decoder_callbacks'].append(dict(kind='status',order_id=values[0]))
@@ -299,6 +310,33 @@ def test_official_sdk_ordinary_micro_ack_fill_pullback_stop_and_replay(
     assert {row["kind"] for row in report["official_decoder_callbacks"]} == {"status", "open", "execution"}
 
 
+@pytest.mark.parametrize("family", ["ABCD", "MICRO_PULLBACK"])
+def test_permanent_stop_identity_requires_an_abcd_parent(family):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from src.execution.execution_engine import ExecutionEngine
+
+    account = "DU10001"
+    identity = (999, 0, 1)
+    client = SimpleNamespace(account_capital_scope=lambda expected: identity if expected == account else None)
+    scope = (account, client, datetime.now(timezone.utc))
+    engine = SimpleNamespace(_native_scope=scope, _native_callback_client=lambda: client,
+        _native_position_scope_identity=identity, _paper_order_scope_fresh=ExecutionEngine._paper_order_scope_fresh)
+    parent = dict(account=account, native_client_id=999, native_connection_epoch=0,
+        native_account_scope_generation=1, request={"setup_family_id": family})
+    stop = SimpleNamespace(order_id="72", parent_order_id="71",
+        metadata=dict(perm_id=540_000_123, client_id=999, con_id=123,
+                      order_ref="PROTECT|test-root", stop_price=10.35))
+
+    ExecutionEngine._record_abcd_initial_stop_identity(engine, parent, stop, [stop], scope)
+
+    if family == "ABCD":
+        assert parent["pending_initial_stop_identity"]["perm_id"] == 540_000_123
+    else:
+        assert "pending_initial_stop_identity" not in parent
+
+
 @pytest.mark.parametrize("release", [False, True], ids=["ordinary", "exclusive-release"])
 @pytest.mark.parametrize("stop_observation", [
     "working", "missing-perm-id", "missing", "rejected", "wrong-price", "wrong-client", "wrong-contract",
@@ -357,6 +395,110 @@ def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
     assert len(closed["database"]["trade_lifecycle_events"]) == 2
     assert closed["database"]["trade_lifecycle_events"] == replayed["database"]["trade_lifecycle_events"]
     assert {row["kind"] for row in report["official_decoder_callbacks"]} == {"status", "open", "execution"}
+    assert no_external_activity == []
+
+
+@pytest.mark.parametrize("delivery", ["matched", "mismatched", "late-mismatch"])
+def test_official_sdk_binds_protective_fill_to_durable_permanent_id(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, delivery):
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
+    facts["paper_initial_stop_perm_id"] = 540_000_123
+    facts["paper_stop_status_first"] = delivery == "late-mismatch"
+    for step in facts["paper_cycle_steps"][3:]:
+        step["executions"][0]["execution"]["permId"] = 540_000_123 if delivery == "matched" else 540_000_124
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    entry, stop = report["synthetic_memory_dispatches"]
+    root = entry["root_id"]
+    ack, _, protected, closed, replayed = report["cycles"]
+    stop_key = f"{root}:stop:{stop['native_id']}"
+    assert not ack["database"]["trade_lifecycle_events"]
+    assert protected["native"]["orders"][stop_key]["broker_perm_id"] == 540_000_123
+    assert report["mutation_attempts"] == dict(place=2, modify=0, cancel=0)
+
+    events = replayed["database"]["trade_lifecycle_events"]
+    assert closed["database"]["trade_lifecycle_events"] == events
+    if delivery == "matched":
+        entry_event, stop_event = events
+        assert entry_event["event_type"] == "ENTRY_FILL" and stop_event["event_type"] == "STOP_EXIT"
+        assert json.loads(stop_event["payload_json"])["broker_perm_id"] == 540_000_123
+        assert replayed["engine"]["canonical_trades"][root]["quantity_open"] == 0
+    else:
+        entry_event, = events
+        assert entry_event["event_type"] == "ENTRY_FILL"
+        assert replayed["engine"]["canonical_trades"][root]["quantity_open"] == 1
+        if delivery == "mismatched":
+            assert closed["engine"]["native_quarantined"]
+            assert closed["engine"]["post_fill"][root]["filled_qty"] == 1
+            assert not closed["native"]["orders"][stop_key]["filled"]
+        else:
+            feedback, = replayed["native"]["orders"][stop_key]["canonical_feedback"]
+            assert feedback["state"] == "UNCERTAIN"
+            assert "NATIVE_CANONICAL_EXECUTION_PERMANENT_ID_CONFLICT" in feedback["reason"]
+    assert no_external_activity == []
+
+
+@pytest.mark.parametrize("status_perm_id", [540_000_123, 0, 2**63 - 1, 540_000_124],
+                         ids=["matched", "zero", "unset", "wrong"])
+def test_status_first_callback_respects_retained_protective_permanent_id(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, status_perm_id):
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
+    facts["paper_stop_status_first"] = True
+    facts["paper_initial_stop_perm_id"] = 540_000_123
+    facts["paper_first_stop_fill_status_perm_id"] = status_perm_id
+    facts["paper_order_status_protobuf"] = True
+    for step in facts["paper_cycle_steps"][3:]:
+        step["executions"][0]["execution"]["permId"] = 540_000_123
+
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    buy, stop = report["synthetic_memory_dispatches"]
+    _, _, protected, status_only, execution_arrived = report["cycles"]
+    root = buy["root_id"]
+    stop_key = f"{root}:stop:{stop['native_id']}"
+    stop_callbacks = [row for row in report["official_decoder_callbacks"]
+                      if row["kind"] == "status" and row["order_id"] == stop["native_id"]]
+    assert stop_callbacks and all(row["format"] == "protobuf" for row in stop_callbacks)
+    assert any(not row["has_perm_id"] for row in stop_callbacks) is (status_perm_id == 2**63 - 1)
+    assert protected["native"]["orders"][stop_key]["broker_perm_id"] == 540_000_123
+    assert [event["event_type"] for event in status_only["database"]["trade_lifecycle_events"]] == ["ENTRY_FILL"]
+    assert report["mutation_attempts"] == dict(place=2, modify=0, cancel=0)
+    events = execution_arrived["database"]["trade_lifecycle_events"]
+    if status_perm_id == 540_000_124:
+        assert status_only["engine"]["native_quarantined"]
+        assert status_only["engine"]["post_fill"][root]["filled_qty"] == 1
+        assert status_only["native"]["orders"][stop_key]["filled"] == 0
+        assert execution_arrived["engine"]["native_quarantined"]
+        assert [event["event_type"] for event in events] == ["ENTRY_FILL"]
+    else:
+        assert not status_only["engine"]["native_quarantined"]
+        assert [event["event_type"] for event in events] == ["ENTRY_FILL", "STOP_EXIT"]
+        assert json.loads(events[1]["payload_json"])["broker_perm_id"] == 540_000_123
+    assert no_external_activity == []
+
+
+@pytest.mark.parametrize("facet, foreign_value", [("client_id", 777), ("parent_id", 0)])
+def test_status_first_stop_fill_rejects_foreign_callback_owner(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, facet, foreign_value):
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
+    facts["paper_stop_status_first"] = True
+    facts["paper_initial_stop_perm_id"] = 540_000_123
+    facts["paper_first_stop_fill_status_perm_id"] = 0
+    facts[f"paper_first_stop_fill_status_{facet}"] = foreign_value
+    facts["paper_order_status_protobuf"] = True
+    for step in facts["paper_cycle_steps"][3:]:
+        step["executions"][0]["execution"]["permId"] = 540_000_123
+
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    entry, stop = report["synthetic_memory_dispatches"]
+    root = entry["root_id"]
+    stop_key = f"{root}:stop:{stop['native_id']}"
+    _, _, protected, status_only, execution_arrived = report["cycles"]
+    assert protected["native"]["orders"][stop_key]["broker_perm_id"] == 540_000_123
+    for cycle in (status_only, execution_arrived):
+        assert cycle["engine"]["post_fill"][root]["filled_qty"] == 1
+        assert cycle["engine"]["native_quarantined"]
+        assert cycle["native"]["orders"][stop_key]["filled"] == 0
+        assert [event["event_type"] for event in cycle["database"]["trade_lifecycle_events"]] == ["ENTRY_FILL"]
+    assert report["mutation_attempts"] == dict(place=2, modify=0, cancel=0)
     assert no_external_activity == []
 
 

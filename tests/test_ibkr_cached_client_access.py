@@ -79,6 +79,41 @@ def _native_execution(**changes):
     return NS(**values)
 
 
+@pytest.mark.parametrize("perm_ids, expected, conflict", [
+    ((0, None, 2**63 - 1), None, False),
+    ((810001, 0, None, 2**63 - 1), 810001, False),
+    ((810001, 810002, 0, 810001), 810001, True),
+    ((True, 0), None, True),
+    ((-1, None), None, True),
+])
+def test_order_status_keeps_permanent_identity_evidence_in_its_scope(
+        native_execution_client, perm_ids, expected, conflict):
+    client = native_execution_client
+    for perm_id in perm_ids:
+        client.orderStatus(71, "Submitted", 0, 1, 0., perm_id, 70, 0., 999, "", 0.)
+    facts = client.cached_order_status(71)
+    assert facts.get("status_perm_id") == expected
+    assert facts.get("status_perm_id_conflict", False) is conflict
+
+    client.managedAccounts("OTHER_ACCOUNT")
+    client.orderStatus(71, "Submitted", 0, 1, 0., 0, 70, 0., 999, "", 0.)
+    facts = client.cached_order_status(71)
+    assert "status_perm_id" not in facts and "status_perm_id_conflict" not in facts
+
+
+def test_permanent_status_conflict_is_checked_even_on_unchanged_terminal_facts():
+    from src.execution.execution_engine import ExecutionEngine
+
+    def fail(*args, **kwargs):
+        pytest.fail("An identity conflict must refuse before writing or draining")
+
+    engine = NS(_save_native_orders=fail, _drain_native_canonical_feedback=fail)
+    order = dict(broker_perm_id=810001, status="FILLED", filled=1, terminal=True, requested=1)
+    facts = dict(status="FILLED", filled=1, remaining=0, status_perm_id=810002)
+    with pytest.raises(ValueError, match="NATIVE_CACHED_ORDER_STATUS_PERMANENT_ID_CONFLICT"):
+        ExecutionEngine._consume_cached_order(engine, None, "test-order", order, facts, fail)
+
+
 def _native_contract(**changes):
     values=dict(symbol='JPM',conId=123,secType='STK')
     values.update(changes)
@@ -143,6 +178,23 @@ def test_native_execution_cache_dedupes_and_orders_real_execution_rows(native_ex
     assert rows[1]['timestamp_utc']>rows[0]['timestamp_utc']
 
 
+@pytest.mark.parametrize("perm_ids", [(810001, 0), (0, 810001), (810001, None)])
+def test_known_execution_permanent_id_survives_an_identical_callback_without_it(native_execution_client, perm_ids):
+    client = native_execution_client
+    for perm_id in perm_ids:
+        client.execDetails(-1, _native_contract(), _native_execution(permId=perm_id))
+    row, = client.cached_native_executions(71)
+    assert row["permId"] == 810001
+
+
+def test_one_execution_with_two_positive_permanent_ids_stays_conflicted(native_execution_client):
+    client = native_execution_client
+    for perm_id in (810001, 810002, None):
+        client.execDetails(-1, _native_contract(), _native_execution(permId=perm_id))
+    with pytest.raises(ValueError, match="NATIVE_EXECUTION_DUPLICATE_CONFLICT"):
+        client.cached_native_executions(71)
+
+
 @pytest.mark.parametrize('changes',[{'price':10.54},{'time':'20261111 09:35:06 UTC'},
     {'acctNumber':'OTHER_ACCOUNT'},{'clientId':998},{'orderId':72}])
 def test_native_execution_cache_conflicting_duplicates_remain_unavailable(native_execution_client,changes):
@@ -160,7 +212,8 @@ def test_native_execution_cache_conflicting_duplicates_remain_unavailable(native
 @pytest.mark.parametrize('changes,contract_changes',[
     ({'execId':''},{}),({'time':None},{}),({'shares':True},{}),({'shares':float('nan')},{}),
     ({'price':float('inf')},{}),({'cumQty':.5},{}),({'acctNumber':''},{}),
-    ({'clientId':True},{}),({'side':'BUY'},{}),({}, {'conId':0}),({}, {'secType':'OPT'})])
+    ({'clientId':True},{}),({'side':'BUY'},{}),({}, {'conId':0}),({}, {'secType':'OPT'}),
+    ({'permId':True},{}),({'permId':-1},{}),({'permId':2**63-1},{})])
 def test_native_execution_cache_rejects_malformed_facts(native_execution_client,changes,contract_changes):
     client=native_execution_client
     client.execDetails(-1,_native_contract(**contract_changes),_native_execution(**changes))
