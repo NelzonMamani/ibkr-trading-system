@@ -1502,6 +1502,18 @@ def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candida
         from test_joined_core_pmh_readonly import micro_joined
         raw_facts = micro_joined
         last, previous, bid, ask = 10.88, 9.8, 10.87, 10.89
+    elif candidate == 'HOD_BREAK':
+        from test_joined_core_pmh_readonly import hod_joined
+        raw_facts = hod_joined
+        last, previous, bid, ask = 10.34, 9.2, 10.33, 10.35
+    elif candidate == 'FIRST_PULLBACK':
+        from test_joined_core_first_pullback import first_joined
+        raw_facts = first_joined
+        last, previous, bid, ask = 10.55, 9.4, 10.54, 10.56
+    elif candidate == 'KEY_LEVEL_BREAK':
+        from test_joined_core_pmh_readonly import key_joined
+        raw_facts = key_joined
+        last, previous, bid, ask = 11.02, 9.8, 11.01, 11.03
     else:
         raw_facts = pmh_joined
         last, previous, bid, ask = 10.53, 9.4, 10.52, 10.54
@@ -2974,13 +2986,21 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
         entry_price, stop_price, fill_price, stop_fill_price = (11.0, 10.35, 11.0 if bounded_entry else 11.02, 10.34)
     elif candidate == 'MICRO_PULLBACK':
         entry_price, stop_price, fill_price, stop_fill_price = (10.78, 10.60, 10.88, 10.59)
+    elif candidate == 'HOD_BREAK':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.30, 10.20, 10.34, 10.19)
+    elif candidate == 'FIRST_PULLBACK':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.42, 10.15, 10.55, 10.14)
+    elif candidate == 'KEY_LEVEL_BREAK':
+        entry_price, stop_price, fill_price, stop_fill_price = (11.00, 10.88, 11.02, 10.87)
     else:
         entry_price, stop_price, fill_price, stop_fill_price = (10.3, 10.2897, 10.53, 10.28)
     facts['paper_memory_plan']=dict(account=account,client_id=999,epoch=0,symbol='JPM',
         con_id=123,currency='USD',exchange='SMART',entry_price=entry_price,stop_price=stop_price,
         fill_price=fill_price,stop_fill_price=stop_fill_price)
-    if candidate in {'ABCD', 'MICRO_PULLBACK'}:
+    if candidate in {'ABCD', 'MICRO_PULLBACK', 'HOD_BREAK', 'FIRST_PULLBACK'}:
         facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=stop_price)
+    elif candidate == 'KEY_LEVEL_BREAK':
+        facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=entry_price)
     if bounded_entry:
         facts['paper_memory_plan'].update(entry_order_type='LMT', entry_spend=11.50)
     stamp=datetime.fromisoformat(facts['now'])

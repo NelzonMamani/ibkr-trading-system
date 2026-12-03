@@ -2995,9 +2995,13 @@ class ExecutionEngine:
         return binding
 
     def _qualified_initial_stop(self, request):
-        return (self.paper_entry_capital_required and request.setup_family_id in ("ABCD", "MICRO_PULLBACK")
-                and request.quantity == 1 and not request.relationship_context
-                and not request.selected_stop_units)
+        return (
+            self.paper_entry_capital_required
+            and request.setup_family_id in ("ABCD", "MICRO_PULLBACK", "HOD_BREAK", "FIRST_PULLBACK", "KEY_LEVEL_BREAK")
+            and request.quantity == 1
+            and not request.relationship_context
+            and not request.selected_stop_units
+        )
 
     def _record_abcd_initial_stop_identity(self, parent, stop, inventory, original_scope):
         # Record original broker evidence only. This evidence never adopts a
