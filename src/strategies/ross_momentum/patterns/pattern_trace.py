@@ -778,7 +778,7 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
 def _fetch_runtime_timeframe_bars(symbol: str, *, observed_at_utc: datetime | None = None,
         session_label: str | None = None) -> dict[str, list[Candle]]:
     minute_limit = 50
-    if observed_at_utc is not None and _is_rth_session(session_label or ""):
+    if observed_at_utc is not None and _is_rth_session(str(session_label or "")):
         local = to_ny_time(observed_at_utc)
         if time(9, 30) <= local.time() < time(16):
             start = local.replace(hour=9, minute=30, second=0, microsecond=0)

@@ -343,6 +343,7 @@ def test_runtime_acquisition_keeps_full_rth_reference_separate_from_rolling_inpu
 
 @pytest.mark.parametrize('stamp,session,expected',[
     ('2026-10-20T13:29:59+00:00','PRE',50),
+    ('2026-10-20T15:00:00+00:00',123,50),
     ('2026-10-20T13:30:00+00:00','RTH_OPEN',50),
     ('2026-10-20T13:45:00+00:00','OPENING_0_30',50),
     ('2026-10-20T15:00:00+00:00','MORNING',92),
