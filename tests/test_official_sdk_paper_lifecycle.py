@@ -679,19 +679,26 @@ def test_official_sdk_ordinary_first_and_key_require_the_owned_structural_stop(
         no_external_activity, stop_observation, candidate, entry_price, stop_price, invalidation)
 
 
+@pytest.mark.parametrize("candidate,entry_price,stop_price,fill_price,objective", [
+    ("OPENING_RANGE_BREAKOUT", 10.30, 9.95, 10.42, "Continuation above the completed opening-range high."),
+    ("OPENING_DRIVE", 10.60, 10.47, 10.62, "Continuation of the confirmed opening drive."),
+], ids=["orb", "opening-drive"])
 @pytest.mark.parametrize("stop_observation", ["working", "missing", "foreign-account", "foreign-client", "foreign-contract"])
-def test_official_sdk_ordinary_orb_requires_the_owned_structural_stop(
-        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, stop_observation):
+def test_official_sdk_ordinary_opening_setups_require_the_owned_structural_stop(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity,
+        stop_observation, candidate, entry_price, stop_price, fill_price, objective):
     report = _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_schema_template,
-        no_external_activity, stop_observation, "OPENING_RANGE_BREAKOUT", 10.30, 9.95, 9.95,
+        no_external_activity, stop_observation, candidate, entry_price, stop_price, stop_price,
         session_phase="OPENING_0_30")
-    ack = report["cycles"][0]
+    ack, filled, *_ = report["cycles"]
     entry = report["synthetic_memory_dispatches"][0]
     root = entry["root_id"]
     owner = ack["native"]["orders"][root]
     assert owner["allocated_native_order_id"] == owner["broker_order_id"] == str(entry["native_id"])
     assert owner["filled"] == 0 and not ack["engine"]["position_records"]
-    assert owner["request"]["target_model"] == "Continuation above the completed opening-range high."
+    assert ack["engine"]["capital_used"] == 0
+    assert filled["engine"]["position_records"][root]["entry_price"] == fill_price
+    assert owner["request"]["target_model"] == objective
     assert owner["request"]["take_profit_price"] is None
     if stop_observation == "working":
         closed, replayed = report["cycles"][-2:]
