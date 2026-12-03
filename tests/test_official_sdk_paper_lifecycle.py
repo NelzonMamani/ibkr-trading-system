@@ -48,6 +48,10 @@ def official_open_order(order_id,contract,order,state):
     message.contract.CopyFrom(createContractProto(contract,order))
     message.order.CopyFrom(createOrderProto(order))
     message.order.clientId = order.clientId
+    if order.permId:
+        message.order.permId = order.permId
+    else:
+        message.order.ClearField('permId')
     message.orderState.status = state.status
     Decoder(client,221).processOpenOrderMsgProtoBuf(message.SerializeToString())
     report['official_decoder_callbacks'].append(dict(kind='open',order_id=order_id))
@@ -231,6 +235,7 @@ def _ordinary_facts(reassessment, monkeypatch, tmp_path, *, release=True, candid
 def test_official_sdk_ordinary_micro_ack_fill_pullback_stop_and_replay(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, stop_observation):
     facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="MICRO_PULLBACK")
+    facts["paper_initial_stop_perm_id"] = 540_000_123
     if stop_observation != "working":
         facts["paper_initial_stop_observation"] = stop_observation
         ack, filled, repeated, *_ = facts["paper_cycle_steps"]
@@ -283,6 +288,9 @@ def test_official_sdk_ordinary_micro_ack_fill_pullback_stop_and_replay(
     protected, closed, replayed = later
     assert filled["engine"]["protection"][root]["protected"]
     assert protected["engine"]["canonical_trades"][root]["quantity_open"] == 1
+    stop_key = f"{root}:stop:{stop['native_id']}"
+    assert "pending_initial_stop_identity" not in protected["native"]["orders"][root]
+    assert "broker_perm_id" not in protected["native"]["orders"][stop_key]
     assert closed["engine"]["canonical_trades"][root]["quantity_open"] == 0
     assert closed["engine"]["canonical_trades"][root]["quantity_closed"] == 1
     assert closed["engine"]["capital_used"] == closed["engine"]["capital_reserved"] == 0
@@ -292,12 +300,17 @@ def test_official_sdk_ordinary_micro_ack_fill_pullback_stop_and_replay(
 
 
 @pytest.mark.parametrize("release", [False, True], ids=["ordinary", "exclusive-release"])
-@pytest.mark.parametrize("stop_observation", ["working", "missing", "rejected", "wrong-price"])
+@pytest.mark.parametrize("stop_observation", [
+    "working", "missing-perm-id", "missing", "rejected", "wrong-price", "wrong-client", "wrong-contract",
+])
 def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity,
         release, stop_observation):
     facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=release)
-    if stop_observation != "working":
+    stop_working = stop_observation in {"working", "missing-perm-id"}
+    if stop_observation != "missing-perm-id":
+        facts["paper_initial_stop_perm_id"] = 540_000_123
+    if not stop_working:
         facts["paper_initial_stop_observation"] = stop_observation
         ack, filled, repeated, *_ = facts["paper_cycle_steps"]
         repeated.update(name="REPLAY_WITHOUT_VERIFIED_STOP", open_orders=[], executions=filled["executions"])
@@ -315,16 +328,27 @@ def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
     assert request["setup_family_id"] == "ABCD" and request["stop_loss_price"] == 10.35
     assert request["take_profit_price"] is None
     assert ack["engine"]["capital_used"] == 0 and not ack["engine"]["position_records"]
+    assert "pending_initial_stop_identity" not in ack["native"]["orders"][root]
     assert ack["engine"]["capital_reserved"] == (11.50 if release else 11.0)
     assert filled["engine"]["position_records"][root]["filled_qty"] == 1
-    if stop_observation != "working":
+    if not stop_working:
         assert not filled["result"] and not later[0]["result"]
         assert filled["engine"]["native_quarantined"] and later[0]["engine"]["native_quarantined"]
         assert not filled["engine"]["protection"][root]["protected"]
+        assert "pending_initial_stop_identity" not in filled["native"]["orders"][root]
+        assert all("broker_perm_id" not in order for order in filled["native"]["orders"].values())
         return
     protected, closed, replayed = later
     assert filled["engine"]["protection"][root]["protected"]
     assert protected["engine"]["canonical_trades"][root]["quantity_open"] == 1
+    for cycle in (protected, closed, replayed):
+        durable_orders = cycle["native"]["orders"]
+        assert "pending_initial_stop_identity" not in durable_orders[root]
+        retained_stop = durable_orders[f"{root}:stop:{stop['native_id']}"]
+        if stop_observation == "missing-perm-id":
+            assert "broker_perm_id" not in retained_stop
+        else:
+            assert retained_stop["broker_perm_id"] == 540_000_123
     for cycle in (closed, replayed):
         state = cycle["engine"]
         assert state["canonical_trades"][root]["quantity_open"] == 0
