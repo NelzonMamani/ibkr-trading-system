@@ -13,6 +13,7 @@ from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle
 from src.strategies.common.candles.candle_evidence import evidence_tags
 from src.strategies.common.candles.multi_candle import detect_engulfing, detect_three_soldiers_crows
 from src.strategies.common.candles.single_candle import detect_long_wick
+from src.strategies.common.patterns.pullback_utils import has_contiguous_candle_history
 from src.strategies.ross_momentum.patterns.pattern_base import PatternBase
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs, _timeframe_provenance
 from src.strategies.ross_momentum.policy.pattern_input_policy import PatternInputPolicy
@@ -65,6 +66,8 @@ class BullFlagPattern(PatternBase):
                 # establish/refresh those anchors under the original clock.
                 if any(c.timestamp + timedelta(seconds=request.bar_seconds) > clock for c in structure):
                     return self._rejected("incomplete_flag_structure", inputs)
+                if not has_contiguous_candle_history(structure, request.bar_seconds):
+                    return self._rejected("gapped_flag_structure", inputs)
                 status = _timeframe_provenance(structure, request.logical_timeframe,
                     PatternInputPolicy.from_policy_v2(), symbol=inputs.symbol, now_utc=clock)
                 if status != "PRESENT":

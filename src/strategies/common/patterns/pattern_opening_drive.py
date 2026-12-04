@@ -76,6 +76,9 @@ def detect_opening_drive(inputs: PatternInputs) -> PatternResult:
         candles = [c for c in candles if c.timestamp >= opening]
         if len(candles) < 5 or candles[0].timestamp != opening:
             return reject("missing_opening_drive_origin")
+        bar_width = timedelta(seconds=request.bar_seconds)
+        if any(candle.timestamp != opening + index * bar_width for index, candle in enumerate(candles)):
+            return reject("gapped_opening_drive_structure")
 
     if not getattr(inputs, "levels", None):
         return reject("missing_levels")

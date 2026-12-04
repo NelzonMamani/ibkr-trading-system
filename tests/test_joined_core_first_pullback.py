@@ -47,8 +47,10 @@ def first_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=Fals
     elif market_fault=='forming_confirmation_source':
         h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=h.life.clock.current-timedelta(seconds=9))
     elif market_fault=='structural_boundary_source':
-        h.streams['1m'][-2]=replace(h.streams['1m'][-2],timestamp=h.life.clock.current-timedelta(seconds=49))
-        h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=h.life.clock.current+timedelta(seconds=11))
+        confirm=h.life.clock.current+timedelta(seconds=11)
+        minutes=h.streams['1m']
+        shift=confirm-minutes[-1].timestamp
+        minutes[:]=[replace(bar,timestamp=bar.timestamp+shift) for bar in minutes]
     elif market_fault=='source_boundary':
         h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=h.life.clock.current-timedelta(seconds=49))
     elif market_fault.startswith('nan_'):

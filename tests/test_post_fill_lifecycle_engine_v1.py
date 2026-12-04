@@ -602,6 +602,34 @@ def test_reconciliation_detects_missing_target_and_repairs() -> None:
     assert len(provider.target_calls) == 2
 
 
+def test_reconciliation_holds_stale_paper_selected_stop_without_amending() -> None:
+    provider = _ProviderStub()
+    engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=provider)
+    result = engine.activate_trade_management_after_fill(
+        trade_id="T-SELECTED-STOP",
+        symbol="AAPL",
+        side="LONG",
+        filled_qty=1,
+        avg_fill_price=100.0,
+        strategy_id="RossMomentumStrategyV1",
+        stop_loss_price=95.0,
+        preserve_selected_protection=True,
+    )
+    assert result["success"]
+    assert engine.assess_trade_stop_protection("T-SELECTED-STOP")["protected"]
+
+    broker_stop = {"orderId": "STOP-1", "symbol": "AAPL", "orderType": "STP",
+                   "status": "Submitted", "auxPrice": 94.0}
+    for stop_price in (94.0, 94.0, 95.0):
+        summary = engine.reconcile_orders([{**broker_stop, "auxPrice": stop_price}])
+        assert summary["block_new_entries"]
+        assert summary["repaired"] == 0
+        assert not engine.assess_trade_stop_protection("T-SELECTED-STOP")["protected"]
+    assert provider.modify_calls == provider.cancel_calls == []
+    assert len(provider.stop_calls) == 1
+    assert engine.get_trade("T-SELECTED-STOP").filled_qty == 1
+
+
 def test_reconciliation_failed_stop_repair_triggers_hard_failsafe(capsys) -> None:
     provider = _ProviderStub()
     engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=provider)

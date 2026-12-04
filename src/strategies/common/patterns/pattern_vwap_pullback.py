@@ -14,6 +14,7 @@ from src.config.setup_thresholds import MIN_RVOL_CONTINUATION, VWAP_PULLBACK_MAX
 from src.strategies.common.patterns.pullback_utils import (
     compute_impulse_range,
     compute_pullback_depth,
+    has_contiguous_candle_history,
     reclaim_confirmed,
     validate_pullback_depth,
     validate_volume_contraction,
@@ -99,6 +100,8 @@ def detect_vwap_pullback(inputs: PatternInputs) -> PatternResult:
             return reject("INVALID_STRUCTURE_TIMEFRAME")
         if any(c.timestamp + timedelta(seconds=request.bar_seconds) > inputs.observed_at_utc for c in candles):
             return reject("incomplete_vwap_pullback_structure")
+        if not has_contiguous_candle_history(candles[-_MIN_HISTORY:], request.bar_seconds):
+            return reject("gapped_vwap_pullback_structure")
 
     first_close = float(closes[0])
     recent_high = max(float(v) for v in highs[:-2] or highs)

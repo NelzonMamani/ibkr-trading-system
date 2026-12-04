@@ -14,6 +14,7 @@ from src.config.setup_thresholds import EMA_PULLBACK_MAX_DEPTH, MIN_RVOL_CONTINU
 from src.strategies.common.patterns.pullback_utils import (
     compute_impulse_range,
     compute_pullback_depth,
+    has_contiguous_candle_history,
     reclaim_confirmed,
     validate_pullback_depth,
     validate_volume_contraction,
@@ -96,6 +97,8 @@ def detect_ema_pullback(inputs: PatternInputs) -> PatternResult:
             return reject("INVALID_STRUCTURE_TIMEFRAME")
         if any(c.timestamp + timedelta(seconds=request.bar_seconds) > inputs.observed_at_utc for c in candles):
             return reject("incomplete_ema_pullback_structure")
+        if not has_contiguous_candle_history(candles[-_MIN_HISTORY:], request.bar_seconds):
+            return reject("gapped_ema_pullback_structure")
 
     last_close = float(closes[-1])
     prev_close = float(closes[-2])

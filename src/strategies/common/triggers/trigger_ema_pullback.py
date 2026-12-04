@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 
 
 def _safe_float(value):
@@ -42,9 +42,9 @@ def evaluate_ema_pullback_trigger(payload, values):
         return out
 
     stream = data.get("execution_stream")
-    if isinstance(stream, dict):
-        rejection = abcd_candle_rejection(candles,
-            observed_at_utc=stream.get("observed_at_utc"), require_clock=True)
+    canonical = "execution_stream" in data and data.get("source") == "canonical_pattern_result"
+    if canonical or isinstance(stream, dict):
+        rejection = execution_cross_candle_rejection(candles, stream, canonical=canonical)
         if rejection:
             return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
                 "trigger_reason": "ema_pullback_" + rejection.lower()}

@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
+
+def has_contiguous_candle_history(candles, bar_seconds: int) -> bool:
+    """Check adjacent timestamps in an already validated source window."""
+    step = timedelta(seconds=bar_seconds)
+    return all(current.timestamp - previous.timestamp == step
+               for previous, current in zip(candles, candles[1:]))
+
 
 def compute_pullback_depth(impulse_high: float, pullback_low: float, impulse_range: float) -> float:
     return (impulse_high - pullback_low) / max(impulse_range, 1e-9)

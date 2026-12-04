@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 
 
 def _safe_float(value):
@@ -31,9 +31,9 @@ def evaluate_key_level_break_trigger(pattern_result, inputs):
         }
 
     stream = payload.get("execution_stream")
-    if isinstance(stream, dict):
-        rejection = abcd_candle_rejection(candles,
-            observed_at_utc=stream.get("observed_at_utc"), require_clock=True)
+    canonical = "execution_stream" in payload and payload.get("source") == "canonical_pattern_result"
+    if canonical or isinstance(stream, dict):
+        rejection = execution_cross_candle_rejection(candles, stream, canonical=canonical)
         if rejection:
             return {"trigger_type": "XL_KEY_LEVEL_BREAK", "trigger_state": "BLOCKED",
                     "trigger_ready_now": False, "trigger_reason": "key_level_break_" + rejection.lower()}

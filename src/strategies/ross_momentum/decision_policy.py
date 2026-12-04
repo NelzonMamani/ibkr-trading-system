@@ -69,7 +69,7 @@ def _env_allowed_setup_families() -> set[str]:
 def _safe_float(value: object) -> float | None:
     try:
         return None if value is None else float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -84,10 +84,18 @@ def _target_model_from_setup(setup: Any) -> str | None:
 
 
 def _risk_geometry_rejection_reason(setup: Any) -> str | None:
-    trigger = _safe_float(getattr(setup, "trigger_level", None))
+    trigger_candidate = getattr(setup, "trigger_level", None)
     stop_candidate = getattr(setup, "stop_level", None)
+    invalidation = getattr(setup, "invalidation_level", None)
+    for candidate in (trigger_candidate, stop_candidate, invalidation):
+        if candidate is None:
+            continue
+        price = _safe_float(candidate)
+        if isinstance(candidate, bool) or price is None or not isfinite(price) or price <= 0:
+            return "invalid_risk_geometry"
+    trigger = _safe_float(trigger_candidate)
     if stop_candidate is None:
-        stop_candidate = getattr(setup, "invalidation_level", None)
+        stop_candidate = invalidation
     stop = _safe_float(stop_candidate)
     if trigger is None or stop is None:
         return None

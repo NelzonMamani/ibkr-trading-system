@@ -745,6 +745,13 @@ def _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_s
     assert report["decision_artifacts"][0]["session_phase"] == session_phase
     request = ack["native"]["orders"][root]["request"]
     assert request["setup_family_id"] == candidate and request["invalidation_level"] == invalidation
+    if candidate == "OPENING_RANGE_BREAKOUT":
+        levels = report["registry_evaluations"][0]["source"]["levels"]
+        opening = levels["opening_range_candles"]
+        assert levels["opening_range_con_id"] == facts["paper_memory_plan"]["con_id"]
+        assert len(opening) == 5
+        assert max(bar["high"] for bar in opening) == entry_price
+        assert min(bar["low"] for bar in opening) == stop_price
     risk = report["risk_evaluations"][0]
     assert risk["decision"]["allowed"] and risk["intent"]["entry_price"] == entry_price
     assert request["quantity"] == stop["order"]["totalQuantity"] == 1

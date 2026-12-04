@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from src.adapters.data.historical_bar_timeframes import resolve_intraday_timeframe_request
+from src.strategies.common.patterns.pullback_utils import has_contiguous_candle_history
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs
@@ -46,6 +47,7 @@ def detect_cup_handle(inputs: PatternInputs) -> PatternResult:
     candles = list(inputs.candles or [])
     if len(candles) < 14:
         return reject("missing_candles", "Need at least 14 candles for cup + handle structure.")
+    window = candles[-14:]
 
     if any(
         _safe_float(getattr(candle, field, None)) is None
@@ -67,8 +69,11 @@ def detect_cup_handle(inputs: PatternInputs) -> PatternResult:
             return reject("INVALID_STRUCTURE_TIMEFRAME")
         # Both handle bars contribute structural anchors, including the final
         # breakout bar. Every contributing source bar must be complete.
-        if any(c.timestamp + timedelta(seconds=request.bar_seconds) > clock for c in candles[-14:]):
+        step = timedelta(seconds=request.bar_seconds)
+        if any(c.timestamp + step > clock for c in window):
             return reject("incomplete_cup_handle_structure")
+        if not has_contiguous_candle_history(window, request.bar_seconds):
+            return reject("gapped_cup_handle_structure")
 
     spread = _safe_float(inputs.liquidity_context.spread)
     if spread is None or spread > 0.08:
@@ -77,7 +82,6 @@ def detect_cup_handle(inputs: PatternInputs) -> PatternResult:
     if rvol is not None and rvol < 0.8:
         return reject("low_liquidity")
 
-    window = candles[-14:]
     left, base, right, handle = window[:4], window[4:9], window[9:12], window[12:]
 
     left_high = max(float(c.high) for c in left)

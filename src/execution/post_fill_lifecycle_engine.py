@@ -1752,11 +1752,14 @@ class PostFillLifecycleEngine:
                 return {"handled": True, "trade_id": trade.trade_id, "leg": "TARGET", "status": target.status}
         return {"handled": False, "reason": "order_not_mapped"}
 
+    def _uses_paper_selected_stop(self, trade: ManagedTradeLifecycle) -> bool:
+        return (self.run_mode == "PAPER" and trade.preserve_selected_protection
+                and trade.intended_qty == 1 and trade.selected_target_price is None)
+
     def _repair_missing_stop(self, trade: ManagedTradeLifecycle, reason: str) -> bool:
         if trade.selected_stop_units:
             return False  # A generic whole-quantity replacement would overlap units.
-        if (self.run_mode == "PAPER" and trade.preserve_selected_protection
-                and trade.intended_qty == 1 and trade.selected_target_price is None):
+        if self._uses_paper_selected_stop(trade):
             return False  # Missing broker evidence cannot authorize a second protective order.
         if self.execution_provider is None or self.run_mode not in {"PAPER", "LIVE"}:
             return False
@@ -1924,6 +1927,11 @@ class PostFillLifecycleEngine:
                 block_new_entries = True
                 continue
 
+            uses_paper_selected_stop = self._uses_paper_selected_stop(trade)
+            if (uses_paper_selected_stop and trade.stop is not None
+                    and trade.stop.status in {"SUBMISSION_UNKNOWN", "UNVERIFIED"}):
+                block_new_entries = True
+
             stop_missing = trade.stop is not None and (not trade.stop.broker_order_id or str(trade.stop.broker_order_id) not in open_ids)
             target_missing = trade.target is not None and (not trade.target.broker_order_id or str(trade.target.broker_order_id) not in open_ids)
 
@@ -2000,7 +2008,12 @@ class PostFillLifecycleEngine:
                 if recovery["classification"] == StopRecoveryClassification.STOP_STALE.value:
                     findings.append({"trade_id": trade.trade_id, "symbol": trade.symbol, "issue": "STALE_STOP"})
                     print(f"[LIFECYCLE][RECONCILIATION][STALE_STOP] trade_id={trade.trade_id} symbol={trade.symbol}")
-                    if repair and self.execution_provider is not None and trade.stop.broker_order_id:
+                    if uses_paper_selected_stop:
+                        # The generic inventory lacks the selected order's native ownership scope.
+                        if trade.stop.status != "SUBMISSION_UNKNOWN":
+                            trade.stop.status = "UNVERIFIED"
+                        block_new_entries = True
+                    elif repair and self.execution_provider is not None and trade.stop.broker_order_id:
                         self.execution_provider.modify_stop_order(
                             broker_order_id=trade.stop.broker_order_id,
                             symbol=trade.symbol,

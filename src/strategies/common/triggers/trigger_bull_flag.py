@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from math import isfinite
 
-from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 
 def _safe_float(value):
     try:
@@ -34,9 +34,11 @@ def evaluate_bull_flag_trigger(payload, values):
     candles = list(levels.get("candles") or [])
     stream = data.get("execution_stream")
     bound = "execution_stream" in data
-    rejection = abcd_candle_rejection(candles,
-        observed_at_utc=stream.get("observed_at_utc") if isinstance(stream, dict) else None,
-        require_clock=bound)
+    if bound and not isinstance(stream, dict):
+        rejection = "INVALID_CANDLE_TIMESTAMPS"
+    else:
+        rejection = execution_cross_candle_rejection(
+            candles, stream, canonical=bound and data.get("source") == "canonical_pattern_result")
     if rejection:
         return {"trigger_type": "BULL_FLAG_BREAKOUT", "trigger_state": "BLOCKED",
                 "trigger_ready_now": False, "trigger_reason": "bull_flag_" + rejection.lower()}

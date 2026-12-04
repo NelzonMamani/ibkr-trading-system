@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+
 
 def _safe_float(value):
     try:
@@ -22,6 +24,17 @@ def evaluate_orb_trigger(pattern_result, inputs):
         }
 
     result_payload = pattern_result if isinstance(pattern_result, dict) else {}
+    stream = result_payload.get("execution_stream")
+    if isinstance(stream, dict):
+        rejection = abcd_candle_rejection(candles,
+            observed_at_utc=stream.get("observed_at_utc"), require_clock=True)
+        if rejection:
+            return {
+                "trigger_type": "XL_ORB_BREAK",
+                "trigger_state": "BLOCKED",
+                "trigger_ready_now": False,
+                "trigger_reason": "orb_" + rejection.lower(),
+            }
     orh = _safe_float(result_payload.get("trigger_level"))
     if orh is None:
         orh = _safe_float(

@@ -88,6 +88,8 @@ def apply_detected_setup_fidelity(
         return result
 
     policy_key = setup_policy_key(pattern_id, result)
+    if _is_context_only_result(result):
+        return _with_pr4_metadata(result, inputs, policy_key, disposition="CONTEXT_ONLY")
     if _is_risk_off_result(result):
         print(
             "[ROSS][DECISION][RISK_OFF] "
@@ -127,6 +129,8 @@ def is_tradeable_entry_candidate(setup: Any, *, policy_key: str | None = None) -
         return False, "missing_setup"
     if not bool(getattr(setup, "detected", False)):
         return False, "not_detected"
+    if _is_context_only_result(setup):
+        return False, "context_non_entry"
     direction = getattr(setup, "direction", None)
     direction_value = direction.value if hasattr(direction, "value") else str(direction or "").upper()
     if direction_value != Direction.LONG.value:
@@ -160,6 +164,10 @@ def _has_pr4_block_for_setup(setup: Any, *, policy_key: str | None = None) -> bo
         return False
     scoped_flag = f"PATTERN_INPUT_BLOCK_{key}"
     return scoped_flag in {str(flag).upper() for flag in list(getattr(setup, "data_quality_flags", []) or [])}
+
+
+def _is_context_only_result(result: Any) -> bool:
+    return bool(getattr(result, "non_entry_signal", False)) and getattr(result, "signal_class", None) == "CONTEXT"
 
 
 def _is_risk_off_result(result: Any) -> bool:

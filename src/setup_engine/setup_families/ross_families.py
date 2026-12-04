@@ -8,13 +8,17 @@ from math import isfinite
 from numbers import Real
 from statistics import mean
 
+from src.adapters.data.historical_bar_timeframes import resolve_intraday_timeframe_request
 from src.setup_engine.setup_families.key_level_helpers import (
     level_candidates_for_inputs,
     nearest_relevant_key_level,
 )
+from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.patterns.pattern_cup_handle import detect_cup_handle
-from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.common.patterns.pattern_orb import resolve_opening_range_candles
 from src.strategies.common.patterns.pattern_parabolic_exhaustion import detect_parabolic_exhaustion
+from src.strategies.common.patterns.pullback_utils import has_contiguous_candle_history
+from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 from src.strategies.ross_momentum.patterns.pattern_base import PatternBase
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs, _timeframe_provenance
 from src.strategies.ross_momentum.policy.pattern_input_policy import PatternInputPolicy
@@ -261,6 +265,8 @@ class FirstPullbackPattern(PatternBase):
             # candle supplies no anchors; retain existing direct-break timing.
             if any(c.timestamp + timedelta(seconds=seconds) > clock for c in candles[-6:-1]):
                 return self._rejected("FIRST_PULLBACK_INCOMPLETE_STRUCTURE", inputs)
+            if not has_contiguous_candle_history(candles[-6:-1], seconds):
+                return self._rejected("FIRST_PULLBACK_GAPPED_STRUCTURE", inputs)
         impulse = candles[-6:-3]
         pullback = candles[-3:-1]
         trigger = candles[-1]
@@ -319,6 +325,13 @@ class MomentumReclaimPattern(PatternBase):
             require_clock=bool(inputs.timeframe_provenance))
         if rejection:
             return self._rejected("MOMENTUM_RECLAIM_" + rejection, inputs)
+        if inputs.observed_at_utc is not None:
+            try:
+                timeframe = resolve_intraday_timeframe_request(timeframe=inputs.timeframe, requested_bars=4)
+            except ValueError:
+                return self._rejected("INVALID_STRUCTURE_TIMEFRAME", inputs)
+            if not has_contiguous_candle_history(candles[-4:], timeframe.bar_seconds):
+                return self._rejected("MOMENTUM_RECLAIM_GAPPED_STRUCTURE", inputs)
         last = candles[-1]
         ema9 = inputs.indicators.ema9
         vwap = inputs.indicators.vwap
@@ -371,6 +384,31 @@ class MomentumReclaimPattern(PatternBase):
         )
 
 
+def _opening_fakeout_range(inputs: PatternInputs, post_range_count: int) -> tuple[list[Candle], str | None]:
+    candles = inputs.candles
+    clock = inputs.observed_at_utc
+    if clock is None and not inputs.timeframe_provenance and not inputs.timeframe_candles:
+        return candles[:5], None  # Legacy component inputs without market-clock authority.
+    if inputs.timeframe != "1m":
+        return [], "unsupported_opening_range_timeframe"
+    rejection = abcd_candle_rejection(candles, observed_at_utc=clock, require_clock=True)
+    if rejection:
+        return [], rejection
+    opening = resolve_opening_range_candles(inputs)
+    if not opening:
+        return [], "missing_completed_opening_range"
+    post_range = candles[-post_range_count:]
+    minute = timedelta(minutes=1)
+    if (post_range[0].timestamp < opening[-1].timestamp + minute
+            or any(later.timestamp - earlier.timestamp != minute
+                   for earlier, later in zip(post_range, post_range[1:]))):
+        return [], "missing_post_opening_range_candles"
+    if _timeframe_provenance(post_range, "1m", PatternInputPolicy.from_policy_v2(),
+            symbol=inputs.symbol, now_utc=clock) != "PRESENT":
+        return [], "stale_post_opening_range_candles"
+    return opening, None
+
+
 class FailedOrbFakeoutPattern(PatternBase):
     pattern_id = "P_FAILED_ORB_FAKEOUT"
     name = "Failed ORB Fakeout"
@@ -383,7 +421,9 @@ class FailedOrbFakeoutPattern(PatternBase):
             return self._rejected("not regular session", inputs)
         if len(candles) < 7:
             return self._rejected("insufficient candles", inputs)
-        opening = candles[:5]
+        opening, rejection = _opening_fakeout_range(inputs, 2)
+        if rejection:
+            return self._rejected(rejection, inputs)
         range_high = max(c.high for c in opening)
         range_low = min(c.low for c in opening)
         probe = candles[-2]
@@ -583,10 +623,11 @@ class ABCDPattern(PatternBase):
             seconds = {"10s": 10, "1m": 60, "5m": 300}.get(inputs.primary_timeframe)
             if seconds is None:
                 return self._rejected("STRUCTURE_TIMEFRAME_UNAVAILABLE", inputs)
+            step = timedelta(seconds=seconds)
             # Source timestamps are bar starts. A swing's right-hand witness
             # must complete before it can establish structural authority.
             completed_count = next((index for index, candle in enumerate(candles)
-                                    if candle.timestamp + timedelta(seconds=seconds) > inputs.observed_at_utc),
+                                    if candle.timestamp + step > inputs.observed_at_utc),
                                    len(candles))
         swing_triplet = self._find_latest_swing_triplet(candles[:completed_count])
         if swing_triplet is None:
@@ -597,6 +638,12 @@ class ABCDPattern(PatternBase):
         if not (a_idx < b_idx < c_idx):
             self._reject(symbol, "INVALID_ORDERING", a_idx=a_idx, b_idx=b_idx, c_idx=c_idx)
             return self._rejected("INVALID_ORDERING", inputs)
+        if inputs.observed_at_utc is not None:
+            # Only the selected geometry and its swing witnesses establish A/B/C.
+            structure = candles[a_idx - self.SWING_WINDOW : c_idx + self.SWING_WINDOW + 1]
+            if not has_contiguous_candle_history(structure, seconds):
+                self._reject(symbol, "GAPPED_SWING_STRUCTURE")
+                return self._rejected("GAPPED_SWING_STRUCTURE", inputs)
 
         sequence = candles[a_idx : c_idx + 1]
         invalid_candle_found = any(
@@ -871,7 +918,9 @@ class OpeningFakeoutPattern(PatternBase):
             return self._rejected("not regular session", inputs)
         if len(candles) < 6:
             return self._rejected("insufficient candles", inputs)
-        opening = candles[:5]
+        opening, rejection = _opening_fakeout_range(inputs, 1)
+        if rejection:
+            return self._rejected(rejection, inputs)
         range_high = max(c.high for c in opening)
         range_low = min(c.low for c in opening)
         last = candles[-1]
