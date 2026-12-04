@@ -1547,6 +1547,10 @@ def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candida
         from test_joined_core_pmh_readonly import flat_top_joined
         raw_facts = flat_top_joined
         last, previous, bid, ask = 10.27, 9.2, 10.26, 10.28
+    elif candidate == 'BULL_FLAG':
+        from test_joined_core_pmh_readonly import standalone_bull_joined
+        raw_facts = standalone_bull_joined
+        last, previous, bid, ask = 10.88, 9.4, 10.87, 10.89
     elif candidate in _CONTINUATION_SOURCE_FAMILIES:
         from test_joined_core_pmh_readonly import (cup_joined, indicator_pullback_joined,
             momentum_joined, stair_step_joined, vwap_pullback_joined)
@@ -3050,6 +3054,8 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
         entry_price, stop_price, fill_price, stop_fill_price = (10.76, 10.23, 10.80, 10.22)
     elif candidate == 'TREND_CONTINUATION_STAIR_STEP':
         entry_price, stop_price, fill_price, stop_fill_price = (10.64, 10.34, 10.68, 10.33)
+    elif candidate == 'BULL_FLAG':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.79, 10.63, 10.88, 10.62)
     elif candidate == 'VWAP_RECLAIM_CONTINUATION':
         # The higher of the fixture's 50-bar EMA9 and VWAP is 10.283666.
         entry_price, stop_price, fill_price, stop_fill_price = (10.283666, 10.23, 10.34, 10.22)
@@ -3060,7 +3066,7 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
         fill_price=fill_price,stop_fill_price=stop_fill_price)
     if candidate in {'ABCD', 'MICRO_PULLBACK', 'HOD_BREAK', 'FIRST_PULLBACK', 'OPENING_RANGE_BREAKOUT',
                      'OPENING_DRIVE', 'CONSOLIDATION_BREAKOUT', 'FLAT_TOP_BREAKOUT',
-                     'CUP_HANDLE', 'EMA_PULLBACK', 'VWAP_PULLBACK', 'VWAP_RECLAIM_CONTINUATION'}:
+                     'CUP_HANDLE', 'EMA_PULLBACK', 'VWAP_PULLBACK', 'BULL_FLAG', 'VWAP_RECLAIM_CONTINUATION'}:
         facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=stop_price)
     elif candidate == 'KEY_LEVEL_BREAK':
         facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=entry_price)

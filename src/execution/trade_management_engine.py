@@ -191,11 +191,14 @@ class TradeManagementEngine:
         if not security_id:
             return pattern._rejected("relationship_security_unavailable", inputs)
         from src.core.engines.execution_mode_engine import ExecutionModeEngine
-        block = ExecutionModeEngine().ross_exposure_block_reason(session_label=inputs.session_label,
+        session = str(inputs.session_label or "").upper()
+        # Core reports these phases separately, but they share Ross's early-session scope.
+        if session in {"OPENING_0_30", "MORNING"}:
+            session = "RTH_OPEN"
+        block = ExecutionModeEngine().ross_exposure_block_reason(session_label=session,
             rvol=inputs.liquidity_context.rvol, spread=inputs.liquidity_context.spread)
         if block:
             return pattern._rejected(block, inputs)
-        session = str(inputs.session_label or "").upper()
         key = f"RossMomentumStrategyV1:{security_id}"
         primary = inputs.primary_timeframe
         refinement = inputs.execution_refinement_timeframe
