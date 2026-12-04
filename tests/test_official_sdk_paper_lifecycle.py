@@ -219,10 +219,11 @@ def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, a
             (result.get("setup_id"), result.get("detected"), result.get("rejection_reason"))
             for row in report.get("registry_evaluations", [])[:1]
             for result in row["results"]
-            if result.get("detected") or result.get("setup_id") == "P_ORB"
+            if result.get("detected") or result.get("setup_id") in {"P_ORB", "P_BULL_FLAG"}
         ]
         summary["risk"] = [
-            (row["intent"].get("setup_family_id"), row["decision"].get("reason_code"))
+            (row["intent"].get("setup_family_id"), row["intent"].get("entry_price"),
+             row["decision"].get("reason_code"))
             for row in report.get("risk_evaluations", [])
         ]
         summary["trace"] = [line for line in report.get("stdout", "").splitlines()
@@ -693,7 +694,12 @@ def test_official_sdk_ordinary_first_and_key_require_the_owned_structural_stop(
      "Continuation after the confirmed pullback and reclaim of VWAP."),
     ("TREND_CONTINUATION_STAIR_STEP", 10.64, 10.34, 10.24, 10.68, "MORNING",
      "Continuation of the confirmed stair-step trend."),
-], ids=["orb", "opening-drive", "consolidation", "flat-top", "cup-handle", "ema", "vwap", "stair-step"])
+    ("PREMARKET_HIGH_BREAK", 10.30, 10.2897, 10.30, 10.53, "OPENING_0_30",
+     "HOD / next resistance extension after PMH acceptance"),
+    ("BULL_FLAG", 10.79, 10.63, 10.63, 10.88, "MORNING", "Measured move"),
+    ("VWAP_RECLAIM_CONTINUATION", 10.283666, 10.23, 10.23, 10.34, "MORNING", "Prior swing high"),
+], ids=["orb", "opening-drive", "consolidation", "flat-top", "cup-handle", "ema", "vwap", "stair-step",
+        "pmh", "bull-flag", "momentum-reclaim"])
 @pytest.mark.parametrize("stop_observation", ["working", "missing", "foreign-account", "foreign-client", "foreign-contract"])
 def test_official_sdk_ordinary_standalone_requires_the_owned_structural_stop(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity,
