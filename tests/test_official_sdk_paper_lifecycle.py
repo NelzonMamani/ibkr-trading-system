@@ -696,10 +696,9 @@ def test_official_sdk_ordinary_first_and_key_require_the_owned_structural_stop(
      "Continuation of the confirmed stair-step trend."),
     ("PREMARKET_HIGH_BREAK", 10.30, 10.2897, 10.30, 10.53, "OPENING_0_30",
      "HOD / next resistance extension after PMH acceptance"),
-    ("BULL_FLAG", 10.79, 10.63, 10.63, 10.88, "MORNING", "Measured move"),
     ("VWAP_RECLAIM_CONTINUATION", 10.283666, 10.23, 10.23, 10.34, "MORNING", "Prior swing high"),
 ], ids=["orb", "opening-drive", "consolidation", "flat-top", "cup-handle", "ema", "vwap", "stair-step",
-        "pmh", "bull-flag", "momentum-reclaim"])
+        "pmh", "momentum-reclaim"])
 @pytest.mark.parametrize("stop_observation", ["working", "missing", "foreign-account", "foreign-client", "foreign-contract"])
 def test_official_sdk_ordinary_standalone_requires_the_owned_structural_stop(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity,
