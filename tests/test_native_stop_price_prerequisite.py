@@ -1491,7 +1491,7 @@ def _pristine_native_quote_facts(h, monkeypatch, row):
         local_symbol=supplied.contract.localSymbol), transport
 
 _CONTINUATION_SOURCE_FAMILIES = {'CUP_HANDLE', 'EMA_PULLBACK', 'VWAP_PULLBACK', 'TREND_CONTINUATION_STAIR_STEP',
-                                'BULL_FLAG', 'VWAP_RECLAIM_CONTINUATION'}
+                                'VWAP_RECLAIM_CONTINUATION'}
 
 
 def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candidate='PMH'):
@@ -1534,12 +1534,16 @@ def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candida
         from test_joined_core_pmh_readonly import flat_top_joined
         raw_facts = flat_top_joined
         last, previous, bid, ask = 10.27, 9.2, 10.26, 10.28
+    elif candidate == 'BULL_FLAG':
+        from test_joined_core_pmh_readonly import standalone_bull_joined
+        raw_facts = standalone_bull_joined
+        last, previous, bid, ask = 10.88, 9.4, 10.87, 10.89
     elif candidate in _CONTINUATION_SOURCE_FAMILIES:
         from test_joined_core_pmh_readonly import (cup_joined, indicator_pullback_joined,
-            momentum_joined, stair_step_joined, standalone_bull_joined, vwap_pullback_joined)
+            momentum_joined, stair_step_joined, vwap_pullback_joined)
         raw_facts = {'CUP_HANDLE': cup_joined, 'EMA_PULLBACK': indicator_pullback_joined,
             'VWAP_PULLBACK': vwap_pullback_joined, 'TREND_CONTINUATION_STAIR_STEP': stair_step_joined,
-            'BULL_FLAG': standalone_bull_joined, 'VWAP_RECLAIM_CONTINUATION': momentum_joined}[candidate]
+            'VWAP_RECLAIM_CONTINUATION': momentum_joined}[candidate]
         last = previous = bid = ask = None
     else:
         raw_facts = pmh_joined
