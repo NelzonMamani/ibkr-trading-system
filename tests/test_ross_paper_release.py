@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+import json
+import sqlite3
 import sys
 from types import SimpleNamespace
 
@@ -9,6 +11,69 @@ from src.config.runtime_config import RunMode
 from src.core import paper_release
 from src.ibkr.position_snapshot import BrokerPositionResult
 from scripts.certification import ross_paper_release_operator as release_operator
+
+
+def _create_private_state(state):
+    state.mkdir()
+    with closing(sqlite3.connect(state / "ibkr_system.db")) as db:
+        db.execute("CREATE TABLE fixture (value INTEGER)")
+    (state / "order-id.json").write_text('{"last_reserved_order_id":361}', encoding="utf-8")
+    (state / "submission-guard.json").write_text('{"submitted_count":0,"client_order_ids":[]}', encoding="utf-8")
+
+
+@pytest.mark.parametrize("guard", [{"submitted_count": 2}, {"client_order_ids": ["prior-order"]}])
+def test_state_check_preserves_existing_wal_database_and_legacy_guard(tmp_path, guard):
+    state = tmp_path / "private-state"
+    _create_private_state(state)
+    with closing(sqlite3.connect(state / "ibkr_system.db")) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    (state / "order-id.json").write_text('{"last_reserved_order_id":"361"}', encoding="utf-8")
+    (state / "submission-guard.json").write_text(json.dumps(guard), encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in state.iterdir()}
+    assert not any(name.endswith(("-shm", "-wal")) for name in before)
+
+    release_operator._require_state_files(state)
+
+    assert {path.name: path.read_bytes() for path in state.iterdir()} == before
+
+
+@pytest.mark.parametrize("filename,contents,reason", [
+    ("ibkr_system.db", b"", "PAPER_RELEASE_STATE_DATABASE_FORMAT_INVALID"),
+    ("ibkr_system.db", b"SQLite format 3\x00", "PAPER_RELEASE_STATE_DATABASE_FORMAT_INVALID"),
+    ("order-id.json", b"", "PAPER_RELEASE_ORDER_ID_STATE_INVALID"),
+    ("order-id.json", b'{"last_reserved_order_id":true}', "PAPER_RELEASE_ORDER_ID_STATE_INVALID"),
+    ("submission-guard.json", b"{}", "PAPER_RELEASE_SUBMISSION_GUARD_STATE_INVALID"),
+    ("submission-guard.json", b'{"client_order_ids":[null]}', "PAPER_RELEASE_SUBMISSION_GUARD_STATE_INVALID"),
+    ("submission-guard.json", b'{"submitted_count":1,"submitted_count":0}',
+     "PAPER_RELEASE_SUBMISSION_GUARD_STATE_INVALID"),
+])
+def test_invalid_private_state_blocks_checks_and_runtime_before_broker_import(
+        tmp_path, monkeypatch, capsys, filename, contents, reason):
+    from hashlib import sha256
+    import socket
+
+    state = tmp_path / "private-state"
+    _create_private_state(state)
+    (state / filename).write_bytes(contents)
+    before = {path.name: path.read_bytes() for path in state.iterdir()}
+    calendar = tmp_path / "calendar.json"
+    calendar.write_text('{"coverage":{},"holidays":"","half_days":"","early_close":"13:00"}', encoding="utf-8")
+    checksum = sha256(calendar.read_bytes()).hexdigest()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Paper input validation tried to connect")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(release_operator, "runtime_inventory", lambda **_: {"completed": True, "runtimes": []})
+    monkeypatch.setattr(release_operator, "_verified_sdk", lambda: "10.50.2")
+    monkeypatch.setitem(sys.modules, "src.main", None)
+    monkeypatch.setattr(sys, "argv", ["operator", "--check-only", "--state", str(state)])
+    assert release_operator.cli() == 2
+    output = capsys.readouterr()
+    assert json.loads(output.out)["checks"]["state_files"] == reason
+    assert output.err == "" and str(state) not in output.out
+    assert release_operator.run(state, tmp_path, calendar, checksum) == (reason, 2)
+    assert {path.name: path.read_bytes() for path in state.iterdir()} == before
 
 
 @pytest.mark.parametrize("change", ["verified", "arguments", "exe", "image", "reused", "exited", "unavailable"])
@@ -213,9 +278,7 @@ def test_laptop_preflight_refuses_missing_private_evidence(tmp_path, monkeypatch
 
     monkeypatch.setattr(operator, "runtime_inventory", lambda **_: {"completed": True, "runtimes": []})
     state = tmp_path / "state"
-    state.mkdir()
-    for name in ("ibkr_system.db", "order-id.json", "submission-guard.json"):
-        (state / name).touch()
+    _create_private_state(state)
     calendar = tmp_path / "calendar.json"
     calendar.write_text(json.dumps({
         "coverage": {}, "holidays": "", "half_days": "", "early_close": "13:00",
@@ -306,9 +369,7 @@ def test_offline_preflight_checks_inputs_before_opening_without_mutation(
         "holidays": "2026-11-26", "half_days": "2026-11-27", "early_close": "13:00",
     }), encoding="utf-8")
     state = tmp_path / "private-state"
-    state.mkdir()
-    for name in ("ibkr_system.db", "order-id.json", "submission-guard.json"):
-        (state / name).touch()
+    _create_private_state(state)
     if private_evidence:
         (state / "entry-fee-ceiling.json").write_text(json.dumps({
             "schema": "IBKR_CONFIRMED_USD_ENTRY_FEE_CEILING_V1", "account": "DU987654321",
@@ -356,7 +417,7 @@ def test_offline_preflight_checks_inputs_before_opening_without_mutation(
         assert result["checks"]["current_volume_witness"] == "PAPER_RELEASE_VOLUME_CALIBRATION_REQUIRED"
     assert result["checks"]["entry_fee"] == ("VALID_THROUGH_PLANNED_CLOSE" if private_evidence
                                             else "PAPER_RELEASE_ENTRY_COST_AUTHORITY_REQUIRED")
-    assert result["checks"]["state_files"] == "PRESENT"
+    assert result["checks"]["state_files"] == "LOCAL_FORMAT_VERIFIED"
     assert result["checks"]["sdk"] == "VERIFIED"
     assert "DU987654321" not in captured.out and str(tmp_path) not in captured.out
     assert "private-value-that-must-not-print" not in captured.out
