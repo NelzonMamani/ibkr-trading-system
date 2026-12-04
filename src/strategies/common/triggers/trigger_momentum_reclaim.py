@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from math import isfinite
-from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 
 
 def _safe_float(value):
@@ -51,9 +51,8 @@ def evaluate_momentum_reclaim_trigger(pattern_result, inputs):
         }
 
     stream = payload.get("execution_stream")
-    rejection = abcd_candle_rejection(candles,
-        observed_at_utc=stream.get("observed_at_utc") if isinstance(stream, dict) else None,
-        require_clock=isinstance(stream, dict))
+    canonical = "execution_stream" in payload and payload.get("source") == "canonical_pattern_result"
+    rejection = execution_cross_candle_rejection(candles, stream, canonical=canonical)
     if rejection:
         return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
                 "trigger_reason": "momentum_reclaim_" + rejection.lower()}

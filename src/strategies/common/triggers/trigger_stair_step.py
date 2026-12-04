@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 
 
 def _safe_float(value):
@@ -41,9 +41,9 @@ def evaluate_stair_step_trigger(payload, values):
         return out
 
     stream = data.get("execution_stream")
-    if isinstance(stream, dict):
-        rejection = abcd_candle_rejection(candles,
-            observed_at_utc=stream.get("observed_at_utc"), require_clock=True)
+    canonical = "execution_stream" in data and data.get("source") == "canonical_pattern_result"
+    if canonical or isinstance(stream, dict):
+        rejection = execution_cross_candle_rejection(candles, stream, canonical=canonical)
         if rejection:
             return {"trigger_type": "XL_STAIR_STEP_BREAKOUT", "trigger_state": "BLOCKED",
                 "trigger_ready_now": False, "trigger_reason": "stair_step_" + rejection.lower(),

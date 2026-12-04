@@ -20,6 +20,7 @@ from src.domain.volume_evidence import READ_ONLY_VOLUME_DIAGNOSTIC, verified_vol
 from src.market_data.session_pct_change import compute_session_relative_volume_with_provenance, normalize_session_label
 from src.scanner.result_models import CandidateMetrics
 from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.patterns.pattern_orb import completed_opening_range_candles
 from src.strategies.ross_momentum.patterns.pattern_inputs import (
     IndicatorSet,
     LevelSet,
@@ -690,6 +691,21 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
         premarket_low,
     )
     established_hod = _established_rth_hod(rth_reference_candles, observed_at_utc) if _is_rth_session(session) else None
+    # Keep only the five completed OR source bars from the already fetched
+    # same-contract 1m response. The rolling strategy window remains unchanged.
+    opening_range = None
+    opening_range_con_id = None
+    if _is_rth_session(session) and isinstance(intraday_bars, HistoricalDataResult):
+        opening_range = ()
+        history_identity = intraday_bars.contract_identity
+        if (intraday_bars.completed and isinstance(history_identity, CandidateIdentity)
+                and history_identity.symbol == identity.symbol
+                and type(identity.con_id) is int and identity.con_id > 0
+                and type(history_identity.con_id) is int and history_identity.con_id == identity.con_id
+                and history_identity.sec_type == "STK"):
+            opening_range = tuple(completed_opening_range_candles(rth_reference_candles, observed_at_utc))
+            if opening_range:
+                opening_range_con_id = identity.con_id
     # Reuse the SAME already-validated completed RTH reference. No new fetch,
     # repeated validation or legacy HOD/Key-level reinterpretation.
     rth_open_price = rth_open_timestamp = None
@@ -718,6 +734,8 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
         established_rth_hod=established_hod,
         rth_open_price=rth_open_price,
         rth_open_timestamp=rth_open_timestamp,
+        opening_range_candles=opening_range,
+        opening_range_con_id=opening_range_con_id,
         lod=normalized_lod,
         prior_close=prior_close,
         key_levels={key: float(value) for key, value in normalized_key_levels.items() if value is not None},

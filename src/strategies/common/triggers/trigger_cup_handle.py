@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 
 
 def _safe_float(value):
@@ -47,9 +47,9 @@ def evaluate_cup_handle_trigger(pattern_result, inputs):
         return out
 
     stream = payload.get("execution_stream")
-    if isinstance(stream, dict):
-        rejection = abcd_candle_rejection(candles,
-            observed_at_utc=stream.get("observed_at_utc"), require_clock=True)
+    canonical = "execution_stream" in payload and payload.get("source") == "canonical_pattern_result"
+    if canonical or isinstance(stream, dict):
+        rejection = execution_cross_candle_rejection(candles, stream, canonical=canonical)
         if rejection:
             return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
                 "trigger_reason": "cup_handle_" + rejection.lower(), "trigger_quality_flags": ["BLOCKED"]}

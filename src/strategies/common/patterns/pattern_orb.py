@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time, timezone
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 
+from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs
 from src.strategies.ross_momentum.patterns.pattern_types import Direction, PatternFamily, PatternResult
 from src.strategies.strategy_contracts import SessionContext
 from src.strategies.ross_momentum.strategy_policy import ORB_DESCRIPTIVE_OBJECTIVE
 from src.utils.time_utils import to_ny_time
 
-_ORB_RANGE_LOCK: dict[tuple[str, str], tuple[float, float]] = {}
+_ORB_RANGE_LOCK: dict[tuple[str, str, int | None], tuple[float, float, float]] = {}
 
 
 def _safe_float(value: object) -> float | None:
@@ -21,42 +24,67 @@ def _safe_float(value: object) -> float | None:
         return None
 
 
-def _session_key(symbol: str, candles: list) -> tuple[str, str] | None:
-    dated = next((getattr(c, "timestamp", None) for c in candles if getattr(c, "timestamp", None) is not None), None)
-    if not isinstance(dated, datetime):
-        return None
-    date_key = dated.astimezone(timezone.utc).date().isoformat() if dated.tzinfo else dated.date().isoformat()
-    return symbol.upper(), date_key
+def completed_opening_range_candles(candles: Sequence[Candle], observed_at_utc: datetime | None) -> list[Candle]:
+    """Return the five completed 1m bars of the observed New York opening range."""
+    if not isinstance(observed_at_utc, datetime) or observed_at_utc.utcoffset() is None:
+        return []
+    local = to_ny_time(observed_at_utc)
+    start = local.replace(hour=9, minute=30, second=0, microsecond=0).astimezone(timezone.utc)
+    end = start + timedelta(minutes=5)
+    if observed_at_utc < end:
+        return []
+    opening = [bar for bar in candles
+        if isinstance(bar.timestamp, datetime) and bar.timestamp.utcoffset() is not None
+        and start <= bar.timestamp < end]
+    expected = [start + timedelta(minutes=index) for index in range(5)]
+    if [bar.timestamp for bar in opening] != expected:
+        return []
+    if abcd_candle_rejection(opening, observed_at_utc=observed_at_utc, require_clock=True):
+        return []
+    return opening
 
 
-def _is_opening_window_candle(candle) -> bool:
-    ts = getattr(candle, "timestamp", None)
-    if not isinstance(ts, datetime):
-        return False
-    return time(9, 30) <= to_ny_time(ts).time() <= time(9, 34)
+def resolve_opening_range_candles(inputs: PatternInputs) -> list[Candle]:
+    retained = inputs.levels.opening_range_candles
+    source = inputs.candles if retained is None else retained
+    return completed_opening_range_candles(source, inputs.observed_at_utc)
 
 
-def _resolve_orb_levels(inputs: PatternInputs) -> tuple[float | None, float | None, str | None]:
-    key_levels = inputs.levels.key_levels or {}
-    provided_orh = _safe_float(key_levels.get("OPENING_RANGE_HIGH"))
-    provided_orl = _safe_float(key_levels.get("OPENING_RANGE_LOW"))
-    session_key = _session_key(inputs.symbol, inputs.candles)
-    if session_key and session_key in _ORB_RANGE_LOCK:
-        return *_ORB_RANGE_LOCK[session_key], None
-    if provided_orh is not None and provided_orl is not None:
-        if session_key:
-            _ORB_RANGE_LOCK[session_key] = (provided_orh, provided_orl)
-        return provided_orh, provided_orl, None
-    if len(inputs.candles) < 5:
-        return None, None, "incomplete_opening_range_window"
-    opening = [c for c in inputs.candles if _is_opening_window_candle(c)]
-    if len(opening) < 5:
-        return None, None, "missing_opening_range_timestamps"
-    orh = max(float(c.high) for c in opening)
-    orl = min(float(c.low) for c in opening)
-    if session_key:
-        _ORB_RANGE_LOCK[session_key] = (orh, orl)
-    return orh, orl, None
+def _resolve_orb_range(inputs: PatternInputs) -> tuple[tuple[float, float, float] | None, str | None]:
+    observed_at = inputs.observed_at_utc
+    session_key = None
+    if observed_at is not None:
+        rejection = abcd_candle_rejection(inputs.candles, observed_at_utc=observed_at, require_clock=True)
+        if rejection:
+            return None, rejection
+        local = to_ny_time(observed_at)
+        opening_end = local.replace(hour=9, minute=35, second=0, microsecond=0)
+        if inputs.candles[-1].timestamp < opening_end:
+            return None, "incomplete_opening_range_window"
+        opening = resolve_opening_range_candles(inputs)
+        retained = inputs.levels.opening_range_candles
+        con_id = inputs.levels.opening_range_con_id
+        if retained is None or (opening and type(con_id) is int and con_id > 0):
+            session_key = inputs.symbol.upper(), local.date().isoformat(), con_id if retained is not None else None
+            if session_key in _ORB_RANGE_LOCK:
+                return _ORB_RANGE_LOCK[session_key], None
+    else:
+        # Clockless component callers may supply explicit range anchors. Such
+        # observations cannot populate the live session's completed range lock.
+        key_levels = inputs.levels.key_levels or {}
+        provided_orh = _safe_float(key_levels.get("OPENING_RANGE_HIGH"))
+        provided_orl = _safe_float(key_levels.get("OPENING_RANGE_LOW"))
+        if provided_orh is not None and provided_orl is not None:
+            opening = inputs.candles[:5]
+            return (provided_orh, provided_orl, sum(float(bar.volume) for bar in opening) / len(opening)), None
+        opening = completed_opening_range_candles(inputs.candles, inputs.candles[-1].timestamp)
+    if not opening:
+        return None, "missing_opening_range_timestamps"
+    measured = (max(float(bar.high) for bar in opening), min(float(bar.low) for bar in opening),
+        sum(float(bar.volume) for bar in opening) / len(opening))
+    if session_key is not None:
+        _ORB_RANGE_LOCK[session_key] = measured
+    return measured, None
 
 
 def detect_orb(inputs: PatternInputs) -> PatternResult:
@@ -119,14 +147,14 @@ def detect_orb(inputs: PatternInputs) -> PatternResult:
     if rvol is None or spread_raw is None:
         return reject("missing_liquidity_context")
 
-    opening = inputs.candles[:5]
     last = inputs.candles[-1]
     prev = inputs.candles[-2]
-    orh, orl, range_error = _resolve_orb_levels(inputs)
+    opening_range, range_error = _resolve_orb_range(inputs)
     if range_error:
         return reject(range_error)
-    if orh is None or orl is None:
+    if opening_range is None:
         return reject("missing_orh_or_orl")
+    orh, orl, opening_avg_volume = opening_range
 
     if float(prev.high) < (orh * 0.999):
         return reject("price_not_near_orh")
@@ -136,7 +164,6 @@ def detect_orb(inputs: PatternInputs) -> PatternResult:
     if float(last.close) <= orh:
         return reject("no_hold_above_orh")
 
-    opening_avg_volume = sum(float(c.volume) for c in opening) / max(len(opening), 1)
     if float(last.volume) <= opening_avg_volume:
         return reject("breakout_volume_below_opening_average")
 

@@ -11,6 +11,7 @@ from typing import List
 from src.adapters.data.historical_bar_timeframes import resolve_intraday_timeframe_request
 from src.strategies.common.patterns.pattern_orb import detect_orb
 from src.strategies.common.patterns.pattern_premarket_high_break import detect_premarket_high_break
+from src.strategies.common.patterns.pullback_utils import has_contiguous_candle_history
 from src.strategies.ross_momentum.patterns.pattern_base import PatternBase
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs, _timeframe_provenance
@@ -75,6 +76,8 @@ class ConsolidationBreakoutPattern(PatternBase):
                 PatternInputPolicy.from_policy_v2(), symbol=inputs.symbol, now_utc=clock)
             if status != "PRESENT":
                 return self._rejected("completed_source_"+status.lower(), inputs)
+            if not has_contiguous_candle_history(candles[-6:-1], request.bar_seconds):
+                return self._rejected("gapped_consolidation_structure", inputs)
         # This family has no Flat Top spread/RVOL cutoffs. Preserve optional
         # component fields and existing quantitative gates; supplied metrics
         # still must be finite, nonnegative observations rather than NaN/Inf.

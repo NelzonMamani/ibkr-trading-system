@@ -58,7 +58,7 @@ def actual_run(monkeypatch, tmp_path, *, state="ready", duplicate=False, mode=Ru
     if state == "forming_breakout":
         data["1m"] = [replace(c,timestamp=c.timestamp+timedelta(minutes=1)) for c in data["1m"]]
     if state == "forming_execution":
-        data["10s"][-1] = replace(data["10s"][-1],timestamp=CLOCK)
+        data["10s"] = _candles(execution,end=CLOCK,step_seconds=10)
     if state == "incomplete_flag":
         data["1m"][-2] = replace(data["1m"][-2],timestamp=CLOCK-timedelta(seconds=50))
         data["1m"][-1] = replace(data["1m"][-1],timestamp=CLOCK-timedelta(seconds=10))
@@ -175,6 +175,7 @@ def test_existing_intrabar_execution_does_not_acquire_a_new_close_gate(monkeypat
     _,intents,results,calls,_ = actual_run(monkeypatch,tmp_path,state="forming_execution")
     assert results[0].detected and len(intents) == 1
     own = next(c for c in calls if c[0].get("source") == "canonical_pattern_result")
+    assert own[1]["candles"][-2].timestamp == CLOCK-timedelta(seconds=10)
     assert own[1]["candles"][-1].timestamp == CLOCK and own[2]["trigger_ready_now"]
 
 

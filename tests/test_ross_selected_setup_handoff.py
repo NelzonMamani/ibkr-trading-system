@@ -356,6 +356,18 @@ def test_shared_entry_contract_validator_keeps_actual_intrinsic_failure(malforma
     assert validate_entry_contract(contract)==(False,reason)
 
 
+@pytest.mark.parametrize('bad_stop', [float('nan'), float('-inf'), -1.0, True])
+def test_invalid_protective_stop_cannot_displace_a_ready_setup(monkeypatch, tmp_path, bad_stop):
+    malformed = replace(_detected_three(), stop_level=bad_stop, confidence=0.99)
+    valid = _viable_micro_contract()
+    _, intents, decisions = _run_contracts(monkeypatch, tmp_path, [malformed, valid])
+
+    assert [intent.setup_family_id for intent in intents] == ['MICRO_PULLBACK']
+    assert intents[0].stop_loss_price == valid.stop_level
+    assert any(item['pattern_id'] == malformed.setup_id and item['reason'] == 'invalid_risk_geometry'
+               for item in decisions[0]['rejected_candidates'])
+
+
 def test_entry_contract_validator_accepts_existing_mapping_fields_without_exporting_source():
     from dataclasses import asdict
     import json

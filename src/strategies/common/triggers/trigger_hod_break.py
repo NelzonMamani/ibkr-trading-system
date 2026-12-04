@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from math import isfinite
-from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 
 
 def _safe_float(value):
@@ -48,9 +48,8 @@ def evaluate_hod_break_trigger(pattern_result, inputs):
         return out
 
     stream = payload.get("execution_stream")
-    rejection = abcd_candle_rejection(candles,
-        observed_at_utc=stream.get("observed_at_utc") if isinstance(stream, dict) else None,
-        require_clock=isinstance(stream, dict))
+    rejection = execution_cross_candle_rejection(candles, stream,
+        canonical="execution_stream" in payload and payload.get("source") == "canonical_pattern_result")
     if rejection:
         return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
                 "trigger_reason": "hod_" + rejection.lower()}
