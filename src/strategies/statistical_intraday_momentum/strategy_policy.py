@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Iterable
 
 from src.config.runtime_config import RunMode
@@ -163,15 +164,23 @@ def decide_trade_intent(
         last_price = snapshot.last
     if last_price is None:
         return None, ["INSUFFICIENT_DATA_LAST"]
+    if not _finite_number(last_price) or last_price <= 0:
+        return None, ["INVALID_LAST_PRICE"]
 
     gap_pct = candidate.gap_pct if candidate.gap_pct is not None else candidate.pct_change
     rvol = candidate.rvol if candidate.rvol is not None else candidate.relative_volume
     dollar_volume = candidate.dollar_volume
-    if gap_pct is None or gap_pct < 2.0:
+    if gap_pct is not None and not _finite_number(gap_pct):
+        reasons.append("INVALID_GAP")
+    elif gap_pct is None or gap_pct < 2.0:
         reasons.append("GAP_BELOW_MIN")
-    if rvol is None or rvol < 1.5:
+    if rvol is not None and not _finite_number(rvol):
+        reasons.append("INVALID_RVOL")
+    elif rvol is None or rvol < 1.5:
         reasons.append("RVOL_BELOW_MIN")
-    if dollar_volume is None or dollar_volume < policy.universe.min_dollar_volume:
+    if dollar_volume is not None and not _finite_number(dollar_volume):
+        reasons.append("INVALID_DOLLAR_VOLUME")
+    elif dollar_volume is None or dollar_volume < policy.universe.min_dollar_volume:
         reasons.append("LIQUIDITY_BELOW_MIN")
 
     bid = candidate.bid
@@ -182,12 +191,18 @@ def decide_trade_intent(
             bid = snapshot.bid
         if snapshot.ask is not None:
             ask = snapshot.ask
-    if bid is not None and ask is not None:
-        spread = ask - bid
-    if spread is not None and last_price:
-        spread_bps = (spread / last_price) * 10000.0
-        if spread_bps > policy.universe.max_spread_bps and mode != RunMode.SIM:
-            reasons.append("SPREAD_TOO_WIDE")
+    complete_quote = bid is not None and ask is not None
+    if (any(not _finite_number(price) or price <= 0 for price in (bid, ask) if price is not None)
+            or (complete_quote and bid > ask)):
+        reasons.append("INVALID_BID_ASK")
+    else:
+        if complete_quote:
+            spread = ask - bid
+        if spread is not None:
+            if not _finite_number(spread) or spread < 0:
+                reasons.append("INVALID_SPREAD")
+            elif mode != RunMode.SIM and (spread / last_price) * 10000.0 > policy.universe.max_spread_bps:
+                reasons.append("SPREAD_TOO_WIDE")
 
     if reasons:
         return None, reasons
@@ -227,6 +242,15 @@ def decide_trade_intent(
         data_quality_flags=flags,
     )
     return intent, []
+
+
+def _finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (float, int)):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _blocked_data_quality_flags(flags: Iterable[str], mode: RunMode) -> list[str]:

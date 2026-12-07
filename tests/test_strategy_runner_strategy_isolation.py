@@ -1,9 +1,12 @@
 """Dispatch isolation using real registered adapters, never prepared intents."""
 
+from datetime import datetime, timezone
+
 import pytest
 
 from src.config.config_resolver import set_config_overrides
 from src.config.runtime_config import RunMode
+from src.domain.market_snapshot import MarketSnapshot
 from src.strategy.strategy_runner import StrategyRunner
 
 
@@ -27,10 +30,10 @@ def configure(selected, **overrides):
     })
 
 
-def dispatch(runner, key, *, mode=RunMode.SIM, candidate=None):
+def dispatch(runner, key, *, mode=RunMode.SIM, candidate=None, snapshots=None):
     return runner.process(
         strategy_key=key, watchlist=[candidate or {"symbol": "TEST"}],
-        snapshots={}, session_label="RTH", timestamp_utc="2026-11-13T16:30:00+00:00",
+        snapshots=snapshots or {}, session_label="RTH", timestamp_utc="2026-11-13T16:30:00+00:00",
         mode=mode, session_phase="RTH_MID",
     )
 
@@ -81,6 +84,36 @@ def test_current_p02_sim_adapter_emits_own_intent_without_ross():
     assert intents[0].take_profit_price == 102.
     # This is the existing gap/RVOL adapter contract, not the disconnected
     # bar-based statistical signal engine or a positive Core execution proof.
+
+
+@pytest.mark.parametrize("changes, reason", [
+    ({"last_price": float("nan")}, "INVALID_LAST_PRICE"),
+    ({"last_price": True}, "INVALID_LAST_PRICE"),
+    ({"last_price": 0.0}, "INVALID_LAST_PRICE"),
+    ({"gap_pct": float("nan")}, "INVALID_GAP"),
+    ({"gap_pct": None, "pct_change": float("inf")}, "INVALID_GAP"),
+    ({"rvol": float("inf")}, "INVALID_RVOL"),
+    ({"dollar_volume": float("inf")}, "INVALID_DOLLAR_VOLUME"),
+    ({"dollar_volume": "50000000"}, "INVALID_DOLLAR_VOLUME"),
+    ({"bid": 100.02, "ask": 100.01}, "INVALID_BID_ASK"),
+    ({"bid": 0.0}, "INVALID_BID_ASK"),
+    ({"bid": None, "ask": None, "spread": float("nan")}, "INVALID_SPREAD"),
+    ({"bid": None, "ask": None, "spread": -0.01}, "INVALID_SPREAD"),
+])
+def test_p02_adapter_rejects_invalid_market_facts(changes, reason, capsys):
+    configure("statistical_intraday_momentum")
+    assert dispatch(StrategyRunner(), "statistical_intraday_momentum",
+                    candidate=eligible_candidate(**changes)) == []
+    assert reason in capsys.readouterr().out
+
+
+def test_p02_adapter_rejects_invalid_snapshot_without_borrowing_candidate_price(capsys):
+    configure("statistical_intraday_momentum")
+    snapshot = MarketSnapshot(symbol="TEST", bid=99.99, ask=100.01, last=float("inf"),
+                              asof_utc=datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc))
+    assert dispatch(StrategyRunner(), "statistical_intraday_momentum",
+                    candidate=eligible_candidate(), snapshots={"TEST": snapshot}) == []
+    assert "INVALID_LAST_PRICE" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("ross_enabled", [False, True])

@@ -4,6 +4,8 @@ This is a demonstrated veto, not positive statistical strategy integration. The
 inherited harness supplies synthetic scanner facts and isolates housekeeping;
 real StrategyRunner/adapter and actual Core integrity owner remain exercised.
 """
+import pytest
+
 from test_pr1082_rth_watchlist_continuity import (
     _install_runtime_harness, _row, _payload, _reset_config,
 )
@@ -11,10 +13,13 @@ from test_flat_top_production_handoff import forbid_collection_and_execution, fo
 from src.strategy.strategy_runner import StrategyRunner
 
 
-def test_actual_core_retains_incomplete_p02_contract_veto(monkeypatch, capsys):
+@pytest.mark.parametrize("crossed_quote", [False, True])
+def test_actual_core_retains_incomplete_p02_contract_veto(monkeypatch, capsys, crossed_quote):
     row = _row("TEST")
     row.last_price = 100.
     row.bid, row.ask, row.spread = 99.99, 100.01, .02
+    if crossed_quote:
+        row.bid, row.ask, row.spread = row.ask, row.bid, -.02
     row.dollar_volume, row.gap_pct, row.data_quality_flags = 50_000_000., 8., []
     core, scanner_calls, _ = _install_runtime_harness(
         monkeypatch, [_payload([row], focus=[row])], run_mode="SIM",
@@ -42,14 +47,20 @@ def test_actual_core_retains_incomplete_p02_contract_veto(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert len(scanner_calls) == len(received) == 1
     proposals, retained = received[0]
-    assert len(proposals) == 1 and retained == []
-    intent = proposals[0]
-    assert intent.strategy_name == "StatisticalIntradayMomentum" and not intent.synthetic
-    assert intent.setup_family_id is None and intent.trigger_id is None
-    assert intent.invalidation_level is None
-    assert not getattr(intent, "has_valid_pattern", False)
-    assert "[SIMOM][SIGNAL]" in out
-    assert "[ROSS][EXECUTION][REJECT] reason=PATTERN_INVALID symbol=TEST" in out
+    assert retained == []
+    if crossed_quote:
+        assert proposals == []
+        assert "[SIMOM][EVAL] symbol=TEST decision=SKIP reasons=['INVALID_BID_ASK']" in out
+        assert "[SIMOM][SIGNAL]" not in out
+    else:
+        assert len(proposals) == 1
+        intent = proposals[0]
+        assert intent.strategy_name == "StatisticalIntradayMomentum" and not intent.synthetic
+        assert intent.setup_family_id is None and intent.trigger_id is None
+        assert intent.invalidation_level is None
+        assert not getattr(intent, "has_valid_pattern", False)
+        assert "[SIMOM][SIGNAL]" in out
+        assert "[ROSS][EXECUTION][REJECT] reason=PATTERN_INVALID symbol=TEST" in out
     assert core.trade_registry.count_active() == 0
     assert core.execution_engine._native_orders == {}
     # Safety/transport guards forbid dispatch; no mocked risk ALLOW, forced
