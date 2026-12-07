@@ -1360,13 +1360,33 @@ def late_pullback_variant(reassessment,monkeypatch,tmp_path,*,family):
     return late_pmh(reassessment,monkeypatch,tmp_path,paper_factory=paper_variant,fill_price=fill,stop_price=stop)
 
 
-@pytest.mark.parametrize('family',['THREE_BAR_PULLBACK','SECOND_PULLBACK'])
+@pytest.mark.parametrize(('family', 'confidence_fault', 'reason'), [
+    ('THREE_BAR_PULLBACK', None, 'CONFIDENCE_BELOW_ORDERABLE_THRESHOLD'),
+    ('SECOND_PULLBACK', None, 'CONFIDENCE_BELOW_ORDERABLE_THRESHOLD'),
+    ('THREE_BAR_PULLBACK', float('nan'), 'INVALID_PATTERN_CONFIDENCE'),
+    ('THREE_BAR_PULLBACK', float('inf'), 'INVALID_PATTERN_CONFIDENCE'),
+    ('THREE_BAR_PULLBACK', 1.01, 'INVALID_PATTERN_CONFIDENCE'),
+    ('THREE_BAR_PULLBACK', True, 'INVALID_PATTERN_CONFIDENCE'),
+    ('THREE_BAR_PULLBACK', '0.99', 'INVALID_PATTERN_CONFIDENCE'),
+])
 def test_pullback_variant_native_paper_preserves_confidence_admission_veto(reassessment,monkeypatch,
-        tmp_path,capsys,no_external_activity,family):
+        tmp_path,capsys,no_external_activity,family,confidence_fault,reason):
+    from dataclasses import replace
     from src.strategies.ross_momentum.decision_policy import validate_entry_contract
     from src.strategies.ross_momentum.strategy_policy import (
         THREE_BAR_PULLBACK_DESCRIPTIVE_OBJECTIVE,SECOND_PULLBACK_DESCRIPTIVE_OBJECTIVE)
     h=late_pullback_variant(reassessment,monkeypatch,tmp_path,family=family)
+    if confidence_fault is not None:
+        run_registry = h.strategy._pattern_registry.run
+
+        def corrupt_detected_confidence(*args, **kwargs):
+            return [
+                replace(result, confidence=confidence_fault)
+                if result.detected and result.setup_family_id == family else result
+                for result in run_registry(*args, **kwargs)
+            ]
+
+        monkeypatch.setattr(h.strategy._pattern_registry, 'run', corrupt_detected_confidence)
     try:
         assert h.core.run_once();capsys.readouterr()
         h.life.clock.current+=timedelta(seconds=11)
@@ -1378,7 +1398,7 @@ def test_pullback_variant_native_paper_preserves_confidence_admission_veto(reass
         assert native.target_suggestion==objective and validate_entry_contract(native)[0]
         assert h.pullback_triggers[-1][2]['trigger_ready_now']
         terminal=h.strategy.last_symbol_terminal_outcomes['JPM']
-        assert terminal['reason']=='CONFIDENCE_BELOW_ORDERABLE_THRESHOLD'
+        assert terminal['reason']==reason
         assert h.sent_native==h.stop_requests==h.artifacts==h.evaluated==[]
         engine=h.core.execution_engine
         assert not engine.position_records and not h.manager.snapshot_positions() and not h.core.trade_registry.snapshot()
@@ -2746,7 +2766,7 @@ def one_share_profit_case(reassessment,monkeypatch,tmp_path,capsys,*,family='BUL
     # No completed close is revised. Forming/future facts stay non-actionable;
     # the new observation completes by actual bounded Core cycles/scope refresh.
     h.profit_precommit_delay=2 if fault in {'quote_aging','bar_aging'} else 11 if fault=='phase_at_commit' else 0
-    if fault in {'quote_aging','bar_aging','phase_at_commit','real_final_valid'}:install_real_profit_amendment(h,monkeypatch)
+    if fault in {'quote_aging','bar_aging','phase_at_commit','real_final_valid'}:install_real_selected_stop_conversion(h,monkeypatch)
     end=start+timedelta(seconds=seconds)
     h.profit_observations=[]
     while h.life.clock.current<end:
@@ -3043,7 +3063,7 @@ def test_standalone_profit_phase_expires_during_final_inventory_no_dispatch(reas
     assert life.filled_qty==1 and h.core.execution_engine.post_fill_lifecycle.assess_trade_stop_protection(life.trade_id)['protected']
 
 
-def install_real_profit_amendment(h,monkeypatch):
+def install_real_selected_stop_conversion(h,monkeypatch):
     """Real amendment adapter; only SDK inventory/write transport is synthetic."""
     from src.brokers import ibkr_live_broker as broker_module
     from src.config import config_resolver
@@ -3066,6 +3086,38 @@ def install_real_profit_amendment(h,monkeypatch):
     monkeypatch.setattr(h.native_client,'openOrders',inventory)
     monkeypatch.setattr(h.native_client,'placeOrder',dispatch)
     monkeypatch.setattr(h.core.execution_engine._provider.broker,'convert_selected_stop_to_market',broker.convert_selected_stop_to_market)
+
+
+@pytest.mark.parametrize('family',['PREMARKET_HIGH_BREAK','ABCD'])
+@pytest.mark.parametrize('phase_changes',[False,True])
+def test_standalone_failure_revalidates_phase_at_final_inventory(reassessment,monkeypatch,tmp_path,capsys,no_external_activity,family,phase_changes):
+    if family=='PREMARKET_HIGH_BREAK':
+        h,request,life=pmh_failure_case(reassessment,monkeypatch,tmp_path,capsys)
+    else:
+        h,request,life=central_failure_case(reassessment,monkeypatch,tmp_path,capsys,family)
+    install_real_selected_stop_conversion(h,monkeypatch)
+    inventory=h.native_client.openOrders
+    inventory_read=[]
+    def inventory_after_phase_change(**kwargs):
+        rows=inventory(**kwargs)
+        inventory_read.append(True)
+        if phase_changes:
+            monkeypatch.setenv('FORCE_SESSION','RTH_LATE')
+        return rows
+    monkeypatch.setattr(h.native_client,'openOrders',inventory_after_phase_change)
+
+    assert h.core.run_once();capsys.readouterr()
+    assert inventory_read
+    if not phase_changes:
+        assert len(h.failure_conversions)==1 and h.failure_owner['pmh_failure_exit']['status']=='MKT'
+        finish_failure_fill(h,life,capsys)
+        assert life.filled_qty==0 and life.exited_qty==1
+        return
+    assert not h.failure_conversions
+    assert h.failure_owner['pmh_management_expired']
+    assert h.failure_owner['pmh_failure_exit']['status']=='STP'
+    assert life.filled_qty==1 and life.stop.trigger_price==request.stop_loss_price
+    assert h.core.execution_engine.post_fill_lifecycle.assess_trade_stop_protection(life.trade_id)['protected']
 
 
 def test_standalone_profit_real_adapter_final_guard_valid_writes_same_id(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):

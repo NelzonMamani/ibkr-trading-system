@@ -4287,7 +4287,7 @@ class ExecutionEngine:
             return self._request_selected_unit_exit(order_id, failure, decision=decision,
                 authorization_guard=authorization_guard)
         profit = failure.get("profile") == STANDALONE_ONE_SHARE_PROFIT_PROFILE
-        if profit and (self.run_mode != RunMode.PAPER or not callable(authorization_guard)):
+        if self.run_mode != RunMode.PAPER or not callable(authorization_guard):
             return False
         expected_profile = (selected_one_share_profit_profile(parent["request"]) if profit
             else selected_completed_failure_profile(parent["request"]))
@@ -4301,6 +4301,8 @@ class ExecutionEngine:
         life = self.post_fill_lifecycle.get_trade(order_id)
         if life is None or life.filled_qty != decision.max_position_size or life.filled_qty <= 0:
             return False
+        retained_quantity = life.filled_qty
+        retained_fill_price, retained_stop_price = life.avg_fill_price, life.selected_stop_price
         if profit:
             basis = standalone_one_share_profit_basis(parent, life.avg_fill_price)
             if (life.filled_qty != 1 or not basis
@@ -4337,26 +4339,25 @@ class ExecutionEngine:
         try:
             self._validate_native_binding(order_id, parent, {})
             self._validate_native_binding(child_id, child, {})
-            final_binding = {}
-            if profit:
-                retained_latch = deepcopy(parent["pmh_failure_exit"])
-                retained_request = deepcopy(parent["request"])
-                def final_guard(now):
-                    self._validate_native_binding(order_id, parent, {})
-                    self._validate_native_binding(child_id, child, {})
-                    return bool(self.run_mode == RunMode.PAPER and life.filled_qty == 1
-                        and life.avg_fill_price == basis[0] and life.selected_stop_price == basis[1]
-                        and life.preserve_selected_protection and life.target is None
-                        and parent["request"] == retained_request and not child.get("terminal")
-                        and not parent.get("quarantine") and not parent.get("cached_update_in_progress")
-                        and not child.get("cached_update_in_progress")
-                        and parent.get("pmh_failure_exit") == retained_latch and authorization_guard(now))
-                final_binding["authorization_guard"] = final_guard
+            retained_latch = deepcopy(parent["pmh_failure_exit"])
+            retained_request = deepcopy(parent["request"])
+
+            def final_guard(now):
+                self._validate_native_binding(order_id, parent, {})
+                self._validate_native_binding(child_id, child, {})
+                return bool(self.run_mode == RunMode.PAPER and life.filled_qty == retained_quantity
+                    and life.avg_fill_price == retained_fill_price and life.selected_stop_price == retained_stop_price
+                    and life.preserve_selected_protection and life.target is None
+                    and parent["request"] == retained_request and not child.get("terminal")
+                    and not parent.get("quarantine") and not parent.get("cached_update_in_progress")
+                    and not child.get("cached_update_in_progress")
+                    and parent.get("pmh_failure_exit") == retained_latch and authorization_guard(now))
+
             self._provider.convert_selected_stop_to_market(broker_order_id=child["broker_order_id"],
                 parent_order_id=parent["broker_order_id"], symbol=parent["symbol"],
                 con_id=parent["security_id"], total_quantity=child["requested"],
                 trade_id=life.trade_id, stop_price=life.selected_stop_price, expected_client=self._native_scope[1],
-                scope_as_of=self._native_scope[2], **final_binding)
+                scope_as_of=self._native_scope[2], authorization_guard=final_guard)
         except Exception as exc:
             parent["pmh_failure_exit"]["dispatch_error"] = type(exc).__name__
         # Return values are never broker confirmation. Independently read the

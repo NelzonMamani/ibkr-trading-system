@@ -1155,7 +1155,7 @@ class RossMomentumStrategyV1(BaseStrategy):
             detected_competing = [
                 {
                     "pattern_id": trace.pattern_id,
-                    "confidence": float(getattr(trace, "confidence", 0.0) or 0.0),
+                    "confidence": self._validated_confidence(getattr(trace, "confidence", 0.0)),
                 }
                 for trace in pattern_traces
                 if bool(getattr(trace, "detected", False))
@@ -1173,7 +1173,7 @@ class RossMomentumStrategyV1(BaseStrategy):
                     pattern_traces=pattern_traces, selected_candidate_index=result_index,
                     pattern_results=results)
                 if trace is not None:
-                    trace.confidence = float(getattr(result, "confidence", 0.0) or 0.0)
+                    trace.confidence = self._validated_confidence(self._pattern_result_value(result, "confidence"))
             for trace in pattern_traces:
                 if self._is_inactive_pattern(trace.pattern_id):
                     print(
@@ -1637,11 +1637,12 @@ class RossMomentumStrategyV1(BaseStrategy):
             setup_family = self._normalize_setup_family_id(
                 selected_trigger.get("setup_family_id") if selected_trigger else self._setup_family_from_pattern_id(best_pattern.pattern_id)
             )
+            # Admission validates the original confidence on the bound native contract.
             tradeable_eval = self.evaluate_tradeable_entry(
                 symbol=symbol,
                 mode=mode,
                 setup_family=setup_family,
-                pattern_confidence=float(getattr(best_pattern, "confidence", 0.0) or 0.0),
+                pattern_confidence=self._pattern_result_value(selected_contract, "confidence"),
                 entry_price=float(entry),
                 input_summary=input_summary,
                 selected_trigger=selected_trigger,
@@ -2379,7 +2380,7 @@ class RossMomentumStrategyV1(BaseStrategy):
             quality_flags = [str(flag) for flag in list(tags_raw) if str(flag)]
             risk_flags_raw = self._pattern_result_value(result, "risk_flags") or []
             blocking_flags = [str(flag) for flag in list(risk_flags_raw) if str(flag)]
-            confidence = float(self._safe_float(self._pattern_result_value(result, "confidence")) or 0.0)
+            confidence = self._validated_confidence(self._pattern_result_value(result, "confidence")) or 0.0
             pattern_name = str(self._pattern_result_value(result, "pattern_name", "name") or pattern_id or family)
             candidate = {
                 "setup_family_id": family,
@@ -2593,13 +2594,19 @@ class RossMomentumStrategyV1(BaseStrategy):
             return None  # Trace/result correspondence is unknown, never guess.
         return matches[indices.index(selected_candidate_index)]
 
+    @staticmethod
+    def _validated_confidence(value: object) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+            return None
+        return float(value)
+
     def evaluate_tradeable_entry(
         self,
         *,
         symbol: str,
         mode: RunMode,
         setup_family: str,
-        pattern_confidence: float,
+        pattern_confidence: object,
         entry_price: float,
         input_summary,
         selected_trigger: dict | None,
@@ -2632,7 +2639,13 @@ class RossMomentumStrategyV1(BaseStrategy):
                 "extension_pct": extension_pct,
                 "spread_pct": spread_pct,
             }
-        if pattern_confidence < self._tradeable_min_confidence:
+        confidence = self._validated_confidence(pattern_confidence)
+        threshold = self._validated_confidence(self._tradeable_min_confidence)
+        if confidence is None:
+            blocking_reasons.append("INVALID_PATTERN_CONFIDENCE")
+        if threshold is None:
+            blocking_reasons.append("INVALID_ORDERABLE_CONFIDENCE_THRESHOLD")
+        elif confidence is not None and confidence < threshold:
             blocking_reasons.append("CONFIDENCE_BELOW_ORDERABLE_THRESHOLD")
         if reference is None:
             blocking_reasons.append("MISSING_TRIGGER_REFERENCE")
@@ -2664,9 +2677,10 @@ class RossMomentumStrategyV1(BaseStrategy):
             blocking_reasons.append("MOMENTUM_CONTEXT_INVALID")
         tradeable = len(blocking_reasons) == 0
         log_type = "PASS" if tradeable else "BLOCK"
+        confidence_log = f"{confidence:.4f}" if confidence is not None else "invalid"
         print(
             f"[TRADEABLE][{log_type}] "
-            f"symbol={symbol} chosen_setup={setup_family} confidence={pattern_confidence:.4f} "
+            f"symbol={symbol} chosen_setup={setup_family} confidence={confidence_log} "
             f"reference={reference} extension_pct={extension_pct} spread_pct={spread_pct} reasons={blocking_reasons}"
         )
         return {
