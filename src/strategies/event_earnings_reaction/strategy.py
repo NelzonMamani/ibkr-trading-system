@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from types import SimpleNamespace
 from typing import List
 
@@ -24,11 +25,12 @@ class EventEarningsReactionStrategy(BaseStrategy):
     @staticmethod
     def _candidate(entry: object) -> object:
         if isinstance(entry, dict):
+            relative_volume = entry.get("relative_volume")
             return SimpleNamespace(
                 symbol=entry.get("symbol"),
                 earnings_surprise=entry.get("earnings_surprise"),
                 gap_pct=entry.get("gap_pct"),
-                relative_volume=entry.get("relative_volume") or entry.get("rvol"),
+                relative_volume=entry.get("rvol") if relative_volume is None else relative_volume,
             )
         return entry
 
@@ -48,9 +50,19 @@ class EventEarningsReactionStrategy(BaseStrategy):
             symbol = getattr(candidate, "symbol", None)
             if not symbol:
                 continue
-            surprise = float(getattr(candidate, "earnings_surprise", 0.0) or 0.0)
-            gap_pct = float(getattr(candidate, "gap_pct", 0.0) or 0.0)
-            rvol = float(getattr(candidate, "relative_volume", 0.0) or 0.0)
+            measurements = (
+                getattr(candidate, "earnings_surprise", None),
+                getattr(candidate, "gap_pct", None),
+                getattr(candidate, "relative_volume", None),
+            )
+            if any(isinstance(value, bool) for value in measurements):
+                continue
+            try:
+                surprise, gap_pct, rvol = map(float, measurements)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not all(map(isfinite, (surprise, gap_pct, rvol))):
+                continue
             has_signal = surprise >= 0.05 and gap_pct >= 2.0 and rvol >= 1.5
             if has_signal:
                 intents.append(

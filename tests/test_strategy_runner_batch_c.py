@@ -69,6 +69,11 @@ def test_strategy_runner_batch_c_disabled_strategies_not_loaded() -> None:
 def test_selected_event_adapter_refuses_watchlist_without_qualifying_signal(
     strategy_key, strategy_name, below_threshold, mode,
 ):
+    watchlist = [{"symbol": "MISSING"}, {"symbol": "BELOW", **below_threshold}]
+    assert _run_selected_event(strategy_key, strategy_name, watchlist, mode) == []
+
+
+def _run_selected_event(strategy_key, strategy_name, watchlist, mode):
     set_config_overrides({
         "SELECTED_STRATEGY": strategy_key,
         "RUN_MODE": mode.value,
@@ -77,15 +82,51 @@ def test_selected_event_adapter_refuses_watchlist_without_qualifying_signal(
     try:
         runner = StrategyRunner()
         assert [strategy.name for strategy in runner.strategies] == [strategy_name]
-        intents = runner.process(
+        return runner.process(
             strategy_key=strategy_key,
-            watchlist=[{"symbol": "MISSING"}, {"symbol": "BELOW", **below_threshold}],
+            watchlist=watchlist,
             snapshots={},
             session_label="RTH_OPEN",
             timestamp_utc="2026-11-13T14:50:00+00:00",
             mode=mode,
             session_phase="RTH_OPEN",
         )
-        assert intents == []
     finally:
         set_config_overrides({})
+
+
+@pytest.mark.parametrize("strategy_key,strategy_name,signal_field,at_threshold", [
+    ("event_earnings_reaction", "EventEarningsReactionStrategy", "earnings_surprise",
+     {"earnings_surprise": 0.05, "gap_pct": 2.0, "relative_volume": 1.5}),
+    ("event_news_shock_continuation", "EventNewsShockContinuationStrategy", "news_score",
+     {"news_score": 0.7, "pct_change": 3.0, "relative_volume": 1.8}),
+], ids=["earnings", "news-shock"])
+@pytest.mark.parametrize("bad_measurement", [
+    pytest.param(True, id="bool"),
+    pytest.param(float("inf"), id="infinity"),
+    pytest.param("not measured", id="malformed-number"),
+    pytest.param(10**1000, id="unrepresentable-number"),
+])
+def test_malformed_event_measurement_neither_emits_nor_aborts_later_valid_candidate(
+    strategy_key, strategy_name, signal_field, at_threshold, bad_measurement,
+):
+    watchlist = [
+        {"symbol": "MALFORMED", **at_threshold, signal_field: bad_measurement},
+        {"symbol": "VALID", **{key: str(value) for key, value in at_threshold.items()}},
+    ]
+    intents = _run_selected_event(strategy_key, strategy_name, watchlist, RunMode.PAPER)
+    assert [intent.symbol for intent in intents] == ["VALID"]
+
+
+@pytest.mark.parametrize("strategy_key,strategy_name,qualified", [
+    ("event_earnings_reaction", "EventEarningsReactionStrategy", {"earnings_surprise": 0.05, "gap_pct": 2.0}),
+    ("event_news_shock_continuation", "EventNewsShockContinuationStrategy", {"news_score": 0.7, "pct_change": 3.0}),
+], ids=["earnings", "news-shock"])
+def test_present_relative_volume_is_neither_replaced_nor_reinterpreted(strategy_key, strategy_name, qualified):
+    watchlist = [
+        {"symbol": "BOOLEAN", **qualified, "relative_volume": False, "rvol": 2.0},
+        {"symbol": "ZERO", **qualified, "relative_volume": 0.0, "rvol": 2.0},
+        {"symbol": "ALIAS", **qualified, "rvol": 2.0},
+    ]
+    intents = _run_selected_event(strategy_key, strategy_name, watchlist, RunMode.PAPER)
+    assert [intent.symbol for intent in intents] == ["ALIAS"]
