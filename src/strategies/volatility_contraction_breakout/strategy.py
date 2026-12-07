@@ -9,6 +9,7 @@ from src.config.runtime_config import RunMode
 from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
+from src.strategies.common.watchlist_measurement import finite_measurement
 
 
 class VolatilityContractionBreakoutStrategy(BaseStrategy):
@@ -39,10 +40,12 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
             symbol = getattr(candidate, "symbol", None)
             if not symbol:
                 continue
-            contraction_pct = float(getattr(candidate, "contraction_pct", 100.0) or 100.0)
-            breakout_volume_ratio = float(getattr(candidate, "breakout_volume_ratio", 0.0) or 0.0)
-            breakout_triggered = bool(getattr(candidate, "breakout_triggered", False))
-            if contraction_pct <= 2.0 and breakout_triggered and breakout_volume_ratio >= 1.5:
+            contraction_pct = finite_measurement(getattr(candidate, "contraction_pct", None))
+            breakout_volume_ratio = finite_measurement(getattr(candidate, "breakout_volume_ratio", None))
+            breakout_triggered = getattr(candidate, "breakout_triggered", None)
+            if (contraction_pct is not None and contraction_pct != 0 and contraction_pct <= 2.0
+                    and breakout_triggered is True
+                    and breakout_volume_ratio is not None and breakout_volume_ratio >= 1.5):
                 intents.append(
                     TradeIntent(
                         symbol=symbol,
@@ -55,25 +58,4 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                 )
                 break
 
-        if intents:
-            return intents[:1]
-        if mode not in {RunMode.SIM, RunMode.PAPER}:
-            return []
-
-        symbol = None
-        for entry in watchlist:
-            symbol = entry.get("symbol") if isinstance(entry, dict) else getattr(entry, "symbol", None)
-            if symbol:
-                break
-        if not symbol:
-            return []
-        return [
-            TradeIntent(
-                symbol=symbol,
-                direction="LONG",
-                strategy_name=self.name,
-                confidence=0.5,
-                rationale="Deterministic fallback for volatility contraction breakout in SIM/PAPER.",
-                trader_type=self.trader_type,
-            )
-        ]
+        return intents
