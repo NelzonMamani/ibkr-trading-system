@@ -1,3 +1,5 @@
+import pytest
+
 from src.models.data_models import TradeIntent
 from src.strategies.long_horizon_value.runner import LongHorizonValueRunner
 
@@ -115,3 +117,59 @@ def test_sell_and_trim_do_not_get_valuation_fields() -> None:
     assert not hasattr(intents[0], "valuation_weighted_intrinsic")
     assert not hasattr(intents[1], "valuation_weighted_intrinsic")
     assert any(r.get("status") == "VALUATION_SCENARIO_SNAPSHOT" for r in reports)
+
+
+@pytest.mark.parametrize("changes, invalid_field", [
+    pytest.param({"intrinsic_value_by_symbol": {"AAPL": {"BASE": float("inf"), "BEAR": 90., "BULL": 170.}}},
+                 "intrinsic_value_by_symbol", id="infinite-intrinsic"),
+    pytest.param({"intrinsic_value_by_symbol": {"AAPL": {"BASE": 300., "BEAR": "unknown", "BULL": 300.}}},
+                 "intrinsic_value_by_symbol", id="malformed-bear"),
+    pytest.param({"price_by_symbol": {"AAPL": True}}, "price_by_symbol", id="boolean-price"),
+    pytest.param({"price_by_symbol": None, "last_price_by_symbol": {"AAPL": 0.}},
+                 "last_price_by_symbol", id="nonpositive-legacy-price"),
+    pytest.param({"price_by_symbol": {"AAPL": 10 ** 400}}, "price_by_symbol", id="unrepresentable-price"),
+    pytest.param({"scenario_weights": {"BASE": .5, "BEAR": float("nan"), "BULL": .5}},
+                 "scenario_weights", id="invalid-weight"),
+    pytest.param({"scenario_weights": {"BASE": 1e308, "BEAR": 1e308}},
+                 "scenario_weights", id="weight-total-overflow"),
+    pytest.param(
+        {"price_by_symbol": {"AAPL": .01},
+         "intrinsic_value_by_symbol": {"AAPL": {"BASE": 1e308, "BEAR": 1e308, "BULL": 1e308}}},
+        "implied_margin_of_safety", id="margin-overflow",
+    ),
+])
+def test_runner_refuses_unusable_valuation_numbers(changes, invalid_field):
+    context = {
+        "watchlist": [{"symbol": "AAPL"}],
+        "mode": "SIM",
+        "session_label": "CLOSED",
+        "price_by_symbol": {"AAPL": 100.},
+        "intrinsic_value_by_symbol": {"AAPL": {"BASE": 130., "BEAR": 90., "BULL": 170.}},
+        **changes,
+    }
+
+    result = LongHorizonValueRunner().run(context)
+
+    assert result["trade_intents"] == []
+    assert any(report["status"] == "VALUATION_DATA_MISSING" and invalid_field in report["missing"]
+               for report in result["reports"])
+    assert not any(report["status"] == "VALUATION_SCENARIO_SNAPSHOT" for report in result["reports"])
+
+
+def test_runner_preserves_finite_diagnostics_and_reports_unknown_unsupplied_price():
+    result = LongHorizonValueRunner().run({
+        "watchlist": [{"symbol": "AAPL"}, {"symbol": "MSFT"}], "mode": "SIM", "session_label": "CLOSED",
+        "price_by_symbol": {"AAPL": "100.0"},
+        "intrinsic_value_by_symbol": {
+            "AAPL": {"BASE": "130.0", "BEAR": "90.0", "BULL": "170.0"},
+            "MSFT": {"BASE": 130., "BEAR": 90., "BULL": 170.},
+        },
+        "scenario_weights": {"BASE": "0.5", "BEAR": "0.25", "BULL": "0.25"},
+    })
+    snapshots = {report["symbol"]: report for report in result["reports"]
+                 if report["status"] == "VALUATION_SCENARIO_SNAPSHOT"}
+    assert snapshots["AAPL"]["weighted_intrinsic"] == 130.
+    assert snapshots["AAPL"]["mos"] == .3 and snapshots["AAPL"]["buy_gate_passed"] is True
+    assert snapshots["MSFT"]["mos"] is None and snapshots["MSFT"]["band"] == "UNKNOWN_PRICE"
+    assert snapshots["MSFT"]["buy_gate_passed"] is False
+    assert result["trade_intents"] == []

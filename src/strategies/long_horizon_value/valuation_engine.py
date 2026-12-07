@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 
 # Layer 4 interim bands until full policy band wiring (later layer).
 STRONG_BUY_MOS_THRESHOLD = 0.30
@@ -24,9 +25,11 @@ def compute_valuation_snapshot(
     context,
     default_scenarios: tuple[str, ...],
 ) -> tuple[ValuationSnapshot | None, list[str]]:
-    price_payload = _context_value(context, "price_by_symbol")
+    price_field = "price_by_symbol"
+    price_payload = _context_value(context, price_field)
     if not isinstance(price_payload, dict):
-        price_payload = _context_value(context, "last_price_by_symbol")
+        price_field = "last_price_by_symbol"
+        price_payload = _context_value(context, price_field)
 
     intrinsic_payload = _context_value(context, "intrinsic_value_by_symbol")
 
@@ -56,12 +59,21 @@ def compute_valuation_snapshot(
 
     weights_payload = _context_value(context, "scenario_weights")
     weights = _resolve_weights(weights_payload=weights_payload, scenario_set=scenario_set)
+    if weights is None:
+        return None, ["scenario_weights"]
     weighted_intrinsic = sum(filtered_intrinsic[scenario] * weights[scenario] for scenario in filtered_intrinsic)
+    if not isfinite(weighted_intrinsic):
+        return None, ["weighted_intrinsic_value"]
 
-    price = _safe_float(price_payload.get(symbol)) if isinstance(price_payload, dict) else None
+    raw_price = price_payload.get(symbol) if isinstance(price_payload, dict) else None
+    price = _safe_float(raw_price)
     mos = None
-    if price is not None and price > 0:
+    if raw_price is not None:
+        if price is None or price <= 0:
+            return None, [price_field]
         mos = (weighted_intrinsic - price) / price
+        if not isfinite(mos):
+            return None, ["implied_margin_of_safety"]
 
     return (
         ValuationSnapshot(
@@ -88,23 +100,29 @@ def classify_action_band(margin_of_safety: float | None) -> str:
     return "AVOID_MOS"
 
 
-def _resolve_weights(*, weights_payload, scenario_set: tuple[str, ...]) -> dict[str, float]:
-    normalized_weights = _normalize_float_map(weights_payload) if isinstance(weights_payload, dict) else {}
+def _resolve_weights(*, weights_payload, scenario_set: tuple[str, ...]) -> dict[str, float] | None:
+    if weights_payload is not None and not isinstance(weights_payload, dict):
+        return None
+    normalized_weights = _normalize_float_map(weights_payload or {})
+    if normalized_weights is None or any(weight < 0 for weight in normalized_weights.values()):
+        return None
     selected = {scenario: normalized_weights[scenario] for scenario in scenario_set if scenario in normalized_weights and normalized_weights[scenario] > 0.0}
     if not selected:
         equal_weight = 1.0 / float(len(scenario_set))
         return {scenario: equal_weight for scenario in scenario_set}
 
     total = sum(selected.values())
+    if not isfinite(total):
+        return None
     return {scenario: selected.get(scenario, 0.0) / total for scenario in scenario_set}
 
 
-def _normalize_float_map(payload: dict) -> dict[str, float]:
+def _normalize_float_map(payload: dict) -> dict[str, float] | None:
     normalized: dict[str, float] = {}
     for key, value in payload.items():
         numeric = _safe_float(value)
         if numeric is None:
-            continue
+            return None
         normalized[str(key).upper()] = numeric
     return normalized
 
@@ -116,7 +134,10 @@ def _context_value(context, key: str):
 
 
 def _safe_float(value) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if isfinite(number) else None
