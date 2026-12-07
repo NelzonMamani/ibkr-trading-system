@@ -116,6 +116,14 @@ def test_p02_adapter_rejects_invalid_snapshot_without_borrowing_candidate_price(
     assert "INVALID_LAST_PRICE" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("last_price", [0.005, 0.01, 1.79e308], ids=["stop-above", "stop-equal", "target-overflow"])
+def test_p02_adapter_rejects_invalid_derived_protection_prices(last_price, capsys):
+    configure("statistical_intraday_momentum")
+    candidate = eligible_candidate(last_price=last_price, bid=last_price, ask=last_price)
+    assert dispatch(StrategyRunner(), "statistical_intraday_momentum", candidate=candidate) == []
+    assert "INVALID_PROTECTION_PRICES" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("ross_enabled", [False, True])
 @pytest.mark.parametrize("changes", [{"rvol": 1.49}, {"gap_pct": 1.99},
     {"dollar_volume": 19_999_999.}, {"data_quality_flags": ["MD_TIMEOUT"]}])

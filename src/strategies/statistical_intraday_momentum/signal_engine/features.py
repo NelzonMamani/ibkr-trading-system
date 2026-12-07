@@ -157,10 +157,11 @@ def _completed_context_values(source, *, assessed_at):
             or type(quote["con_id"]) is not int or quote["con_id"] != identity[0]
             or quote["symbol"] != identity[1]):
         raise CompletedContextError("SECURITY_CONFLICT")
-    for source_identity in (history["contract_identity"], history["dispatched_contract_identity"], reference["qualified_identity"]):
-        if any(source_identity[key] is not None and source["identity"][key] is not None
-               and source_identity[key] != source["identity"][key]
-               for key in ("exchange", "primary_exchange", "trading_class", "local_symbol")):
+    source_identities = (source["identity"], history["contract_identity"],
+                         history["dispatched_contract_identity"], reference["qualified_identity"])
+    for key in ("exchange", "primary_exchange", "trading_class", "local_symbol"):
+        retained_values = {owner[key] for owner in source_identities if owner[key] is not None}
+        if len(retained_values) > 1:
             raise CompletedContextError("SECURITY_ROUTING_CONFLICT")
     spec = history["request_spec"]
     if (history["status"] != "COMPLETE_BARS" or history["end_received"] is not True
