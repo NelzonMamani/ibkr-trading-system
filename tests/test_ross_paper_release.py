@@ -1,5 +1,6 @@
-from datetime import datetime, timezone
 from contextlib import ExitStack, closing
+from datetime import datetime, timezone
+from decimal import Decimal
 import json
 import sqlite3
 import sys
@@ -198,6 +199,104 @@ def test_legacy_positions_latch_refusal(engine, quantity):
     client.rows = ()
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_START_NOT_FLAT"):
         gate.check_start(client, engine, datetime.now(timezone.utc))
+
+
+@pytest.fixture
+def external_release(tmp_path, monkeypatch):
+    path = tmp_path / "external-positions.json"
+    path.write_text(json.dumps({"schema": "ROSS_PAPER_EXTERNAL_FRACTIONS_V1", "account": "DU100",
+        "positions": [{"con_id": 11, "quantity": "-0.9"}, {"con_id": 12, "quantity": "-0.1111"}]}),
+        encoding="utf-8")
+    baseline = paper_release.ExternalPaperInventory.load(path, expected_account="DU100")
+    gate = paper_release.PaperRelease("DU100", external_inventory=baseline)
+    client = Client()
+    client.rows = tuple(SimpleNamespace(account="DU100", symbol=symbol, position=quantity,
+        contract=SimpleNamespace(conId=con_id)) for symbol, (con_id, quantity) in
+        zip(("ONE", "TWO"), baseline.quantities))
+    monkeypatch.setattr(client, "position_snapshot", lambda: BrokerPositionResult(
+        client.rows, "COMPLETE", "DU100", datetime.now(timezone.utc), (7, 1, 0)))
+    order_queries = []
+
+    def account_orders(client):
+        order_queries.append(client)
+        return SimpleNamespace(rows=tuple(client.orders), completed_at=datetime.now(timezone.utc))
+
+    monkeypatch.setattr(gate, "observe_account_orders", account_orders)
+    return gate, client, order_queries, path
+
+
+@pytest.mark.parametrize("change, reason", [
+    ("missing", "EXTERNAL_INVENTORY_MISMATCH"),
+    ("quantity", "EXTERNAL_INVENTORY_MISMATCH"),
+    ("extra", "EXTERNAL_INVENTORY_MISMATCH"),
+    ("orders", "ACCOUNT_ORDERS_PRESENT"),
+])
+def test_external_paper_start_requires_exact_inventory_and_all_orders_empty(engine, external_release, change, reason):
+    gate, client, queries, _ = external_release
+    if change == "missing":
+        client.rows = client.rows[1:]
+    elif change == "quantity":
+        client.rows[0].position = Decimal("-0.9000001")
+    elif change == "extra":
+        client.rows += (SimpleNamespace(account="DU100", symbol="NEW", position=1,
+            contract=SimpleNamespace(conId=42)),)
+    else:
+        client.orders.append(object())
+    with pytest.raises(RuntimeError, match=f"PAPER_RELEASE_{reason}"):
+        gate.check_start(client, engine, datetime.now(timezone.utc), require_recovery=False)
+    assert queries == [client] and not gate.attempted
+
+
+def test_external_paper_uses_native_contract_id_and_rechecks_callbacks(engine, external_release):
+    gate, client, queries, _ = external_release
+    positions = gate.check_start(client, engine, datetime.now(timezone.utc), require_recovery=False)
+    assert set(positions) == {"ONE", "TWO"}
+    managed, matches = gate.external_inventory.partition(positions)
+    assert matches and not managed
+    assert tuple(Decimal(str(row.quantity)) for row in positions.values()) == (Decimal("-0.9"), Decimal("-0.1111"))
+    event = dict(event_type="position", account="DU100", contract=SimpleNamespace(conId=11))
+    client.callback({**event, "position": Decimal("-0.900")})
+    request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
+                              quantity=1, stop_loss_price=10, take_profit_price=None)
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_CONTRACT_OCCUPIED"):
+        gate.authorize(request, client, SimpleNamespace(secType="STK", conId=11, symbol="RENAMED"),
+                       order, datetime.now(timezone.utc), engine)
+    consume = gate.authorize(request, client, SimpleNamespace(secType="STK", conId=99, symbol="CLEAN"),
+                             order, datetime.now(timezone.utc), engine)
+    client.callback({**event, "position": Decimal("0")})
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_UNEXPECTED_ACTIVITY"):
+        consume()
+    assert queries == [client, client, client] and not gate.attempted
+
+
+def test_external_paper_inventory_is_private_and_exact_account_only(external_release):
+    _, _, _, path = external_release
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_EXTERNAL_INVENTORY_WRONG_ACCOUNT"):
+        paper_release.ExternalPaperInventory.load(path, expected_account="DU101")
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    for quantity in (0.9, "1", "-1.9", "-0.0", "nan"):
+        receipt["positions"][0]["quantity"] = quantity
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="PAPER_RELEASE_EXTERNAL_INVENTORY_INVALID"):
+            paper_release.ExternalPaperInventory.load(path, expected_account="DU100")
+
+
+def test_external_paper_shutdown_refuses_residual_drift_or_foreign_order(engine, external_release):
+    gate, client, _, _ = external_release
+    original = gate.check_start(client, engine, datetime.now(timezone.utc))
+    positions, matches = gate.external_inventory.partition(original)
+    gate.attempted = True
+    finalize = gate.shutdown_inventory_guard(client, positions, matches, gate.position_revision)
+    finalize()
+    client.orders.append(object())
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_ACCOUNT_ORDERS_CONFLICT"):
+        gate.shutdown_inventory_guard(client, positions, matches, gate.position_revision)
+    client.callback(dict(event_type="position", account="DU100", contract=SimpleNamespace(conId=11), position=0))
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_EXTERNAL_INVENTORY_UNCERTAIN"):
+        finalize()
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_EXTERNAL_INVENTORY_MISMATCH"):
+        gate.shutdown_inventory_guard(client, positions, matches, gate.position_revision)
 
 
 @pytest.mark.parametrize(("change", "reason"), [
