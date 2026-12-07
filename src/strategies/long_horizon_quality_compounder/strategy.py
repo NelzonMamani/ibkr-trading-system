@@ -1,4 +1,4 @@
-"""Long Horizon Quality Compounder strategy adapter."""
+"""Long Horizon Quality Compounder simulation scaffold."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ class LongHorizonQualityCompounderStrategy(BaseStrategy):
         symbols = self._extract_symbols(watchlist)
         if not symbols:
             return []
-        if mode in {RunMode.READ_ONLY, RunMode.LIVE}:
+        if mode != RunMode.SIM:
             return []
 
         for symbol in symbols:
@@ -52,10 +52,11 @@ class LongHorizonQualityCompounderStrategy(BaseStrategy):
                         strategy_name=self.name,
                         confidence=0.60,
                         rationale=(
-                            "reason_code=QUALITY_COMPOUNDER_LONG; deterministic "
+                            "reason_code=QUALITY_COMPOUNDER_LONG; synthetic "
                             f"quality={quality:.3f}; horizon=LONG_HORIZON; mode={mode.value}"
                         ),
                         trader_type=self.trader_type,
+                        synthetic=True,
                     )
                 ]
         return []

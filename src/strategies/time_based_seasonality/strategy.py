@@ -1,4 +1,4 @@
-"""Time-based Seasonality strategy adapter."""
+"""Time-based seasonality simulation scaffold."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ class TimeBasedSeasonalityStrategy(BaseStrategy):
         symbols = self._extract_symbols(watchlist)
         if not symbols:
             return []
-        if mode in {RunMode.READ_ONLY, RunMode.LIVE}:
+        if mode != RunMode.SIM:
             return []
 
         bucket = self._bucket(timestamp_utc)
@@ -54,9 +54,10 @@ class TimeBasedSeasonalityStrategy(BaseStrategy):
                 strategy_name=self.name,
                 confidence=0.56,
                 rationale=(
-                    "reason_code=SEASONALITY_BUCKET_LONG; deterministic bucket "
+                    "reason_code=SEASONALITY_BUCKET_LONG; synthetic bucket "
                     f"{bucket}; mode={mode.value}"
                 ),
                 trader_type=self.trader_type,
+                synthetic=True,
             )
         ]

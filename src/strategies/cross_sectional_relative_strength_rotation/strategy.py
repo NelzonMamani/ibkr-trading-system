@@ -1,4 +1,4 @@
-"""Cross-sectional Relative Strength Rotation strategy adapter."""
+"""Cross-sectional relative strength rotation simulation scaffold."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
         if not symbols:
             return []
 
-        if mode in {RunMode.READ_ONLY, RunMode.LIVE}:
+        if mode != RunMode.SIM:
             return []
 
         scored = sorted(
@@ -66,10 +66,11 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
                     strategy_name=self.name,
                     confidence=min(0.95, 0.50 + max(0.0, score) / 6.0),
                     rationale=(
-                        "reason_code=RS_ROTATION_LONG; deterministic relative-strength "
+                        "reason_code=RS_ROTATION_LONG; synthetic relative-strength "
                         f"score={score:.3f}; mode={mode.value}"
                     ),
                     trader_type=self.trader_type,
+                    synthetic=True,
                 )
             )
         return intents[:2]

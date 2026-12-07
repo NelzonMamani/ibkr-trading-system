@@ -1,4 +1,4 @@
-"""Trend Following Classic strategy adapter."""
+"""Trend Following Classic simulation scaffold."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ class TrendFollowingClassicStrategy(BaseStrategy):
         symbols = self._extract_symbols(watchlist)
         if not symbols:
             return []
-        if mode in {RunMode.READ_ONLY, RunMode.LIVE}:
+        if mode != RunMode.SIM:
             return []
 
         for symbol in symbols:
@@ -69,10 +69,11 @@ class TrendFollowingClassicStrategy(BaseStrategy):
                         strategy_name=self.name,
                         confidence=0.58,
                         rationale=(
-                            "reason_code=TREND_SMA_CROSS_LONG; deterministic "
+                            "reason_code=TREND_SMA_CROSS_LONG; synthetic "
                             f"fast={fast:.2f}>slow={slow:.2f}; mode={mode.value}"
                         ),
                         trader_type=self.trader_type,
+                        synthetic=True,
                     )
                 ]
         return []
