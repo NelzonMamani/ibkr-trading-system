@@ -289,6 +289,31 @@ def test_dispatch_routing_identity_is_retained_and_conflicts_refuse(facts,monkey
     with pytest.raises(CompletedContextError):build(facts,history=h)
 
 
+@pytest.mark.parametrize('routing_source, field, conflict', [
+    ('reference', 'primary_exchange', 'NYSE'),
+    ('dispatched_contract_identity', 'trading_class', 'NMS'),
+    ('contract_identity', 'local_symbol', 'SYNTH.B'),
+])
+def test_missing_candidate_route_cannot_hide_conflict_between_retained_owners(facts, routing_source, field, conflict):
+    candidate = replace(facts.identity, **{field: None})
+    history, reference = facts.history, facts.reference
+    if routing_source == 'reference':
+        reference = replace(reference, qualified_identity=replace(reference.qualified_identity, **{field: conflict}))
+    else:
+        identity = replace(getattr(history, routing_source), **{field: conflict})
+        history = replace(history, **{routing_source: identity})
+
+    with pytest.raises(CompletedContextError, match='SECURITY_ROUTING_CONFLICT'):
+        build(facts, identity=candidate, history=history, reference=reference)
+
+
+def test_matching_retained_routes_allow_a_missing_candidate_route(facts):
+    candidate = replace(facts.identity, primary_exchange=None)
+    context = build(facts, identity=candidate)
+    assert context.source_facts['identity']['primary_exchange'] is None
+    assert decide_completed_intent(context, activated(), assessed_at=NOW).signal_intent == SignalIntent.ENTER_LONG
+
+
 # ATR tests use the same genuine SDK->provider->completed-context fixture above.
 from fractions import Fraction
 import hashlib

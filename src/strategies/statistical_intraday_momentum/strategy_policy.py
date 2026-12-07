@@ -216,6 +216,8 @@ def decide_trade_intent(
         r_multiple=2.0,
         decimals=4,
     )
+    if not (_finite_number(take_profit_price) and 0 < stop_loss_price < last_price < take_profit_price):
+        return None, ["INVALID_PROTECTION_PRICES"]
     confidence = _confidence_score(gap_pct, rvol)
     rationale_parts = [
         f"gap_pct={gap_pct}",
