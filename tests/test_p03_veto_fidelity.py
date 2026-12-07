@@ -232,6 +232,31 @@ def test_existing_quote_time_owner_preserves_future_stale_unknown_and_history(of
     assert not decision(facts(row)).allowed
 
 
+@pytest.mark.parametrize("flags", [True, 0, ("UNRECOGNIZED", ["MD_STALE"])])
+@pytest.mark.parametrize("with_snapshot", [False, True], ids=["row-quote", "retained-row-quote"])
+def test_malformed_quote_rejection_flags_refuse_without_aborting_p03_evaluation(flags, with_snapshot):
+    evidence = quote_evidence(NOW, "LAST_TRADE")
+    evidence["rejection_flags"] = flags
+    row = candidate(quote_evidence=evidence)
+    snapshot = MarketSnapshot(
+        symbol="MRV", last=110., bid=109.99, ask=110.01, asof_utc=NOW,
+        market_timestamp_utc=NOW, timestamp_source="LAST_TRADE",
+    ) if with_snapshot else None
+    verdict = decision(facts(row, snapshot))
+    assert not verdict.allowed and verdict.reason == "QUOTE_TIME_UNKNOWN_OR_INVALID"
+
+
+def test_malformed_snapshot_quality_flags_refuse_instead_of_using_candidate_quote():
+    snapshot = MarketSnapshot(
+        symbol="MRV", last=110., bid=109.99, ask=110.01, asof_utc=NOW,
+        market_timestamp_utc=NOW, timestamp_source="LAST_TRADE",
+        data_quality_flags=(["MD_STALE"],),
+    )
+    measured = facts(candidate(), snapshot)
+    assert not decision(measured).allowed
+    assert measured.source_fact_errors == ("INVALID_SNAPSHOT_QUALITY_FLAGS",)
+
+
 @pytest.mark.parametrize("change", [{"last": float("nan")}, {"last": None},
     {"ask": None}, {"bid": 120.}, {"symbol": "FOREIGN"}, {"con_id": 999},
     {"market_timestamp_utc": NOW + timedelta(seconds=1)},
