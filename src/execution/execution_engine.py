@@ -4325,6 +4325,8 @@ class ExecutionEngine:
         if (self._pmh_working_close(parent, child, life, inventory) != "STP"
                 or not self.post_fill_lifecycle.assess_trade_stop_protection(order_id)["protected"]):
             return False
+        retained_stop_filled = child["filled"]
+        retained_stop_remaining = child["requested"] - retained_stop_filled
         self._validate_native_binding(order_id, parent, {})
         self._validate_native_binding(child_id, child, {})
         # Persist the exact selected occurrence, authorization and native total
@@ -4344,14 +4346,35 @@ class ExecutionEngine:
 
             def final_guard(now):
                 self._validate_native_binding(order_id, parent, {})
-                self._validate_native_binding(child_id, child, {})
-                return bool(self.run_mode == RunMode.PAPER and life.filled_qty == retained_quantity
-                    and life.avg_fill_price == retained_fill_price and life.selected_stop_price == retained_stop_price
-                    and life.preserve_selected_protection and life.target is None
-                    and parent["request"] == retained_request and not child.get("terminal")
-                    and not parent.get("quarantine") and not parent.get("cached_update_in_progress")
-                    and not child.get("cached_update_in_progress")
-                    and parent.get("pmh_failure_exit") == retained_latch and authorization_guard(now))
+                if not (self.run_mode == RunMode.PAPER and life.filled_qty == retained_quantity
+                        and life.avg_fill_price == retained_fill_price and life.selected_stop_price == retained_stop_price
+                        and life.preserve_selected_protection and life.target is None
+                        and parent["request"] == retained_request and not child.get("terminal")
+                        and child["filled"] == retained_stop_filled
+                        and not parent.get("quarantine") and not parent.get("cached_update_in_progress")
+                        and not child.get("cached_update_in_progress")
+                        and parent.get("pmh_failure_exit") == retained_latch and authorization_guard(now)):
+                    return False
+                # A callback can contradict the working inventory before it reaches accounting.
+                client = self._native_callback_client()
+                facts = client.cached_order_status(int(child["broker_order_id"]))
+                self._validate_native_binding(child_id, child, facts)
+                if "native_account_scope_generation" in parent:
+                    epoch = parent["native_connection_epoch"]
+                    generation = parent["native_account_scope_generation"]
+                    if (facts.get("status_connection_epoch", epoch) != epoch
+                            or facts.get("status_account_generation", generation) != generation):
+                        return False
+                status = facts.get("status")
+                return (
+                    not facts.get("broker_error_code")
+                    and (not status or str(status).upper() in {"SUBMITTED", "PRESUBMITTED"})
+                    and ("filled" not in facts or self._unit_quantity_matches(facts["filled"], retained_stop_filled))
+                    and ("remaining" not in facts or self._unit_quantity_matches(facts["remaining"], retained_stop_remaining))
+                    and facts.get("clientId", client.client_id) == client.client_id
+                    and facts.get("status_client_id", client.client_id) == client.client_id
+                    and str(facts.get("status_parent_id", parent["broker_order_id"])) == str(parent["broker_order_id"])
+                )
 
             self._provider.convert_selected_stop_to_market(broker_order_id=child["broker_order_id"],
                 parent_order_id=parent["broker_order_id"], symbol=parent["symbol"],

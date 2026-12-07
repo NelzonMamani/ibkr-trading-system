@@ -3078,7 +3078,7 @@ def install_real_selected_stop_conversion(h,monkeypatch):
         return h.native_open_orders
     def dispatch(native_id,contract,order):
         assert native_id==72 and contract.symbol=='JPM' and contract.conId==123
-        assert order.action=='SELL' and order.orderType=='MKT' and order.totalQuantity==1
+        assert order.action=='SELL' and order.orderType=='MKT' and order.totalQuantity==h.failure_owner['requested']
         assert order.parentId==71 and order.orderRef=='PROTECT|'+h.failure_owner['request']['client_order_id']
         h.failure_conversions.append((native_id,deepcopy(contract),deepcopy(order)))
         assert len(h.failure_conversions)==1
@@ -3118,6 +3118,54 @@ def test_standalone_failure_revalidates_phase_at_final_inventory(reassessment,mo
     assert h.failure_owner['pmh_failure_exit']['status']=='STP'
     assert life.filled_qty==1 and life.stop.trigger_price==request.stop_loss_price
     assert h.core.execution_engine.post_fill_lifecycle.assess_trade_stop_protection(life.trade_id)['protected']
+
+
+@pytest.mark.parametrize("callback", [
+    {"status": "Filled", "filled": 1, "remaining": 0, "avgFillPrice": 10.28},
+    {"status": "Cancelled", "filled": 0, "remaining": 1},
+    {"status": "Submitted", "filled": 1, "remaining": 0},
+    {"broker_error_code": "201"},
+    {"status": "Submitted", "status_client_id": 17},
+    {"status": "Submitted", "status_parent_id": 70},
+], ids=["filled", "cancelled", "new-quantity", "broker-error", "wrong-client", "wrong-parent"])
+def test_standalone_failure_blocks_conflicting_stop_callback_after_inventory(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity, callback):
+    h, _, life = pmh_failure_case(reassessment, monkeypatch, tmp_path, capsys)
+    install_real_selected_stop_conversion(h, monkeypatch)
+    inventory = h.native_client.openOrders
+
+    def inventory_with_new_callback(**kwargs):
+        rows = inventory(**kwargs)
+        assert rows[0].orderState.status == "Submitted"
+        h.facts[72] = callback
+        return rows
+
+    monkeypatch.setattr(h.native_client, "openOrders", inventory_with_new_callback)
+    assert h.core.run_once()
+    assert not h.failure_conversions
+    assert h.failure_owner["pmh_failure_exit"]["dispatch_error"] == "RuntimeError"
+    assert life.filled_qty == 1
+    assert no_external_activity == []
+
+
+def test_standalone_failure_retains_accounted_partial_stop_quantity_at_write(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity):
+    h, request, life = small_pmh_owned(reassessment, monkeypatch, tmp_path, capsys)
+    h.facts[72] = {"status": "Submitted", "filled": 1, "remaining": 1, "avgFillPrice": 10.28}
+    h.native_quantity[0] = 1
+    h.life.clock.current += timedelta(seconds=1)
+    assert h.core.run_once()
+    assert life.filled_qty == 1 and life.exited_qty == 1
+
+    h, _, life = pmh_failure_case(reassessment, monkeypatch, tmp_path, capsys, prepared=(h, request, life))
+    install_real_selected_stop_conversion(h, monkeypatch)
+    assert h.core.run_once()
+    assert len(h.failure_conversions) == 1
+    native_id, _, amended = h.failure_conversions[0]
+    assert native_id == 72 and amended.totalQuantity == 2
+    assert h.failure_owner["pmh_failure_exit"]["owned_remainder"] == 1
+    assert life.filled_qty == 1 and life.exited_qty == 1
+    assert no_external_activity == []
 
 
 def test_standalone_profit_real_adapter_final_guard_valid_writes_same_id(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
