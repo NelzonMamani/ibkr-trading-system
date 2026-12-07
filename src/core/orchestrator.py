@@ -3601,12 +3601,29 @@ class CoreOrchestrator:
             self.trade_registry.snapshot(),
             as_of=as_of,
         )
+        release = getattr(self, "_paper_release", None)
+        managed_positions = broker_positions
+        if release is not None and release.external_inventory is not None:
+            managed_positions, baseline_matches = release.external_inventory.partition(broker_positions)
         snapshot, verdict = reconcile_position_truth(
-            broker_positions=broker_positions,
+            broker_positions=managed_positions,
             system_positions=system_positions,
             as_of=as_of,
             live_broker_mode=broker_required,
         )
+        if managed_positions is not broker_positions:
+            # Keep all exposure visible. Only the strategy's owned position
+            # projection participates in the managed match and stop sizing.
+            if managed_positions.status == "COMPLETE":
+                snapshot.broker_positions = broker_positions
+                if not baseline_matches or release.external_activity:
+                    snapshot.snapshot_status = "MISMATCH"
+                    verdict.healthy = False
+                    verdict.block_new_entries = True
+                    verdict.require_reconciliation = True
+                    verdict.critical_mismatch_count += 1
+                    verdict.rationale = "PAPER_RELEASE_EXTERNAL_INVENTORY_MISMATCH"
+                    release.last_gate = verdict.rationale
         if snapshot.snapshot_status == "UNKNOWN":
             previous = getattr(self, "_latest_position_truth_snapshot", None)
             if previous is not None:
@@ -3619,7 +3636,8 @@ class CoreOrchestrator:
             # Reuse prior canonical order query, but only within the current position snapshot.
             from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
             coherent = bool(order_time and 0 <= (snapshot.as_of - order_time).total_seconds() <= get_ibkr_snapshot_max_age_seconds())
-            manager.reconcile_broker_snapshot(positions=snapshot.broker_positions,
+            manager.reconcile_broker_snapshot(positions=(snapshot.broker_positions if managed_positions is broker_positions
+                                                         else managed_positions),
                 open_orders=getattr(self.execution_engine, "_relationship_open_orders", []),
                 complete=verdict.healthy and coherent, as_of=snapshot.as_of, orders_as_of=order_time)
 
@@ -4198,6 +4216,12 @@ class CoreOrchestrator:
             manual_candidates=manual_focus_rows if manual_allowed else [],
             session_phase=session_phase,
         )
+        if paper_release is not None and paper_release.external_inventory is not None:
+            occupied = self._latest_position_truth_snapshot.broker_positions
+            occupied_contracts = {con_id for con_id, _ in paper_release.external_inventory.quantities}
+            selected_focus = [row for row in selected_focus
+                              if str(getattr(row, "symbol", "")).upper() not in occupied
+                              and getattr(row, "con_id", None) not in occupied_contracts]
         final_evaluation_symbols = self._symbols_from_candidates(selected_focus)
         print(f"[PIPELINE][WATCHLIST] count={len(watchlist_symbols)} symbols={watchlist_symbols}")
         print(f"[PIPELINE][FOCUS] count={len(final_evaluation_symbols)} symbols={final_evaluation_symbols}")
@@ -4876,6 +4900,10 @@ class CoreOrchestrator:
                 if paper_release is not None and (
                         intent.setup_family_id != "ABCD" or intent.relationship_context):
                     reason = "PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE"
+                elif paper_release is not None and paper_release.external_inventory is not None:
+                    truth = self._latest_position_truth_snapshot
+                    if truth is not None and intent.symbol.upper() in truth.broker_positions:
+                        reason = "PAPER_RELEASE_ENTRY_CONTRACT_OCCUPIED"
                 if reason:
                     if paper_release is not None:
                         paper_release.last_gate = reason
@@ -7819,7 +7847,10 @@ class CoreOrchestrator:
                 log(f"unresolved observation: {type(exc).__name__}: {exc}")
                 detail = str(exc)
                 known = {"PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY", "PAPER_RELEASE_SHUTDOWN_FINAL_SCOPE_CHANGED",
-                         "PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED", "PAPER_RELEASE_SHUTDOWN_CALLBACK_IN_FLIGHT"}
+                         "PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED", "PAPER_RELEASE_SHUTDOWN_CALLBACK_IN_FLIGHT",
+                         "PAPER_RELEASE_SHUTDOWN_EXTERNAL_INVENTORY_MISMATCH",
+                         "PAPER_RELEASE_SHUTDOWN_ACCOUNT_ORDERS_CONFLICT",
+                         "PAPER_RELEASE_SHUTDOWN_EXTERNAL_INVENTORY_UNCERTAIN"}
                 ready, gate = False, detail if detail in known else "PAPER_RELEASE_SHUTDOWN_OBSERVATION_UNAVAILABLE"
             if gate != last_gate:
                 status = ("PAPER_RELEASE_SHUTDOWN_RESOLVED" if ready
