@@ -15,14 +15,15 @@ from src.strategies.long_horizon_value.valuation_engine import compute_valuation
 
 class LongHorizonValueRunner:
     def run(self, context):
-        """Deterministic watchlist-to-intent adapter for Wave 2 validation."""
+        """Evaluate the existing watchlist preview without admitting trades."""
         watchlist = self._coerce_watchlist(context)
         mode = self._resolve_mode(context)
+        mode_label = mode.value if mode is not None else "UNKNOWN"
         session_label = self._resolve_session_label(context)
         reports = [
             {
-                "status": "READY",
-                "reason": "LongHorizonValue deterministic fallback pipeline active.",
+                "status": "DIAGNOSTIC_ONLY",
+                "reason": "Watchlist preview has no underwriting or execution authority.",
                 "watchlist_k": len(watchlist),
             }
         ]
@@ -34,14 +35,14 @@ class LongHorizonValueRunner:
         )
         reports.append(underwriting_report)
 
-        intents: list[TradeIntent] = []
+        candidates: list[TradeIntent] = []
         fallback_allowed = mode in {RunMode.SIM, RunMode.PAPER}
         if not fallback_allowed:
             reports.append(
                 {
                     "status": "FALLBACK_DISABLED",
                     "reason": "Deterministic fallback is only allowed in SIM/PAPER.",
-                    "mode": mode.value,
+                    "mode": mode_label,
                 }
             )
 
@@ -51,21 +52,22 @@ class LongHorizonValueRunner:
             symbol = self._symbol_of(row)
             if not symbol:
                 continue
-            intent = TradeIntent(
+            candidate = TradeIntent(
                 symbol=symbol,
                 direction="LONG",
                 strategy_name="LongHorizonValue",
                 confidence=0.55,
-                rationale="Deterministic long-horizon value fallback: watchlist candidate accepted.",
+                rationale="Watchlist-only placeholder for a long-horizon value preview.",
                 trader_type="LONG_HORIZON_VALUE",
                 pattern_name="LHV_DETERMINISTIC_FALLBACK",
                 data_quality_flags=list(getattr(row, "data_quality_flags", []) or []),
+                synthetic=True,
             )
-            intents.append(intent)
-            # Keep deterministic issuance conservative: single intent per cycle.
+            candidates.append(candidate)
+            # Keep the preview deterministic: one candidate per cycle.
             break
 
-        if not intents and watchlist:
+        if fallback_allowed and not candidates and watchlist:
             reports.append(
                 {
                     "status": "NO_SYMBOLS",
@@ -73,29 +75,38 @@ class LongHorizonValueRunner:
                 }
             )
 
-        intents, approval_reports = self._enforce_manual_approval_gate(intents=intents, context=context, mode=mode)
+        candidates, approval_reports = self._enforce_manual_approval_gate(intents=candidates, context=context, mode=mode)
         reports.extend(approval_reports)
-        intents, allocation_reports = self._apply_capital_allocation_layer(intents=intents, context=context)
+        candidates, allocation_reports = self._apply_capital_allocation_layer(intents=candidates, context=context)
         reports.extend(allocation_reports)
-        intents, valuation_reports = self._apply_valuation_scenario_layer(watchlist=watchlist, intents=intents, context=context)
+        candidates, valuation_reports = self._apply_valuation_scenario_layer(watchlist=watchlist, intents=candidates, context=context)
         reports.extend(valuation_reports)
+        reports.extend({
+            "status": "FALLBACK_DIAGNOSTIC",
+            "symbol": candidate.symbol,
+            "direction": candidate.direction,
+            "reason": candidate.rationale,
+            "synthetic": candidate.synthetic,
+            "executable": False,
+        } for candidate in candidates)
 
         reports.append(
             {
                 "status": "SUMMARY",
-                "mode": mode.value,
+                "mode": mode_label,
                 "session_label": session_label,
-                "trade_intents": len(intents),
+                "trade_intents": 0,
+                "diagnostic_candidates": len(candidates),
             }
         )
-        return {"trade_intents": intents, "reports": reports, "metrics": {"watchlist_k": len(watchlist)}}
+        return {"trade_intents": [], "reports": reports, "metrics": {"watchlist_k": len(watchlist)}}
 
     def _enforce_manual_approval_gate(
         self,
         *,
         intents: list[TradeIntent],
         context,
-        mode: RunMode,
+        mode: RunMode | None,
     ) -> tuple[list[TradeIntent], list[dict]]:
         if not intents:
             return intents, []
@@ -281,9 +292,9 @@ class LongHorizonValueRunner:
     def _run_underwriting_batch(self, *, session_label: str, watchlist: list[object], context) -> dict:
         del context
         return {
-            "status": "UNDERWRITING_BATCH_EXECUTED",
+            "status": "UNDERWRITING_UNAVAILABLE",
             "session_label": session_label,
-            "artifact": "underwriting_dossier",
+            "reason": "The runner has no underwriting source integration.",
             "candidate_count": len(watchlist),
         }
 
@@ -300,14 +311,11 @@ class LongHorizonValueRunner:
         return []
 
     @staticmethod
-    def _resolve_mode(context) -> RunMode:
-        raw = None
-        if isinstance(context, dict):
-            raw = context.get("mode")
-        else:
-            raw = getattr(context, "mode", None)
-        label = str(raw or RunMode.SIM.value).upper()
-        return RunMode.__members__.get(label, RunMode.SIM)
+    def _resolve_mode(context) -> RunMode | None:
+        raw = context.get("mode") if isinstance(context, dict) else getattr(context, "mode", None)
+        if isinstance(raw, RunMode):
+            return raw
+        return RunMode.__members__.get(str(raw or "").strip().upper())
 
     @staticmethod
     def _resolve_session_label(context) -> str:
