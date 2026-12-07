@@ -1,9 +1,8 @@
-"""Opening Drive strategy adapter."""
+"""Opening Drive simulation scaffold."""
 
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime
 from types import SimpleNamespace
 from typing import List
 
@@ -34,14 +33,6 @@ class OpeningDriveStrategy(BaseStrategy):
         digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
         return (int(digest[:8], 16) % scale) / scale
 
-    @staticmethod
-    def _parse_hour(timestamp_utc: str) -> int:
-        normalized = timestamp_utc.replace("Z", "+00:00")
-        try:
-            return datetime.fromisoformat(normalized).hour
-        except ValueError:
-            return -1
-
     def _first_symbol(self, watchlist: List[object]) -> str | None:
         for entry in watchlist:
             symbol = getattr(self._candidate(entry), "symbol", None)
@@ -51,12 +42,14 @@ class OpeningDriveStrategy(BaseStrategy):
 
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
         del snapshots, session_label
-        if mode in {RunMode.READ_ONLY, RunMode.LIVE}:
+        # The timestamp bucket exercises the simulator only. The standalone
+        # P05 market-data and entry contracts are not wired into this adapter.
+        if mode != RunMode.SIM:
             return []
         symbol = self._first_symbol(watchlist)
         if not symbol:
             return []
-        if not self._qualifies(symbol=symbol, timestamp_utc=timestamp_utc, session_phase=session_phase):
+        if not self._qualifies(timestamp_utc=timestamp_utc, session_phase=session_phase):
             return []
         confidence = 0.55 + self._score(f"{self.name}:{symbol}:{timestamp_utc}", scale=1000) * 0.2
         return [
@@ -65,12 +58,13 @@ class OpeningDriveStrategy(BaseStrategy):
                 direction="LONG",
                 strategy_name=self.name,
                 confidence=round(confidence, 4),
-                rationale="Opening drive conditions met: open-session phase and deterministic timestamp bucket.",
+                rationale="Synthetic Opening Drive simulation using a deterministic timestamp bucket.",
                 trader_type=self.trader_type,
+                synthetic=True,
             )
         ]
 
-    def _qualifies(self, *, symbol: str, timestamp_utc: str, session_phase: str) -> bool:
+    def _qualifies(self, *, timestamp_utc: str, session_phase: str) -> bool:
         normalized_phase = str(session_phase or "").upper()
         if normalized_phase not in {"OPEN", "MORNING"}:
             return False
