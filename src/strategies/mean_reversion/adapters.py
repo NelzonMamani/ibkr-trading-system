@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 import math
 import os
@@ -79,6 +80,22 @@ def _minutes_since_open(timestamp_utc: str | None) -> Optional[int]:
     return int(delta.total_seconds() // 60)
 
 
+def _valid_quote_flags(flags: object) -> bool:
+    return flags is None or (
+        isinstance(flags, (list, tuple, set, frozenset))
+        and all(isinstance(flag, str) for flag in flags)
+    )
+
+
+def _valid_quote_time(evidence: object, assessed: datetime | None) -> bool:
+    return (
+        assessed is not None
+        and isinstance(evidence, Mapping)
+        and _valid_quote_flags(evidence.get("rejection_flags"))
+        and evidence_rejection(evidence, now=assessed) is None
+    )
+
+
 def build_scanner_facts(
     candidate: CandidateMetrics,
     snapshot: MarketSnapshot | None,
@@ -94,21 +111,24 @@ def build_scanner_facts(
     bid = _safe_float(getattr(quote, "bid", None))
     ask = _safe_float(getattr(quote, "ask", None))
     spread = ask - bid if bid is not None and ask is not None else None
+    retained_evidence = getattr(candidate, "quote_evidence", None)
+    evidence = retained_evidence
     if snapshot is not None:
         if snapshot.symbol != getattr(candidate, "symbol", None):
             errors.append("FOREIGN_QUOTE_SYMBOL")
         if (getattr(candidate, "con_id", None) is not None and snapshot.con_id is not None
                 and candidate.con_id != snapshot.con_id):
             errors.append("FOREIGN_QUOTE_SECURITY")
-        evidence = quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source,
-                                  snapshot.data_quality_flags)
-    else:
-        evidence = getattr(candidate, "quote_evidence", None)
+        if _valid_quote_flags(snapshot.data_quality_flags):
+            evidence = quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source,
+                                      snapshot.data_quality_flags)
+        else:
+            errors.append("INVALID_SNAPSHOT_QUALITY_FLAGS")
+            evidence = None
     assessed = _parse_timestamp(timestamp_utc)
-    quote_time_valid = assessed is not None and evidence_rejection(evidence, now=assessed) is None
-    retained_evidence = getattr(candidate, "quote_evidence", None)
+    quote_time_valid = _valid_quote_time(evidence, assessed)
     if snapshot is not None and retained_evidence is not None:
-        quote_time_valid = quote_time_valid and evidence_rejection(retained_evidence, now=assessed) is None
+        quote_time_valid = quote_time_valid and _valid_quote_time(retained_evidence, assessed)
     if snapshot is None:
         supplied_spread = getattr(candidate, "spread", None)
         if supplied_spread is not None and (
