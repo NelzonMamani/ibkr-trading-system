@@ -429,13 +429,15 @@ class MeanReversionStrategyPolicy:
                 tags={"mean": mean_name, "side": side.value, "setup": setup},
             )
 
+        entry_reference = facts.last if entry_price is None else entry_price
+
         # 5) Hard stop (structural invalidation)
         stop_price = self._compute_stop(facts, side, atr, setup)
-        if not math.isfinite(stop_price) or stop_price <= 0:
+        stop_dist = entry_reference - stop_price if side == Side.LONG else stop_price - entry_reference
+        if not math.isfinite(stop_price) or stop_price <= 0 or stop_dist <= 0:
             return self._deny(facts, "INVALID_STOP_PRICE")
 
         # Stop sanity: stop distance must be bounded
-        stop_dist = abs((facts.last if entry_price is None else entry_price) - stop_price)
         stop_atr = stop_dist / atr if atr > 0 else math.inf
         if stop_atr > self.cfg.max_stop_atr:
             return self._deny(
@@ -447,12 +449,12 @@ class MeanReversionStrategyPolicy:
 
         # 6) Predefined target (the mean, with cushion)
         target_price = self._compute_target(mean_price, side, atr)
-        if not math.isfinite(target_price) or target_price <= 0:
+        target_dist = target_price - entry_reference if side == Side.LONG else entry_reference - target_price
+        if not math.isfinite(target_price) or target_price <= 0 or target_dist <= 0:
             return self._deny(facts, "INVALID_TARGET_PRICE")
 
         # 8) Risk asymmetry (R:R)
-        target_dist = abs(target_price - (facts.last if entry_price is None else entry_price))
-        rr = (target_dist / stop_dist) if stop_dist > 0 else 0.0
+        rr = target_dist / stop_dist
         if rr < self.cfg.min_rr:
             return self._deny(
                 facts,

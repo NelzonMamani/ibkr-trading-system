@@ -77,6 +77,45 @@ def test_genuine_complete_policy_approval_and_mapping_retains_own_contract():
     assert not intent.synthetic
 
 
+def long_candidate(**changes):
+    values = dict(last_price=90., bid=89.99, ask=90.01, rejection_wick_up_flag=False,
+                  failed_breakout_up_flag=False, rejection_wick_down_flag=True)
+    values.update(changes)
+    return candidate(**values)
+
+
+def test_complete_long_limit_policy_preserves_trade_geometry():
+    measured = facts(long_candidate())
+    approved = decision(measured)
+    assert approved.allowed and approved.intent is not None
+    assert approved.intent.entry_type.value == "LIMIT"
+    assert approved.intent.entry_price == pytest.approx(89.75)
+    assert approved.intent.stop_price == pytest.approx(89.25)
+    assert approved.intent.target_price == pytest.approx(99.5)
+    assert approved.diagnostics["rr"] == pytest.approx(19.5)
+
+
+@pytest.mark.parametrize("row", [candidate(hod=109.), candidate(hod=109.25),
+    long_candidate(lod=90.6), long_candidate(lod=90.5)],
+    ids=["short-beyond-stop", "short-at-stop", "long-beyond-stop", "long-at-stop"])
+def test_reversion_rejects_candidate_whose_protective_stop_is_at_or_across_entry(row):
+    measured = facts(row)
+    refused = decision(measured)
+    assert refused.reason == "INVALID_STOP_PRICE"
+    assert not refused.allowed and refused.intent is None
+    assert policy_decision_to_model_intent(refused, facts=measured,
+        strategy_name="MeanReversionStrategy", trader_type="QUANT") is None
+
+
+@pytest.mark.parametrize("row", [candidate(), long_candidate()], ids=["short-market", "long-limit"])
+def test_reversion_rejects_target_pushed_past_entry_by_configured_cushion(row):
+    measured = facts(row)
+    cfg = MeanReversionPolicyConfig(target_cushion_atr=3.0)
+    refused = MeanReversionStrategyPolicy(cfg).evaluate_symbol(measured, calm())
+    assert refused.reason == "INVALID_TARGET_PRICE"
+    assert not refused.allowed and refused.intent is None
+
+
 @pytest.mark.parametrize("mode", [RunMode.SIM, RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
 def test_all_policy_vetoes_stay_empty_through_actual_runner(mode, monkeypatch, capsys):
     set_config_overrides({"SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": mode.value,
