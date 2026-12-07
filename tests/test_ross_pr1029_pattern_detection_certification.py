@@ -588,6 +588,33 @@ def test_pr1029_reversal_halt_and_placeholder_paths_cannot_create_long_trade_aut
     assert all(result.detected is False for result in placeholder_results.values())
 
 
+def test_halt_resume_rejects_missing_minutes_and_a_price_jump() -> None:
+    first_minute = datetime(2026, 10, 20, 13, 30, tzinfo=timezone.utc)
+    rows = [
+        (10.00, 10.18, 9.95, 10.14, 1200),
+        (10.14, 10.36, 10.12, 10.32, 1800),
+        (11.05, 11.22, 11.00, 11.20, 2800),
+        (11.20, 11.42, 11.18, 11.40, 3100),
+    ]
+    candles = [
+        Candle(*row, timestamp=first_minute + timedelta(minutes=minute))
+        for minute, row in zip((0, 1, 7, 8), rows, strict=True)
+    ]
+    inputs = replace(
+        _inputs(symbol="PR29HALTGAP", rows=rows),
+        candles=candles,
+        observed_at_utc=first_minute + timedelta(minutes=9),
+    )
+
+    results = RossPatternRegistry().run(inputs)
+    halt = next(result for result in results if result.setup_id == HaltResumePattern.pattern_id)
+    assert halt.detected is False
+    assert halt.direction is Direction.NEUTRAL
+    assert halt.rejection_reason == "disabled_no_halt_tape_in_pattern_inputs"
+    assert halt.trigger_level is halt.stop_level is halt.target_suggestion is None
+    assert is_tradeable_entry_candidate(halt) == (False, "not_detected")
+
+
 def _gap_context_inputs(*, down=False):
     from dataclasses import replace
     start = datetime(2026, 10, 20, 13, 30, tzinfo=timezone.utc)

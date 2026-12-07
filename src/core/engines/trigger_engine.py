@@ -198,7 +198,12 @@ class TriggerEngine:
 
     def _resolve_invalidation(self, *, setup: dict, levels: dict, structure: dict, last_low: float | None) -> float | None:
         explicit_invalidation = self._safe_float(setup.get("invalidation_level"))
-        if explicit_invalidation is not None:
+        canonical_gap_go = (
+            str(setup.get("setup_family_id") or "").upper() == "GAP_GO"
+            and setup.get("source") == "canonical_pattern_result"
+        )
+        # Canonical Gap & Go must carry its occurrence's own invalidation level.
+        if explicit_invalidation is not None or canonical_gap_go:
             return explicit_invalidation
         anchor = str(setup.get("invalidation_anchor") or "").lower()
         if "premarket_low" in anchor:
@@ -255,9 +260,16 @@ class TriggerEngine:
                     timeframe=stream.get("execution_trigger_timeframe"), require_clock=True, completed_only=False)
                 if rejection or not execution_bars:
                     return False, "gap_go_" + str(rejection or "missing_candles").lower(), ["BLOCKED"], None
-                if (trigger_type not in {"PMH_BREAK", "HOD_BREAK", "BREAK_AND_HOLD"}
-                    or any(value is None or not isfinite(value) or value <= 0
-                        for value in (trigger_price_reference, invalidation_price_reference, self._safe_float(setup.get("stop_level"))))):
+                stop = self._safe_float(setup.get("stop_level"))
+                prices = (trigger_price_reference, stop, invalidation_price_reference)
+                price_fields = ("trigger_level", "stop_level", "invalidation_level")
+                if (
+                    trigger_type not in {"PMH_BREAK", "HOD_BREAK", "BREAK_AND_HOLD"}
+                    or any(isinstance(setup.get(field), bool) for field in price_fields)
+                    or any(price is None or not isfinite(price) or price <= 0 for price in prices)
+                    or stop >= trigger_price_reference
+                    or invalidation_price_reference >= trigger_price_reference
+                ):
                     return False, "gap_go_invalid_canonical_contract", ["BLOCKED"], None
                 metadata = setup.get("setup_metadata") or {}
                 if not isinstance(metadata, dict):

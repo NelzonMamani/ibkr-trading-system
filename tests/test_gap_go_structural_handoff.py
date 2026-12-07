@@ -281,6 +281,33 @@ def test_existing_intrabar_execution_policy_remains_available():
     assert out["trigger_reason"]=="gap_go_pmh_break"
 
 
+@pytest.mark.parametrize("field,value", [
+    ("invalidation_level", None),
+    ("invalidation_level", "malformed"),
+    ("invalidation_level", True),
+    ("invalidation_level", 5.7),
+    ("stop_level", True),
+    ("stop_level", 6.2),
+])
+def test_canonical_gap_go_requires_its_own_valid_price_geometry(field, value):
+    """A malformed serialized candidate cannot inherit geometry from its candle."""
+    data = source()
+    setup = bridge(synthetic_complete(GapGoPattern().evaluate(data)))[0]
+    clock = data.observed_at_utc
+    setup["execution_stream"] = {"observed_at_utc": clock.isoformat(),
+        "execution_trigger_timeframe": "10s", "stream_provenance": "PRESENT"}
+    setup[field] = value
+    candle = replace(data.candles[-1], timestamp=clock-timedelta(seconds=1))
+    result = TriggerEngine().evaluate_triggers(symbol="GAPX", candles=[candle],
+        setups=[setup], levels={}, structure={})[0]
+
+    assert result["trigger_reason"] == "gap_go_invalid_canonical_contract"
+    assert result["trigger_state"] == "BLOCKED"
+    assert result["trigger_event_emitted"] is False
+    if field == "invalidation_level" and value in (None, "malformed"):
+        assert result["invalidation_price_reference"] is None
+
+
 @pytest.mark.parametrize("malformed",["malformed",["malformed"],1,[],0,None])
 def test_malformed_execution_stream_is_an_explicit_block(malformed):
     data=source()
@@ -294,8 +321,10 @@ def test_malformed_execution_stream_is_an_explicit_block(malformed):
 
 
 def test_timeless_component_input_retains_unknown_timestamps_and_entry_block():
-    from test_strategy_runtime_setup_binding import _inputs
-    result=GapGoPattern().evaluate(_inputs("GAP_GO"))
+    data = source()
+    timeless = replace(data, observed_at_utc=None, timeframe_provenance={},
+        candles=[replace(candle, timestamp=None) for candle in data.candles[-4:]])
+    result = GapGoPattern().evaluate(timeless)
     assert result.detected
     assert result.setup_metadata["source_timestamps"] == [None]*4
     assert result.setup_metadata["observed_at_utc"] is None

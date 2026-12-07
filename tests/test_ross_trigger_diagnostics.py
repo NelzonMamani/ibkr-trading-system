@@ -399,6 +399,7 @@ def test_tradeable_entry_gate_passes_clean_candidate(capsys) -> None:
 
 
 @pytest.mark.parametrize("family", ["THREE_BAR_PULLBACK", "SECOND_PULLBACK"])
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE])
 @pytest.mark.parametrize("confidence,blocked", [
     (0.0, True),
     (0.58, True),
@@ -407,7 +408,7 @@ def test_tradeable_entry_gate_passes_clean_candidate(capsys) -> None:
     (math.nextafter(0.64, 1.0), False),
 ])
 def test_native_confidence_gate_does_not_substitute_trigger_quality(
-    family: str, confidence: float, blocked: bool,
+    family: str, mode: RunMode, confidence: float, blocked: bool,
 ) -> None:
     # Boundary inputs exercise this gate only; they are NOT native detector
     # scores or authority to admit either family. The real full-registry PAPER
@@ -422,7 +423,7 @@ def test_native_confidence_gate_does_not_substitute_trigger_quality(
     strategy = RossMomentumStrategyV1()
     assert strategy._tradeable_min_confidence == 0.64
     assessment = strategy.evaluate_tradeable_entry(
-        symbol="TEST", mode=RunMode.PAPER, setup_family=family,
+        symbol="TEST", mode=mode, setup_family=family,
         pattern_confidence=confidence, entry_price=10.03,
         input_summary=SimpleNamespace(last_price=10.03, spread=0.02, rvol=2.5, pct_change=8.0),
         selected_trigger={"trigger_price_reference": 10.0, "quality": quality}, levels={},
@@ -430,3 +431,24 @@ def test_native_confidence_gate_does_not_substitute_trigger_quality(
     assert assessment["tradeable"] is (not blocked)
     assert assessment["blocking_reasons"] == (
         ["CONFIDENCE_BELOW_ORDERABLE_THRESHOLD"] if blocked else [])
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE])
+@pytest.mark.parametrize("confidence,threshold,reason", [
+    (None, 0.64, "INVALID_PATTERN_CONFIDENCE"),
+    (float("nan"), 0.64, "INVALID_PATTERN_CONFIDENCE"),
+    (-0.01, 0.64, "INVALID_PATTERN_CONFIDENCE"),
+    (0.58, float("nan"), "INVALID_ORDERABLE_CONFIDENCE_THRESHOLD"),
+    (0.58, -0.01, "INVALID_ORDERABLE_CONFIDENCE_THRESHOLD"),
+])
+def test_tradeable_entry_rejects_invalid_confidence(mode, confidence, threshold, reason):
+    strategy = RossMomentumStrategyV1()
+    strategy._tradeable_min_confidence = threshold
+    assessment = strategy.evaluate_tradeable_entry(
+        symbol="TEST", mode=mode, setup_family="THREE_BAR_PULLBACK",
+        pattern_confidence=confidence, entry_price=10.03,
+        input_summary=SimpleNamespace(last_price=10.03, spread=0.02, rvol=2.5, pct_change=8.0),
+        selected_trigger={"trigger_price_reference": 10.0}, levels={},
+    )
+    assert assessment["tradeable"] is False
+    assert assessment["blocking_reasons"] == [reason]
