@@ -9,6 +9,10 @@
 # Its schema is ROSS_PAPER_EXTERNAL_FRACTIONS_V1 with the Paper account and
 # positions containing con_id integers and exact signed decimal quantity strings.
 # Ross requires a fresh match against the complete broker position inventory.
+# For the read-only candidate, set ROSS_PAPER_EXPECTED_ACCOUNT and use the
+# verified IBKR SDK Python with -I -B to run
+# scripts/certification/capture_ross_paper_external_inventory.py --private-dir <folder>.
+# Review the candidate file locally before copying it to the approved name.
 # Use the existing authoritative PAPER state, including the database and
 # order journals. Keep the reviewed calendar and exact native volume witness
 # on the laptop. The same TWS instance, build and share settings must

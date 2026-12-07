@@ -12,6 +12,107 @@ from src.config.runtime_config import RunMode
 from src.core import paper_release
 from src.ibkr.position_snapshot import BrokerPositionResult
 from scripts.certification import ross_paper_release_operator as release_operator
+from scripts.certification import capture_ross_paper_external_inventory as inventory_capture
+
+
+@pytest.mark.parametrize("case, status", [
+    ("fractional", "PAPER_EXTERNAL_CANDIDATE_SAVED"),
+    ("flat", "PAPER_EXTERNAL_ACCOUNT_FLAT"),
+    ("working_order", "PAPER_EXTERNAL_WORKING_ORDERS_PRESENT"),
+    ("changed", "PAPER_EXTERNAL_POSITIONS_CHANGED"),
+    ("whole_share", "PAPER_EXTERNAL_INVENTORY_NOT_ELIGIBLE"),
+    ("wrong_account", "PAPER_EXTERNAL_ACCOUNT_UNVERIFIED"),
+    ("position_incomplete", "PAPER_EXTERNAL_POSITIONS_UNVERIFIED"),
+    ("disconnect_unverified", "PAPER_EXTERNAL_DISCONNECT_UNVERIFIED"),
+    ("mutation_attempt", "PAPER_EXTERNAL_MUTATION_AUDIT_UNVERIFIED"),
+])
+def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypatch, capsys, case, status):
+    from ibapi.client import EClient
+    from ibapi.contract import Contract
+
+    from src.adapters.brokers.ibkr.open_order_observer import AccountOpenOrderObserver
+    from src.ibkr import mutation_audit, sdk_profile
+    from test_account_open_order_observer import order_row
+
+    account = "DU90001"
+    traces = []
+
+    def connect(observer):
+        assert (observer.host, observer.port, observer.client_id, observer.readonly_enabled) == ("127.0.0.1", 7497, 73, True)
+        assert inventory_capture.os.environ["IBKR_API_WRITE_ALLOWED"] == "false"
+        observer.setConnState(EClient.CONNECTED)
+        observer.conn = SimpleNamespace(isConnected=lambda: True)
+        observer.clientId = observer.client_id
+        observer._thread = SimpleNamespace(is_alive=lambda: True)
+        observer._position_transport_available = True
+        observer.managedAccounts("DU90002" if case == "wrong_account" else account)
+        traces.append("connect")
+
+    def positions(observer, request_id, requested_account, model):
+        assert requested_account == account and model == ""
+        traces.append("positions")
+        quantity = {"whole_share": "-1", "changed": "-0.8" if traces.count("positions") == 2 else "-0.9"}.get(case, "-0.9")
+        if case != "flat":
+            for symbol, con_id, amount in [("TESTA", 11, quantity), ("TESTB", 12, "-0.1111")]:
+                contract = Contract()
+                contract.symbol, contract.conId, contract.secType = symbol, con_id, "STK"
+                observer.positionMulti(request_id, "DU90002" if case == "position_incomplete" else account,
+                                       "", contract, Decimal(amount), 3.0)
+        observer.positionMultiEnd(request_id)
+
+    def orders(observer):
+        traces.append("orders")
+        if case == "working_order":
+            observer.openOrder(*order_row(account=account, client_id=999))
+        observer.openOrderEnd()
+
+    def disconnect(observer):
+        traces.append("disconnect")
+        if case != "disconnect_unverified":
+            observer._thread = None
+            observer.setConnState(EClient.DISCONNECTED)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Inventory capture unexpectedly attempted broker mutation or transport")
+
+    monkeypatch.setattr(inventory_capture.os, "environ", inventory_capture.os.environ.copy())
+    monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", account)
+    monkeypatch.setattr(sdk_profile, "require_supported_sdk", lambda: "10.50.2")
+    monkeypatch.setattr(AccountOpenOrderObserver, "connect", connect)
+    monkeypatch.setattr(AccountOpenOrderObserver, "disconnect", disconnect)
+    monkeypatch.setattr(EClient, "reqPositionsMulti", positions)
+    monkeypatch.setattr(EClient, "cancelPositionsMulti", lambda *_: traces.append("retire-position-query"))
+    monkeypatch.setattr(EClient, "reqAllOpenOrders", orders)
+    for name in ("connect", "placeOrder", "cancelOrder", "reqGlobalCancel"):
+        monkeypatch.setattr(EClient, name, forbidden)
+    if case == "mutation_attempt":
+        monkeypatch.setattr(mutation_audit, "snapshot", lambda: {"place": 1, "modify": 0, "cancel": 0})
+
+    ready = case in {"fractional", "flat"}
+    assert inventory_capture.main(["--private-dir", str(tmp_path)]) == (0 if ready else 2)
+    output = capsys.readouterr()
+    assert json.loads(output.out)["status"] == status
+    assert not output.err and all(secret not in output.out for secret in (account, "TESTA", "-0.1111", str(tmp_path)))
+    assert traces[0] == "connect" and traces[-1] == "disconnect"
+    path = tmp_path / inventory_capture.CANDIDATE_NAME
+    assert not (tmp_path / "external-positions.json").exists()
+    if case == "fractional":
+        assert traces == ["connect", "positions", "retire-position-query", "orders", "positions",
+                          "retire-position-query", "disconnect"]
+        assert paper_release.ExternalPaperInventory.load(path, expected_account=account).quantities == (
+            (11, Decimal("-0.9")), (12, Decimal("-0.1111")))
+    else:
+        assert not path.exists()
+
+
+def test_paper_external_inventory_cli_keeps_existing_files(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", "DU90001")
+    monkeypatch.setattr(inventory_capture, "_capture", lambda *_: pytest.fail("An existing candidate triggered a query"))
+    path = tmp_path / inventory_capture.CANDIDATE_NAME
+    path.write_bytes(b"private review in progress\n")
+    assert inventory_capture.main(["--private-dir", str(tmp_path)]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "PAPER_EXTERNAL_CANDIDATE_EXISTS"
+    assert path.read_bytes() == b"private review in progress\n"
 
 
 def _create_private_state(state):

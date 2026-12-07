@@ -18,6 +18,10 @@ from src.core.capital_management_authority import PaperEntryFeeCeiling
 from src.market_data.session_pct_change import covered_opening_window
 
 
+EXTERNAL_PAPER_INVENTORY_SCHEMA = "ROSS_PAPER_EXTERNAL_FRACTIONS_V1"
+EXTERNAL_PAPER_INVENTORY_MAX_CHARS = 16_384
+
+
 def _fresh(completed_at):
     return (completed_at is not None
             and 0 <= (datetime.now(timezone.utc) - completed_at).total_seconds()
@@ -47,35 +51,40 @@ class ExternalPaperInventory:
             if not stat.S_ISREG(source_path.lstat().st_mode):
                 raise ValueError
             with source_path.open(encoding="utf-8-sig") as source:
-                raw = source.read(16_385)
-            if len(raw) > 16_384:
+                raw = source.read(EXTERNAL_PAPER_INVENTORY_MAX_CHARS + 1)
+            if len(raw) > EXTERNAL_PAPER_INVENTORY_MAX_CHARS:
                 raise ValueError
             receipt = json.loads(raw, object_pairs_hook=unique_object)
-            if (type(receipt) is not dict or set(receipt) != {"schema", "account", "positions"}
-                    or receipt["schema"] != "ROSS_PAPER_EXTERNAL_FRACTIONS_V1"
-                    or type(receipt["account"]) is not str or not re.fullmatch(r"DUK?[0-9]+", receipt["account"])
-                    or type(receipt["positions"]) is not list or not receipt["positions"]):
-                raise ValueError
-            quantities = {}
-            for row in receipt["positions"]:
-                if type(row) is not dict or set(row) != {"con_id", "quantity"}:
-                    raise ValueError
-                con_id, raw_quantity = row["con_id"], row["quantity"]
-                if (type(con_id) is not int or not 0 < con_id < 2**31 - 1 or con_id in quantities
-                        or type(raw_quantity) is not str or not re.fullmatch(r"-?0\.[0-9]{1,16}", raw_quantity)):
-                    raise ValueError
-                quantity = Decimal(raw_quantity)
-                if quantity == 0:
-                    raise ValueError
-                quantities[con_id] = quantity
         except FileNotFoundError:
             if optional:
                 return None
             raise RuntimeError("PAPER_RELEASE_EXTERNAL_INVENTORY_REQUIRED") from None
         except (OSError, TypeError, ValueError, InvalidOperation):
             raise RuntimeError("PAPER_RELEASE_EXTERNAL_INVENTORY_INVALID") from None
+        return cls.from_receipt(receipt, expected_account=expected_account)
+
+    @classmethod
+    def from_receipt(cls, receipt, *, expected_account):
+        error = "PAPER_RELEASE_EXTERNAL_INVENTORY_INVALID"
+        if (type(receipt) is not dict or set(receipt) != {"schema", "account", "positions"}
+                or receipt["schema"] != EXTERNAL_PAPER_INVENTORY_SCHEMA
+                or type(receipt["account"]) is not str or not re.fullmatch(r"DUK?[0-9]+", receipt["account"])
+                or type(receipt["positions"]) is not list or not receipt["positions"]):
+            raise RuntimeError(error)
         if receipt["account"] != expected_account:
             raise RuntimeError("PAPER_RELEASE_EXTERNAL_INVENTORY_WRONG_ACCOUNT")
+        quantities = {}
+        for row in receipt["positions"]:
+            if type(row) is not dict or set(row) != {"con_id", "quantity"}:
+                raise RuntimeError(error)
+            con_id, raw_quantity = row["con_id"], row["quantity"]
+            if (type(con_id) is not int or not 0 < con_id < 2**31 - 1 or con_id in quantities
+                    or type(raw_quantity) is not str or not re.fullmatch(r"-?0\.[0-9]{1,16}", raw_quantity)):
+                raise RuntimeError(error)
+            quantity = Decimal(raw_quantity)
+            if quantity == 0:
+                raise RuntimeError(error)
+            quantities[con_id] = quantity
         return cls(expected_account, tuple(sorted(quantities.items())))
 
     def partition(self, positions):
