@@ -55,25 +55,4 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
                 )
                 break
 
-        if intents:
-            return intents[:1]
-        if mode not in {RunMode.SIM, RunMode.PAPER}:
-            return []
-
-        symbol = None
-        for entry in watchlist:
-            symbol = entry.get("symbol") if isinstance(entry, dict) else getattr(entry, "symbol", None)
-            if symbol:
-                break
-        if not symbol:
-            return []
-        return [
-            TradeIntent(
-                symbol=symbol,
-                direction="LONG",
-                strategy_name=self.name,
-                confidence=0.5,
-                rationale="Deterministic fallback for event news shock continuation in SIM/PAPER.",
-                trader_type=self.trader_type,
-            )
-        ]
+        return intents

@@ -65,25 +65,4 @@ class EventEarningsReactionStrategy(BaseStrategy):
                 )
                 break
 
-        if intents:
-            return intents[:1]
-        if mode not in {RunMode.SIM, RunMode.PAPER}:
-            return []
-
-        fallback_symbol = None
-        for entry in watchlist:
-            fallback_symbol = entry.get("symbol") if isinstance(entry, dict) else getattr(entry, "symbol", None)
-            if fallback_symbol:
-                break
-        if not fallback_symbol:
-            return []
-        return [
-            TradeIntent(
-                symbol=fallback_symbol,
-                direction="LONG",
-                strategy_name=self.name,
-                confidence=0.51,
-                rationale="Deterministic fallback for event earnings reaction in SIM/PAPER.",
-                trader_type=self.trader_type,
-            )
-        ]
+        return intents
