@@ -52,6 +52,16 @@ def test_future_snapshot_is_rejected_and_retains_broker_time(native, monkeypatch
     assert not native._ticker_by_req_id
 
 
+def test_native_snapshot_has_coherent_ross_request_receipts(native, monkeypatch):
+    install_ticks(native, monkeypatch, NOW - timedelta(microseconds=1))
+    snapshot = native.get_market_snapshot("AEMD")
+    evidence = freshness.snapshot_quote_evidence(snapshot)
+
+    assert evidence["snapshot_receipts"]["request_completed_at_utc"] == NOW.isoformat()
+    assert evidence["snapshot_receipts"]["field.last"] == NOW.isoformat()
+    assert freshness.evidence_rejection(evidence, now=NOW) is None
+
+
 def test_future_cache_insertion_and_reuse_are_not_permission(monkeypatch):
     client = client_for(NS())
     client.last_snapshot_debug = {}
@@ -436,6 +446,70 @@ def test_ross_rechecks_snapshot_acquisition_after_the_clock_moves_back(monkeypat
         assert not intents
         outcome = strategy.last_symbol_terminal_outcomes["UPC"]
         assert outcome["terminal_stage"] == boundary and outcome["reason"] == "MD_SNAPSHOT_ASOF_FUTURE"
+
+
+@pytest.mark.parametrize("receipt_overrides", [
+    {"request_started_at_utc": (NOW + timedelta(microseconds=1)).isoformat()},
+    {"request_started_at_utc": NOW.isoformat()},
+    {"request_completed_at_utc": (NOW + timedelta(microseconds=1)).isoformat()},
+    {"snapshot_completed_at_utc": NOW.isoformat()},
+    {"received_at_utc": NOW},
+    {"market_data_type_received_at_utc": NOW - timedelta(seconds=2)},
+    {"field_received_at_utc": {"last": NOW.isoformat()}},
+    {"field_received_at_utc": {"bid": "invalid"}},
+    {"field_received_at_utc": ["invalid"]},
+    {"request_completed_at_utc": None, "received_at_utc": NOW + timedelta(microseconds=1)},
+])
+def test_ross_snapshot_refuses_contradictory_request_receipts(monkeypatch, tmp_path, receipt_overrides):
+    from src.strategies import ross_momentum_strategy_v1 as runtime
+    from test_pr1082_trigger_to_intent_terminal_semantics import _base_strategy, _watchlist_row, _snapshot
+
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    market_time = NOW - timedelta(seconds=1)
+    row = dict(_watchlist_row(), quote_evidence=freshness.quote_evidence(market_time, "LAST_TRADE"))
+    receipts = {
+        "request_started_at_utc": market_time.isoformat(),
+        "request_completed_at_utc": (NOW - timedelta(microseconds=1)).isoformat(),
+        **receipt_overrides,
+    }
+    snapshot = replace(_snapshot(), asof_utc=NOW, market_timestamp_utc=market_time, **receipts)
+    monkeypatch.setattr(runtime, "build_runtime_pattern_inputs",
+                        lambda **_: pytest.fail("contradictory quote receipts reached pattern acquisition"))
+
+    assert strategy.process_watchlist(watchlist=[row], snapshots={"UPC": snapshot}, session_label="RTH_OPEN",
+                                      timestamp_utc=NOW.isoformat(), mode=RunMode.READ_ONLY,
+                                      session_phase="RTH_OPEN") == []
+    outcome = strategy.last_symbol_terminal_outcomes["UPC"]
+    assert outcome["outcome"] == "DATA_BLOCKED"
+    assert outcome["reason"] == "MD_SNAPSHOT_RECEIPT_CHRONOLOGY"
+
+
+def test_ross_valid_request_receipts_reach_intent_and_remain_verifiable(monkeypatch, tmp_path, clock):
+    import test_pr1082_trigger_to_intent_terminal_semantics as fixture
+    from src.strategies.ross_momentum.patterns import pattern_trace
+
+    monkeypatch.setattr(fixture, "datetime", clock)
+    monkeypatch.setattr(pattern_trace, "datetime", clock)
+    strategy = fixture._base_strategy(monkeypatch, tmp_path, state="ready")
+    strategy._pattern_registry = fixture.FakeRegistry([fixture._detected_three("ready")])
+    market_time = NOW - timedelta(seconds=1)
+    row = dict(fixture._watchlist_row(), quote_evidence=freshness.quote_evidence(market_time, "LAST_TRADE"))
+    snapshot = replace(
+        fixture._snapshot(), asof_utc=NOW, market_timestamp_utc=market_time,
+        request_started_at_utc=market_time.isoformat(), request_completed_at_utc=NOW.isoformat(),
+        received_at_utc=NOW, market_data_type_received_at_utc=market_time,
+        snapshot_completed_at_utc=NOW.isoformat(), field_received_at_utc={"last": NOW.isoformat()},
+    )
+
+    intents = strategy.process_watchlist(watchlist=[row], snapshots={"UPC": snapshot}, session_label="RTH_OPEN",
+                                        timestamp_utc=NOW.isoformat(), mode=RunMode.READ_ONLY,
+                                        session_phase="RTH_OPEN")
+    assert len(intents) == 1, strategy.last_symbol_terminal_outcomes
+    assert freshness.ross_intent_quote_rejection(intents[0], RunMode.READ_ONLY) is None
+    receipts = intents[0].quote_evidence["snapshot"]["snapshot_receipts"]
+    assert receipts["received_at_utc"] == NOW.isoformat()
+    receipts["field.last"] = (NOW + timedelta(microseconds=1)).isoformat()
+    assert freshness.ross_intent_quote_rejection(intents[0], RunMode.READ_ONLY) == "MD_SNAPSHOT_RECEIPT_CHRONOLOGY"
 
 
 def test_actual_orchestrator_cannot_force_approve_future_intent(monkeypatch, clock, capsys):
