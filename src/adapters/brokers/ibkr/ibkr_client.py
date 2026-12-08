@@ -2638,7 +2638,7 @@ class IbkrClient(EWrapper, EClient):
                 query["capital_facts"] = {}
             context["account_currency_query"] = query
         sent = cancelled = False
-        cleanup_error = None
+        cleanup_failed = False
         try:
             with self._lock:
                 if self._account_currency_query_current(req_id, query):
@@ -2687,18 +2687,22 @@ class IbkrClient(EWrapper, EClient):
                         and type(self.client_id) is int and self.client_id == client_id
                         and not self._request_id_conflicted(req_id)):
                     cancelled = True
+                    context["account_currency_cleanup_failed"] = False
                     try:
                         if settled_usd:
                             self.cancelAccountUpdatesMulti(req_id)
                         else:
                             self.cancelAccountSummary(req_id)
-                    except Exception as exc:
-                        cleanup_error = str(exc)
+                    except Exception:
+                        cleanup_failed = True
+                    finally:
+                        callback_failed = context.pop("account_currency_cleanup_failed")
+                        cleanup_failed = cleanup_failed or callback_failed
         with self._lock:
             # Recheck current scope after cleanup callbacks, without restoring
             # the retired request or renewing its completion timestamp.
             self._account_currency_query_current(req_id, query, allow_complete=True, retired=True)
-            if cleanup_error is not None or (
+            if cleanup_failed or (
                     capital_currency is not None and query["status"] == "COMPLETE" and not cancelled):
                 query["status"] = "CLEANUP_UNCONFIRMED"
             if (capital_currency is not None and query["status"] == "COMPLETE"
@@ -2710,7 +2714,7 @@ class IbkrClient(EWrapper, EClient):
                 currency=query["currency"] if complete else None,
                 completed_at=query["completed_at"] if complete else None,
                 tags=tuple(sorted(query["tags"])), cancelled=cancelled)
-            if (capital_currency is None and not settled_usd and complete and cancelled and cleanup_error is None
+            if (capital_currency is None and not settled_usd and complete and cancelled and not cleanup_failed
                     and self._request_context_by_req_id.get(req_id) is context
                     and context.get("account_currency_query") is None
                     and req_id not in self._request_type_by_req_id):
@@ -4188,6 +4192,10 @@ class IbkrClient(EWrapper, EClient):
                 if currency_query is not None:
                     currency_query["status"] = "ERROR"
                     currency_query["event"].set()
+                elif "account_currency_cleanup_failed" in context:
+                    # The official SDK can report a failed cancel via error()
+                    # before returning normally to the retired request owner.
+                    context["account_currency_cleanup_failed"] = True
                 return
             unknown_market_req = int(errorCode) == 300 and reqId >= 0 and request_type is None
             if unknown_market_req:
