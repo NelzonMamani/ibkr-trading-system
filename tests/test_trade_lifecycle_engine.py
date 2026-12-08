@@ -1493,7 +1493,6 @@ def _native_fee_case(native_lifecycle, monkeypatch, *, quantity=1, fees=(.01, .0
                      symbol='JPM', con_id=123, native_ids=(71, 72), prefix='fee',
                      client=None, account_currency='USD', currency_query_id=81):
     from decimal import Decimal
-    from ibapi.commission_report import CommissionReport
     from ibapi.contract import Contract
     from ibapi.execution import Execution
     from src.adapters.brokers.ibkr import ibkr_client as native_module
@@ -1532,6 +1531,7 @@ def _native_fee_case(native_lifecycle, monkeypatch, *, quantity=1, fees=(.01, .0
         execution.time = stamp.isoformat()
         client.execDetails(-1, contract, execution)
         if fee is not None:
+            from ibapi.commission_report import CommissionReport
             report = CommissionReport()
             report.execId, report.commission, report.currency = event.execution_id, fee, report_currency
             client.commissionReport(report)

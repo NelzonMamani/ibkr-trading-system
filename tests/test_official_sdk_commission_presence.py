@@ -1,4 +1,5 @@
 """Actual official decoders with modeled local ownership; no sockets or orders."""
+from contextlib import contextmanager
 from decimal import Decimal
 from datetime import datetime, timedelta
 from importlib.metadata import version
@@ -17,16 +18,22 @@ pytestmark = pytest.mark.skipif(version("ibapi") != "10.50.2", reason="Official 
 
 @pytest.fixture
 def source(native, monkeypatch):
+    with offline_fee_decoder(native, monkeypatch) as decoder:
+        yield decoder
+
+
+@contextmanager
+def offline_fee_decoder(native, monkeypatch, *, server_version=221):
     from ibapi.connection import Connection
     from ibapi.decoder import Decoder
     from ibapi.reader import EReader
     # Model the post-connect objects without connecting. The decoders, dispatch
     # maps, SDK report/protobuf classes and owned worker below are real.
-    native.serverVersion_ = 221
+    native.serverVersion_ = server_version
     native.clientId = native.client_id
     native.conn = Connection("memory-only", 0)
     native.reader = EReader(native.conn, native.msg_queue)
-    native.decoder = Decoder(native, 221)
+    native.decoder = Decoder(native, server_version)
     native._commission_connection_attempts = 1
     native._position_transport_available = True
     native._managed_accounts = ["SYNTHETIC_TEST"]
@@ -67,10 +74,12 @@ def source(native, monkeypatch):
         return run(lambda: native.decoder.interpret(tuple(field.encode() for field in fields), 59))
     state = SimpleNamespace(owner=native, run=run, deliver=deliver,
         proxy=native._commission_decoder_proxy, decoder=native.decoder)
-    yield state
-    tasks.put(None)
-    native._thread.join(3)
-    assert not native._thread.is_alive()
+    try:
+        yield state
+    finally:
+        tasks.put(None)
+        native._thread.join(3)
+        assert not native._thread.is_alive()
 
 
 @pytest.mark.parametrize("protobuf", [False, True])
