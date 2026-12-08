@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import isfinite
+from fractions import Fraction
+from math import isfinite, nextafter
 
 from .reason_codes import ReasonCode
 
@@ -118,19 +119,22 @@ def allocate(
             )
         )
 
-    total_allocated = _finite_budget(
-        sum(result.budget_usd for result in preliminary), "Total requested allocation",
-    )
-    if total_allocated <= global_budget_usd or total_allocated <= 0.0:
+    total_allocated = sum(Fraction(result.budget_usd) for result in preliminary)
+    _finite_budget(total_allocated, "Total requested allocation")
+    if total_allocated <= global_budget_usd:
         return preliminary
 
-    scaling_ratio = global_budget_usd / total_allocated
+    scaling_ratio = Fraction(global_budget_usd) / total_allocated
     for result in preliminary:
         if not result.enabled:
             results.append(result)
             continue
 
-        scaled_budget = max(result.budget_usd * scaling_ratio, 0.0)
+        proportional_budget = Fraction(result.budget_usd) * scaling_ratio
+        scaled_budget = float(proportional_budget)
+        if scaled_budget > proportional_budget:
+            # Round down so the exported budgets cannot exceed the fixed cap.
+            scaled_budget = nextafter(scaled_budget, 0.0)
         reason_codes = list(result.reason_codes)
         if scaled_budget == 0.0:
             reason_codes.append(ReasonCode.ALLOCATION_EXHAUSTED.value)

@@ -1,3 +1,5 @@
+from fractions import Fraction
+
 import pytest
 
 from src.strategy_portfolio.allocation import (
@@ -59,6 +61,22 @@ def test_allocate_risk_bounded_when_overallocated():
     assert sum(result.budget_usd for result in results) == pytest.approx(100.0)
     assert results[0].budget_usd == pytest.approx(50.0)
     assert results[1].budget_usd == pytest.approx(50.0)
+
+
+@pytest.mark.parametrize(("cap", "percentages", "expected"), [
+    (100.0, (.2, .2, .9), (200 / 13, 200 / 13, 900 / 13)),
+    (1.0, (.1, .1, .8), (.1, .1, .8)),
+])
+def test_proportional_allocations_do_not_round_over_the_global_cap(cap, percentages, expected):
+    configs = [
+        AllocationConfig(strategy_id, pct)
+        for strategy_id, pct in zip(("alpha", "beta", "gamma"), percentages, strict=True)
+    ]
+    results = allocate(cap, configs)
+
+    assert sum(Fraction(result.budget_usd) for result in results) <= cap
+    assert [result.budget_usd for result in results] == pytest.approx(expected)
+    assert allocate(cap, list(reversed(configs))) == results
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, "50", 10**1000])
