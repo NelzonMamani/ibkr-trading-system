@@ -100,14 +100,14 @@ def classify_action_band(margin_of_safety: float | None) -> str:
 
 
 def _resolve_weights(*, weights_payload, scenario_set: tuple[str, ...]) -> dict[str, float] | None:
-    if weights_payload is not None and not isinstance(weights_payload, dict):
-        return None
-    normalized_weights = _normalize_float_map(weights_payload or {})
-    if normalized_weights is None or any(weight < 0 for weight in normalized_weights.values()):
-        return None
-    if not normalized_weights:
+    if weights_payload is None:
         equal_weight = 1.0 / float(len(scenario_set))
         return {scenario: equal_weight for scenario in scenario_set}
+    if not isinstance(weights_payload, dict):
+        return None
+    normalized_weights = _normalize_float_map(weights_payload)
+    if normalized_weights is None or any(weight < 0 for weight in normalized_weights.values()):
+        return None
 
     if any(weight > 0.0 and scenario not in scenario_set for scenario, weight in normalized_weights.items()):
         return None
