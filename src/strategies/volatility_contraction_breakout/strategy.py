@@ -43,6 +43,11 @@ class VolatilityContractionReplayCandidate(IntradayReplayCandidate):
     maximum_compression_ratio: float
 
 
+@dataclass(frozen=True)
+class VolatilityCoilExpansionReplayCandidate(VolatilityContractionReplayCandidate):
+    """Require a directional range expansion on the measured coil's breakout."""
+
+
 class VolatilityContractionBreakoutStrategy(BaseStrategy):
     name = "VolatilityContractionBreakoutStrategy"
     trader_type = "VOLATILITY"
@@ -105,7 +110,6 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
 
         return intents
 
-
     def _evaluate_replay(self, candidates, snapshots, session_label, timestamp_utc):
         assessed_at = aware_time(timestamp_utc)
         window = opening_replay_window(assessed_at, session_label)
@@ -152,6 +156,16 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                 or not detect_setup_family(family, SetupContext(candles=coil)).detected):
             return None
 
+        current = bars[-1]
+        expansion = isinstance(replay, VolatilityCoilExpansionReplayCandidate)
+        if expansion:
+            family = "SF_RANGE_EXPANSION"
+            measured = detect_setup_family(
+                family, SetupContext(candles=[current], indicators={"avg_range": coil_range}),
+            )
+            if not measured.detected or current.close <= current.open:
+                return None
+
         pattern = confirmed_rectangle_break(
             self._range_pattern, bars=bars, symbol=row.symbol, spread=quote.ask - quote.bid,
             assessed_at=assessed_at,
@@ -167,7 +181,8 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=pattern.confidence,
             rationale="Measured SIM break above a completed coil that contracted against earlier bars.",
-            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="Volatility Contraction Breakout",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol,
+            pattern_name="Coil Range Expansion" if expansion else "Volatility Contraction Breakout",
             setup_family_id=family, trigger_id="XL_RANGE_BREAK",
             decision_id=f"P13:{row.con_id}:{breakout_end.isoformat()}",
             stop_loss_price=stop, take_profit_price=target, invalidation_level=stop,
@@ -178,6 +193,7 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                 "reference_start_utc": reference[0].timestamp.isoformat(),
                 "reference_mean_range": reference_range,
                 "coil_mean_range": coil_range,
+                **({"breakout_range": current.range} if expansion else {}),
                 "compression_ratio": contraction_ratio,
                 "maximum_compression_ratio": ratio_limit,
                 "coil_resistance": resistance,
@@ -191,7 +207,7 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if (intent.strategy_name != self.name or intent.setup_family_id != "SF_VOLATILITY_CONTRACTION"
+        if (intent.strategy_name != self.name or intent.setup_family_id not in {"SF_VOLATILITY_CONTRACTION", "SF_RANGE_EXPANSION"}
                 or intent.trigger_id != "XL_RANGE_BREAK"):
             return None
         return long_replay_exit_reason(
