@@ -159,9 +159,14 @@ def decide_trade_intent(
     if reasons:
         return None, reasons
 
-    last_price = candidate.last_price
-    if snapshot is not None and snapshot.last is not None:
-        last_price = snapshot.last
+    if snapshot is not None:
+        if snapshot.symbol != candidate.symbol:
+            return None, ["FOREIGN_QUOTE_SYMBOL"]
+        candidate_con_id = getattr(candidate, "con_id", None)
+        if candidate_con_id is not None and snapshot.con_id is not None and candidate_con_id != snapshot.con_id:
+            return None, ["FOREIGN_QUOTE_SECURITY"]
+
+    last_price = snapshot.last if snapshot is not None else candidate.last_price
     if last_price is None:
         return None, ["INSUFFICIENT_DATA_LAST"]
     if not _finite_number(last_price) or last_price <= 0:
@@ -183,14 +188,12 @@ def decide_trade_intent(
     elif dollar_volume is None or dollar_volume < policy.universe.min_dollar_volume:
         reasons.append("LIQUIDITY_BELOW_MIN")
 
-    bid = candidate.bid
-    ask = candidate.ask
-    spread = candidate.spread
     if snapshot is not None:
-        if snapshot.bid is not None:
-            bid = snapshot.bid
-        if snapshot.ask is not None:
-            ask = snapshot.ask
+        bid, ask, spread = snapshot.bid, snapshot.ask, None
+        if bid is None or ask is None:
+            return None, ["INCOMPLETE_SNAPSHOT_QUOTE"]
+    else:
+        bid, ask, spread = candidate.bid, candidate.ask, candidate.spread
     complete_quote = bid is not None and ask is not None
     if (any(not _finite_number(price) or price <= 0 for price in (bid, ask) if price is not None)
             or (complete_quote and bid > ask)):

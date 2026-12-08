@@ -160,3 +160,35 @@ def test_real_p02_adapter_outputs_obey_existing_e22_budget():
     assert any(allowed[0] is intent for intent in produced)
     assert artifact.suppression_counts_by_reason_code["BUDGET_DENY"] == 1
     assert all(intent.strategy_name == "StatisticalIntradayMomentum" for intent in produced)
+
+
+@pytest.mark.parametrize("snapshot_changes, reason", [
+    ({"symbol": "FOREIGN"}, "FOREIGN_QUOTE_SYMBOL"),
+    ({"con_id": 43}, "FOREIGN_QUOTE_SECURITY"),
+    ({"last": None}, "INSUFFICIENT_DATA_LAST"),
+    ({"bid": None}, "INCOMPLETE_SNAPSHOT_QUOTE"),
+    ({"ask": None}, "INCOMPLETE_SNAPSHOT_QUOTE"),
+])
+def test_p02_adapter_refuses_foreign_or_partial_snapshot(snapshot_changes, reason, capsys):
+    configure("statistical_intraday_momentum")
+    snapshot = MarketSnapshot(**{
+        "symbol": "TEST", "con_id": 42, "last": 110., "bid": 109.99, "ask": 110.01,
+        "asof_utc": datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc),
+        **snapshot_changes,
+    })
+    assert dispatch(StrategyRunner(), "statistical_intraday_momentum",
+                    candidate=eligible_candidate(con_id=42), snapshots={"TEST": snapshot}) == []
+    assert reason in capsys.readouterr().out
+
+
+def test_p02_adapter_uses_a_complete_matching_snapshot_for_protection():
+    configure("statistical_intraday_momentum")
+    snapshot = MarketSnapshot(
+        symbol="TEST", con_id=42, last=110., bid=109.99, ask=110.01,
+        asof_utc=datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc),
+    )
+    intents = dispatch(StrategyRunner(), "statistical_intraday_momentum",
+                       candidate=eligible_candidate(con_id=42), snapshots={"TEST": snapshot})
+    assert len(intents) == 1
+    assert intents[0].stop_loss_price == 108.9
+    assert intents[0].take_profit_price == 112.2
