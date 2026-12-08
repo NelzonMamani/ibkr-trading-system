@@ -15,7 +15,7 @@ from src.regime.contracts import RegimeSnapshot
 from src.scanner.result_models import CandidateMetrics
 from src.market_data.session_pct_change import normalize_session_label, resolve_market_session_context
 from src.config.config_resolver import get_config
-from src.domain.quote_freshness import evidence_rejection, quote_evidence
+from src.domain.quote_freshness import evidence_rejection, snapshot_quote_evidence
 from src.strategies.mean_reversion.mean_reversion_strategy_policy import (
     MarketRegimeFacts,
     PolicyDecision,
@@ -134,8 +134,7 @@ def build_scanner_facts(
             elif candidate_id != snapshot_id:
                 errors.append("FOREIGN_QUOTE_SECURITY")
         if _valid_quality_flags(snapshot.data_quality_flags):
-            evidence = quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source,
-                                      snapshot.data_quality_flags)
+            evidence = snapshot_quote_evidence(snapshot)
         else:
             errors.append("INVALID_SNAPSHOT_QUALITY_FLAGS")
             evidence = None
