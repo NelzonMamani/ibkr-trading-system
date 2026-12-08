@@ -72,6 +72,7 @@ jobs:
               tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_currency_read_requires_exact_owned_sdk_packet `
               tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_currency_cancel_requires_retired_end_complete_owner `
               tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_callback_requires_exact_cached_execution `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledger_owner `
               tests\test_native_stop_price_prerequisite.py::test_pristine_paper_history_boundary_uses_owned_sdk_request_and_original_bars `
               tests\test_official_sdk_local_fee_settlement.py `
               tests\test_completed_daily_volume.py `

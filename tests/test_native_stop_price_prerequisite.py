@@ -2418,7 +2418,9 @@ def test_pristine_positive_fee_read_does_not_open_default_or_nonpaper_wire_route
     assert underlying==[] and report['wire_attempts']==[dict(opcode=opcode,mutation=False)]
 
 
-def test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledger_owner(monkeypatch,tmp_path):
+def test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledger_owner(
+        monkeypatch, tmp_path, no_external_activity,
+):
     """Native source component only: fake Core owners, no Core construction/run."""
     import time
     from decimal import Decimal
@@ -2426,12 +2428,11 @@ def test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledge
     from ibapi.message import OUT
     from src.adapters.brokers.ibkr import ibkr_client as native_module
     h=_pristine_positive_fee_boundary_case(monkeypatch)
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'native-fee-order-ids.json'))
     class Clock(datetime):
         @classmethod
         def now(cls,tz=None):return cls.fromtimestamp(h.now.timestamp(),tz=tz)
     monkeypatch.setattr(native_module,'datetime',Clock)
-    client=native_module.IbkrClient('offline.invalid',0,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "native-fee-order-ids.json")
     client.isConnected=lambda:True;client.serverVersion_=180
     client.nextValidId(71);client.managedAccounts('SYNTHETIC_TEST')
     h.client=client;h.engine._native_scope=(h.plan['account'],client,h.now)
@@ -2464,7 +2465,7 @@ def test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledge
         client=client,core=h.core,owned_currency_reads=owned,observed=h.now,real_elapsed_time=time,
         validate_pristine_paper_currency_read=h.currency_guard,
         plain=lambda value:value.isoformat() if isinstance(value,datetime) else value))
-    client.sendMsg=boundary
+    client.sendMsg = lambda *args: boundary(_legacy_wire_message(*args))
     client.reqAccountSummary=lambda *args:_NATIVE_LEDGER_READ_ENCODER(client,*args)
     client.cancelAccountSummary=lambda *args:_NATIVE_LEDGER_CANCEL_ENCODER(client,*args)
     result=client.account_currency_snapshot(expected_account='SYNTHETIC_TEST',timeout_seconds=.5)
@@ -2494,6 +2495,7 @@ def test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledge
     assert all(row['first_report']['currency']=='USD' and row['net_status']=='UNAVAILABLE_FOR_NET'
         for row in serialized)
 
+    assert no_external_activity == []
 
 @pytest.mark.parametrize('fault',['none','other_client','epoch','mode','size','boolean_size','side',
     'type','repeat','durable','target','risk','reservation','capital_order','allocation_order',
