@@ -3601,7 +3601,8 @@ def test_native_unit_stop_prewrite_truth_or_overlap_veto_sends_no_stop(reassessm
     assert not h.stop_requests
 
 
-def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, price_revision=False):
+def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, price_revision=False,
+                           account='SYNTHETIC_TEST'):
     """Real adapter + audited SDK encoder; synthetic external inventory/wire only."""
     from src.config import config_resolver
     from src.brokers import ibkr_live_broker as bm
@@ -3619,7 +3620,7 @@ def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, 
     for row in h.native_open_orders:
         native=Order()
         for key,value in vars(row.order).items():setattr(native,key,value)
-        native.account='SYNTHETIC_TEST';native.clientId=999
+        native.account=account;native.clientId=999
         row.order=native
         contract=Contract();contract.symbol='JPM';contract.conId=123
         contract.secType='STK';contract.currency='USD';contract.exchange='SMART'
@@ -3638,7 +3639,9 @@ def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, 
             for row in result:row.order.account='UNRELATED_ACCOUNT'
         return result
     monkeypatch.setattr(client,'openOrders',inventory)
-    monkeypatch.setattr(client,'sendMsg',h.unit_wires.append)
+    def record_wire(opcode_or_message, message=None):
+        h.unit_wires.append(opcode_or_message if message is None else f"{opcode_or_message}\0{message}")
+    monkeypatch.setattr(client,'sendMsg',record_wire)
     def sdk(self,broker_id,contract,native):
         plan=engine._selected_order_plan(h.failure_owner['request']['client_order_id']) if relationship else None
         if plan is not None:

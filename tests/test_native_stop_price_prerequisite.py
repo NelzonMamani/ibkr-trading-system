@@ -191,12 +191,13 @@ def bind_native_price_rule(h,monkeypatch,*,query=True,bands=((0,.01),)):
     monkeypatch.setattr(client,'reqContractDetails',qualify)
     client.qualifyContracts(contract)
     old_send=client.sendMsg
-    def rule_wire(message):
+    def rule_wire(*wire_args):
         from ibapi.message import OUT
+        message = _legacy_wire_message(*wire_args)
         if message.split('\0')[0] == str(OUT.REQ_MARKET_RULE):
             h.price_rule_dispatches=getattr(h,'price_rule_dispatches',[])+[message]
             client.marketRule(26,[NS(lowEdge=edge,increment=tick) for edge,tick in bands])
-        else:old_send(message)
+        else:old_send(*wire_args)
     monkeypatch.setattr(client,'sendMsg',rule_wire)
     rule=client.price_rule_snapshot(contract,route='SMART') if query else None
     if query:

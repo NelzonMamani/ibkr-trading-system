@@ -1,5 +1,6 @@
 """Joined active-Core management investigation. Synthetic facts; no dispatch."""
 from datetime import timedelta, timezone
+from importlib.metadata import version
 from types import SimpleNamespace as NS
 
 import pytest
@@ -9,6 +10,7 @@ from src.core.orchestrator import CoreOrchestrator
 from src.core import orchestrator as core_module
 from src.execution.execution_providers import PaperExecutionProvider
 from src.ibkr.mutation_audit import snapshot as mutations
+from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
 from test_broker_registry_exposure_admission import (
     _install_eligible_market_facts,no_external_activity,reassessment,lifecycle,_reset_config,
 )
@@ -94,6 +96,8 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
     failed_pass=relationship_scope_tamper or relationship_fault or bool(assessment_case) or malformed or late_case in {"collector_error","processor_error","processor_after","accounting_error","allocation_error","completion_error","processor_cancel","processor_deadline"}
     if late_fill: transport="native_timeout" if late_case=="uncertain" else "native_submitted"
     native_provider=transport.startswith("native_")
+    official_sdk = version("ibapi") == OFFICIAL_SDK_VERSION
+    account = "DU10001" if native_provider and official_sdk else "SYNTHETIC_TEST"
     if native_provider and transport not in {"native_timeout","native_unsupported"}: transport=transport.removeprefix("native_")
     # Retain real methods before inherited fixture startup stubs are installed.
     names=("_startup_recovery_allows_strategy_execution","_autonomous_recovery_allows_new_entries",
@@ -165,11 +169,11 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
             native=NS(orderType='STP',parentId=71,orderRef='PROTECT|'+kwargs['trade_id'],action='SELL',
                 totalQuantity=1,auxPrice=10.81,account='')
             kwargs['before_submit'](native_id,NS(symbol='JPM',conId=123),native)
-            assert native.account=='SYNTHETIC_TEST'
+            assert native.account==account
             if relationship_variant=='unknown_stop':
                 protection_requests.append({'uncertain_native_id':native_id})
                 raise OSError('synthetic unknown initial unit write outcome')
-            actual=deepcopy(native);actual.clientId=999;actual.account='SYNTHETIC_TEST'
+            actual=deepcopy(native);actual.clientId=999;actual.account=account
             protection_requests.append({key:value for key,value in kwargs.items() if key!='before_submit'})
             protective_orders.append(NS(orderId=native_id,contract=NS(symbol='JPM',conId=123),
                 order=actual,orderState=NS(status='Submitted')))
@@ -191,10 +195,14 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
             # Actual native provider wrapper; only external broker inventory and
             # transport responses are synthetic. is_live/ack handling stay real.
             from src.adapters.brokers.ibkr.ibkr_connection_manager import IbkrConnectionManager, IbkrConnectionConfig
-            manager=IbkrConnectionManager(IbkrConnectionConfig('offline',0,999,5,'LIVE',True,'PAPER'))
+            host, port = ("127.0.0.1", 7497) if official_sdk else ("offline", 0)
+            manager=IbkrConnectionManager(IbkrConnectionConfig(host,port,999,5,'LIVE',True,'PAPER'))
             from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
-            client=IbkrClient('offline',0,999,5,'LIVE',False)
+            client=IbkrClient(host,port,999,5,'LIVE',False)
             monkeypatch.setattr(client,'isConnected',lambda:True)
+            if official_sdk:
+                client.managedAccounts(account)
+                client.error(-1, 1102, "Synthetic position transport restored")
             monkeypatch.setattr(client,'cached_order_status',cached_status)
             manager._client=client
             for method in ('connect','ensure_connected','get_client','_connect_locked'):
@@ -241,9 +249,9 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
             if relationship_sizing_case: quantity=relationship_owned[0]
             if small_cap_case and late_case=="oversize" and cached_facts:
                 quantity=entry_quantity+1  # Independent external holding, never fabricated local ownership.
-            rows=(NS(symbol="JPM",position=quantity,con_id=123,avgCost=entry_fill_price,account="SYNTHETIC_TEST"),) if quantity else ()
+            rows=(NS(symbol="JPM",position=quantity,con_id=123,avgCost=entry_fill_price,account=account),) if quantity else ()
             return BrokerPositionResult(rows,"UNAVAILABLE" if late_case=="management_unknown" and management_fault_active[0]
-                else "COMPLETE","SYNTHETIC_TEST",h.life.clock.now(timezone.utc))
+                else "COMPLETE",account,h.life.clock.now(timezone.utc))
         if relationship_sizing_case:
             h.core.connection_manager._ibkr_connection_manager.existing_client=providers[0].broker.connection_manager.existing_client
         h.core.connection_manager._ibkr_connection_manager.existing_client.position_snapshot=external_positions
@@ -382,7 +390,7 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
                 order=NS(orderType="MKT",parentId=0,orderRef=request.client_order_id,
                     action=("BUY" if request.direction=="LONG" else "SELL") if relationship_sizing_case else request.direction,
                     totalQuantity=request.quantity if relationship_sizing_case else 1,
-                    **({"account":"SYNTHETIC_TEST","clientId":999} if relationship_sizing_case else {})),
+                    **({"account":account,"clientId":999} if relationship_sizing_case else {})),
                 orderState=NS(status="Submitted")))
         received.append(result)
         return result
@@ -695,7 +703,7 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
                     wire_fault=relationship_profit_fault if relationship_profit_fault in {'rejected','unknown','stale','incomplete','optout','epoch','account','second_unknown'} else 'none'
                     revision_case=relationship_profit_fault=='revision_prerequisite'
                     revision_write_count=4 if revision_case else 0
-                    enroll_unit_management(h,monkeypatch,relationship=True,fault=wire_fault,price_revision=revision_case)
+                    enroll_unit_management(h,monkeypatch,relationship=True,fault=wire_fault,price_revision=revision_case,account=account)
                     if revision_case:
                         from test_native_stop_price_prerequisite import bind_native_price_rule
                         rule,contract=bind_native_price_rule(h,monkeypatch)
