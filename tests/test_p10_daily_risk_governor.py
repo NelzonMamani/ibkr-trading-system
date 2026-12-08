@@ -1254,7 +1254,7 @@ def test_invalid_legacy_valuation_cannot_erase_committed_native_partial_loss(nat
 # These consumer controls use actual strict financial fills, native fee callbacks
 # and SQLite. The currency result is a typed component input; the joined Core
 # scenario separately exercises the actual request/End owner.
-from test_trade_lifecycle_engine import FEE_NOW, _native_fee_case, _native_fee_observation
+from test_trade_lifecycle_engine import FEE_NOW, _deliver_native_fee_report, _native_fee_case, _native_fee_observation
 
 
 def _commit_native_fees(h):
@@ -1406,13 +1406,10 @@ def test_selected_fee_write_uncertainty_blocks_even_optional_governor_off(
 
 
 def test_fee_source_conflict_keeps_known_paid_charges_while_entries_close(native_lifecycle, monkeypatch):
-    from ibapi.commission_report import CommissionReport
     _set_config(DAILY_RISK_MAX_LOSS_AMOUNT=.29)
     h = _native_fee_case(native_lifecycle, monkeypatch)
     _commit_native_fees(h)
-    report = CommissionReport()
-    report.execId, report.commission, report.currency = 'EXEC-fee-exit', .04, 'USD'
-    h.client.commissionReport(report)
+    _deliver_native_fee_report(h.client, 'EXEC-fee-exit', .04, 'USD')
     decision = _native_governor(h.engine, h.storage).evaluate(run_mode='PAPER', now=FEE_NOW)
     assert decision.realized_pnl == -.28 and decision.daily_trade_count == 1
     assert decision.blocks_new_entries and 'NATIVE_FEE_FEEDBACK_UNAVAILABLE' in decision.reason
@@ -1480,7 +1477,6 @@ def test_ineligible_fee_reports_keep_pre_enrollment_gross_without_invented_net(
 
 def test_actual_late_fee_callbacks_use_fill_day_not_receipt_day(native_lifecycle, monkeypatch):
     from dataclasses import replace
-    from ibapi.commission_report import CommissionReport
     from src.adapters.brokers.ibkr import ibkr_client as native_module
     _set_config(DAILY_RISK_MAX_LOSS_AMOUNT=.01)
     h = _native_fee_case(native_lifecycle, monkeypatch, fees=(None, None))
@@ -1491,9 +1487,7 @@ def test_actual_late_fee_callbacks_use_fill_day_not_receipt_day(native_lifecycle
             return later if tz is None else later.astimezone(tz)
     monkeypatch.setattr(native_module, 'datetime', LateFeeClock)
     for execution_id, fee in [('EXEC-fee-entry', .01), ('EXEC-fee-exit', .02)]:
-        report = CommissionReport()
-        report.execId, report.commission, report.currency = execution_id, fee, 'USD'
-        h.client.commissionReport(report)
+        _deliver_native_fee_report(h.client, execution_id, fee, 'USD')
     observed = replace(_native_fee_observation(h),
         account_currency_result=replace(h.currency, completed_at=later))
     h.engine.apply_native_roundtrip_fees(observed, source_client=h.client, now=later,
