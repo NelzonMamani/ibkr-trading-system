@@ -193,3 +193,19 @@ def test_p02_adapter_uses_a_complete_matching_snapshot_for_protection():
     assert len(intents) == 1
     assert intents[0].stop_loss_price == 108.9
     assert intents[0].take_profit_price == 112.2
+
+
+@pytest.mark.parametrize("owner", ["candidate", "snapshot"])
+@pytest.mark.parametrize("flag", ["MD_STALE", "MD_TIMESTAMP_FUTURE", "MD_TIMESTAMP_UNKNOWN", "STALE_SNAPSHOT"])
+def test_p02_adapter_preserves_retained_quote_time_veto(owner, flag, capsys):
+    configure("statistical_intraday_momentum")
+    candidate = eligible_candidate(con_id=42, data_quality_flags=[flag] if owner == "candidate" else [])
+    snapshot = MarketSnapshot(
+        symbol="TEST", con_id=42, last=110., bid=109.99, ask=110.01,
+        asof_utc=datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc),
+        data_quality_flags=(flag,) if owner == "snapshot" else (),
+    )
+
+    assert dispatch(StrategyRunner(), "statistical_intraday_momentum",
+                    candidate=candidate, snapshots={"TEST": snapshot}) == []
+    assert f"DATA_QUALITY_BLOCKED:{flag}" in capsys.readouterr().out
