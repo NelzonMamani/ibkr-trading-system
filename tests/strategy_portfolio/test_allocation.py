@@ -16,6 +16,11 @@ def test_compute_global_risk_budget_usd():
     assert compute_global_risk_budget(1000.0, global_max_risk_usd=50.0) == 50.0
 
 
+@pytest.mark.parametrize(("equity", "risk_pct"), [(-1000.0, 0.1), (1000.0, -0.1), (-1000.0, -0.1)])
+def test_negative_equity_or_percentage_cannot_create_a_positive_budget(equity, risk_pct):
+    assert compute_global_risk_budget(equity, global_max_risk_pct=risk_pct) == 0.0
+
+
 def test_compute_global_risk_budget_requires_input():
     with pytest.raises(ValueError):
         compute_global_risk_budget(1000.0)

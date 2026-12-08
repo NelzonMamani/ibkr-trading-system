@@ -45,7 +45,9 @@ def compute_global_risk_budget(
         raise ValueError("Must supply global_max_risk_pct or global_max_risk_usd")
     equity = _finite_budget(account_equity, "Account equity")
     percentage = _finite_budget(global_max_risk_pct, "Global percentage cap")
-    return _finite_budget(max(equity * percentage, 0.0), "Computed global budget")
+    if equity <= 0.0 or percentage <= 0.0:
+        return 0.0
+    return _finite_budget(equity * percentage, "Computed global budget")
 
 
 def allocate(
