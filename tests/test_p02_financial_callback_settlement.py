@@ -36,7 +36,7 @@ def financial_component(local_component, monkeypatch, request):
     yield from _retained_financial_component(local_component, monkeypatch, request)
 
 
-def _retained_financial_component(local_component, monkeypatch, request, *, request_encoder=_source_request_encoder):
+def _retained_financial_component(local_component, monkeypatch, request):
     """Controlled retained Ross request; no Core construction, RiskDecision or BUY."""
     from src.execution import execution_engine as execution_module
     from src.execution import post_fill_lifecycle_engine as protection_module
@@ -150,7 +150,7 @@ def _retained_financial_component(local_component, monkeypatch, request, *, requ
     def cancelled(kind, request_id):
         if h.cancel_hook is not None:
             h.cancel_hook(kind, request_id)
-    h.requests, h.cancels = request_encoder(h, monkeypatch, requested, cancelled)
+    h.requests, h.cancels = _source_request_encoder(h, monkeypatch, requested, cancelled)
     h.request = BrokerOrderRequest(client_order_id='controlled-original-decision-ross-standalone', symbol='JPM',
         direction='LONG', quantity=requested_quantity, order_type='MKT', trader_type='ROSS', strategy_name='RossMomentum',
         stop_loss_price=10.2897, take_profit_price=None, setup_family_id='PREMARKET_HIGH_BREAK',

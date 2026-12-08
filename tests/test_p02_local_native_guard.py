@@ -1,5 +1,6 @@
 """Default-off native participation; no P02 admission or broker activity."""
 from dataclasses import FrozenInstanceError
+from importlib.metadata import version
 import threading
 
 import pytest
@@ -16,6 +17,7 @@ _SOURCE_CANCEL_ACCOUNT_SUMMARY=EClient.cancelAccountSummary
 from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
 from src.config.config_resolver import set_config_overrides
 from src.ibkr.mutation_audit import snapshot as mutations
+from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
 from test_p02_observable_local_cooldown import local_component, _settle, ACCOUNT
 from test_ibkr_cached_client_access import forbid_io, no_external_activity, _reset_config
 
@@ -110,8 +112,11 @@ def test_native_financial_occurrence_retains_original_semantics_and_publication(
 def _source_request_encoder(h,monkeypatch,on_request,on_cancel):
     client=h.client;requests=[];cancels=[]
     monkeypatch.setattr(client,'serverVersion',lambda:180)
-    def send(message):
-        fields=message.split('\0');kind=int(fields[0]);request_id=int(fields[2])
+    def send(opcode_or_message, message=None):
+        # The official SDK passes the opcode separately in legacy-wire mode.
+        wire = opcode_or_message if message is None else f'{opcode_or_message}\0{message}'
+        opcode, _, request, *_ = wire.split('\0')
+        kind, request_id = int(opcode), int(request)
         if kind in {74,62}:
             requests.append((kind,request_id))
             assert client.local_intake_snapshot().inflight
@@ -260,20 +265,37 @@ def test_native_changed_duplicate_remains_conflicting_and_nonfinite_occurrence_f
     assert len(h.client.local_intake_snapshot().dirty)>=3
 
 
-@pytest.mark.parametrize('fault',['cancel_error','late_callback','empty_end'])
+@pytest.mark.parametrize('fault',['cancel_error','send_error','late_callback','empty_end'])
 def test_native_currency_cleanup_or_unowned_end_never_issues_receipt(local_component,monkeypatch,fault):
     h=local_component()
     def requested(kind,req_id):
         if fault!='empty_end':h.client.accountSummary(req_id,ACCOUNT,'CashBalance','0','USD')
         h.client.accountSummaryEnd(req_id)
     def cancelled(kind,req_id):
-        if fault=='cancel_error':raise OSError('synthetic currency cleanup error')
+        if fault=='send_error':raise OSError('synthetic currency cleanup send error')
         if fault=='late_callback':h.client.accountSummaryEnd(req_id)
     requests,cancels=_source_request_encoder(h,monkeypatch,requested,cancelled)
+    if fault=='cancel_error':
+        cancel_summary = h.client.cancelAccountSummary
+
+        def cancel_then_raise(request_id):
+            cancel_summary(request_id)
+            raise OSError('synthetic currency cleanup did not return to the owner')
+
+        # Test a failure at the native owner's cancellation call boundary. The
+        # official SDK turns a sendMsg exception into an error callback.
+        monkeypatch.setattr(h.client, 'cancelAccountSummary', cancel_then_raise)
     result=h.client.account_currency_snapshot(expected_account=ACCOUNT,timeout_seconds=.1)
     assert len(requests)==len(cancels)==1
-    assert result.status=={'cancel_error':'CLEANUP_UNCONFIRMED','late_callback':'COMPLETE',
-        'empty_end':'MISSING_CURRENCY'}[fault]
+    if fault == 'send_error' and version('ibapi') == OFFICIAL_SDK_VERSION:
+        from ibapi.errors import FAIL_SEND_CANACCOUNTDATA
+
+        event = h.client._broker_error_events[-1]
+        assert event['req_id'] == result.request_id and event['code'] == FAIL_SEND_CANACCOUNTDATA.code()
+        assert result.status == 'COMPLETE'
+    else:
+        assert result.status == {'cancel_error': 'CLEANUP_UNCONFIRMED', 'send_error': 'CLEANUP_UNCONFIRMED',
+                                 'late_callback': 'COMPLETE', 'empty_end': 'MISSING_CURRENCY'}[fault]
     assert h.client.local_request_completion('ACCOUNT_CURRENCY_STRICT',result.request_id) is None
 
 
