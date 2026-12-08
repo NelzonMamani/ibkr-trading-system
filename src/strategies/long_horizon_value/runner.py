@@ -10,6 +10,7 @@ from typing import Iterable
 
 from src.config.runtime_config import RunMode
 from src.models.data_models import TradeIntent
+from src.strategies.long_horizon_value.contracts.watchlist import watchlist_symbol_value
 from src.strategies.long_horizon_value.strategy_policy_v2 import POLICY_V2
 from src.strategies.long_horizon_value.valuation_engine import ValuationSnapshot, compute_valuation_snapshot
 
@@ -342,7 +343,7 @@ class LongHorizonValueRunner:
             payload = getattr(context, "conviction_tier", None)
 
         if isinstance(payload, dict):
-            payload = self._allocation_value_for_symbol(payload, symbol, default_tier)
+            payload = watchlist_symbol_value(payload, symbol, missing=payload.get("default", default_tier))
         elif payload is None:
             return default_tier
         return str(payload).upper()
@@ -354,7 +355,7 @@ class LongHorizonValueRunner:
             payload = getattr(context, "existing_position_weight", 0.0)
 
         if isinstance(payload, dict):
-            payload = self._allocation_value_for_symbol(payload, symbol, 0.0)
+            payload = watchlist_symbol_value(payload, symbol, missing=payload.get("default", 0.0))
 
         if isinstance(payload, bool):
             return None
@@ -363,17 +364,6 @@ class LongHorizonValueRunner:
         except (TypeError, ValueError, OverflowError):
             return None
         return weight if math.isfinite(weight) and 0.0 <= weight <= 1.0 else None
-
-    @staticmethod
-    def _allocation_value_for_symbol(payload: dict, symbol: str | None, default):
-        normalized_symbol = str(symbol or "").upper()
-        matches = [
-            value for key, value in payload.items()
-            if key != "default" and isinstance(key, str) and key.upper() == normalized_symbol
-        ]
-        if len(matches) > 1:
-            return None
-        return matches[0] if matches else payload.get("default", default)
 
     @staticmethod
     def _symbol_of(row: object) -> str | None:

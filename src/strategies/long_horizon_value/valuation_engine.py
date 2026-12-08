@@ -3,10 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import isfinite
 
+from src.strategies.long_horizon_value.contracts.watchlist import watchlist_symbol_value
+
 # Layer 4 interim bands until full policy band wiring (later layer).
 STRONG_BUY_MOS_THRESHOLD = 0.30
 BUY_MOS_THRESHOLD = 0.15
 HOLD_MOS_THRESHOLD = 0.05
+_AMBIGUOUS_PRICE = object()
 
 
 @dataclass(frozen=True)
@@ -45,7 +48,7 @@ def compute_valuation_snapshot(
         missing.append("intrinsic_value_by_symbol")
         return None, missing
 
-    symbol_intrinsic = intrinsic_payload.get(symbol)
+    symbol_intrinsic = watchlist_symbol_value(intrinsic_payload, symbol)
     if not isinstance(symbol_intrinsic, dict):
         missing.append("intrinsic_value_by_symbol")
         return None, missing
@@ -71,7 +74,10 @@ def compute_valuation_snapshot(
     if not isfinite(weighted_intrinsic):
         return None, ["weighted_intrinsic_value"]
 
-    raw_price = price_payload.get(symbol) if isinstance(price_payload, dict) else None
+    raw_price = (watchlist_symbol_value(price_payload, symbol, ambiguous=_AMBIGUOUS_PRICE)
+                 if price_payload is not None else None)
+    if raw_price is _AMBIGUOUS_PRICE:
+        return None, [price_field]
     price = _safe_float(raw_price)
     mos = None
     if raw_price is not None:

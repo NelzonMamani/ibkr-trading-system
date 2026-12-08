@@ -199,6 +199,48 @@ def test_runner_preserves_finite_diagnostics_and_reports_unknown_unsupplied_pric
     assert result["trade_intents"] == []
 
 
+def test_valuation_maps_bind_to_the_same_canonical_watchlist_symbol():
+    result = LongHorizonValueRunner().run({
+        "watchlist": [{"symbol": "AaPl"}, {"symbol": "AAPL"}],
+        "mode": "SIM",
+        "session_label": "CLOSED",
+        "price_by_symbol": {"aapl": 100.},
+        "intrinsic_value_by_symbol": {"aApL": {"BASE": 140., "BEAR": 100., "BULL": 180.}},
+        "scenario_weights": {"BASE": .5, "BEAR": .25, "BULL": .25},
+    })
+
+    snapshots = [report for report in result["reports"] if report["status"] == "VALUATION_SCENARIO_SNAPSHOT"]
+    assert len(snapshots) == 1
+    assert snapshots[0]["symbol"] == "AAPL"
+    assert snapshots[0]["price"] == 100.
+    assert snapshots[0]["buy_gate_passed"] is True
+    assert result["trade_intents"] == []
+
+
+@pytest.mark.parametrize("field", ["price_by_symbol", "last_price_by_symbol", "intrinsic_value_by_symbol"])
+def test_valuation_maps_refuse_conflicting_case_aliases(field):
+    intrinsic = {"BASE": 140., "BEAR": 100., "BULL": 180.}
+    context = {
+        "watchlist": [{"symbol": "AAPL"}],
+        "mode": "SIM",
+        "session_label": "CLOSED",
+        "intrinsic_value_by_symbol": {"AAPL": intrinsic},
+        "scenario_weights": {"BASE": .5, "BEAR": .25, "BULL": .25},
+    }
+    if field == "intrinsic_value_by_symbol":
+        context[field]["aapl"] = {"BASE": 90., "BEAR": 80., "BULL": 100.}
+        context["price_by_symbol"] = {"AAPL": 100.}
+    else:
+        context[field] = {"AAPL": 100., "aapl": 150.}
+
+    result = LongHorizonValueRunner().run(context)
+
+    assert result["trade_intents"] == []
+    assert any(report["status"] == "VALUATION_DATA_MISSING" and report["missing"] == [field]
+               for report in result["reports"])
+    assert not any(report["status"] == "VALUATION_SCENARIO_SNAPSHOT" for report in result["reports"])
+
+
 @pytest.mark.parametrize("intrinsic,weights,missing", [
     pytest.param({"BASE": 130., "BEAR": 90., "BULL": 170.}, {}, "scenario_weights", id="empty-supplied-weights"),
     ({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 0., "BEAR": 0.}, "scenario_weights"),
