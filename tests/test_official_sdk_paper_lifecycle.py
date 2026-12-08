@@ -720,11 +720,10 @@ def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
 
 
 @pytest.mark.parametrize("fault", ["missing", "wrong-id"])
-def test_official_sdk_ambiguous_entry_retains_allocated_id_without_binding_response(
+def test_official_sdk_ambiguous_entry_remains_unbound_across_cold_restart(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, fault):
-    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
-    facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:1]
-    facts["paper_entry_response_fault"] = fault
+    import test_startup_recovery_and_stop_protection as joined
+
     def with_response_fault(source):
         return _replace_once(_official_child_source(source), "        official_memory_exchange = memory_place_order", """
         official_memory_exchange = memory_place_order
@@ -739,8 +738,12 @@ def test_official_sdk_ambiguous_entry_retains_allocated_id_without_binding_respo
         IbkrLiveBroker.place_order = incomplete_place_order
 """)
 
-    report = _run_modern_tape(
-        monkeypatch, tmp_path, runtime_schema_template, facts, adapt_source=with_response_fault)
+    with monkeypatch.context() as seed_patch:
+        facts = _ordinary_facts(reassessment, seed_patch, tmp_path)
+        facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:1]
+        facts["paper_entry_response_fault"] = fault
+        report = _run_modern_tape(
+            seed_patch, tmp_path, runtime_schema_template, facts, adapt_source=with_response_fault)
     entry, = report["synthetic_memory_dispatches"]
     root = entry["root_id"]
     cycle, = report["cycles"]
@@ -752,6 +755,54 @@ def test_official_sdk_ambiguous_entry_retains_allocated_id_without_binding_respo
     assert state["native_quarantined"] is (fault == "wrong-id")
     if fault == "wrong-id":
         assert pending["unresolved_update"]["orderId"] == str(entry["native_id"] + 1)
+
+    seed = tmp_path / "official-ordinary.sqlite3"
+    seed_bytes = seed.read_bytes()
+    database = tmp_path / "ambiguous-entry.sqlite3"
+    shutil.copyfile(seed, database)
+    contract = {key: entry["contract"][key] for key in ("symbol", "conId", "secType", "exchange", "currency")}
+    order = {key: entry["order"][key] for key in (
+        "account", "action", "clientId", "lmtPrice", "orderRef", "orderType", "parentId", "tif", "totalQuantity",
+    )}
+    inventory = {"orderId": entry["native_id"], "contract": contract, "order": order,
+                 "orderState": {"status": "Submitted"}}
+    cold = {"now": facts["paper_cycle_steps"][0]["now"], "account": facts["account"],
+            "client_id": facts["paper_memory_plan"]["client_id"], "positions": [],
+            "open_orders": [inventory], "config": facts["config"]}
+    cold["cycle_scenarios"] = [dict(cold, name="working-entry"), dict(cold, name="flat", open_orders=[])]
+    path = tmp_path / "ambiguous-entry-facts.json"
+    path.write_text(json.dumps(cold), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        # The new process starts in ordinary Paper without a new release window.
+        patch.setenv("ROSS_PAPER_RELEASE_ENABLED", "0")
+        patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD))
+        restarted = joined.run_native_core_cold_start(database, path, tmp_path / "ambiguous-entry-child")
+
+    summary = {key: restarted.get(key) for key in (
+        "stage", "constructor_exception", "harness_exception", "cycle_exception", "supervisor",
+    )}
+    assert restarted["constructor_complete"] and restarted["constructor_count"] == 1, summary
+    assert not restarted.get("harness_exception") and not restarted.get("cycle_exception"), summary
+    assert restarted["native_before"]["orders"][root] == pending
+    assert restarted["native_before"] == restarted["native_after_constructor"] == restarted["native_after_cycle"]
+    assert [row["applied_external_facts"]["open_orders"] for row in restarted["scenarios"]] == [[inventory], []]
+    assert len(restarted["cycles"]) == 4 and all(not item["result"] for item in restarted["cycles"])
+    for observed in (restarted["after_constructor"], *(item["engine"] for item in restarted["cycles"])):
+        assert observed["startup_recovery_state"] == "RECOVERY_FAILED"
+        assert observed["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+        assert observed["native_quarantined"] and observed["failsafe_block_new_entries"]
+        assert not observed["native_orders"] and not observed["position_records"] and not observed["registry"]
+        assert observed["capital_used"] == observed["capital_reserved"] == 0
+        assert not observed["capital_reservations"] and not observed["allocation_reservations"]
+    for table in ("position_lifecycle_transitions", "trade_lifecycle_trades", "trade_lifecycle_events"):
+        assert report["database_final"][table] == restarted["database_final"][table]
+    assert not restarted["sdk_attempts"] and not restarted["wire_attempts"] and not restarted["network_attempts"]
+    assert not restarted["cached_order_status_reads"]
+    assert restarted["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+    supervisor = restarted["supervisor"]
+    assert supervisor["child_pid_matched"] and supervisor["child_parent_matched"] and supervisor["reaped"], summary
+    assert supervisor["returncode"] == 0 and supervisor["pipes_closed"] and not supervisor["timed_out"], summary
+    assert seed.read_bytes() == seed_bytes
     assert no_external_activity == []
 
 
