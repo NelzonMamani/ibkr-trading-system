@@ -1,6 +1,6 @@
 """Shared end-confirmed evidence and long exits for offline intraday replays."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from math import isfinite
 from numbers import Real
@@ -8,11 +8,15 @@ from numbers import Real
 from src.domain.market_snapshot import MarketSnapshot
 from src.domain.quote_freshness import evidence_rejection, quote_evidence
 from src.ibkr.market_data_client import HistoricalDataResult
-from src.market_data.session_pct_change import covered_opening_window, normalize_session_label
+from src.market_data.session_pct_change import (
+    _RTH_OPEN, CoveredOpeningWindow, covered_opening_window, normalize_session_label,
+    resolve_market_session_context,
+)
 from src.models.data_models import TradeIntent
 from src.scanner.result_models import CandidateMetrics
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.utils.time_utils import to_ny_time
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,23 @@ def opening_replay_window(assessed_at: datetime | None, session_label: str):
         return None
     window = covered_opening_window(assessed_at)
     return window if window is not None and window.phase == "RTH_OPEN" else None
+
+
+def covered_regular_session_window(now: datetime) -> CoveredOpeningWindow | None:
+    """Project the same reviewed session into a regular-hours replay."""
+    if aware_time(now) is None:
+        return None
+
+    market_now = to_ny_time(now)
+    opening = datetime.combine(market_now.date(), _RTH_OPEN, market_now.tzinfo)
+    window = covered_opening_window(opening)
+    if window is None or not window.current_open <= now < window.current_close:
+        return None
+
+    context = resolve_market_session_context(now)
+    if context.source != "TIME" or context.coarse != "RTH":
+        return None
+    return replace(window, phase=context.phase)
 
 
 def contiguous_regular_bars(history: HistoricalDataResult, opened_at: datetime) -> list[Candle]:

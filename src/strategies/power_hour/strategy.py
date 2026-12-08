@@ -14,15 +14,15 @@ from src.core.engines.level_engine import LevelEngine
 from src.core.engines.trigger_engine import TriggerEngine
 from src.domain.market_snapshot import MarketSnapshot
 from src.market_data.session_pct_change import (
-    CoveredOpeningWindow, covered_regular_session_window, normalize_session_label,
+    CoveredOpeningWindow, normalize_session_label,
 )
 from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.intraday_replay import (
-    IntradayReplayCandidate, aware_time, contiguous_regular_bars, fresh_trigger_bar_end, long_replay_exit_reason,
-    validate_replay_evidence,
+    IntradayReplayCandidate, aware_time, contiguous_regular_bars, covered_regular_session_window,
+    fresh_trigger_bar_end, long_replay_exit_reason, validate_replay_evidence,
 )
 from src.strategies.power_hour.strategy_policy_v2 import POLICY_V2
 
