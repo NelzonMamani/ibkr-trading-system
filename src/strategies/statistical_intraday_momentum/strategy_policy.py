@@ -169,13 +169,15 @@ def decide_trade_intent(
     if reasons:
         return None, reasons
 
+    candidate_con_id = getattr(candidate, "con_id", None)
+    if candidate_con_id is not None and (type(candidate_con_id) is not int or candidate_con_id <= 0):
+        return None, ["UNVERIFIED_QUOTE_SECURITY"]
     if snapshot is not None:
         if snapshot.symbol != candidate.symbol:
             return None, ["FOREIGN_QUOTE_SYMBOL"]
-        candidate_con_id = getattr(candidate, "con_id", None)
         snapshot_con_id = snapshot.con_id
         if candidate_con_id is not None or snapshot_con_id is not None:
-            if (type(candidate_con_id) is not int or candidate_con_id <= 0
+            if (candidate_con_id is None
                     or type(snapshot_con_id) is not int or snapshot_con_id <= 0):
                 return None, ["UNVERIFIED_QUOTE_SECURITY"]
             if candidate_con_id != snapshot_con_id:
