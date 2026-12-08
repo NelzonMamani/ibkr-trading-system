@@ -277,3 +277,20 @@ def test_p02_legacy_runner_requires_both_candidate_quote_sides(quote, capsys):
     )
     assert [intent.symbol for intent in intents] == ["GOOD"]
     assert "INCOMPLETE_CANDIDATE_QUOTE" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("contract_id", [0, -1, True, 42.0, "42"])
+def test_p02_candidate_only_quote_refuses_invalid_contract_id(contract_id, capsys):
+    configure("statistical_intraday_momentum")
+    intents = StrategyRunner().process(
+        strategy_key="statistical_intraday_momentum",
+        watchlist=[
+            eligible_candidate(symbol="BAD", con_id=contract_id),
+            eligible_candidate(symbol="IDENTIFIED", con_id=42),
+            eligible_candidate(symbol="SYMBOL_ONLY", con_id=None),
+        ],
+        snapshots={}, session_label="RTH", timestamp_utc="2026-11-13T16:30:00+00:00",
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["IDENTIFIED", "SYMBOL_ONLY"]
+    assert "UNVERIFIED_QUOTE_SECURITY" in capsys.readouterr().out
