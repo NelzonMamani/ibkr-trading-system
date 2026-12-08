@@ -345,3 +345,25 @@ def test_p02_runner_preserves_supplied_candidate_quote_evidence(row_type, change
     assert [intent.symbol for intent in intents] == ["GOOD", "LEGACY"]
     assert "symbol=BAD decision=SKIP" in (output := capsys.readouterr().out)
     assert reason in output
+
+
+@pytest.mark.parametrize("offset,admitted,reason", [
+    (0, True, None), (-16, False, "MD_STALE"), (1, False, "MD_TIMESTAMP_FUTURE"),
+])
+def test_p02_runner_revalidates_matching_snapshot_quote_time(offset, admitted, reason, capsys):
+    from datetime import timedelta
+
+    configure("statistical_intraday_momentum", IBKR_SNAPSHOT_MAX_AGE_SECONDS=15)
+    assessed_at = datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc)
+    snapshot = MarketSnapshot(
+        symbol="TEST", con_id=42, last=110., bid=109.99, ask=110.01,
+        asof_utc=assessed_at, market_timestamp_utc=assessed_at + timedelta(seconds=offset),
+        timestamp_source="LAST_TRADE",
+    )
+    intents = dispatch(
+        StrategyRunner(), "statistical_intraday_momentum",
+        candidate=eligible_candidate(con_id=42), snapshots={"TEST": snapshot},
+    )
+    assert bool(intents) is admitted
+    if reason:
+        assert f"QUOTE_EVIDENCE_BLOCKED:{reason}" in capsys.readouterr().out

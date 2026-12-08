@@ -141,6 +141,7 @@ class StatisticalIntradayMomentum(BaseStrategy):
             intent, reasons = decide_trade_intent(
                 candidate=candidate,
                 snapshot=snapshot,
+                assessed_at=now,
                 policy=policy,
                 mode=mode,
                 strategy_name=self.name,

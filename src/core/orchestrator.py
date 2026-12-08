@@ -4578,12 +4578,17 @@ class CoreOrchestrator:
             print("[ROSS][TRIGGER_PIPELINE] ACTIVE")
             pipeline_trace("STRUCTURE")
             print("[STRATEGY_RUNNER] invoking RossMomentumStrategyV1")
+            # P02 revalidates supplied quote time at dispatch, after acquisition.
+            quote_assessed_at = (
+                datetime.now(timezone.utc) if strategy_key == "statistical_intraday_momentum"
+                else cycle_started_at
+            )
             strategy_output = self.strategy_runner.process(
                 strategy_key=strategy_key,
                 watchlist=strategy_inputs,
                 snapshots=snapshots_by_symbol,
                 session_label=session_label,
-                timestamp_utc=cycle_started_at.isoformat(),
+                timestamp_utc=quote_assessed_at.isoformat(),
                 mode=self.run_mode,
                 session_phase=session_phase,
                 execution_allowed=session_execution_allowed,
