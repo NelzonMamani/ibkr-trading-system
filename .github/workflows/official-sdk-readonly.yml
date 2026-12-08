@@ -93,6 +93,7 @@ jobs:
               tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_first_cycle_reaches_actual_readonly_risk `
               tests\test_native_stop_price_prerequisite.py::test_full_core_no_retained_native_state_preserves_real_startup_control `
               tests\test_native_stop_price_prerequisite.py::test_full_core_child_failure_and_timeout_are_owned_and_reaped `
+              tests\test_native_stop_price_prerequisite.py::test_native_canonical_commit_progress_interruption_retains_cold_quarantine `
               tests\test_native_stop_price_prerequisite.py::test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_evidence `
               tests\test_official_sdk_local_fee_settlement.py `
               tests\test_completed_daily_volume.py `

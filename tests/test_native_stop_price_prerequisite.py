@@ -1197,7 +1197,8 @@ def assert_full_core_cold_refusal(report,*,expected_cycles=2):
 
 @pytest.mark.parametrize('progress_failure',['before_write','lost_write_ack'])
 def test_native_canonical_commit_progress_interruption_retains_cold_quarantine(
-        reassessment,monkeypatch,tmp_path,capsys,no_external_activity,progress_failure):
+        reassessment,monkeypatch,tmp_path,capsys,no_external_activity,progress_failure,
+        official_cold_start_transport):
     """Canonical commit does not imply cross-owner native progress committed."""
     import json,sqlite3
     from datetime import timedelta
