@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List
 
 from src.config.runtime_config import RunMode
@@ -31,8 +31,16 @@ class TimeBasedSeasonalityStrategy(BaseStrategy):
         return sorted(set(symbols))
 
     @staticmethod
-    def _bucket(timestamp_utc: str) -> int:
-        dt = datetime.fromisoformat(timestamp_utc.replace("Z", "+00:00"))
+    def _bucket(timestamp_utc: str) -> int | None:
+        if not isinstance(timestamp_utc, str):
+            return None
+        try:
+            dt = datetime.fromisoformat(timestamp_utc.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                return None
+            dt = dt.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            return None
         minute_of_day = dt.hour * 60 + dt.minute
         return (minute_of_day // 30) % 8
 
