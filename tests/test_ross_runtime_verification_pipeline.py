@@ -539,12 +539,25 @@ def test_runtime_pipeline_manual_focus_reaches_strategy_handoff_when_auto_focus_
     monkeypatch.setattr("src.core.orchestrator.resolve_watchlist_selector", lambda *_: (lambda observations, _policy: observations))
     monkeypatch.setattr("src.core.orchestrator.resolve_policy_v2", lambda *_: None)
 
+    def _batch_snapshots(symbols):
+        received_at = current_broker_time()
+        return {
+            symbol: MarketSnapshot(
+                symbol=symbol,
+                bid=5.0,
+                ask=5.01,
+                last=5.0,
+                asof_utc=received_at,
+                market_timestamp_utc=received_at,
+                timestamp_source="LAST_TRADE",
+            )
+            for symbol in symbols
+        }, []
+
     try:
         orchestrator = CoreOrchestrator()
         orchestrator.market_data_snapshot_manager = SimpleNamespace(
-            batch_snapshots=lambda symbols: ({symbol: MarketSnapshot(
-                symbol=symbol, bid=5., ask=5.01, last=5., asof_utc=current_broker_time(),
-                market_timestamp_utc=current_broker_time(), timestamp_source='LAST_TRADE') for symbol in symbols}, [])
+            batch_snapshots=_batch_snapshots,
         )
         orchestrator._refresh_manual_focus_if_due = lambda *_args, **_kwargs: ["TMDE", "HURA"]
         runner = orchestrator.strategy_runner._runner_registry["RossMomentumStrategyV1"]

@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 
 from src.config.config_resolver import get_config
+from src.domain.market_snapshot import MarketSnapshot
 
 _DATETIME_TYPE = datetime
 
@@ -128,28 +129,57 @@ def evidence_rejection(evidence, *, now=None):
     return reason
 
 
+def quote_row_contract_ids(row):
+    read = row.get if isinstance(row, Mapping) else lambda name: getattr(row, name, None)
+    return read('conId'), read('con_id')
+
+
+def snapshot_quote_security_rejection(row, snapshot: MarketSnapshot | None) -> str | None:
+    """Check any supplied contract IDs and the snapshot's stock symbol."""
+    camel_id, snake_id = quote_row_contract_ids(row)
+    snapshot_id = snapshot.con_id if snapshot is not None else None
+    if snapshot is not None and snapshot.symbol != quote_row_symbol(row):
+        return 'FOREIGN_QUOTE_SYMBOL'
+    if any(type(value) is not int or value <= 0 for value in (camel_id, snake_id, snapshot_id) if value is not None):
+        return 'UNVERIFIED_QUOTE_SECURITY'
+    if camel_id is not None and snake_id is not None and camel_id != snake_id:
+        return 'CONFLICTING_QUOTE_SECURITY'
+    row_id = camel_id if camel_id is not None else snake_id
+    if row_id is not None and snapshot_id is not None and row_id != snapshot_id:
+        return 'FOREIGN_QUOTE_SECURITY'
+    return None
+
+
 def selection_quote_evidence(row, snapshot=None):
     read = row.get if isinstance(row, Mapping) else lambda key, default=None: getattr(row, key, default)
     evidence = read('quote_evidence')
     manual = (str(read('watchlist_source', '')).upper() == 'MANUAL_FOCUS'
               or str(read('promotion_reason', '')).lower() == 'manual_focus')
-    if evidence is None and manual and snapshot is not None:
-        # User selection owns the stock choice, not market-time authority. Only
-        # an actual broker snapshot can supply missing manual-row quote facts.
-        return quote_evidence(getattr(snapshot, 'market_timestamp_utc', None),
-                              getattr(snapshot, 'timestamp_source', 'UNKNOWN'),
-                              getattr(snapshot, 'data_quality_flags', ()))
+    if (evidence is None and manual and isinstance(snapshot, MarketSnapshot)
+            and quote_row_symbol(row) is not None and snapshot_quote_security_rejection(row, snapshot) is None):
+        return snapshot_quote_evidence(snapshot)
     return evidence
+
+
+def quote_row_symbol(row) -> str | None:
+    """Read a usable stock symbol before any quote lookup."""
+    symbol = row.get('symbol') if isinstance(row, Mapping) else getattr(row, 'symbol', None)
+    return symbol if isinstance(symbol, str) and symbol.strip() else None
 
 
 def filter_quote_rows(rows, *, stage, rejection_reasons=None, snapshots=None):
     accepted = []
     for row in rows:
-        read = row.get if isinstance(row, Mapping) else lambda key, default=None: getattr(row, key, default)
-        evidence = selection_quote_evidence(row, (snapshots or {}).get(read('symbol')))
+        symbol = quote_row_symbol(row)
+        if symbol is None:
+            print(f'[ROSS][QUOTE][REVALIDATE] stage={stage} reason=INVALID_SYMBOL execution_ineligible=true')
+            continue
+        evidence = selection_quote_evidence(row, (snapshots or {}).get(symbol))
         reason = evidence_rejection(evidence)
         if reason is None:
-            if read('quote_evidence') is None:
+            stored_evidence = (row.get('quote_evidence') if isinstance(row, Mapping)
+                               else getattr(row, 'quote_evidence', None))
+            if stored_evidence is None:
                 from copy import copy
                 from dataclasses import is_dataclass, replace
                 if isinstance(row, Mapping):
@@ -161,7 +191,7 @@ def filter_quote_rows(rows, *, stage, rejection_reasons=None, snapshots=None):
                     row.quote_evidence = evidence
             accepted.append(row)
         else:
-            symbol = str(read('symbol') or '').upper()
+            symbol = symbol.upper()
             print(f'[ROSS][QUOTE][REVALIDATE] stage={stage} symbol={symbol} reason={reason} execution_ineligible=true')
             if rejection_reasons is not None:
                 rejection_reasons[symbol] = reason
