@@ -76,7 +76,7 @@ class MeanReversionStrategy(BaseStrategy):
                 facts=facts,
                 strategy_name=self.name,
                 trader_type=self.trader_type,
-                data_quality_flags=list(getattr(entry, "data_quality_flags", []) or []),
+                data_quality_flags=getattr(entry, "data_quality_flags", None),
             )
             if intent is not None:
                 intents.append(intent)

@@ -80,7 +80,7 @@ def _minutes_since_open(timestamp_utc: str | None) -> Optional[int]:
     return int(delta.total_seconds() // 60)
 
 
-def _valid_quote_flags(flags: object) -> bool:
+def _valid_quality_flags(flags: object) -> bool:
     return flags is None or (
         isinstance(flags, (list, tuple, set, frozenset))
         and all(isinstance(flag, str) for flag in flags)
@@ -91,7 +91,7 @@ def _valid_quote_time(evidence: object, assessed: datetime | None) -> bool:
     return (
         assessed is not None
         and isinstance(evidence, Mapping)
-        and _valid_quote_flags(evidence.get("rejection_flags"))
+        and _valid_quality_flags(evidence.get("rejection_flags"))
         and evidence_rejection(evidence, now=assessed) is None
     )
 
@@ -104,6 +104,12 @@ def build_scanner_facts(
     session_label: str | None = None,
 ) -> ScannerFacts:
     errors: list[str] = []
+    quality_flags = getattr(candidate, "data_quality_flags", None)
+    integrity_flags = getattr(candidate, "data_integrity_flags", None)
+    if not _valid_quality_flags(quality_flags):
+        errors.append("INVALID_CANDIDATE_QUALITY_FLAGS")
+    if not _valid_quality_flags(integrity_flags):
+        errors.append("INVALID_CANDIDATE_INTEGRITY_FLAGS")
     # A supplied snapshot owns its entire quote. Never hide a bad/missing field
     # by falling through to a different acquisition's candidate price.
     quote = snapshot if snapshot is not None else candidate
@@ -119,7 +125,7 @@ def build_scanner_facts(
         if (getattr(candidate, "con_id", None) is not None and snapshot.con_id is not None
                 and candidate.con_id != snapshot.con_id):
             errors.append("FOREIGN_QUOTE_SECURITY")
-        if _valid_quote_flags(snapshot.data_quality_flags):
+        if _valid_quality_flags(snapshot.data_quality_flags):
             evidence = quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source,
                                       snapshot.data_quality_flags)
         else:
@@ -199,8 +205,7 @@ def build_scanner_facts(
         bid=bid,
         ask=ask,
         data_quality_ok=(getattr(candidate, "data_quality_ok", None) is True and
-                         not getattr(candidate, "data_quality_flags", ()) and
-                         not getattr(candidate, "data_integrity_flags", ()) and
+                         not quality_flags and not integrity_flags and
                          not getattr(snapshot, "data_quality_flags", ())),
         quote_time_valid=quote_time_valid,
         source_fact_errors=tuple(errors),
