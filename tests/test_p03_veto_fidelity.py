@@ -363,3 +363,41 @@ def test_p03_rejects_malformed_scanner_quality_and_continues(field, malformed, m
     )
     assert [intent.symbol for intent in intents] == ["MRV"]
     assert "symbol=BAD decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("candidate_id, snapshot_id, admitted", [
+    (123, None, False),
+    (None, 123, False),
+    (123, 123.0, False),
+    (1, True, False),
+    (0, 0, False),
+    ("123", "123", False),
+    (123, 123, True),
+    (None, None, True),
+])
+def test_p03_runner_binds_snapshot_to_candidate_contract(
+    candidate_id, snapshot_id, admitted, monkeypatch, capsys,
+):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    snapshot = MarketSnapshot(
+        symbol="MRV", con_id=snapshot_id, last=110., bid=109.99, ask=110.01,
+        asof_utc=NOW, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE",
+    )
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion",
+        watchlist=[candidate(con_id=candidate_id), candidate(symbol="NEXT")],
+        snapshots={"MRV": snapshot},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM,
+        session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == (["MRV", "NEXT"] if admitted else ["NEXT"])
+    if not admitted:
+        assert "symbol=MRV decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out

@@ -122,9 +122,14 @@ def build_scanner_facts(
     if snapshot is not None:
         if snapshot.symbol != getattr(candidate, "symbol", None):
             errors.append("FOREIGN_QUOTE_SYMBOL")
-        if (getattr(candidate, "con_id", None) is not None and snapshot.con_id is not None
-                and candidate.con_id != snapshot.con_id):
-            errors.append("FOREIGN_QUOTE_SECURITY")
+        candidate_id = getattr(candidate, "con_id", None)
+        snapshot_id = snapshot.con_id
+        if candidate_id is not None or snapshot_id is not None:
+            if (type(candidate_id) is not int or candidate_id <= 0
+                    or type(snapshot_id) is not int or snapshot_id <= 0):
+                errors.append("UNVERIFIED_QUOTE_SECURITY")
+            elif candidate_id != snapshot_id:
+                errors.append("FOREIGN_QUOTE_SECURITY")
         if _valid_quality_flags(snapshot.data_quality_flags):
             evidence = quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source,
                                       snapshot.data_quality_flags)
