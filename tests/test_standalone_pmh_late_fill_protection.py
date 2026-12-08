@@ -5314,7 +5314,8 @@ def positive_fee_native_source(h,monkeypatch,*,currency='USD',connected_native_s
         assert client.serverVersion()==151 and client.isConnected()
         assert client._managed_accounts==['SYNTHETIC_TEST']
     facts=NS(requests=[],cancels=[],currency=currency,on_request=None,on_cancel=None)
-    def send(message):
+    def send(opcode_or_message, payload=None):
+        message = opcode_or_message if payload is None else f'{opcode_or_message}\0{payload}'
         fields=message.split('\0')
         if fields[0]=='62':
             request_id=int(fields[2]);facts.requests.append((request_id,fields[3],fields[4]))

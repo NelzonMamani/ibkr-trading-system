@@ -2,9 +2,11 @@
 
 The retained external ACK harness never grants P02 admission or sends orders.
 """
+from datetime import datetime, timedelta
 from importlib.metadata import version
 import queue
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,7 +14,7 @@ from src.ibkr.mutation_audit import snapshot as mutations
 from test_p02_financial_callback_settlement import _closed_roundtrip, _retained_financial_component
 from test_p02_observable_local_cooldown import (
     local_component, native_execution_client, no_external_activity, forbid_io,
-    _reset_config, _observe, NOW,
+    _reset_config, _observe, _assert_historical_fee_governor, ACCOUNT, NOW,
 )
 
 
@@ -149,4 +151,46 @@ def test_absent_modern_fee_stays_unknown_and_cannot_settle_local_bundle(modern_l
     report = h.client._commission_by_exec_id["controlled-entry"]["first_report"]
     assert report["commission_field_present"] is False
     assert not h.client._commission_zero_report_current(report)
+    assert mutations() == dict(place=0, modify=0, cancel=0)
+
+
+
+@pytest.mark.parametrize("protobuf", [False, True])
+@pytest.mark.parametrize("entry_fee", [.01, 0.])
+def test_official_historical_fee_uses_owned_governor_after_restart(
+    local_component, monkeypatch, protobuf, entry_fee,
+):
+    from test_official_sdk_commission_presence import offline_fee_decoder
+    from test_standalone_pmh_late_fill_protection import positive_fee_native_source
+    from test_trade_lifecycle_engine import FEE_NOW, _apply_native_fee, _native_fee_case
+
+    prior = local_component(enrolled=False)
+    h = _native_fee_case((prior.lifecycle, prior.storage), monkeypatch, fees=(None, None))
+
+    class CurrencyClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return FEE_NOW if tz is None else FEE_NOW.astimezone(tz)
+
+    with offline_fee_decoder(h.client, monkeypatch, server_version=180) as decoder:
+        for event, amount in zip(h.events, (entry_fee, .02)):
+            decoder.deliver(amount, protobuf=protobuf, exec_id=event.execution_id)
+        source = positive_fee_native_source(
+            SimpleNamespace(native_client=h.client, life=SimpleNamespace(clock=CurrencyClock)),
+            monkeypatch,
+        )
+        h.currency = h.client.account_currency_snapshot(expected_account=ACCOUNT, timeout_seconds=.1)
+        assert h.currency.status == "COMPLETE" and h.currency.currency == "USD"
+        assert h.currency.cleanup_complete and len(source.requests) == len(source.cancels) == 1
+        assert _apply_native_fee(h)["total_commission"] == pytest.approx(entry_fee + .02)
+
+    trade = prior.lifecycle.get_trade(h.root)
+    assert trade.quantity_open == 0 and trade.gross_realized_pnl == pytest.approx(-.25)
+    assert len(prior.storage.fetch_trade_lifecycle_events()) == 3
+    local_component.close(prior)
+    current = local_component()
+    assert current.storage.run_id != prior.storage.run_id
+    _assert_historical_fee_governor(
+        prior, current, at=FEE_NOW + timedelta(seconds=120), replace_governor=entry_fee > 0,
+    )
     assert mutations() == dict(place=0, modify=0, cancel=0)

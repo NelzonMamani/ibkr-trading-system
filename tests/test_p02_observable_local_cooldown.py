@@ -5,6 +5,7 @@ never certify broker-history coverage or authorize Core/native P02 admission.
 """
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
+from importlib.metadata import version
 import json
 from types import SimpleNamespace as NS
 
@@ -18,6 +19,7 @@ from src.core.daily_risk_governor import DailyRiskGovernor
 from src.core.engines.trade_lifecycle_engine import TradeLifecycleEngine
 from src.execution.execution_engine import ExecutionEngine
 from src.execution.execution_providers import IbkrExecutionProvider
+from src.ibkr.sdk_profile import LEGACY_SDK_VERSION
 from src.storage.storage_engine import StorageEngine
 from test_ibkr_cached_client_access import (
     native_execution_client, _native_contract, _native_execution,
@@ -268,6 +270,7 @@ def test_current_and_prior_run_entries_share_original_local_timing(local_compone
     assert current.lifecycle.get_trade("PRIOR-P02") is None
 
 
+@pytest.mark.skipif(version("ibapi") != LEGACY_SDK_VERSION, reason="Legacy historical fee producer")
 @pytest.mark.parametrize("fee_case,total", [("positive", .03), ("known_zero", .02)])
 def test_actual_durable_fee_history_uses_owned_governor_day_policy(
         local_component, monkeypatch, fee_case, total):
@@ -298,28 +301,33 @@ def test_actual_durable_fee_history_uses_owned_governor_day_policy(
         assert actual.quantity_open == 0 and actual.gross_realized_pnl == pytest.approx(-.25)
         assert len(h.storage.fetch_trade_lifecycle_events()) == 3
     local_component.close(prior)
-    # The new source owns an empty native cache; historical auxiliary fees are
-    # read without copying prior runtime fee latches or adopting native orders.
-    current = local_component()
-    assert current.lifecycle.native_fee_feedback_snapshot(now=FEE_NOW, max_age_seconds=15)["required"] is False
+    _assert_historical_fee_governor(
+        prior, local_component(), at=FEE_NOW + timedelta(seconds=120),
+        replace_governor=fee_case == "positive",
+    )
+    assert len(source.requests) == len(source.cancels) == 1
+
+
+def _assert_historical_fee_governor(prior, current, *, at, replace_governor):
+    # A fresh cache reads historical auxiliary fees without copying prior
+    # runtime fee latches or adopting native orders.
+    assert current.lifecycle.native_fee_feedback_snapshot(now=at, max_age_seconds=15)["required"] is False
     _settle(current)
-    value = _observe(current, at=FEE_NOW + timedelta(seconds=120))
+    value = _observe(current, at=at)
     assert value["available"] and value.local_condition_satisfied, value["findings"]
     assert value["timing"] == "EMPTY_LOCAL" and value["findings"] == ()
     assert value.admission_authorized is False
-    if fee_case == "positive":
+    if replace_governor:
         current.engine.daily_risk_governor = DailyRiskGovernor(storage_engine=prior.storage,
             trade_lifecycle_engine=current.lifecycle, provider=current.engine._provider)
     else:
         current.engine.daily_risk_governor = None
-    assert not current.engine.revalidate_p02_local_cooldown(value,
-        assessed_at=FEE_NOW + timedelta(seconds=120))
+    assert not current.engine.revalidate_p02_local_cooldown(value, assessed_at=at)
     unavailable = current.engine.observe_p02_local_cooldown(identity=current.identity,
-        context_fingerprint=value.context_fingerprint, assessed_at=FEE_NOW + timedelta(seconds=120))
+        context_fingerprint=value.context_fingerprint, assessed_at=at)
     assert not unavailable["available"] and not unavailable.local_condition_satisfied
     assert "P02_LOCAL_DAILY_GOVERNOR_OWNER_UNAVAILABLE" in unavailable["findings"]
     assert unavailable.admission_authorized is False
-    assert len(source.requests) == len(source.cancels) == 1
 
 
 @pytest.mark.parametrize("callback", ["execution", "status", "error"])
