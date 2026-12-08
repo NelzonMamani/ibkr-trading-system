@@ -77,6 +77,28 @@ def test_genuine_complete_policy_approval_and_mapping_retains_own_contract():
     assert not intent.synthetic
 
 
+@pytest.mark.parametrize("value", [True, [], {}, "duck"])
+def test_runner_rejects_non_snapshot_without_consuming_valid_row(value, capsys):
+    set_config_overrides({"SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "LIVE_EXECUTION_PROBE_MODE": False})
+    if value == "duck":
+        value = SimpleNamespace(**vars(MarketSnapshot(symbol="BAD", bid=109.99, ask=110.01, last=110.,
+            asof_utc=NOW, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE")))
+    invalid = facts(candidate(symbol="BAD"), snapshot=value)
+    assert invalid.source_fact_errors == ("INVALID_SNAPSHOT",)
+    assert invalid.last == 0.0 and not invalid.quote_time_valid
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[candidate(symbol="BAD"), candidate(symbol="GOOD")],
+        snapshots={"BAD": value}, session_label="RTH", timestamp_utc=NOW.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert intents == []
+    output = capsys.readouterr().out
+    assert "symbol=BAD decision=SKIP reason=INVALID_PRICE_OR_SYMBOL" in output
+    assert "symbol=GOOD decision=SKIP reason=MACRO_EVENT_STATE_UNKNOWN" in output
+
+
 def long_candidate(**changes):
     values = dict(last_price=90., bid=89.99, ask=90.01, rejection_wick_up_flag=False,
                   failed_breakout_up_flag=False, rejection_wick_down_flag=True)
