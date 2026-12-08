@@ -39,7 +39,8 @@ def benchmark_facts(facts):
         prices = ("bid", "ask", "last", "close")
         quote = replace(
             facts.quote, symbol=symbol, close=facts.quote.last, volume=None, client_id=71, connection_epoch=2,
-            asof_utc=END + timedelta(seconds=.35), market_data_type_received_at_utc=END + timedelta(seconds=.1),
+            asof_utc=END + timedelta(seconds=.35), received_at_utc=END + timedelta(seconds=.2),
+            market_data_type_received_at_utc=END + timedelta(seconds=.1),
             market_data_type_confirmation_source="IBKR_MARKET_DATA_TYPE_CALLBACK",
             request_started_at_utc=at(.05), snapshot_completed_at_utc=at(.25), request_completed_at_utc=at(.3),
             completion_reason="snapshot_end", field_availability={**dict.fromkeys(prices, True), "volume": False},
