@@ -34,7 +34,7 @@ from src.strategies.common.synthetic_watchlist import first_synthetic_watchlist_
 from src.strategies.volatility_expansion.strategy_policy_v2 import POLICY_V2
 
 
-_REPLAY_COIL = RangeMeasurementSpec(confirmation_window_bars=2)
+_REPLAY_RECTANGLE = RangeMeasurementSpec(confirmation_window_bars=2)
 
 
 @dataclass(frozen=True)
@@ -47,6 +47,11 @@ class VolatilityExpansionReplayCandidate(IntradayReplayCandidate):
 @dataclass(frozen=True)
 class VolatilityExpansionCoilReplayCandidate(VolatilityExpansionReplayCandidate):
     """Measure a six-bar compression coil before confirming a local expansion break."""
+
+
+@dataclass(frozen=True)
+class VolatilityExpansionRangeReplayCandidate(VolatilityExpansionReplayCandidate):
+    """Require directional expansion through a completed local rectangle."""
 
 
 @dataclass(frozen=True)
@@ -66,7 +71,7 @@ class VolatilityExpansionStrategy(BaseStrategy):
     def __init__(self) -> None:
         self._replay_session: str | None = None
         self._replay_entries: set[int] = set()
-        self._coil_pattern = RangeBreakoutPattern(measurement_policy=_REPLAY_COIL)
+        self._rectangle_pattern = RangeBreakoutPattern(measurement_policy=_REPLAY_RECTANGLE)
         self._flag_pattern = BullFlagPattern()
 
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
@@ -145,7 +150,8 @@ class VolatilityExpansionStrategy(BaseStrategy):
                 or any(bar.volume <= 0 for bar in baseline)
                 or current.volume <= sum(bar.volume / length for bar in baseline)):
             return None
-        family = "SF_VOLATILITY_EXPANSION"
+        local_range = isinstance(replay, VolatilityExpansionRangeReplayCandidate)
+        family = "SF_RANGE_EXPANSION" if local_range else "SF_VOLATILITY_EXPANSION"
         detected = detect_setup_family(family, SetupContext(
             candles=bars[-(length + 1):], indicators={"avg_range": reference_range},
         ))
@@ -182,20 +188,23 @@ class VolatilityExpansionStrategy(BaseStrategy):
             anchor, stop = pattern.trigger_level, pattern.stop_level
             trigger_id = "XL_FLAG_BREAK"
             structural_levels = {"flag_resistance": anchor}
-        elif coil:
-            family = "SF_COMPRESSION_COIL"
-            if (length != _REPLAY_COIL.formation_bars or current.close <= current.open
-                    or not detect_setup_family(family, SetupContext(candles=baseline)).detected):
+        elif coil or local_range:
+            if length != _REPLAY_RECTANGLE.formation_bars or current.close <= current.open:
                 return None
+            if coil:
+                family = "SF_COMPRESSION_COIL"
+                if not detect_setup_family(family, SetupContext(candles=baseline)).detected:
+                    return None
             pattern = confirmed_rectangle_break(
-                self._coil_pattern, bars=bars, symbol=row.symbol, spread=quote.ask - quote.bid,
+                self._rectangle_pattern, bars=bars, symbol=row.symbol, spread=quote.ask - quote.bid,
                 assessed_at=assessed_at,
             )
             if pattern is None:
                 return None
             anchor, stop = pattern.trigger_level, pattern.stop_level
-            trigger_id, pattern_name = "XL_RANGE_BREAK", "Compression Coil Expansion"
-            structural_levels = {"coil_high": anchor}
+            trigger_id = "XL_RANGE_BREAK"
+            pattern_name = "Compression Coil Expansion" if coil else "Local Range Expansion"
+            structural_levels = {"coil_high" if coil else "range_high": anchor}
         else:
             anchor, stop = prior_hod, min(bar.low for bar in baseline)
             setup = {
@@ -257,6 +266,9 @@ class VolatilityExpansionStrategy(BaseStrategy):
         elif (intent.setup_family_id, intent.trigger_id) == ("SF_COMPRESSION_COIL", "XL_RANGE_BREAK"):
             failure_level = metadata.get("coil_high")
             failure_reason = "REPLAY_COIL_RESISTANCE_LOSS"
+        elif (intent.setup_family_id, intent.trigger_id) == ("SF_RANGE_EXPANSION", "XL_RANGE_BREAK"):
+            failure_level = metadata.get("range_high")
+            failure_reason = "REPLAY_LOCAL_RANGE_RESISTANCE_LOSS"
         elif (intent.setup_family_id, intent.trigger_id) == ("SF_VOLATILITY_EXPANSION", "XL_HOD_BREAK"):
             failure_level = metadata.get("prior_hod")
             failure_reason = "REPLAY_EXPANSION_FAILURE"
