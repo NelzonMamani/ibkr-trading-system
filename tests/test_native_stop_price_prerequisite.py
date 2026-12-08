@@ -1943,12 +1943,16 @@ def test_pristine_first_sdk_bootstrap_preserves_real_scope_and_retained_reset_cl
 
 @pytest.mark.parametrize('fault',['manual_connected','manual_server','manual_account','epoch','boolean_epoch',
     'boolean_client','attempted','disabled','reader','decoder','worker','connection','queue','queued','optimized'])
-def test_pristine_first_sdk_bootstrap_rejects_unproved_initial_state(monkeypatch,tmp_path,fault):
+def test_pristine_first_sdk_bootstrap_rejects_unproved_initial_state(
+    monkeypatch, tmp_path, no_external_activity, fault,
+):
     from queue import Queue
     from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
+    from src.config import runtime_config
     f=_pristine_first_sdk_functions()
     monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-rejected-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    monkeypatch.setattr(runtime_config, "_resolve_runtime_authority", lambda: ("PAPER", True))
+    client=IbkrClient('127.0.0.1',7497,999,1,'LIVE',False)
     if fault=='manual_connected':client.isConnected=lambda:True
     elif fault=='manual_server':client.serverVersion_=151
     elif fault=='manual_account':client._managed_accounts=['SYNTHETIC_TEST']
@@ -1965,9 +1969,12 @@ def test_pristine_first_sdk_bootstrap_rejects_unproved_initial_state(monkeypatch
     elif fault=='queued':client.msg_queue.put(b'unprovided')
     elif fault=='optimized':f.namespace['sys']=NS(flags=NS(optimize=1))
     previous=EClient.connect
-    with pytest.raises(f.Denied):f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
+    reason = "OPTIMIZED_FIXTURE_UNSUPPORTED" if fault == "optimized" else "PRISTINE"
+    with pytest.raises(f.Denied, match=f"^PRISTINE_FIRST_SDK_BOOTSTRAP:{reason}$"):
+        f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
     assert EClient.connect is previous
     assert client._commission_connection_attempts==(1 if fault=='attempted' else 0)
+    assert no_external_activity == []
 
 
 @pytest.mark.parametrize('phase',[0,1,2,3])
