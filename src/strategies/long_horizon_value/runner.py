@@ -5,6 +5,7 @@ Orchestrator calls this runner; it emits TradeIntents only.
 
 from __future__ import annotations
 
+import math
 from typing import Iterable
 
 from src.config.runtime_config import RunMode
@@ -144,8 +145,9 @@ class LongHorizonValueRunner:
             return intents, []
 
         policy_model = POLICY_V2.long_horizon_capital_allocation
-        risk_model = POLICY_V2.risk_model
-        max_position_pct = float(risk_model.max_position_pct)
+        portfolio_constraints = POLICY_V2.long_horizon_portfolio_constraints
+        max_position_pct = min(POLICY_V2.risk_model.max_position_pct, portfolio_constraints.max_single_position_pct)
+        max_new_allocation_pct = portfolio_constraints.max_new_allocation_pct
         tier_order = tuple(str(tier).upper() for tier in policy_model.conviction_tiers)
         tier_target_weights = {str(tier).upper(): float(weight) for tier, weight in policy_model.tier_target_weights.items()}
         default_tier = tier_order[-1] if tier_order else ""
@@ -160,12 +162,17 @@ class LongHorizonValueRunner:
             target_weight = tier_target_weights.get(tier, tier_target_weights.get(default_tier, 0.0))
             target_weight = min(float(target_weight), max_position_pct)
             existing_position_weight = self._resolve_existing_position_weight(context=context, symbol=getattr(intent, "symbol", None))
+            if existing_position_weight is None:
+                reports.append({"status": "INVALID_EXISTING_POSITION_WEIGHT",
+                                "symbol": getattr(intent, "symbol", None), "action": action})
+                continue
+            remaining_weight = max(target_weight - existing_position_weight, 0.0)
 
             if action == "BUY" or existing_position_weight <= 0.0:
-                tranche_weight = 0.5 * target_weight
+                proposed_weight = 0.5 * target_weight
             else:
-                remaining_weight = max(target_weight - existing_position_weight, 0.0)
-                tranche_weight = remaining_weight / 3.0
+                proposed_weight = remaining_weight / 3.0
+            tranche_weight = min(proposed_weight, remaining_weight, max_new_allocation_pct)
 
             setattr(intent, "target_weight", float(target_weight))
             setattr(intent, "proposed_tranche_weight", float(tranche_weight))
@@ -342,7 +349,7 @@ class LongHorizonValueRunner:
         return str(payload or default_tier).upper()
 
     @staticmethod
-    def _resolve_existing_position_weight(*, context, symbol: str | None) -> float:
+    def _resolve_existing_position_weight(*, context, symbol: str | None) -> float | None:
         if isinstance(context, dict):
             payload = context.get("existing_position_weight", 0.0)
         else:
@@ -354,10 +361,13 @@ class LongHorizonValueRunner:
             else:
                 payload = payload.get("default", 0.0)
 
+        if isinstance(payload, bool):
+            return None
         try:
-            return float(payload)
-        except (TypeError, ValueError):
-            return 0.0
+            weight = float(payload)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return weight if math.isfinite(weight) and 0.0 <= weight <= 1.0 else None
 
     @staticmethod
     def _symbol_of(row: object) -> str | None:
