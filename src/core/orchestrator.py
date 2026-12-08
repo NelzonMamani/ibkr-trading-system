@@ -4578,12 +4578,15 @@ class CoreOrchestrator:
             print("[ROSS][TRIGGER_PIPELINE] ACTIVE")
             pipeline_trace("STRUCTURE")
             print("[STRATEGY_RUNNER] invoking RossMomentumStrategyV1")
+            # Mean Reversion tests quote freshness at the decision, after
+            # collecting scanner and snapshot evidence for this cycle.
+            assessment_at = datetime.now(timezone.utc) if strategy_key == "mean_reversion" else cycle_started_at
             strategy_output = self.strategy_runner.process(
                 strategy_key=strategy_key,
                 watchlist=strategy_inputs,
                 snapshots=snapshots_by_symbol,
                 session_label=session_label,
-                timestamp_utc=cycle_started_at.isoformat(),
+                timestamp_utc=assessment_at.isoformat(),
                 mode=self.run_mode,
                 session_phase=session_phase,
                 execution_allowed=session_execution_allowed,
