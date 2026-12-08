@@ -1,4 +1,6 @@
 """Deterministic production admission controls. No acquisition or natural claims."""
+from collections import namedtuple
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 
@@ -913,3 +915,52 @@ def test_manual_fallback_rejects_foreign_or_causally_invalid_snapshot(changes):
     valid, = freshness.filter_quote_rows([manual], snapshots={"AEMD": snapshot}, stage="setup_handoff")
     assert valid.quote_evidence["timestamp_utc"] == NOW.isoformat()
     assert manual.quote_evidence is None
+
+
+@dataclass(frozen=True)
+class IncompleteManualRow:
+    symbol: str
+    watchlist_source: str
+
+
+@pytest.mark.parametrize("row_type", [
+    IncompleteManualRow,
+    namedtuple("ManualTuple", ["symbol", "watchlist_source"]),
+])
+def test_ross_runner_keeps_next_manual_row_when_quote_cannot_be_attached(row_type, monkeypatch, capsys):
+    from src.strategies import ross_momentum_strategy_v1 as runtime
+    from src.strategy.strategy_runner import StrategyRunner
+
+    invalid = row_type("INVALID", "MANUAL_FOCUS")
+    control = NS(symbol="CONTROL", watchlist_source="MANUAL_FOCUS", quote_evidence=None)
+    snapshots = {
+        row.symbol: MarketSnapshot(
+            symbol=row.symbol, bid=4.99, ask=5.01, last=5.0,
+            asof_utc=NOW, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE",
+        )
+        for row in (invalid, control)
+    }
+    evaluated = []
+
+    def no_setup(*, symbol, **_):
+        evaluated.append(symbol)
+        return None, ()
+
+    monkeypatch.setattr(runtime, "build_runtime_pattern_inputs", no_setup)
+    set_config_overrides({
+        "SELECTED_STRATEGY": "ross_momentum", "ROSS_MOMENTUM_STRATEGY_ENABLED": True,
+        "ROSS_VALIDATION_OVERRIDE_ENABLED": False, "LIVE_EXECUTION_PROBE_MODE": False,
+        "RUN_MODE": "READ_ONLY",
+    })
+    try:
+        runner = StrategyRunner()
+        assert runner.process(
+            strategy_key="ross_momentum", watchlist=[invalid, control], snapshots=snapshots,
+            session_label="RTH_OPEN", timestamp_utc=NOW.isoformat(),
+            mode=RunMode.READ_ONLY, session_phase="RTH_OPEN",
+        ) == []
+    finally:
+        set_config_overrides(None)
+    assert evaluated == ["CONTROL"]
+    assert control.quote_evidence is None
+    assert "symbol=INVALID reason=INVALID_QUOTE_ROW" in capsys.readouterr().out

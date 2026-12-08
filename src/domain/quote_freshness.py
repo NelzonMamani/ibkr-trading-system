@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import copy
+from dataclasses import is_dataclass, replace
 from datetime import datetime, timezone
 
 from src.config.config_resolver import get_config
@@ -176,12 +178,10 @@ def filter_quote_rows(rows, *, stage, rejection_reasons=None, snapshots=None):
             continue
         evidence = selection_quote_evidence(row, (snapshots or {}).get(symbol))
         reason = evidence_rejection(evidence)
-        if reason is None:
-            stored_evidence = (row.get('quote_evidence') if isinstance(row, Mapping)
-                               else getattr(row, 'quote_evidence', None))
-            if stored_evidence is None:
-                from copy import copy
-                from dataclasses import is_dataclass, replace
+        stored_evidence = (row.get('quote_evidence') if isinstance(row, Mapping)
+                           else getattr(row, 'quote_evidence', None))
+        if reason is None and stored_evidence is None:
+            try:
                 if isinstance(row, Mapping):
                     row = {**row, 'quote_evidence': evidence}
                 elif is_dataclass(row):
@@ -189,6 +189,9 @@ def filter_quote_rows(rows, *, stage, rejection_reasons=None, snapshots=None):
                 else:
                     row = copy(row)
                     row.quote_evidence = evidence
+            except (AttributeError, TypeError, ValueError):
+                reason = 'INVALID_QUOTE_ROW'
+        if reason is None:
             accepted.append(row)
         else:
             symbol = symbol.upper()
