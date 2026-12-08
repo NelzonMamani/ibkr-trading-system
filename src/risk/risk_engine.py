@@ -6,6 +6,7 @@ Phase 4: Minimal live-capable scaffolding with highly constrained, conservative 
 
 import os
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Optional, List, Tuple
 
 from src.core.engines.trade_lifecycle_engine import TradeLifecycleEngine
@@ -95,6 +96,13 @@ def validate_order(order, portfolio) -> ValidationResult:
         return Reject("DAILY_LOSS_LIMIT")
 
     return Accept()
+
+
+@dataclass(frozen=True)
+class SimulationRiskAssessment:
+    qualified: bool
+    max_simulated_quantity: int
+    reason_codes: tuple[str, ...]
 
 
 class RiskEngine:
@@ -355,8 +363,8 @@ class RiskEngine:
                 reasons.append("RISK_PROFILE_DAILY_MAX_TRADES")
         return reasons
 
-    def _session_gate(self, run_mode: RunMode) -> Tuple[str, List[str], bool]:
-        session = get_current_market_session()
+    def _session_gate(self, run_mode: RunMode, *, assessed_at: datetime | None = None) -> Tuple[str, List[str], bool]:
+        session = get_current_market_session() if assessed_at is None else get_current_market_session(assessed_at)
         active_sessions = [str(value).upper() for value in get_config("ACTIVE_SESSIONS")]
         # THA is authoritative for time eligibility; risk no longer blocks by session.
         should_gate = False
@@ -619,6 +627,23 @@ class RiskEngine:
         risk_multiplier: float | None = None,
         paper_capital: PaperEntryCapital | None | object = _PAPER_CAPITAL_NOT_REQUESTED,
     ) -> RiskDecision:
+        return self._evaluate_trade_intent(trade_intent, risk_multiplier=risk_multiplier, paper_capital=paper_capital)
+
+    def assess_simulated_trade_intent(self, trade_intent: TradeIntent, *, assessed_at: datetime) -> SimulationRiskAssessment:
+        """Run normal sizing and vetoes for a synthetic replay with execution blocked."""
+        if not isinstance(assessed_at, datetime) or assessed_at.utcoffset() is None:
+            raise ValueError("Simulation risk assessment requires a timezone-aware replay time")
+        assessed = self._evaluate_trade_intent(trade_intent, simulation_time=assessed_at)
+        return SimulationRiskAssessment(assessed.allowed, assessed.max_position_size, tuple(assessed.risk_reasons))
+
+    def _evaluate_trade_intent(
+        self,
+        trade_intent: TradeIntent,
+        *,
+        risk_multiplier: float | None = None,
+        paper_capital: PaperEntryCapital | None | object = _PAPER_CAPITAL_NOT_REQUESTED,
+        simulation_time: datetime | None = None,
+    ) -> RiskDecision:
         """
         Evaluate a TradeIntent using deterministic, conservative rules.
 
@@ -628,7 +653,11 @@ class RiskEngine:
 
         print(f"[RISK] Evaluating TradeIntent for symbol={trade_intent.symbol}")
         run_mode = RunMode(get_config("RUN_MODE_EFFECTIVE"))
-        now = utc_now()
+        simulation_assessment = simulation_time is not None
+        if simulation_assessment and (run_mode != RunMode.SIM or trade_intent.synthetic is not True
+                                     or getattr(trade_intent, "force_execute", False)):
+            raise ValueError("Simulation risk assessment requires an unforced synthetic SIM intent")
+        now = simulation_time if simulation_assessment else utc_now()
         timestamp = now.isoformat()
         execution_enabled = bool(get_config("EXECUTION_ENABLED_EFFECTIVE"))
         decision_id = getattr(trade_intent, "decision_id", None)
@@ -638,7 +667,8 @@ class RiskEngine:
         relationship_scaling = bool(relationship_manager and relationship_manager.is_relationship_add(trade_intent)
             and existing_relationship_trade and existing_relationship_trade.strategy_name == trade_intent.strategy_name
             and existing_relationship_trade.quantity == relationship_manager.snapshot_positions()[trade_intent.symbol].quantity)
-        session_label, active_sessions, session_blocked = self._session_gate(run_mode)
+        session_label, active_sessions, session_blocked = (self._session_gate(run_mode, assessed_at=simulation_time)
+                                                           if simulation_assessment else self._session_gate(run_mode))
         open_positions = self.trade_registry.count_active()
         max_open_positions = int(get_config("RISK_MAX_OPEN_POSITIONS"))
         total_exposure = self._total_exposure()
@@ -680,6 +710,8 @@ class RiskEngine:
             "execution_enabled": execution_enabled,
             "run_mode": run_mode.value,
         }
+        if simulation_assessment:
+            evaluated_limits["simulation_assessment"] = True
         if capital_rejection or (account_bound and available_capital == 0):
             reason = capital_rejection or "INSUFFICIENT_CAPITAL"
             decision = RiskDecision(
@@ -913,7 +945,7 @@ class RiskEngine:
         data_quality_causes = data_quality_blocking_causes(data_quality_flags)
         no_trade_contexts = evaluate_no_trade_contexts(
             run_mode=run_mode,
-            execution_enabled=execution_enabled,
+            execution_enabled=execution_enabled or simulation_assessment,
             session_blocked=session_blocked,
             broker_readonly=get_ibkr_readonly_enabled(),
             circuit_breaker_tripped=self.stop_controller.is_breaker_tripped(),
@@ -1432,7 +1464,7 @@ class RiskEngine:
             overall_action="ALLOW" if allowed else "BLOCK",
             decision_code="APPROVE" if allowed else "REJECT",
             risk_reasons=[],
-            execution_blocked=not allowed,
+            execution_blocked=simulation_assessment or not allowed,
             run_mode=run_mode.value,
             evaluated_limits=evaluated_limits,
             timestamp=timestamp,
