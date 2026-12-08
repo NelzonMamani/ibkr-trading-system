@@ -3423,11 +3423,18 @@ def test_controlled_paper_cash_spend_and_final_limit_refuse_without_native_entry
     monkeypatch.setenv('ROSS_PAPER_EXCLUSIVE_START_ATTESTED', '1')
     fee_validity = {"valid_until": "2026-10-20T13:36:00Z"} if early_fee_end else {}
     _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch, cash=cash, **fee_validity)
-    database = tmp_path / 'cash-only.sqlite3'
-    shutil.copyfile(runtime_schema_template, database)
-    path = tmp_path / 'cash-only.json'
-    path.write_text(json.dumps(facts, default=str), encoding='utf-8')
-    report = run_native_core_cold_start(database, path, tmp_path / 'cash-only-child')
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    if require_supported_sdk() == OFFICIAL_SDK_VERSION:
+        from test_official_sdk_paper_lifecycle import _run_modern_tape
+
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database = tmp_path / 'cash-only.sqlite3'
+        shutil.copyfile(runtime_schema_template, database)
+        path = tmp_path / 'cash-only.json'
+        path.write_text(json.dumps(facts, default=str), encoding='utf-8')
+        report = run_native_core_cold_start(database, path, tmp_path / 'cash-only-child')
     assert report['constructor_complete'] and not report.get('harness_exception'), report
     assert not report.get('cycle_exception') and len(report['cycles']) == 1, report
     cycle = report['cycles'][0]
