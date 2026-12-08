@@ -11,6 +11,7 @@ from src.config.runtime_config import RunMode
 from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
+from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbols
 
 
 class TrendFollowingClassicStrategy(BaseStrategy):
@@ -22,15 +23,6 @@ class TrendFollowingClassicStrategy(BaseStrategy):
 
     def evaluate_exit_signals(self, active_trades: List, current_tick: int) -> List[ExitSignal]:
         return []
-
-    @staticmethod
-    def _extract_symbols(watchlist: List[object]) -> List[str]:
-        symbols: List[str] = []
-        for entry in watchlist:
-            symbol = entry.get("symbol") if isinstance(entry, dict) else getattr(entry, "symbol", None)
-            if symbol:
-                symbols.append(str(symbol).upper())
-        return sorted(set(symbols))
 
     @staticmethod
     def _stable_seed(text: str) -> int:
@@ -52,7 +44,7 @@ class TrendFollowingClassicStrategy(BaseStrategy):
         return fast, slow
 
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
-        symbols = self._extract_symbols(watchlist)
+        symbols = synthetic_watchlist_symbols(watchlist)
         if not symbols:
             return []
         if mode != RunMode.SIM:
