@@ -1652,13 +1652,20 @@ def test_pristine_fresh_process_first_cycle_reaches_actual_readonly_risk(
         reassessment, monkeypatch, tmp_path, capsys, no_external_activity, runtime_schema_template):
     """New process proof; no retained native permission or prepared decision."""
     import json, shutil
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
     facts = _pristine_native_cycle_facts(reassessment,monkeypatch,tmp_path)
-    database = tmp_path / 'pristine-first-cycle.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path = tmp_path / 'pristine-first-cycle-facts.json'
-    path.write_text(json.dumps(facts, default=str))
-    report = run_native_core_cold_start(database, path, tmp_path / 'pristine-first-cycle-child')
+    if require_supported_sdk() == OFFICIAL_SDK_VERSION:
+        from test_official_sdk_paper_lifecycle import _official_readonly_child_source, _run_modern_tape
+
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts,
+                                  adapt_source=_official_readonly_child_source)
+    else:
+        database = tmp_path / 'pristine-first-cycle.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path = tmp_path / 'pristine-first-cycle-facts.json'
+        path.write_text(json.dumps(facts, default=str))
+        report = run_native_core_cold_start(database, path, tmp_path / 'pristine-first-cycle-child')
     summary = {key: report.get(key) for key in ('constructor_exception', 'harness_exception',
         'cycle_exception', 'stage', 'supervisor', 'evidence_dir')}
     assert report.get('constructor_complete') and report.get('cycle_attempted'), summary
