@@ -1441,28 +1441,70 @@ def test_full_core_cold_start_corrupt_records_remain_unresolved(reassessment,mon
     assert report['supervisor']['reaped'] and not report['supervisor']['timed_out']
 
 
-def test_full_core_no_retained_native_state_preserves_real_startup_control(runtime_schema_template,tmp_path):
-    import json,shutil
+def _empty_cold_start_inputs(runtime_schema_template, tmp_path):
+    import json
+    import shutil
+
+    database = tmp_path / "empty-core.sqlite3"
+    shutil.copyfile(runtime_schema_template, database)
+    path = tmp_path / "empty-facts.json"
+    path.write_text(json.dumps(dict(positions=[], open_orders=[], cycles=0)), encoding="utf-8")
+    return database, path
+
+
+@pytest.fixture
+def official_cold_start_transport(monkeypatch):
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+    import test_startup_recovery_and_stop_protection as joined
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _official_child_source
+
+        monkeypatch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD",
+                            _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD))
+    return official
+
+
+def test_full_core_no_retained_native_state_preserves_real_startup_control(
+        runtime_schema_template, tmp_path, official_cold_start_transport):
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    database=tmp_path/'empty-core.sqlite3';shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'empty-facts.json';path.write_text(json.dumps(dict(positions=[],open_orders=[],cycles=0)))
+
+    database, path = _empty_cold_start_inputs(runtime_schema_template, tmp_path)
     report=run_native_core_cold_start(database,path,tmp_path/'empty-child')
     assert report['constructor_complete'],report.get('constructor_exception') or report.get('harness_exception')
     state=report['after_constructor']
     assert state['startup_recovery_state']=='RECOVERY_COMPLETE' and not state['native_quarantined']
     assert state['native_state'] is None and not report['sdk_attempts'] and not report['network_attempts']
+    assert not report['wire_attempts']
+    assert report['supervisor']['returncode'] == 0 and not report['supervisor']['timed_out']
     assert not report['cycle_attempted']  # Constructor control, NOT a new admission proof.
     assert report['supervisor']['reaped'] and report['cleanup']['live_threads']==[]
 
 
-def test_full_core_child_failure_and_timeout_are_owned_and_reaped(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
+def test_full_core_child_failure_and_timeout_are_owned_and_reaped(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity,
+        runtime_schema_template, official_cold_start_transport):
     import sqlite3
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    h,request,life,database,path=retained_native_cold_start_case(reassessment,monkeypatch,tmp_path,capsys)
+
+    if official_cold_start_transport:
+        # Reaching the supervisor fault needs a valid native endpoint and a DB,
+        # but does not require dispatching a multi-unit seed order.
+        database, path = _empty_cold_start_inputs(runtime_schema_template, tmp_path)
+    else:
+        _, _, _, database, path = retained_native_cold_start_case(reassessment, monkeypatch, tmp_path, capsys)
     failed=run_native_core_cold_start(database,path,tmp_path/'failed-child',fault='constructor_failure')
     assert not failed['constructor_complete'] and 'SYNTHETIC_EXTERNAL_MANAGER_FACTORY_FAILURE' in str(failed['constructor_exception'])
     assert failed['supervisor']['reaped'] and failed['supervisor']['pipes_closed']
-    timed=run_native_core_cold_start(database,path,tmp_path/'timed-child',fault='timeout',timeout=3)
+    # The official SDK may take longer to import on the Windows runner. The
+    # child's deliberate 30-second timeout still exceeds either budget.
+    timeout = 12 if official_cold_start_transport else 3
+    timed = run_native_core_cold_start(database, path, tmp_path / "timed-child", fault="timeout", timeout=timeout)
+    if official_cold_start_transport:
+        assert timed["stage"] == "SUPERVISION_TIMEOUT_BEFORE_CORE_CONSTRUCTION"
+    assert not timed["network_attempts"] and not failed["network_attempts"]
+    assert not failed["sdk_attempts"] and not failed["wire_attempts"]
     assert timed['supervisor']['timed_out'] and timed['supervisor']['reaped'] and timed['supervisor']['pipes_closed']
     assert timed['supervisor']['child_pid_matched'] and timed['supervisor']['child_parent_matched']
     assert not timed.get('sdk_attempts') and not timed.get('wire_attempts')

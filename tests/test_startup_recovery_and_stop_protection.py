@@ -2675,10 +2675,16 @@ def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,
     # Retain the exact launched source alongside its existing private evidence.
     child_source = evidence_dir / 'native-core-child.py'
     child_source.write_text(_NATIVE_CORE_COLD_START_CHILD, encoding='utf-8')
+    launch_options = {}
+    if os.name == 'nt' and sys.prefix != sys.base_prefix:
+        # The Windows venv executable starts the actual interpreter as a child.
+        # Use the same venv metadata with the interpreter as the process we own.
+        env['__PYVENV_LAUNCHER__'] = sys.executable
+        launch_options['executable'] = sys._base_executable
     process = subprocess.Popen([sys.executable, str(child_source),
         str(database_path), str(facts_path), str(report_path), str(fault)],
         cwd=sandbox, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding='utf-8')
+        text=True, encoding='utf-8', **launch_options)
     timed_out = False
     supervisor_errors = []
     stdout = stderr = ''
@@ -2739,6 +2745,7 @@ def test_native_core_child_absolute_offline_guard_blocks_fake_backends(monkeypat
         captured_argv.extend(argv)
         captured.update(kwargs['env'])
         captured_stdio['encoding'] = kwargs.get('encoding')
+        captured_stdio['executable'] = kwargs.get('executable')
         raise CapturedEnvironment()
     facts = tmp_path / 'guard-facts.json'
     facts.write_text('{}')
@@ -2755,6 +2762,11 @@ def test_native_core_child_absolute_offline_guard_blocks_fake_backends(monkeypat
         str((tmp_path / 'capture-env' / 'child-report.json').resolve()), 'none']
     assert child_source.read_text(encoding='utf-8') == _NATIVE_CORE_COLD_START_CHILD
     assert len(subprocess.list2cmdline(captured_argv)) < 32767
+    if os.name == 'nt' and sys.prefix != sys.base_prefix:
+        assert captured_stdio['executable'] == sys._base_executable
+        assert captured['__PYVENV_LAUNCHER__'] == sys.executable
+    else:
+        assert captured_stdio['executable'] is None
     backends = tmp_path / 'fake-backends'
     backends.mkdir()
     (backends / 'socket.py').write_text("""import sys
