@@ -359,8 +359,9 @@ def test_official_sdk_pmh_restart_keeps_owned_protection_quarantined(
     assert no_external_activity == []
 
 
-def test_official_sdk_pmh_restart_refuses_filled_stop_status_without_execution(
-        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+@pytest.mark.parametrize("include_execution", [False, True], ids=["status-only", "matching-execution"])
+def test_official_sdk_pmh_restart_keeps_stop_callbacks_quarantined(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, include_execution):
     import test_startup_recovery_and_stop_protection as joined
 
     original, root, inputs = _seed_official_pmh_protected_restart(
@@ -381,6 +382,15 @@ def test_official_sdk_pmh_restart_refuses_filled_stop_status_without_execution(
     )
     inputs.update(positions=[], open_orders=[], callbacks={str(stop_id): status},
                   paper_order_status_protobuf=True, inspect_committed_accounting=True)
+    if include_execution:
+        inputs["cold_stop_execution"] = {
+            "contract": stop["contract"],
+            "execution": dict(orderId=stop_id, execId="offline-restart-stop-fill", time=inputs["now"],
+                              acctNumber=inputs["account"], exchange=stop["contract"]["exchange"],
+                              side="SLD", price=status["avgFillPrice"], avgPrice=status["avgFillPrice"],
+                              permId=status["permId"], clientId=status["clientId"],
+                              orderRef=stop_order["orderRef"], shares="1", cumQty="1"),
+        }
     seed = tmp_path / "official-ordinary.sqlite3"
     seed_bytes = seed.read_bytes()
     database = tmp_path / "status-only.sqlite3"
@@ -389,6 +399,20 @@ def test_official_sdk_pmh_restart_refuses_filled_stop_status_without_execution(
     path.write_text(json.dumps(inputs), encoding="utf-8")
 
     restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    if include_execution:
+        restart_source = _replace_once(restart_source, "    apply_callback_frames(facts)\n", """
+    apply_callback_frames(facts)
+    from decimal import Decimal
+    from ibapi.execution import Execution
+    supplied = facts['cold_stop_execution']
+    contract = Contract()
+    for name, value in supplied['contract'].items():
+        setattr(contract, name, value)
+    execution = Execution()
+    for name, value in supplied['execution'].items():
+        setattr(execution, name, Decimal(value) if name in {'shares', 'cumQty'} else value)
+    official_execution(-1, contract, execution)
+""")
     with monkeypatch.context() as patch:
         patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
         report = joined.run_native_core_cold_start(database, path, tmp_path / "status-only-child")
@@ -396,9 +420,13 @@ def test_official_sdk_pmh_restart_refuses_filled_stop_status_without_execution(
         "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor")}
     assert report["constructor_complete"] and report["constructor_count"] == 1, summary
     assert not report.get("harness_exception") and not report.get("cycle_exception"), summary
-    assert report["official_decoder_callbacks"] == [
+    expected_callbacks = [
         dict(kind="status", order_id=stop_id, format="protobuf", has_perm_id=True),
     ]
+    if include_execution:
+        expected_callbacks.append(dict(kind="execution", order_id=stop_id))
+        assert f"event=execDetails order_id={stop_id} exec_id=offline-restart-stop-fill" in report["stdout"]
+    assert report["official_decoder_callbacks"] == expected_callbacks
     assert f"event=orderStatus order_id={stop_id} status=Filled" in report["stdout"]
     assert not report["cached_order_status_reads"]
     assert not report["official_encoded_orders"]
