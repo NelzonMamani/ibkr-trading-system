@@ -168,8 +168,9 @@ def test_real_p02_adapter_outputs_obey_existing_e22_budget():
     ({"last": None}, "INSUFFICIENT_DATA_LAST"),
     ({"bid": None}, "INCOMPLETE_SNAPSHOT_QUOTE"),
     ({"ask": None}, "INCOMPLETE_SNAPSHOT_QUOTE"),
+    ({"data_quality_flags": ("MD_TIMEOUT",)}, "DATA_QUALITY_BLOCKED:MD_TIMEOUT"),
 ])
-def test_p02_adapter_refuses_foreign_or_partial_snapshot(snapshot_changes, reason, capsys):
+def test_p02_adapter_refuses_unusable_snapshot(snapshot_changes, reason, capsys):
     configure("statistical_intraday_momentum")
     snapshot = MarketSnapshot(**{
         "symbol": "TEST", "con_id": 42, "last": 110., "bid": 109.99, "ask": 110.01,

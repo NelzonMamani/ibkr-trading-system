@@ -152,6 +152,8 @@ def decide_trade_intent(
 ) -> tuple[TradeIntent | None, list[str]]:
     reasons: list[str] = []
     flags = list(candidate.data_quality_flags or [])
+    if snapshot is not None:
+        flags.extend(snapshot.data_quality_flags or ())
     if flags:
         blocked_flags = _blocked_data_quality_flags(flags, mode)
         if blocked_flags:
