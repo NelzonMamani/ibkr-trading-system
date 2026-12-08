@@ -28,7 +28,8 @@ class IntradayReplayCandidate:
 
     @property
     def symbol(self) -> str:
-        return self.candidate.symbol
+        symbol = getattr(self.candidate, "symbol", None)
+        return symbol if isinstance(symbol, str) and symbol.strip() else ""
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,8 @@ def fresh_trigger_bar_end(bar: Candle, evidence: ReplayReceiptTimes, assessed_at
 def validate_replay_evidence(
         replay: IntradayReplayCandidate, snapshot: MarketSnapshot | None, *,
         assessed_at: datetime, spread_max_pct: float) -> ReplayReceiptTimes | None:
+    if not replay.symbol:
+        return None
     row, history = replay.candidate, replay.history
     con_id = row.con_id
     if (type(con_id) is not int or con_id <= 0 or row.data_quality_ok is not True
