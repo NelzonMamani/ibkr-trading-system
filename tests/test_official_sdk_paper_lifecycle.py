@@ -313,43 +313,6 @@ def _external_inventory_tape(source):
                             contract.symbol, contract.conId, contract.secType = row.symbol, row.con_id, 'STK'
                         from decimal import Decimal
                         client.positionMulti(request_id, row.account, '', contract, Decimal(str(row.position)), row.avgCost)""")
-    source = _replace_once(source, "    positions = [NS(**row) for row in facts.get('positions', [])]", """
-    from src.adapters.brokers.ibkr import open_order_observer
-    open_order_observer.datetime = Clock
-    report['external_order_reads'] = []
-    def connect_observer(observer):
-        if (observer.host, observer.port, observer.client_id, observer.readonly_enabled) != ('127.0.0.1', 7497, 72, True):
-            raise ForbiddenExternalIO('UNSUPPLIED_DEDICATED_OBSERVER')
-        from ibapi.client import EClient, OUT
-        observer.setConnState(EClient.CONNECTED)
-        observer.conn = NS(isConnected=lambda: True)
-        observer.clientId, observer.serverVersion_ = observer.client_id, 180
-        observer._thread = NS(is_alive=lambda: True)
-        observer._position_transport_available = True
-        observer.managedAccounts(account)
-        def reply(code, *args):
-            if isinstance(code,str):
-                code = int(code.split('\\0',1)[0])
-            if code != OUT.REQ_ALL_OPEN_ORDERS:
-                raise ForbiddenExternalIO('UNSUPPLIED_DEDICATED_ORDER_REQUEST')
-            report['external_order_reads'].append(int(code))
-            if facts.get('paper_external_case') == 'other_client_order':
-                from decimal import Decimal
-                from ibapi.order import Order
-                from ibapi.order_state import OrderState
-                contract = Contract()
-                contract.symbol, contract.conId, contract.secType = 'TESTA', 71001, 'STK'
-                order = Order()
-                order.account, order.clientId, order.permId = account, 18, 91009
-                order.action, order.orderType, order.totalQuantity = 'BUY', 'LMT', Decimal('1')
-                state = OrderState()
-                state.status = 'Submitted'
-                observer.openOrder(19, contract, order, state)
-            observer.openOrderEnd()
-        observer.sendMsg = reply
-    open_order_observer.AccountOpenOrderObserver.connect = connect_observer
-    open_order_observer.AccountOpenOrderObserver.disconnect = lambda observer: observer.reset()
-    positions = [NS(**row) for row in facts.get('positions', [])]""")
     return _replace_once(source, "    report['stage'] = 'COMPLETE'\nexcept BaseException as exc:", """
     if facts.get('paper_external_case') == 'round_trip':
         truth = core._latest_position_truth_snapshot
@@ -365,6 +328,29 @@ def _external_inventory_tape(source):
             core.execution_engine.shutdown()
     report['stage'] = 'COMPLETE'
 except BaseException as exc:""")
+
+
+@pytest.mark.parametrize("order_read", [1, 2], ids=["startup", "final-entry"])
+def test_official_sdk_flat_ross_rejects_another_clients_working_order(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, order_read):
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
+    facts["foreign_order_on_read"] = order_read
+    facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:1]
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+
+    assert len(report["account_order_reads"]) == order_read
+    assert not report["official_encoded_orders"]
+    assert not report["synthetic_memory_dispatches"]
+    assert not any(row["mutation"] for row in report["wire_attempts"])
+    assert no_external_activity == []
+    if order_read == 1:
+        assert report["after_constructor"]["startup_recovery_result"]["reason"] == "PAPER_RELEASE_ACCOUNT_ORDERS_PRESENT"
+        assert not report["risk_evaluations"]
+    else:
+        assert any(row["decision"]["allowed"] for row in report["risk_evaluations"])
+        cycle, = report["cycles"]
+        assert any(row["payload"].get("reason") == "PAPER_RELEASE_ACCOUNT_ORDERS_PRESENT" for row in cycle["events"])
+        assert not cycle["engine"]["native_orders"] and cycle["engine"]["capital_reserved"] == 0
 
 
 @pytest.mark.parametrize("case", ["round_trip", "insufficient_cash", "other_client_order"])
@@ -384,16 +370,18 @@ def test_official_sdk_paper_preserves_reviewed_fractional_inventory(
     for step in facts["paper_cycle_steps"]:
         step["positions"] += rows
     facts["paper_external_case"] = case
+    if case == "other_client_order":
+        facts["foreign_order_on_read"] = 1
     if case != "round_trip":
         facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:1]
     report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts,
                               adapt_source=_external_inventory_tape)
     if case == "other_client_order":
-        assert len(report["external_order_reads"]) == 1
+        assert len(report["account_order_reads"]) == 1
         assert report["after_constructor"]["startup_recovery_result"]["reason"] == "PAPER_RELEASE_ACCOUNT_ORDERS_PRESENT"
         assert not report["official_encoded_orders"]
     elif case == "insufficient_cash":
-        assert len(report["external_order_reads"]) == 1
+        assert len(report["account_order_reads"]) == 1
         decision, = [row["decision"] for row in report["risk_evaluations"]]
         assert not decision["allowed"] and decision["reason_code"] == "PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT"
         assert not report["official_encoded_orders"]
@@ -401,7 +389,7 @@ def test_official_sdk_paper_preserves_reviewed_fractional_inventory(
         entry, stop = report["official_encoded_orders"]
         assert (entry["role"], stop["role"], entry["con_id"], stop["con_id"], stop["parent_id"]) == (
             "entry", "stop", 123, 123, entry["native_id"])
-        assert len(report["external_order_reads"]) == 3
+        assert len(report["account_order_reads"]) == 3
         assert report["external_shutdown"] == dict(ready=True, gate="PAPER_RELEASE_SHUTDOWN_FILL_CLOSED")
         expected_positions = [[row["con_id"], row["quantity"]] for row in baseline]
         assert report["external_after_round_trip"] == dict(status="HEALTHY", positions=expected_positions,

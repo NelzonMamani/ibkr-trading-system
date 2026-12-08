@@ -268,7 +268,8 @@ class PaperRelease:
             client.register_reconciliation_callback(self._observe)
             self.scope = scope
         all_orders = None
-        if self.external_inventory is not None and (not require_recovery or final_entry):
+        # A clean position snapshot can coexist with another client's working order.
+        if not require_recovery or final_entry:
             all_orders = self.observe_account_orders(client)
             if all_orders.rows:
                 self.rejection = "PAPER_RELEASE_ACCOUNT_ORDERS_PRESENT"
@@ -322,7 +323,7 @@ class PaperRelease:
                 self._check(client, engine, datetime.now(timezone.utc))
                 if self.external_inventory is not None and not _fresh(positions.completed_at):
                     raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
-                if self.external_inventory is not None and not _fresh(orders_observed_at):
+                if not _fresh(orders_observed_at):
                     raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE")
                 self._entry_con_id = con_id
                 self.attempted = True

@@ -1,5 +1,5 @@
 from contextlib import ExitStack, closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 import os
@@ -257,6 +257,14 @@ def engine(monkeypatch):
                            _failsafe_block_new_entries=False, _native_quarantined=False)
 
 
+@pytest.fixture
+def clean_account_observer(monkeypatch):
+    def observe(gate, client):
+        return SimpleNamespace(rows=(), completed_at=datetime.now(timezone.utc))
+
+    monkeypatch.setattr(paper_release.PaperRelease, "observe_account_orders", observe)
+
+
 def test_release_default_and_attestation(monkeypatch):
     monkeypatch.delenv("ROSS_PAPER_RELEASE_ENABLED", raising=False)
     assert paper_release.PaperRelease.from_environment(RunMode.READ_ONLY, False, []) is None
@@ -310,6 +318,27 @@ def test_legacy_positions_latch_refusal(engine, quantity):
     client.rows = ()
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_START_NOT_FLAT"):
         gate.check_start(client, engine, datetime.now(timezone.utc))
+
+
+@pytest.mark.parametrize("boundary", ["startup", "entry"])
+def test_flat_paper_refuses_an_order_from_another_client(engine, monkeypatch, boundary):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    foreign_order = SimpleNamespace(client_id=18)
+    monkeypatch.setattr(gate, "observe_account_orders", lambda _: SimpleNamespace(
+        rows=(foreign_order,), completed_at=datetime.now(timezone.utc)))
+
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_ACCOUNT_ORDERS_PRESENT"):
+        if boundary == "startup":
+            gate.check_start(client, engine, datetime.now(timezone.utc), require_recovery=False)
+        else:
+            request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None, quantity=1,
+                                      stop_loss_price=10, take_profit_price=None)
+            order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
+            gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
+                           datetime.now(timezone.utc), engine)
+
+    assert not client.orders and not gate.attempted
 
 
 @pytest.fixture
@@ -424,7 +453,7 @@ def test_final_check_refuses_observed_change(engine, change, reason):
         gate.check_start(client, engine, datetime.now(timezone.utc))
 
 
-def test_final_boundary_consumes_only_one_attempt(engine):
+def test_final_boundary_consumes_only_one_attempt(engine, clean_account_observer):
     gate = paper_release.PaperRelease("DU100")
     client = Client()
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
@@ -441,7 +470,7 @@ def test_final_boundary_consumes_only_one_attempt(engine):
         gate.authorize(request, client, contract, order, datetime.now(timezone.utc), engine)
 
 
-def test_unexpected_activity_between_prepare_and_wire_blocks_entry(engine):
+def test_unexpected_activity_between_prepare_and_wire_blocks_entry(engine, clean_account_observer):
     gate = paper_release.PaperRelease("DU100")
     client = Client()
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
@@ -455,7 +484,23 @@ def test_unexpected_activity_between_prepare_and_wire_blocks_entry(engine):
     assert not gate.attempted
 
 
-def test_exclusive_start_does_not_enter_generic_adoption_or_repair(engine):
+def test_flat_paper_requires_fresh_account_orders_at_dispatch(engine, clean_account_observer, monkeypatch):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
+                              quantity=1, stop_loss_price=10, take_profit_price=None)
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
+    consume = gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
+                             datetime.now(timezone.utc), engine)
+    future = datetime.now(timezone.utc) + timedelta(
+        seconds=paper_release.get_ibkr_snapshot_max_age_seconds() + 1)
+    monkeypatch.setattr(paper_release, "datetime", SimpleNamespace(now=lambda _: future))
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE"):
+        consume()
+    assert not gate.attempted
+
+
+def test_exclusive_start_does_not_enter_generic_adoption_or_repair(engine, clean_account_observer):
     from src.core.active_trade_registry import ActiveTradeRegistry
     from src.execution.startup_recovery_authority import StartupRecoveryAuthority
 
