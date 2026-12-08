@@ -11,7 +11,7 @@ from typing import Iterable
 from src.config.runtime_config import RunMode
 from src.core.take_profit_authority import TakeProfitAuthority
 from src.domain.market_snapshot import MarketSnapshot
-from src.domain.quote_freshness import TIME_REJECTIONS, quote_time_rejection
+from src.domain.quote_freshness import TIME_REJECTIONS, evidence_rejection, quote_time_rejection
 from src.models.data_models import TradeIntent
 from src.scanner.result_models import CandidateMetrics
 from src.strategy_portfolio.contracts import StrategyIdentity
@@ -155,6 +155,8 @@ def decide_trade_intent(
     strategy_name: str,
     trader_type: str,
 ) -> tuple[TradeIntent | None, list[str]]:
+    if snapshot is not None and not isinstance(snapshot, MarketSnapshot):
+        return None, ["INVALID_SNAPSHOT"]
     reasons: list[str] = []
     flags: list[str] = []
     for source_flags in (
@@ -186,13 +188,7 @@ def decide_trade_intent(
             or not all(isinstance(flag, str) for flag in retained_flags)
         ):
             return None, ["INVALID_QUOTE_EVIDENCE"]
-        rejected_times = sorted(TIME_REJECTIONS.intersection(retained_flags or ()))
-        if rejected_times:
-            return None, [f"QUOTE_EVIDENCE_BLOCKED:{','.join(rejected_times)}"]
-        rejection = quote_time_rejection(
-            retained_evidence.get("timestamp_utc"), retained_evidence.get("timestamp_source"),
-            now=assessed_at,
-        )
+        rejection = evidence_rejection(retained_evidence, now=assessed_at)
         if rejection:
             return None, [f"QUOTE_EVIDENCE_BLOCKED:{rejection}"]
 
