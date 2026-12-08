@@ -24,6 +24,9 @@ def paper_sdk(monkeypatch):
         EXECUTION_ENABLED=True, EXECUTION_ENABLED_EFFECTIVE=True, IBKR_READONLY_ENABLED=False))
     monkeypatch.setattr(socket, "socket", no_socket)
     assert profile.require_supported_sdk() == profile.OFFICIAL_SDK_VERSION
+    # Keep the audit wrappers local to this fixture so later decoders can
+    # discover the original EWrapper callback objects.
+    monkeypatch.setattr(audit, "setattr", monkeypatch.setattr, raising=False)
     audit.install_sdk(EClient, EWrapper)
 
     class Connection:
