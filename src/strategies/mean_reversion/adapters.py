@@ -145,10 +145,16 @@ def build_scanner_facts(
         quote_time_valid = quote_time_valid and _valid_quote_time(retained_evidence, assessed)
     if snapshot is None:
         supplied_spread = getattr(candidate, "spread", None)
-        if supplied_spread is not None and (
-                _safe_float(supplied_spread) is None or supplied_spread <= 0 or
-                (spread is not None and not quote_spread_consistent(bid, ask, supplied_spread))):
-            errors.append("INVALID_OR_CONFLICTING_SPREAD")
+        if supplied_spread is not None:
+            published_spread = _safe_float(supplied_spread)
+            if published_spread is None or published_spread <= 0:
+                errors.append("INVALID_OR_CONFLICTING_SPREAD")
+            elif spread is not None and not (
+                # Scanner rows publish ask minus bid rounded to four decimals.
+                published_spread == round(spread, 4)
+                or quote_spread_consistent(bid, ask, published_spread)
+            ):
+                errors.append("INVALID_OR_CONFLICTING_SPREAD")
     def status(name):
         value = getattr(candidate, name, None)
         if value is not None and type(value) is not bool:

@@ -307,6 +307,32 @@ def test_direct_policy_decimal_spread_is_not_rejected_for_binary_subtraction_err
     assert not decision(replace(measured, spread=0.01)).allowed
 
 
+def test_p03_runner_accepts_scanner_rounded_spread_and_rejects_conflicting_spread(monkeypatch, capsys):
+    from src.scanner.scanner_runner import _spread_values
+
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    bid, ask = 109.99, 110.010049
+    published_spread, _ = _spread_values(SimpleNamespace(bid=bid, ask=ask))
+    assert published_spread == 0.02 and published_spread != ask - bid
+    valid = candidate(bid=bid, ask=ask, spread=published_spread)
+    conflicting = candidate(symbol="BAD", bid=bid, ask=ask, spread=0.0201)
+    assert facts(valid).spread == ask - bid
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[conflicting, valid], snapshots={},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["MRV"]
+    assert "symbol=BAD decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("bad_marker", [
     {},
     {"volume_deceleration_flag": "false"},
