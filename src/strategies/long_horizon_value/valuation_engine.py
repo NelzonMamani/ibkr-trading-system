@@ -61,9 +61,9 @@ def compute_valuation_snapshot(
     weights = _resolve_weights(weights_payload=weights_payload, scenario_set=scenario_set)
     if weights is None:
         return None, ["scenario_weights"]
-    if any(weight > 0.0 and scenario not in filtered_intrinsic for scenario, weight in weights.items()):
+    if not weights.keys() <= filtered_intrinsic.keys():
         return None, ["intrinsic_value_by_symbol"]
-    weighted_intrinsic = sum(filtered_intrinsic[scenario] * weights[scenario] for scenario in filtered_intrinsic)
+    weighted_intrinsic = sum(filtered_intrinsic[scenario] * weight for scenario, weight in weights.items())
     if not isfinite(weighted_intrinsic):
         return None, ["weighted_intrinsic_value"]
 
@@ -117,7 +117,7 @@ def _resolve_weights(*, weights_payload, scenario_set: tuple[str, ...]) -> dict[
     total = sum(normalized_weights.values())
     if not isfinite(total) or total <= 0.0:
         return None
-    return {scenario: normalized_weights.get(scenario, 0.0) / total for scenario in scenario_set}
+    return {scenario: weight / total for scenario, weight in normalized_weights.items() if weight > 0.0}
 
 
 def _normalize_float_map(payload: dict) -> dict[str, float] | None:

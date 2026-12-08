@@ -181,6 +181,7 @@ def test_runner_preserves_finite_diagnostics_and_reports_unknown_unsupplied_pric
     ({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 1., "base": 2.}, "scenario_weights"),
     ({"BASE": 130., "BULL": 170.}, {"BASE": 1., "BEAR": 1.}, "intrinsic_value_by_symbol"),
     ({"BASE": 130., "BULL": 170.}, None, "intrinsic_value_by_symbol"),
+    ({"BASE": 130., "BULL": 170.}, {"BASE": 1e308, "BEAR": 5e-324}, "intrinsic_value_by_symbol"),
     ({"BASE": 130., "base": 140., "BEAR": 90., "BULL": 170.}, None, "intrinsic_value_by_symbol"),
 ])
 def test_p04_runner_refuses_unpriced_or_invalid_scenario_weights(intrinsic, weights, missing):
