@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -147,15 +147,39 @@ def main(argv=None):
             contents = json.dumps(candidate, indent=2) + "\n"
             if len(contents) > EXTERNAL_PAPER_INVENTORY_MAX_CHARS:
                 raise CaptureRefusal("PAPER_EXTERNAL_INVENTORY_NOT_ELIGIBLE")
-            # An exclusive create preserves any existing candidate, including
-            # one created while this observation was in flight.
+            # Publish the completed private file without replacing another
+            # observer's candidate if both finish at the same time.
+            staged = None
+            published = False
             try:
-                with target.open("x", encoding="utf-8", newline="\n") as output:
+                with NamedTemporaryFile(
+                    mode="w", encoding="utf-8", newline="\n", dir=directory,
+                    prefix=".ross-paper-inventory-", delete=False,
+                ) as output:
+                    staged = Path(output.name)
                     output.write(contents)
+                if os.name == "nt":
+                    os.rename(staged, target)  # Windows rename refuses an existing destination.
+                    staged = None
+                else:
+                    os.link(staged, target)
+                published = True
             except FileExistsError:
                 raise CaptureRefusal("PAPER_EXTERNAL_CANDIDATE_EXISTS") from None
             except OSError:
                 raise CaptureRefusal("PAPER_EXTERNAL_CANDIDATE_WRITE_FAILED") from None
+            finally:
+                if staged is not None:
+                    try:
+                        staged.unlink(missing_ok=True)
+                    except OSError:
+                        # Keep the destination untouched. It may already be
+                        # under review or belong to another observer.
+                        cleanup_status = (
+                            "PAPER_EXTERNAL_CANDIDATE_PUBLISHED_CLEANUP_FAILED"
+                            if published else "PAPER_EXTERNAL_CANDIDATE_CLEANUP_FAILED"
+                        )
+                        raise CaptureRefusal(cleanup_status) from None
         print(json.dumps(report, separators=(",", ":")))
         return 0 if report["status"] in {"PAPER_EXTERNAL_CANDIDATE_SAVED", "PAPER_EXTERNAL_ACCOUNT_FLAT"} else 2
     except CaptureRefusal as exc:
