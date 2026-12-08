@@ -126,3 +126,14 @@ def test_runner_preview_reports_ambiguous_existing_symbol_weight_without_sizing(
     assert result["trade_intents"] == []
     assert any(report["status"] == "INVALID_EXISTING_POSITION_WEIGHT" for report in result["reports"])
     assert all(report["status"] != "CAPITAL_ALLOCATION_SNAPSHOT" for report in result["reports"])
+
+
+@pytest.mark.parametrize("tier", ["unknown", "", False, {"AAPL": None}, {"default": "D"}])
+def test_runner_preview_reports_invalid_supplied_conviction_without_sizing(tier):
+    result = LongHorizonValueRunner().run({
+        "mode": "SIM", "watchlist": [{"symbol": "AAPL"}], "conviction_tier": tier,
+    })
+
+    assert result["trade_intents"] == []
+    assert any(report["status"] == "INVALID_CONVICTION_TIER" for report in result["reports"])
+    assert all(report["status"] != "CAPITAL_ALLOCATION_SNAPSHOT" for report in result["reports"])

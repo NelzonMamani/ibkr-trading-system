@@ -159,7 +159,10 @@ class LongHorizonValueRunner:
                 continue
 
             tier = self._resolve_conviction_tier(context=context, symbol=getattr(intent, "symbol", None), default_tier=default_tier)
-            target_weight = tier_target_weights.get(tier, tier_target_weights.get(default_tier, 0.0))
+            target_weight = tier_target_weights.get(tier)
+            if target_weight is None:
+                reports.append({"status": "INVALID_CONVICTION_TIER", "symbol": intent.symbol, "action": action})
+                continue
             target_weight = min(float(target_weight), max_position_pct)
             existing_position_weight = self._resolve_existing_position_weight(context=context, symbol=getattr(intent, "symbol", None))
             if existing_position_weight is None:
@@ -343,10 +346,10 @@ class LongHorizonValueRunner:
             payload = getattr(context, "conviction_tier", None)
 
         if isinstance(payload, dict):
-            if symbol and symbol in payload:
-                return str(payload[symbol]).upper()
-            return str(payload.get("default", default_tier)).upper()
-        return str(payload or default_tier).upper()
+            payload = payload.get(symbol, payload.get("default", default_tier))
+        elif payload is None:
+            return default_tier
+        return str(payload).upper()
 
     @staticmethod
     def _resolve_existing_position_weight(*, context, symbol: str | None) -> float | None:
