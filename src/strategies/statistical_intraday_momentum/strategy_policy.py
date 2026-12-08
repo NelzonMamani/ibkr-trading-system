@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from math import isclose, isfinite, ulp
 from typing import Iterable
 
 from src.config.runtime_config import RunMode
 from src.core.take_profit_authority import TakeProfitAuthority
 from src.domain.market_snapshot import MarketSnapshot
-from src.domain.quote_freshness import TIME_REJECTIONS
+from src.domain.quote_freshness import TIME_REJECTIONS, quote_time_rejection
 from src.models.data_models import TradeIntent
 from src.scanner.result_models import CandidateMetrics
 from src.strategy_portfolio.contracts import StrategyIdentity
@@ -147,6 +148,7 @@ def decide_trade_intent(
     *,
     candidate: CandidateMetrics,
     snapshot: MarketSnapshot | None,
+    assessed_at: datetime,
     policy: StatisticalIntradayMomentumPolicy,
     mode: RunMode,
     strategy_name: str,
@@ -183,6 +185,12 @@ def decide_trade_intent(
         rejected_times = sorted(TIME_REJECTIONS.intersection(retained_flags or ()))
         if rejected_times:
             return None, [f"QUOTE_EVIDENCE_BLOCKED:{','.join(rejected_times)}"]
+        rejection = quote_time_rejection(
+            retained_evidence.get("timestamp_utc"), retained_evidence.get("timestamp_source"),
+            now=assessed_at,
+        )
+        if rejection:
+            return None, [f"QUOTE_EVIDENCE_BLOCKED:{rejection}"]
 
     candidate_con_id = getattr(candidate, "con_id", None)
     if candidate_con_id is not None and (type(candidate_con_id) is not int or candidate_con_id <= 0):
@@ -197,6 +205,12 @@ def decide_trade_intent(
                 return None, ["UNVERIFIED_QUOTE_SECURITY"]
             if candidate_con_id != snapshot_con_id:
                 return None, ["FOREIGN_QUOTE_SECURITY"]
+        if snapshot.market_timestamp_utc is not None or snapshot.timestamp_source != "UNKNOWN":
+            rejection = quote_time_rejection(
+                snapshot.market_timestamp_utc, snapshot.timestamp_source, now=assessed_at,
+            )
+            if rejection:
+                return None, [f"QUOTE_EVIDENCE_BLOCKED:{rejection}"]
 
     last_price = snapshot.last if snapshot is not None else candidate.last_price
     if last_price is None:
