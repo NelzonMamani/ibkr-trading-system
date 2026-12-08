@@ -82,3 +82,30 @@ def test_local_range_rejects_unqualified_receipts(local_rectangle_expansion, fau
 def test_local_range_expansion_is_sim_only(local_rectangle_expansion, mode):
     replay, _, quote, now = local_rectangle_expansion
     assert not _dispatch(StrategyRunner(), replay, quote, now, mode=mode)
+
+
+@pytest.mark.parametrize("fault", [
+    "oversized_quote", "untyped_request", "untyped_contract", "noninteger_format", "request_before_trade",
+])
+def test_local_range_drops_malformed_evidence_without_disabling_valid_replay(local_rectangle_expansion, fault):
+    replay, _, quote, now = local_rectangle_expansion
+    candidate, snapshot = replay, quote
+    if fault == "oversized_quote":
+        snapshot = replace(quote, last=10**1000)
+    elif fault == "untyped_request":
+        candidate = replace(replay, history=replace(replay.history, request_spec={"format_date": 2}))
+    elif fault == "untyped_contract":
+        identity = {"symbol": replay.symbol, "con_id": replay.candidate.con_id}
+        candidate = replace(replay, history=replace(
+            replay.history, contract_identity=identity, dispatched_contract_identity=identity,
+        ))
+    elif fault == "noninteger_format":
+        request = replace(replay.history.request_spec, format_date=2.0)
+        candidate = replace(replay, history=replace(replay.history, request_spec=request))
+    else:
+        snapshot = replace(quote, request_completed_at_utc=quote.market_timestamp_utc - timedelta(microseconds=1))
+
+    runner = StrategyRunner()
+    assert not _dispatch(runner, candidate, snapshot, now)
+    intent, = _dispatch(runner, replay, quote, now)
+    assert intent.setup_family_id == "SF_RANGE_EXPANSION"
