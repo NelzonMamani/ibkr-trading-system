@@ -225,6 +225,9 @@ def decide_trade_intent(
     if reasons:
         return None, reasons
 
+    if not complete_quote:
+        return None, ["INCOMPLETE_CANDIDATE_QUOTE"]
+
     stop_distance = max(last_price * 0.01, 0.01)
     stop_loss_price = round(max(last_price - stop_distance, 0.01), 4)
     take_profit_price = TakeProfitAuthority.r_multiple_price(
