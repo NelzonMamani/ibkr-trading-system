@@ -25,12 +25,12 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
     @staticmethod
     def _candidate(entry: object) -> object:
         if isinstance(entry, dict):
-            relative_volume = entry.get("relative_volume")
             return SimpleNamespace(
                 symbol=entry.get("symbol"),
                 news_score=entry.get("news_score"),
                 pct_change=entry.get("pct_change"),
-                relative_volume=entry.get("rvol") if relative_volume is None else relative_volume,
+                relative_volume=entry.get("relative_volume"),
+                rvol=entry.get("rvol"),
             )
         return entry
 
@@ -45,10 +45,13 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
             symbol = getattr(candidate, "symbol", None)
             if not symbol:
                 continue
+            relative_volume = getattr(candidate, "relative_volume", None)
+            if relative_volume is None:
+                relative_volume = getattr(candidate, "rvol", None)
             measurements = (
                 getattr(candidate, "news_score", None),
                 getattr(candidate, "pct_change", None),
-                getattr(candidate, "relative_volume", None),
+                relative_volume,
             )
             if any(isinstance(value, bool) for value in measurements):
                 continue
