@@ -369,6 +369,38 @@ def test_p02_runner_revalidates_matching_snapshot_quote_time(offset, admitted, r
         assert f"QUOTE_EVIDENCE_BLOCKED:{reason}" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("fault", [None, "trade_after_return", "acquired_after_dispatch", "field_after_return"])
+def test_p02_runner_requires_coherent_matching_snapshot_receipts(fault, capsys):
+    from datetime import timedelta
+
+    configure("statistical_intraday_momentum", IBKR_SNAPSHOT_MAX_AGE_SECONDS=15)
+    assessed = datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc)
+    completed = assessed - timedelta(seconds=1)
+    changes = {
+        None: {},
+        "trade_after_return": {"market_timestamp_utc": completed + timedelta(microseconds=1)},
+        "acquired_after_dispatch": {"asof_utc": assessed + timedelta(microseconds=1)},
+        "field_after_return": {"field_received_at_utc": {"last": assessed.isoformat()}},
+    }
+    snapshot = MarketSnapshot(**{
+        "symbol": "TEST", "con_id": 42, "last": 110., "bid": 109.99, "ask": 110.01,
+        "asof_utc": assessed, "market_timestamp_utc": completed, "timestamp_source": "LAST_TRADE",
+        "request_started_at_utc": (completed - timedelta(seconds=1)).isoformat(),
+        "request_completed_at_utc": completed.isoformat(),
+        "field_received_at_utc": {"last": completed.isoformat()},
+        **changes[fault],
+    })
+    intents = StrategyRunner().process(
+        strategy_key="statistical_intraday_momentum",
+        watchlist=[eligible_candidate(con_id=42), eligible_candidate(symbol="NEXT")],
+        snapshots={"TEST": snapshot}, session_label="RTH", timestamp_utc=assessed.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == (["TEST", "NEXT"] if fault is None else ["NEXT"])
+    if fault is not None:
+        assert "QUOTE_EVIDENCE_BLOCKED:QUOTE_ACQUISITION_CLOCK_CONFLICT" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("row_type", [dict, SimpleNamespace])
 @pytest.mark.parametrize("flags", [["MD_STALE"], ["QUOTE_UNAVAILABLE"], True, ["MD_STALE", []]])
 def test_p02_runner_retains_scanner_quote_integrity_refusal(row_type, flags, capsys):
