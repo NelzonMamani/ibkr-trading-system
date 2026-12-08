@@ -14,7 +14,6 @@ from test_p02_observable_local_cooldown import (
     local_component, native_execution_client, no_external_activity, forbid_io,
     _reset_config, _observe, NOW,
 )
-from test_p02_local_native_guard import _source_request_encoder
 
 
 pytestmark = pytest.mark.skipif(version("ibapi") != "10.50.2", reason="Official local fee profile")
@@ -28,15 +27,7 @@ def modern_local_financial(local_component, monkeypatch, request):
     from ibapi.reader import EReader
     from src.adapters.brokers.ibkr import ibkr_client as native_module
 
-    def request_encoder(h, patch, requested, cancelled):
-        requests, cancels = _source_request_encoder(h, patch, requested, cancelled)
-        legacy_send = h.client.sendMsg
-        # Official legacy-wire encoder supplies opcode separately. Keep its
-        # actual encoder and the same no-network external request/cancel ACKs.
-        patch.setattr(h.client, "sendMsg", lambda opcode, message:
-            legacy_send(str(opcode) + "\0" + message))
-        return requests, cancels
-    fixture = _retained_financial_component(local_component, monkeypatch, request, request_encoder=request_encoder)
+    fixture = _retained_financial_component(local_component, monkeypatch, request)
     h = next(fixture)
     client = h.client
     client.serverVersion_ = 180
