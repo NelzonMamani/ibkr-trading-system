@@ -28,6 +28,11 @@ class OpeningDriveReplayCandidate(IntradayReplayCandidate):
     """An explicit SIM input for standalone Opening Drive."""
 
 
+@dataclass(frozen=True)
+class OpeningDriveRetestReplayCandidate(OpeningDriveReplayCandidate):
+    """Request the standalone SIM retest of a previously broken opening high."""
+
+
 class OpeningDriveStrategy(BaseStrategy):
     name = "OpeningDriveStrategy"
     trader_type = "OPENING_DRIVE"
@@ -132,9 +137,15 @@ class OpeningDriveStrategy(BaseStrategy):
             return None
         orh = max(bar.high for bar in frozen)
         orl = min(bar.low for bar in frozen)
+        retest = isinstance(replay, OpeningDriveRetestReplayCandidate)
+        if retest and len(subsequent) < 2:
+            return None
+        breakout_index = -2 if retest else -1
+        breakout = subsequent[breakout_index]
+        baseline_volume = sum(bar.volume / len(frozen) for bar in frozen)
         if (snapshot.bid <= orh or any(bar.low <= orl for bar in subsequent)
-                or any(bar.close > orh for bar in subsequent[:-1])
-                or last.volume <= sum(bar.volume for bar in frozen) / len(frozen)):
+                or any(bar.close > orh for bar in subsequent[:breakout_index])
+                or breakout.close <= orh or breakout.volume <= baseline_volume or last.volume <= baseline_volume):
             return None
         setup = {
             "setup_family_id": "OPENING_RANGE_BREAKOUT", "trigger_level": orh,
@@ -144,17 +155,19 @@ class OpeningDriveStrategy(BaseStrategy):
         }
         trigger, = TriggerEngine().evaluate_triggers(
             symbol=row.symbol, candles=list(history), levels={}, structure={}, setups=[setup])
-        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "XL_ORB_BREAK":
+        expected_trigger = "XL_ORB_RETEST" if retest else "XL_ORB_BREAK"
+        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != expected_trigger:
             return None
 
         target = snapshot.ask + replay.target_r * (snapshot.ask - orl)
         if not isfinite(target) or target <= snapshot.ask:
             return None
         self._replay_entries.add(con_id)
+        pattern_name = "Opening Range Retest" if retest else "Opening Range Breakout"
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.70,
-            rationale="Measured SIM opening-range break. Target and holding time are replay hypotheses.",
-            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="Opening Range Breakout",
+            rationale=f"Measured SIM {pattern_name}. Target and holding time are replay hypotheses.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=pattern_name,
             setup_family_id=setup["setup_family_id"], trigger_id=trigger["trigger_type"],
             decision_id=f"P05:{con_id}:{bar_end.isoformat()}", stop_loss_price=orl,
             take_profit_price=target, invalidation_level=orl,
@@ -162,6 +175,7 @@ class OpeningDriveStrategy(BaseStrategy):
                             "range_started_at_utc": frozen[0].timestamp.isoformat(),
                             "range_completed_at_utc": range_end.isoformat(),
                             "trigger_completed_at_utc": bar_end.isoformat(),
+                            "breakout_completed_at_utc": (breakout.timestamp + minute).isoformat(),
                             "opening_cutoff_utc": window.opening_end.isoformat(),
                             "replay_target_r": replay.target_r,
                             "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds()},
@@ -172,7 +186,7 @@ class OpeningDriveStrategy(BaseStrategy):
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
         """Choose an offline exit from a completed post-fill minute for this replay."""
-        if intent.strategy_name != self.name or intent.trigger_id != "XL_ORB_BREAK":
+        if intent.strategy_name != self.name or intent.trigger_id not in {"XL_ORB_BREAK", "XL_ORB_RETEST"}:
             return None
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
