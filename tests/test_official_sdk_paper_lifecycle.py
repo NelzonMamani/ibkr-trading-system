@@ -7,6 +7,7 @@ signature and public decoder. Every network entry remains denied by the same
 fresh-process guard. These are synthetic compatibility proofs, not readiness.
 """
 from contextlib import closing
+from copy import deepcopy
 from importlib.metadata import version
 import json
 import shutil
@@ -356,6 +357,108 @@ def test_official_sdk_pmh_restart_keeps_owned_protection_quarantined(
         assert supervisor["returncode"] == 0 and supervisor["reaped"] and supervisor["pipes_closed"], summary
         assert not supervisor["timed_out"] and not report["cleanup"]["live_threads"], summary
     assert no_external_activity == []
+
+
+def test_official_sdk_pmh_restart_quarantines_conflicting_broker_facts(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, baseline = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+    )
+    seed = tmp_path / "official-ordinary.sqlite3"
+    seed_bytes = seed.read_bytes()
+    database = tmp_path / "conflicting-copy.sqlite3"
+    shutil.copyfile(seed, database)
+    journal_tables = ("position_lifecycle_transitions", "trade_lifecycle_trades", "trade_lifecycle_events")
+    expected_journal = {table: original["database_final"][table] for table in journal_tables}
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+
+    def scenario(name, *, account=False, client=False, position=False, order=False):
+        supplied = deepcopy(baseline)
+        supplied["name"] = name
+        supplied_position, = supplied["positions"]
+        supplied_stop, = supplied["open_orders"]
+        if account:
+            supplied["account"] = "DU10002"
+            supplied_position["account"] = supplied["account"]
+            supplied_stop["order"]["account"] = supplied["account"]
+        if client:
+            supplied["client_id"] += 1
+            supplied_stop["order"]["clientId"] = supplied["client_id"]
+        if position:
+            supplied_position["position"] += 1
+        if order:
+            supplied_stop["orderId"] += 1000
+        return supplied
+
+    def assert_quarantined(state):
+        assert state["startup_recovery_state"] == "RECOVERY_FAILED"
+        assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+        assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+        assert not state["native_orders"] and not state["post_fill"] and not state["registry"]
+
+    def assert_journal(snapshot):
+        assert {table: snapshot[table] for table in journal_tables} == expected_journal
+
+    def restart(name, initial, scenarios):
+        inputs = dict(initial, cycle_scenarios=scenarios)
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(inputs), encoding="utf-8")
+        with monkeypatch.context() as patch:
+            patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+            report = joined.run_native_core_cold_start(database, path, tmp_path / f"child-{name}")
+        summary = {key: report.get(key) for key in (
+            "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor",
+        )}
+        assert report["constructor_complete"] and report["constructor_count"] == 1, summary
+        assert not report.get("constructor_exception") and not report.get("harness_exception"), summary
+        assert not report.get("cycle_exception") and not report.get("snapshot_exception"), summary
+        assert report["scenario_scope"] == "EXTERNAL_ADVERSITY_AFTER_ONE_FRESH_CONSTRUCTOR"
+        for key in ("account", "client_id"):
+            assert report["initial_external_scope"][key] == initial[key]
+        assert root in report["native_before"]["orders"]
+        assert_quarantined(report["after_constructor"])
+        assert_quarantined(report["after_cycle"])
+        assert report["native_before"] == report["native_after_constructor"] == report["native_after_cycle"]
+        for phase in ("database_before", "database_after_constructor", "database_after_cycle", "database_final"):
+            assert_journal(report[phase])
+
+        assert len(report["cycles"]) == 2 * len(scenarios)
+        for observed, expected in zip(report["scenarios"], scenarios, strict=True):
+            assert observed["name"] == expected["name"]
+            for key in ("account", "client_id", "positions", "open_orders"):
+                assert observed["applied_external_facts"][key] == expected[key]
+            assert len(observed["cycle_indices"]) == 2
+            for index in observed["cycle_indices"]:
+                cycle = report["cycles"][index - 1]
+                assert cycle["scenario"] == expected["name"] and not cycle["result"]
+                assert_quarantined(cycle["engine"])
+                assert_journal(cycle["database"])
+                assert cycle["native"] == report["native_before"]
+                assert cycle["sdk_attempts_after"] == cycle["cached_reads_after"] == 0
+
+        assert not report["registry"] and not report["cached_order_status_reads"]
+        assert not report["sdk_attempts"] and not report["wire_attempts"] and not report["network_attempts"]
+        assert not report["official_encoded_orders"]
+        assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+        supervisor = report["supervisor"]
+        assert supervisor["distinct_process"] and supervisor["child_pid_matched"]
+        assert supervisor["child_parent_matched"] and supervisor["reaped"] and supervisor["pipes_closed"]
+        assert supervisor["returncode"] == 0 and not supervisor["timed_out"], summary
+        assert not report["cleanup"]["live_threads"], summary
+        return report["pid"]
+
+    first = restart("individual-facts", baseline, [
+        scenario("matching"),
+        scenario("foreign-account", account=True),
+        scenario("foreign-client", client=True),
+        scenario("position-quantity", position=True),
+        scenario("stop-identity", order=True),
+    ])
+    combined = scenario("combined", account=True, client=True, position=True, order=True)
+    assert restart("fresh-conflict", combined, [combined]) != first
+    assert seed.read_bytes() == seed_bytes and no_external_activity == []
 
 
 @pytest.mark.parametrize("raw", ["{not-json", "null", "[]", "42", "{}"],
