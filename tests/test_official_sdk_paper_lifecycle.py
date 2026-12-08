@@ -669,7 +669,8 @@ def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
         ack, filled, repeated, *_ = facts["paper_cycle_steps"]
         repeated.update(name="REPLAY_WITHOUT_VERIFIED_STOP", open_orders=[], executions=filled["executions"])
         facts["paper_cycle_steps"] = [ack, filled, repeated]
-    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    with monkeypatch.context() as seed_patch:
+        report = _run_modern_tape(seed_patch, tmp_path, runtime_schema_template, facts)
     buy, stop = report["synthetic_memory_dispatches"]
     root = buy["root_id"]
     pending = buy["committed_before_ack"]["orders"][root]
@@ -696,6 +697,9 @@ def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
         assert not filled["engine"]["protection"][root]["protected"]
         assert "pending_initial_stop_identity" not in filled["native"]["orders"][root]
         assert all("broker_perm_id" not in order for order in filled["native"]["orders"].values())
+        if stop_observation == "missing" and not release:
+            _assert_unconfirmed_abcd_restart(monkeypatch, tmp_path, facts, report, root)
+        assert no_external_activity == []
         return
     protected, closed, replayed = later
     assert filled["engine"]["protection"][root]["protected"]
@@ -717,6 +721,59 @@ def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
     assert closed["database"]["trade_lifecycle_events"] == replayed["database"]["trade_lifecycle_events"]
     assert {row["kind"] for row in report["official_decoder_callbacks"]} == {"status", "open", "execution"}
     assert no_external_activity == []
+
+
+def _assert_unconfirmed_abcd_restart(monkeypatch, tmp_path, facts, original, root):
+    import test_startup_recovery_and_stop_protection as joined
+
+    # The broker fill was visible in the seed. Its unconfirmed stop prevented
+    # canonical accounting, so the retained order still needs reconciliation.
+    external = original["paper_external_steps"][-1]
+    position, = external["positions"]
+    assert position["position"] == 1 and not external["open_orders"]
+    pending = original["native_after_cycle"]["orders"][root]
+    assert pending["status"] == "DISPATCH_UNCERTAIN" and pending["filled"] == 0
+    assert not original["database_final"]["trade_lifecycle_events"]
+
+    seed = tmp_path / "official-ordinary.sqlite3"
+    seed_bytes = seed.read_bytes()
+    database = tmp_path / "unconfirmed-abcd.sqlite3"
+    shutil.copyfile(seed, database)
+    inputs = dict(now=external["now"], account=position["account"],
+                  client_id=facts["paper_memory_plan"]["client_id"], positions=[position],
+                  open_orders=[], cycles=2, config=facts["config"])
+    inputs["cycle_scenarios"] = [dict(inputs, name="unprotected-position")]
+    path = tmp_path / "unconfirmed-abcd.json"
+    path.write_text(json.dumps(inputs), encoding="utf-8")
+    with monkeypatch.context() as restart_patch:
+        source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+        restart_patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", source)
+        restarted = joined.run_native_core_cold_start(database, path, tmp_path / "unconfirmed-abcd-child")
+
+    summary = {key: restarted.get(key) for key in ("stage", "constructor_exception", "harness_exception",
+                                                    "cycle_exception", "supervisor")}
+    assert restarted["constructor_complete"] and not restarted.get("harness_exception"), summary
+    assert not restarted.get("cycle_exception"), summary
+    scenario, = restarted["scenarios"]
+    assert scenario["applied_external_facts"]["positions"] == [position]
+    assert not scenario["applied_external_facts"]["open_orders"]
+    assert restarted["native_before"]["orders"][root] == pending
+    assert restarted["native_before"] == restarted["native_after_constructor"] == restarted["native_after_cycle"]
+    assert len(restarted["cycles"]) == 2 and all(not cycle["result"] for cycle in restarted["cycles"])
+    for state in (restarted["after_constructor"], *(cycle["engine"] for cycle in restarted["cycles"])):
+        assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+        assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+        assert not state["native_orders"] and not state["position_records"] and not state["post_fill"]
+        assert not state["registry"] and not state["protection"]
+    for table in ("position_lifecycle_transitions", "trade_lifecycle_trades", "trade_lifecycle_events"):
+        assert original["database_final"][table] == restarted["database_final"][table]
+    assert not restarted["sdk_attempts"] and not restarted["wire_attempts"] and not restarted["network_attempts"]
+    assert not restarted["cached_order_status_reads"]
+    assert restarted["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+    supervisor = restarted["supervisor"]
+    assert supervisor["child_pid_matched"] and supervisor["child_parent_matched"] and supervisor["reaped"], summary
+    assert supervisor["returncode"] == 0 and supervisor["pipes_closed"] and not supervisor["timed_out"], summary
+    assert not restarted["cleanup"]["live_threads"] and seed.read_bytes() == seed_bytes
 
 
 @pytest.mark.parametrize("fault", ["missing", "wrong-id"])
