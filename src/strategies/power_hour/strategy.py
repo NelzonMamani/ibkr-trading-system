@@ -167,7 +167,7 @@ class PowerHourStrategy(BaseStrategy):
                 self._range_pattern, bars=bars, symbol=row.symbol, spread=snapshot.ask - snapshot.bid,
                 assessed_at=assessed_at,
             )
-            if pattern is None or current.low <= pattern.stop_level:
+            if pattern is None:
                 return None
             high, stop = pattern.trigger_level, pattern.stop_level
             trigger_id, name, confidence = "XL_RANGE_BREAK", "Range Expansion", measured.confidence
@@ -198,7 +198,7 @@ class PowerHourStrategy(BaseStrategy):
             if not trigger["trigger_ready_now"] or trigger["trigger_type"] != trigger_id:
                 return None
             setup_metadata = {"session_high": high}
-        if not stop < high < snapshot.bid:
+        if not stop < high < snapshot.bid or current.low <= stop:
             return None
         target = snapshot.ask + replay.target_r * (snapshot.ask - stop)
         if not isfinite(target) or target <= snapshot.ask:
