@@ -35,6 +35,10 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
         return entry
 
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
+        if mode != RunMode.SIM:
+            print("[EVENT][BLOCK] reason=NEWS_EVENT_UNVERIFIED")
+            return []
+
         intents: List[TradeIntent] = []
         for entry in watchlist:
             candidate = self._candidate(entry)
@@ -61,8 +65,9 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
                         direction="LONG",
                         strategy_name=self.name,
                         confidence=0.76,
-                        rationale="News shock continuation confirmed by price and relative volume.",
+                        rationale="Synthetic fixture: News shock continuation confirmed by price and relative volume.",
                         trader_type=self.trader_type,
+                        synthetic=True,
                     )
                 )
                 break
