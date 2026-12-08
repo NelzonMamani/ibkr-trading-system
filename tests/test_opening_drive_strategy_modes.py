@@ -54,16 +54,20 @@ def test_runner_distinguishes_the_opening_drive_simulation(mode: RunMode) -> Non
         set_config_overrides(None)
 
 
-@pytest.fixture
-def measured_opening(monkeypatch):
+def configure_measured_replay(monkeypatch, strategy_key):
     monkeypatch.setenv("TRADING_DEFAULT_CAPITAL", "1000")
     set_config_overrides({
-        "SELECTED_STRATEGY": "opening_drive", "RUN_MODE": "SIM", "LIVE_EXECUTION_PROBE_MODE": False,
+        "SELECTED_STRATEGY": strategy_key, "RUN_MODE": "SIM", "LIVE_EXECUTION_PROBE_MODE": False,
         "MARKET_SESSION_COVERAGE": json.dumps(receipt("2026-11-12", "2026-11-13")),
         "SESSION_PHASE_OVERRIDE": "", "RISK_PROFILE": "NORMAL",
         "RISK_MAX_POSITION_SIZE": 4,
         "FORCE_RISK_APPROVAL_FOR_TRADE_READY": False, "FORCE_EXECUTION_ON_TRADE_READY": False,
     })
+
+
+@pytest.fixture
+def measured_opening(monkeypatch):
+    configure_measured_replay(monkeypatch, "opening_drive")
     opened = datetime(2026, 11, 13, 14, 30, tzinfo=timezone.utc)
     acquired = opened + timedelta(minutes=6, seconds=2)
     bars = tuple(
