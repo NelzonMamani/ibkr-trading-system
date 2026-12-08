@@ -115,16 +115,22 @@ class VwapReclaimStrategy(BaseStrategy):
             return None
         previous, current = bars[-2:]
         trigger_completed = current.timestamp + minute
-        if (trigger_completed > evidence.history_completed_at or trigger_completed > evidence.quote_acquired_at
-                or current.volume < sum(bar.volume for bar in bars[:-1]) / (len(bars) - 1)):
+        trade_at = aware_time(snapshot.market_timestamp_utc)
+        if (not trigger_completed <= assessed_at < trigger_completed + minute
+                or trigger_completed > evidence.history_completed_at
+                or trade_at is None or trade_at < trigger_completed):
+            return None
+        prior_bars = bars[:-1]
+        if (any(bar.volume <= 0 for bar in prior_bars)
+                or current.volume <= sum(bar.volume / len(prior_bars) for bar in prior_bars)):
             return None
         # Freeze the session VWAP before the trigger bar can change the threshold.
-        levels = LevelEngine().compute_levels(row.symbol, bars[:-1], {"session": "RTH"}, {})
+        levels = LevelEngine().compute_levels(row.symbol, prior_bars, {"session": "RTH"}, {})
         anchor = levels["vwap"]
         if anchor is None or snapshot.bid <= anchor:
             return None
         setup = {
-            "setup_family_id": "VWAP_RECLAIM", "trigger_level": anchor,
+            "setup_family_id": "SF_VWAP_RECLAIM", "trigger_level": anchor,
             "stop_level": previous.low, "invalidation_level": previous.low,
             "source": "canonical_pattern_result",
             "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
