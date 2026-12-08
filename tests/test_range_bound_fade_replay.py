@@ -84,6 +84,23 @@ def test_fade_refuses_unqualified_range_or_reclaim(measured_fade, fault):
     assert _dispatch(StrategyRunner(), replay, quote, now) == []
 
 
+@pytest.mark.parametrize("symbol", [None, " ", 321, ["SYN"]])
+def test_measured_fade_refuses_invalid_symbol_and_keeps_the_next_row(measured_fade, symbol):
+    replay, _, quote, now = measured_fade
+    identity = replace(replay.history.contract_identity, symbol=symbol)
+    bad_history = replace(replay.history, contract_identity=identity, dispatched_contract_identity=identity)
+    bad = replace(replay, candidate=replace(replay.candidate, symbol=symbol), history=bad_history)
+    snapshots = {replay.symbol: quote}
+    if not isinstance(symbol, list):
+        snapshots[symbol] = replace(quote, symbol=symbol)
+
+    intents = StrategyRunner().process(
+        strategy_key="range_bound_fade", watchlist=[bad, replay], snapshots=snapshots,
+        session_label="RTH", timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    assert [intent.symbol for intent in intents] == [replay.symbol]
+
+
 @pytest.mark.parametrize("requested_quantity", [1, 4])
 def test_fade_replays_sweep_protection_and_midpoint_exit(measured_fade, requested_quantity):
     replay, _, quote, now = measured_fade
