@@ -119,10 +119,13 @@ def build_scanner_facts(
     spread = ask - bid if bid is not None and ask is not None else None
     retained_evidence = getattr(candidate, "quote_evidence", None)
     evidence = retained_evidence
-    if snapshot is not None:
+    candidate_id = getattr(candidate, "con_id", None)
+    if snapshot is None:
+        if candidate_id is not None and (type(candidate_id) is not int or candidate_id <= 0):
+            errors.append("UNVERIFIED_QUOTE_SECURITY")
+    else:
         if snapshot.symbol != getattr(candidate, "symbol", None):
             errors.append("FOREIGN_QUOTE_SYMBOL")
-        candidate_id = getattr(candidate, "con_id", None)
         snapshot_id = snapshot.con_id
         if candidate_id is not None or snapshot_id is not None:
             if (type(candidate_id) is not int or candidate_id <= 0
