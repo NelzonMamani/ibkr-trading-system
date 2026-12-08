@@ -7,7 +7,8 @@ from numbers import Real
 
 from src.domain.market_snapshot import MarketSnapshot
 from src.domain.quote_freshness import evidence_rejection, quote_evidence
-from src.ibkr.market_data_client import HistoricalDataResult
+from src.ibkr.market_data_client import HistoricalDataResult, HistoricalRequestSpec
+from src.market_data.candidate_identity import CandidateIdentity
 from src.market_data.session_pct_change import covered_opening_window, normalize_session_label
 from src.models.data_models import TradeIntent
 from src.scanner.result_models import CandidateMetrics
@@ -61,9 +62,9 @@ def opening_replay_window(assessed_at: datetime | None, session_label: str):
 def validate_replay_evidence(
         replay: IntradayReplayCandidate, snapshot: MarketSnapshot | None, *,
         assessed_at: datetime, spread_max_pct: float) -> ReplayReceiptTimes | None:
-    if not replay.symbol:
-        return None
     row, history = replay.candidate, replay.history
+    if not isinstance(row, CandidateMetrics) or not replay.symbol:
+        return None
     con_id = row.con_id
     if (type(con_id) is not int or con_id <= 0 or row.data_quality_ok is not True
             or row.data_quality_flags or row.data_integrity_flags
@@ -91,11 +92,14 @@ def validate_replay_evidence(
     identity, request = history.contract_identity, history.request_spec
     dispatched = aware_time(history.request_dispatched_at_utc)
     completed = aware_time(history.completed_at_utc)
-    if (identity is None or identity != history.dispatched_contract_identity
+    if (not isinstance(identity, CandidateIdentity)
+            or not isinstance(history.dispatched_contract_identity, CandidateIdentity)
+            or identity != history.dispatched_contract_identity
             or type(identity.con_id) is not int
             or (identity.symbol, identity.con_id, identity.sec_type, identity.currency) != (row.symbol, con_id, "STK", "USD")
-            or request is None or request.bar_size_setting != "1 min" or request.what_to_show != "TRADES"
-            or request.format_date != 2 or request.timestamp_semantics != "UTC_BAR_START"
+            or not isinstance(request, HistoricalRequestSpec)
+            or request.bar_size_setting != "1 min" or request.what_to_show != "TRADES"
+            or type(request.format_date) is not int or request.format_date != 2 or request.timestamp_semantics != "UTC_BAR_START"
             or request.keep_up_to_date is not False or dispatched is None or completed is None
             or not dispatched <= completed <= assessed_at or not all(isinstance(bar, Candle) for bar in history)
             or abcd_candle_rejection(history, observed_at_utc=completed, require_clock=True)):

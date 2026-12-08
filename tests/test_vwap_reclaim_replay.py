@@ -159,3 +159,30 @@ def test_measured_reclaim_refuses_invalid_symbol_without_losing_the_next_row(mea
         session_label="RTH", timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_OPEN",
     )
     assert [intent.symbol for intent in result] == [valid.symbol]
+
+
+@pytest.mark.parametrize("fault", ["candidate", "identity", "dispatch_identity", "request", "format"])
+def test_measured_reclaim_rejects_malformed_receipts_and_preserves_next_row(measured_reclaim, fault):
+    valid, quote, now = measured_reclaim
+    history = valid.history
+    candidate = valid.candidate
+    if fault == "candidate":
+        from types import SimpleNamespace
+        candidate = SimpleNamespace(symbol=valid.symbol)
+    elif fault == "identity":
+        identity = {"symbol": valid.symbol, "con_id": candidate.con_id}
+        history = replace(history, contract_identity=identity, dispatched_contract_identity=identity)
+    elif fault == "dispatch_identity":
+        history = replace(history, dispatched_contract_identity={"con_id": candidate.con_id})
+    elif fault == "request":
+        history = replace(history, request_spec={"bar_size_setting": "1 min", "what_to_show": "TRADES"})
+    else:
+        history = replace(history, request_spec=replace(history.request_spec, format_date=2.0))
+    malformed = replace(valid, candidate=candidate, history=history)
+    assert not _dispatch(StrategyRunner(), malformed, quote, now)
+    returned = StrategyRunner().process(
+        strategy_key="vwap_reclaim", watchlist=[malformed, valid], snapshots={valid.symbol: quote},
+        session_label="RTH", timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    assert len(returned) == 1
+    assert returned[0].trigger_id == "XL_VWAP_RECLAIM"
