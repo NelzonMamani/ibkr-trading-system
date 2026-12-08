@@ -1470,6 +1470,48 @@ try:
         client._managed_accounts = [account]
         client._managed_accounts_event.set()
         client.nextValidId(int(facts.get('next_order_id', 1000)))
+    if os.environ.get('ROSS_PAPER_RELEASE_ENABLED') == '1':
+        from decimal import Decimal
+        from ibapi.client import OUT
+        from ibapi.order_state import OrderState
+        from src.adapters.brokers.ibkr import open_order_observer
+
+        client.host = '127.0.0.1'
+        if observe_pristine_cycle:
+            open_order_observer.datetime = Clock
+        report['account_order_reads'] = []
+
+        def connect_observer(observer):
+            if (observer.host, observer.port, observer.client_id, observer.readonly_enabled) != ('127.0.0.1', 7497, 72, True):
+                raise ForbiddenExternalIO('UNSUPPLIED_DEDICATED_OBSERVER')
+            observer.setConnState(EClient.CONNECTED)
+            observer.conn = NS(isConnected=lambda: True)
+            observer.clientId, observer.serverVersion_ = observer.client_id, 180
+            observer._thread = NS(is_alive=lambda: True)
+            observer._position_transport_available = True
+            observer.managedAccounts(account)
+
+            def reply(code, *args):
+                if isinstance(code, str):
+                    code = int(code.split('\0', 1)[0])
+                if code != OUT.REQ_ALL_OPEN_ORDERS:
+                    raise ForbiddenExternalIO('UNSUPPLIED_DEDICATED_ORDER_REQUEST')
+                report['account_order_reads'].append(int(code))
+                if len(report['account_order_reads']) == facts.get('foreign_order_on_read'):
+                    contract = Contract()
+                    contract.symbol, contract.conId, contract.secType = 'TESTA', 71001, 'STK'
+                    order = Order()
+                    order.account, order.clientId, order.permId = account, 18, 91009
+                    order.action, order.orderType, order.totalQuantity = 'BUY', 'LMT', Decimal('1')
+                    state = OrderState()
+                    state.status = 'Submitted'
+                    observer.openOrder(19, contract, order, state)
+                observer.openOrderEnd()
+
+            observer.sendMsg = reply
+
+        open_order_observer.AccountOpenOrderObserver.connect = connect_observer
+        open_order_observer.AccountOpenOrderObserver.disconnect = lambda observer: observer.reset()
     positions = [NS(**row) for row in facts.get('positions', [])]
     def native_inventory(rows):
         result = []
@@ -2628,6 +2670,53 @@ finally:
         report['snapshot_exception'] = exception_record(exc)
     Path(report_path).write_text(json.dumps(plain(report), sort_keys=True, default=str), encoding='utf-8')
 '''
+
+
+def native_child_supervisor_summary(report):
+    supervisor = report.get("supervisor", {})
+    return {
+        "returncode": supervisor.get("returncode"),
+        "timed_out": supervisor.get("timed_out"),
+        "reaped": supervisor.get("reaped"),
+        "errors": [(error["stage"], error["type"]) for error in supervisor.get("errors", ())],
+    }
+
+
+def require_native_child_section(report, section):
+    failures = {key: report[key].get("type") for key in (
+        "constructor_exception", "harness_exception", "cycle_exception") if report.get(key)}
+    payload = report.get(section)
+    if failures or not report.get("constructor_complete") or not isinstance(payload, dict):
+        summary = {
+            "required_section": section,
+            "constructor_complete": report.get("constructor_complete"),
+            "stage": report.get("stage"),
+            "failure_types": failures,
+            "supervisor": native_child_supervisor_summary(report),
+        }
+        pytest.fail(repr(summary), pytrace=False)
+    return payload
+
+
+@pytest.mark.parametrize("timed_out,returncode", [(True, 1), (False, 3)])
+def test_native_shutdown_missing_receipt_reports_only_bounded_supervisor_facts(timed_out, returncode):
+    report = {
+        "stage": "BOOTSTRAP",
+        "stderr": "PRIVATE_CHILD_STDERR",
+        "supervisor": {
+            "timed_out": timed_out, "returncode": returncode, "reaped": True,
+            "errors": [{"stage": "communicate", "type": "OSError", "message": "PRIVATE_CHILD_TEXT"}],
+        },
+    }
+    with pytest.raises(pytest.fail.Exception) as failure:
+        require_native_child_section(report, "pending_shutdown")
+    message = str(failure.value)
+    assert all(str(value) in message for value in (
+        "pending_shutdown", "BOOTSTRAP", f"'timed_out': {timed_out}",
+        f"'returncode': {returncode}", "communicate", "OSError"))
+    assert "PRIVATE_CHILD" not in message
+    report.update(constructor_complete=True, pending_shutdown={"entry_id": 1})
+    assert require_native_child_section(report, "pending_shutdown") == {"entry_id": 1}
 
 
 def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,

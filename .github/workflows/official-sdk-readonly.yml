@@ -9,7 +9,9 @@ on:
       - 'src/adapters/data/historical_data_provider.py'
       - 'src/core/engines/trade_lifecycle_engine.py'
       - 'src/execution/execution_engine.py'
+      - 'src/domain/quote_freshness.py'
       - 'src/domain/volume_evidence.py'
+      - 'src/strategies/ross_momentum_strategy_v1.py'
       - 'src/strategies/statistical_intraday_momentum/signal_engine/features.py'
       - 'scripts/certification/*official_sdk*'
       - 'scripts/certification/*quote_transport*'
@@ -24,6 +26,7 @@ on:
       - 'tests/test_completed_daily_volume.py'
       - 'tests/test_benchmark_capture_profile.py'
       - 'tests/test_benchmark_completed_opening_history.py'
+      - 'tests/test_quote_future_admission.py'
       - 'tests/strategies/statistical_intraday_momentum/test_benchmark_volume_companion_context.py'
       - 'tests/test_official_sdk*'
 
@@ -62,6 +65,7 @@ jobs:
           & $receipt.python -m pytest -q tests\test_official_sdk_environment.py `
               tests\test_official_sdk_profile_and_guards.py tests\test_official_sdk_native_compat.py `
               tests\test_official_sdk_transport_compat.py tests\test_official_sdk_paper_orders.py `
+              tests\test_quote_future_admission.py `
               tests\test_quote_transport_operator.py::test_exact_live_volume_retries_only_a_stale_completed_quote `
               tests\test_official_sdk_commission_presence.py tests\test_official_sdk_paper_lifecycle.py `
               tests\test_native_stop_price_prerequisite.py::test_official_sdk_refuses_legacy_joined_stop_fixture_before_transport `

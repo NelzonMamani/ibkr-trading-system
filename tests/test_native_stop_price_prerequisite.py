@@ -3389,7 +3389,7 @@ def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_eviden
     import shutil
     from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
     from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
-    from test_startup_recovery_and_stop_protection import run_native_core_cold_start
+    from test_startup_recovery_and_stop_protection import require_native_child_section, run_native_core_cold_start
 
     official = require_supported_sdk() == OFFICIAL_SDK_VERSION
     facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
@@ -3404,10 +3404,7 @@ def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_eviden
         path = tmp_path / 'pending-shutdown.json'
         path.write_text(json.dumps(facts, default=str), encoding='utf-8')
         report = run_native_core_cold_start(database, path, tmp_path / 'pending-shutdown-child')
-    assert not report.get('harness_exception') and not report.get('cycle_exception'), {
-        key: report.get(key) for key in ('constructor_exception', 'harness_exception',
-            'cycle_exception', 'stage', 'evidence_dir')}
-    shutdown = report['pending_shutdown']
+    shutdown = require_native_child_section(report, 'pending_shutdown')
     entry, *protection = report['synthetic_memory_dispatches']
     assert entry['role'] == 'entry' and shutdown['cancel_calls'] == [entry['native_id']]
     assert not report["network_attempts"] and not no_external_activity

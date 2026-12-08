@@ -65,7 +65,41 @@ def snapshot_quote_evidence(snapshot):
     evidence = quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source, snapshot.data_quality_flags)
     acquired_at = snapshot.asof_utc
     evidence['snapshot_asof_utc'] = acquired_at.isoformat() if isinstance(acquired_at, _DATETIME_TYPE) else acquired_at
+    receipts = {}
+    for name in ('request_started_at_utc', 'request_completed_at_utc', 'snapshot_completed_at_utc',
+                 'received_at_utc', 'market_data_type_received_at_utc'):
+        stamp = getattr(snapshot, name)
+        if stamp is not None:
+            receipts[name] = stamp.isoformat() if isinstance(stamp, _DATETIME_TYPE) else stamp
+    field_receipts = snapshot.field_received_at_utc
+    if isinstance(field_receipts, Mapping):
+        for name in ('bid', 'ask', 'last'):
+            if name in field_receipts:
+                receipts[f'field.{name}'] = field_receipts[name]
+    elif field_receipts is not None:
+        receipts['price_fields'] = None
+    if receipts:
+        evidence['snapshot_receipts'] = receipts
     return evidence
+
+
+def _snapshot_receipt_rejection(receipts, acquired_at, market_time):
+    """Validate supplied local receipt clocks against their request interval."""
+    invalid = 'MD_SNAPSHOT_RECEIPT_CHRONOLOGY'
+    if not isinstance(receipts, Mapping):
+        return invalid
+    try:
+        acquired = _aware_timestamp(acquired_at)
+        stamps = {name: _aware_timestamp(stamp) for name, stamp in receipts.items()}
+        started = stamps.pop('request_started_at_utc', None)
+        completed = stamps.pop('request_completed_at_utc', acquired)
+        if not _aware_timestamp(market_time) <= completed <= acquired or (started is not None and started > completed):
+            return invalid
+        if any(stamp > completed or (started is not None and stamp < started) for stamp in stamps.values()):
+            return invalid
+    except (ValueError, TypeError, OverflowError):
+        return invalid
+    return None
 
 
 def _valid_flag_collection(flags):
@@ -89,6 +123,8 @@ def evidence_rejection(evidence, *, now=None):
               or _retained_time_rejection(evidence.get('rejection_flags')))
     if reason is None and 'snapshot_asof_utc' in evidence:
         reason = snapshot_acquisition_rejection(evidence['snapshot_asof_utc'], market_time, now=assessed_at)
+    if reason is None and 'snapshot_receipts' in evidence:
+        reason = _snapshot_receipt_rejection(evidence['snapshot_receipts'], evidence.get('snapshot_asof_utc'), market_time)
     return reason
 
 
