@@ -68,8 +68,15 @@ class StatisticalIntradayMomentum(BaseStrategy):
         session_phase: str,
     ) -> List[TradeIntent]:
         policy = default_policy()
-        now = datetime.fromisoformat(timestamp_utc) if timestamp_utc else datetime.now(timezone.utc)
-        ny_time = to_ny_time(now)
+        try:
+            now = (datetime.now(timezone.utc) if timestamp_utc in (None, "")
+                   else datetime.fromisoformat(timestamp_utc))
+            ny_time = to_ny_time(now) if now.utcoffset() is not None else None
+        except (TypeError, ValueError, OverflowError):
+            ny_time = None
+        if ny_time is None:
+            print("[SIMOM][SKIP] INVALID_DISPATCH_CLOCK")
+            return []
         canonical_session = normalize_session_label(session_label)
         allowed_sessions = {
             normalize_session_label(session) for session in policy.universe.allowed_sessions

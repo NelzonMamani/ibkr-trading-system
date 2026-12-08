@@ -433,3 +433,21 @@ def test_p02_runner_skips_a_malformed_symbol_before_snapshot_lookup(symbol):
         mode=RunMode.SIM, session_phase="RTH_MID",
     )
     assert [intent.symbol for intent in result] == ["NEXT"]
+
+
+@pytest.mark.parametrize(("timestamp", "admitted"), [
+    ("unusable-clock", False),
+    ("2026-11-13T16:30:00", False),
+    ("2026-11-13", False),
+    (123, False),
+    ("0001-01-01T00:00:00+00:00", False),
+    ("2026-11-13T16:30:00Z", True),
+])
+def test_p02_runner_refuses_an_invalid_explicit_dispatch_clock(timestamp, admitted):
+    configure("statistical_intraday_momentum")
+    result = StrategyRunner().process(
+        strategy_key="statistical_intraday_momentum", watchlist=[eligible_candidate()],
+        snapshots={}, session_label="RTH", timestamp_utc=timestamp, mode=RunMode.SIM,
+        session_phase="RTH_MID",
+    )
+    assert bool(result) is admitted
