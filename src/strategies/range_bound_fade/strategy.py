@@ -1,4 +1,4 @@
-"""Range Bound Fade strategy adapter."""
+"""Range Bound Fade simulation scaffold."""
 
 from __future__ import annotations
 
@@ -51,7 +51,8 @@ class RangeBoundFadeStrategy(BaseStrategy):
 
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
         del snapshots, session_label
-        if mode in {RunMode.READ_ONLY, RunMode.LIVE}:
+        # The proxy has no market-data authority.
+        if mode != RunMode.SIM:
             return []
         symbol = self._first_symbol(watchlist)
         if not symbol:
@@ -65,8 +66,9 @@ class RangeBoundFadeStrategy(BaseStrategy):
                 direction="LONG",
                 strategy_name=self.name,
                 confidence=round(confidence, 4),
-                rationale="Range-bound fade proxy identified controlled mean-reversion opportunity.",
+                rationale="Synthetic Range Bound Fade simulation using a deterministic proxy score.",
                 trader_type=self.trader_type,
+                synthetic=True,
             )
         ]
 
