@@ -2630,6 +2630,53 @@ finally:
 '''
 
 
+def native_child_supervisor_summary(report):
+    supervisor = report.get("supervisor", {})
+    return {
+        "returncode": supervisor.get("returncode"),
+        "timed_out": supervisor.get("timed_out"),
+        "reaped": supervisor.get("reaped"),
+        "errors": [(error["stage"], error["type"]) for error in supervisor.get("errors", ())],
+    }
+
+
+def require_native_child_section(report, section):
+    failures = {key: report[key].get("type") for key in (
+        "constructor_exception", "harness_exception", "cycle_exception") if report.get(key)}
+    payload = report.get(section)
+    if failures or not report.get("constructor_complete") or not isinstance(payload, dict):
+        summary = {
+            "required_section": section,
+            "constructor_complete": report.get("constructor_complete"),
+            "stage": report.get("stage"),
+            "failure_types": failures,
+            "supervisor": native_child_supervisor_summary(report),
+        }
+        pytest.fail(repr(summary), pytrace=False)
+    return payload
+
+
+@pytest.mark.parametrize("timed_out,returncode", [(True, 1), (False, 3)])
+def test_native_shutdown_missing_receipt_reports_only_bounded_supervisor_facts(timed_out, returncode):
+    report = {
+        "stage": "BOOTSTRAP",
+        "stderr": "PRIVATE_CHILD_STDERR",
+        "supervisor": {
+            "timed_out": timed_out, "returncode": returncode, "reaped": True,
+            "errors": [{"stage": "communicate", "type": "OSError", "message": "PRIVATE_CHILD_TEXT"}],
+        },
+    }
+    with pytest.raises(pytest.fail.Exception) as failure:
+        require_native_child_section(report, "pending_shutdown")
+    message = str(failure.value)
+    assert all(str(value) in message for value in (
+        "pending_shutdown", "BOOTSTRAP", f"'timed_out': {timed_out}",
+        f"'returncode': {returncode}", "communicate", "OSError"))
+    assert "PRIVATE_CHILD" not in message
+    report.update(constructor_complete=True, pending_shutdown={"entry_id": 1})
+    assert require_native_child_section(report, "pending_shutdown") == {"entry_id": 1}
+
+
 def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,
                                fault='none', timeout=20):
     """Supervise a real offline Core boot; return evidence without asserting policy.
