@@ -138,19 +138,28 @@ def validate_replay_evidence(
     return ReplayReceiptTimes(completed, trade_at)
 
 
+def completed_rectangle(
+        pattern: RangeBreakoutPattern, *, bars: list[Candle], symbol: str, spread: float,
+        assessed_at: datetime) -> PatternResult | None:
+    result = pattern.evaluate(PatternInputs(
+        symbol=symbol, timeframe="1m", candles=bars, observed_at_utc=assessed_at,
+        session_context=SessionContext.REGULAR, levels=LevelSet(), indicators=IndicatorSet(),
+        liquidity_context=LiquidityContext(spread=spread),
+        primary_timeframe="1m", execution_refinement_timeframe="1m", timeframe_provenance={"1m": "PRESENT"},
+    ))
+    return result if result.detected else None
+
+
 def confirmed_rectangle_break(
         pattern: RangeBreakoutPattern, *, bars: list[Candle], symbol: str, spread: float,
         assessed_at: datetime) -> PatternResult | None:
     """Freeze the rectangle before the final bar and confirm through its native trigger."""
     if len(bars) < 2:
         return None
-    result = pattern.evaluate(PatternInputs(
-        symbol=symbol, timeframe="1m", candles=bars[:-1], observed_at_utc=bars[-1].timestamp,
-        session_context=SessionContext.REGULAR, levels=LevelSet(), indicators=IndicatorSet(),
-        liquidity_context=LiquidityContext(spread=spread),
-        primary_timeframe="1m", execution_refinement_timeframe="1m", timeframe_provenance={"1m": "PRESENT"},
-    ))
-    if not result.detected:
+    result = completed_rectangle(
+        pattern, bars=bars[:-1], symbol=symbol, spread=spread, assessed_at=bars[-1].timestamp,
+    )
+    if result is None:
         return None
     setup = {
         "setup_family_id": result.setup_family_id,
