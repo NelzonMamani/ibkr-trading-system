@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
+import re
 from statistics import pstdev
 from typing import Iterable, Mapping
 
@@ -102,6 +103,11 @@ class CompletedContextError(ValueError):
     pass
 
 
+BENCHMARK_COMPANION_INPUT_SCHEMA = "P02_ATR_BENCHMARK_COMPANION_OFFLINE_V1"
+BENCHMARK_COMPANION_REPORT_SCHEMA = "P02_ATR_BENCHMARK_COMPANION_REPORT_V1"
+BENCHMARK_COMPANION_MAX_SECONDS = 3
+
+
 def _context_fingerprint(value) -> str:
     def encode(item):
         if isinstance(item, datetime):
@@ -136,7 +142,117 @@ def _context_identity(identity):
     return tuple(identity[key] for key in ("con_id", "symbol", "sec_type", "currency"))
 
 
-def _completed_context_values(source, *, assessed_at):
+def _benchmark_companion_volume(source, identity, window, assessed_at, history_completed):
+    """Validate an independent native day-volume callback against its completed quote."""
+    from src.ibkr.sdk_profile import SUPPORTED_DIAGNOSTIC_SDKS
+
+    companion, quote = source["volume_companion"], source["quote"]
+    primary_exchange = source["identity"]["primary_exchange"]
+    witness_fields = {
+        "snapshot_request_id", "snapshot_assessed_at_utc", "snapshot_scope", "stream_scope",
+        "request_mode", "requested_market_data_type", "returned_market_data_type",
+        "market_data_type_confirmed", "request_started_at_utc", "request_completed_at_utc",
+        "native_volume", "local_cancel_and_retirement_verified",
+    }
+    if (type(companion) is not dict or set(companion) != witness_fields
+            or companion["request_mode"] != "STREAMING"
+            or companion["requested_market_data_type"] != "LIVE"
+            or companion["returned_market_data_type"] != "LIVE"
+            or companion["market_data_type_confirmed"] is not True
+            or companion["local_cancel_and_retirement_verified"] is not True):
+        raise CompletedContextError("BENCHMARK_VOLUME_COMPANION_UNVERIFIED")
+
+    required_price_fields = ("bid", "ask", "last", "close")
+    availability = quote["field_availability"]
+    field_receipts = quote["field_received_at_utc"]
+    absent_fields = quote["missing_fields_observed_at_utc"]
+    if (quote["volume"] is not None or quote["volume_evidence"] is not None
+            or quote["completion_reason"] != "snapshot_end" or quote["broker_errors"] != []
+            or quote["market_data_type_confirmation_source"] != "IBKR_MARKET_DATA_TYPE_CALLBACK"
+            or type(quote["data_quality_flags"]) not in (tuple, list)
+            or tuple(quote["data_quality_flags"]) != ("MD_MISSING_VOLUME",)
+            or any(type(fields) is not dict for fields in (availability, field_receipts, absent_fields))
+            or availability.get("volume") is not False or "volume" in field_receipts
+            or "volume" not in absent_fields
+            or any(availability.get(name) is not True or name in absent_fields
+                   for name in required_price_fields)):
+        raise CompletedContextError("BENCHMARK_VOLUME_COMPANION_UNVERIFIED")
+    _context_number(quote["close"], positive=True)
+
+    scope_fields = {"calendar_fingerprint", "account_scope_sha256", "account_generation", "connection_generation"}
+    snapshot_scope, stream_scope = companion["snapshot_scope"], companion["stream_scope"]
+    for metadata in (snapshot_scope, stream_scope):
+        if (type(metadata) is not dict or set(metadata) != scope_fields
+                or metadata["calendar_fingerprint"] != window.fingerprint
+                or any(type(metadata[name]) is not int or metadata[name] < 0
+                       for name in ("account_generation", "connection_generation"))
+                or not isinstance(metadata["account_scope_sha256"], str)
+                or re.fullmatch(r"[a-f0-9]{64}", metadata["account_scope_sha256"]) is None):
+            raise CompletedContextError("BENCHMARK_VOLUME_COMPANION_SCOPE_CONFLICT")
+    if snapshot_scope != stream_scope:
+        raise CompletedContextError("BENCHMARK_VOLUME_COMPANION_SCOPE_CONFLICT")
+
+    volume_fields = {
+        "raw_value", "source", "tick_type", "session_basis", "symbol", "con_id", "security_type",
+        "currency", "primary_exchange", "request_id", "client_id", "connection_epoch", "server_version",
+        "sdk_distribution", "received_at_utc", "market_timestamp_utc", "market_data_status",
+        "mixed_volume_tick_types", "nonlive_type_observed", "broker_error_observed", "unit",
+        "unit_source", "shares",
+    }
+    volume = companion["native_volume"]
+    if (type(volume) is not dict or set(volume) != volume_fields
+            or volume["source"] != "IBKR_NATIVE_TICK_SIZE"
+            or type(volume["tick_type"]) is not int or volume["tick_type"] != 8
+            or volume["session_basis"] != "IBKR_CURRENT_TRADING_DAY_CUMULATIVE"
+            or volume["market_data_status"] != "LIVE" or volume["sdk_distribution"] not in SUPPORTED_DIAGNOSTIC_SDKS
+            or any(volume[name] is not False for name in
+                   ("mixed_volume_tick_types", "nonlive_type_observed", "broker_error_observed"))
+            or volume["unit"] != "UNKNOWN" or volume["unit_source"] != "UNVERIFIED_NATIVE_VOLUME_SETTING"
+            or volume["shares"] is not None):
+        raise CompletedContextError("BENCHMARK_VOLUME_COMPANION_UNVERIFIED")
+    if (identity[1] not in ("SPY", "QQQ") or type(volume["con_id"]) is not int
+            or (volume["con_id"], volume["symbol"], volume["security_type"], volume["currency"]) != identity
+            or type(primary_exchange) is not str or not primary_exchange
+            or volume["primary_exchange"] != primary_exchange
+            or type(quote["client_id"]) is not int or quote["client_id"] != 71
+            or type(volume["client_id"]) is not int or volume["client_id"] != quote["client_id"]
+            or type(quote["connection_epoch"]) is not int or quote["connection_epoch"] < 0
+            or type(volume["connection_epoch"]) is not int or volume["connection_epoch"] != quote["connection_epoch"]
+            or type(volume["server_version"]) is not int or volume["server_version"] <= 0
+            or type(companion["snapshot_request_id"]) is not int
+            or companion["snapshot_request_id"] != quote["request_id"]
+            or type(volume["request_id"]) is not int or volume["request_id"] <= quote["request_id"]
+            or volume["request_id"] == source["history"]["request_id"]):
+        raise CompletedContextError("BENCHMARK_VOLUME_COMPANION_SCOPE_CONFLICT")
+
+    try:
+        start, end, quote_complete, quote_asof = (_context_utc(quote[name]) for name in (
+            "request_started_at_utc", "snapshot_completed_at_utc", "request_completed_at_utc", "asof_utc"))
+        first_assessment, stream_start, stream_end = (_context_utc(companion[name]) for name in (
+            "snapshot_assessed_at_utc", "request_started_at_utc", "request_completed_at_utc"))
+        volume_receipt = _context_utc(volume["received_at_utc"])
+        type_receipt = _context_utc(quote["market_data_type_received_at_utc"])
+        market_time = volume["market_timestamp_utc"]
+        if (not window.current_open <= history_completed <= start <= end <= quote_complete <= quote_asof <= first_assessment
+                <= stream_start <= volume_receipt <= stream_end <= assessed_at
+                or not start <= type_receipt <= end
+                or any(not start <= _context_utc(field_receipts[name]) <= end
+                       for name in (*required_price_fields, "market_timestamp"))
+                or _context_utc(absent_fields["volume"]) != quote_complete
+                or (stream_end - stream_start).total_seconds() > BENCHMARK_COMPANION_MAX_SECONDS
+                or (market_time is not None and _context_utc(market_time) > stream_end)):
+            raise CompletedContextError("BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise CompletedContextError("BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED") from None
+
+    value = volume["raw_value"]
+    # The official SDK's finite UNSET_DECIMAL is not a valid cumulative count.
+    if type(value) not in (int, float) or not 0 <= value < 2**127 - 1:
+        raise CompletedContextError("BENCHMARK_VOLUME_COMPANION_VALUE_UNUSABLE")
+    return value
+
+
+def _completed_context_values(source, *, assessed_at, benchmark_companion=False):
     from src.market_data.session_pct_change import covered_opening_window
     from src.domain.quote_freshness import quote_evidence, evidence_rejection
     from src.risk.data_quality_contract import data_quality_blocking_causes
@@ -147,6 +263,10 @@ def _completed_context_values(source, *, assessed_at):
     window = covered_opening_window(now)
     if window is None or window.phase != "RTH_OPEN":
         raise CompletedContextError("COVERED_RTH_OPEN_UNKNOWN")
+    if benchmark_companion and set(source) != {"history", "identity", "quote", "reference", "volume_companion"}:
+        raise CompletedContextError("BENCHMARK_VOLUME_COMPANION_UNVERIFIED")
+    if not benchmark_companion and "volume_companion" in source:
+        raise CompletedContextError("BENCHMARK_VOLUME_COMPANION_UNVERIFIED")
     identity = _context_identity(source["identity"])
     history, quote, reference = (source[key] for key in ("history", "quote", "reference"))
     if (_context_identity(history["contract_identity"]) != identity
@@ -198,7 +318,8 @@ def _completed_context_values(source, *, assessed_at):
     if not _context_utc(quote["market_timestamp_utc"]) <= _context_utc(quote["asof_utc"]) <= now:
         raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
     last, bid, ask = (_context_number(quote[key], positive=True) for key in ("last", "bid", "ask"))
-    volume = _context_number(quote["volume"])
+    volume = (_benchmark_companion_volume(source, identity, window, now, completed)
+              if benchmark_companion else _context_number(quote["volume"]))
     if bid > ask:
         raise CompletedContextError("QUOTE_CROSSED")
     bars = history["bars"]
@@ -276,19 +397,36 @@ class CompletedSignalContext(Mapping[str, object]):
         return len(self.payload)
 
     def revalidated(self, *, assessed_at):
-        if (_context_fingerprint(self.source_facts) != self.source_fingerprint
-                or _context_fingerprint(self.payload) != self.derived_fingerprint):
-            raise CompletedContextError("CONTEXT_MUTATED")
-        current = _completed_context_values(self.source_facts, assessed_at=assessed_at)
-        if current["completed_context_calendar"] != self.payload["completed_context_calendar"]:
-            raise CompletedContextError("CALENDAR_CHANGED")
-        if current["completed_context_configuration"] != self.payload["completed_context_configuration"]:
-            raise CompletedContextError("CONFIGURATION_CHANGED")
-        return current
+        return _revalidate_completed_context(self, assessed_at=assessed_at)
 
 
-def build_completed_context(*, history, identity, quote, reference, assessed_at):
-    """Validate real historical-owner metadata without acquiring external data."""
+@dataclass(frozen=True)
+class BenchmarkVolumeCompanionContext:
+    """Detached evidence for benchmark ATR measurement only."""
+
+    source_facts: dict
+    payload: dict
+    source_fingerprint: str
+    derived_fingerprint: str
+
+    def revalidated(self, *, assessed_at):
+        return _revalidate_completed_context(self, assessed_at=assessed_at, benchmark_companion=True)
+
+
+def _revalidate_completed_context(context, *, assessed_at, benchmark_companion=False):
+    if (_context_fingerprint(context.source_facts) != context.source_fingerprint
+            or _context_fingerprint(context.payload) != context.derived_fingerprint):
+        raise CompletedContextError("CONTEXT_MUTATED")
+    current = _completed_context_values(context.source_facts, assessed_at=assessed_at,
+                                        benchmark_companion=benchmark_companion)
+    if current["completed_context_calendar"] != context.payload["completed_context_calendar"]:
+        raise CompletedContextError("CALENDAR_CHANGED")
+    if current["completed_context_configuration"] != context.payload["completed_context_configuration"]:
+        raise CompletedContextError("CONFIGURATION_CHANGED")
+    return current
+
+
+def _completed_context_source(*, history, identity, quote, reference):
     from src.ibkr.market_data_client import HistoricalDataResult
     from src.market_data.candidate_identity import CandidateIdentity
     from src.domain.market_snapshot import MarketSnapshot
@@ -296,11 +434,30 @@ def build_completed_context(*, history, identity, quote, reference, assessed_at)
     if not (isinstance(history, HistoricalDataResult) and isinstance(identity, CandidateIdentity)
             and isinstance(quote, MarketSnapshot) and isinstance(reference, CanonicalReferenceResult)):
         raise CompletedContextError("SOURCE_TYPE_UNKNOWN")
+    return deepcopy({key: asdict(value) for key, value in
+                     dict(history=history, identity=identity, quote=quote, reference=reference).items()})
+
+
+def build_completed_context(*, history, identity, quote, reference, assessed_at):
+    """Validate real historical-owner metadata without acquiring external data."""
     try:
-        source = deepcopy({key: asdict(value) for key, value in
-            dict(history=history, identity=identity, quote=quote, reference=reference).items()})
+        source = _completed_context_source(history=history, identity=identity, quote=quote, reference=reference)
         values = _completed_context_values(source, assessed_at=assessed_at)
         return CompletedSignalContext(source, values, _context_fingerprint(source), _context_fingerprint(values))
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
+        if isinstance(exc, CompletedContextError):
+            raise
+        raise CompletedContextError("SOURCE_MALFORMED") from exc
+
+
+def build_benchmark_completed_context(*, history, identity, quote, reference, volume_companion, assessed_at):
+    """Build measurement evidence while retaining the genuine incomplete quote."""
+    try:
+        source = _completed_context_source(history=history, identity=identity, quote=quote, reference=reference)
+        source["volume_companion"] = deepcopy(volume_companion)
+        values = _completed_context_values(source, assessed_at=assessed_at, benchmark_companion=True)
+        return BenchmarkVolumeCompanionContext(source, values, _context_fingerprint(source),
+                                               _context_fingerprint(values))
     except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
         if isinstance(exc, CompletedContextError):
             raise
@@ -329,7 +486,7 @@ class CompletedATRMeasurement:
 
 def measure_completed_atr(context, *, assessed_at) -> CompletedATRMeasurement:
     """Wilder14 over the original open-aligned completed stream, never a suffix."""
-    if not isinstance(context, CompletedSignalContext):
+    if not isinstance(context, (CompletedSignalContext, BenchmarkVolumeCompanionContext)):
         raise CompletedContextError("CONTEXT_TYPE_UNKNOWN")
     values = context.revalidated(assessed_at=assessed_at)
     bars = values["bars_1m"]
@@ -401,12 +558,13 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
         bundle = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
                             parse_constant=lambda _: refuse("OFFLINE_NONFINITE"))
         if (type(bundle) is not dict or set(bundle) != {"schema", "dataset_id", "classification", "sessions"}
-                or bundle["schema"] != "P02_ATR_OFFLINE_V1"
+                or bundle["schema"] not in ("P02_ATR_OFFLINE_V1", BENCHMARK_COMPANION_INPUT_SCHEMA)
                 or bundle["classification"] not in ("SYNTHETIC", "MARKET_UNVERIFIED")
                 or not isinstance(bundle["dataset_id"], str) or not bundle["dataset_id"].strip()
                 or len(bundle["dataset_id"]) > 256 or type(bundle["sessions"]) is not list
                 or not 1 <= len(bundle["sessions"]) <= 512):
             refuse("OFFLINE_SCHEMA_INVALID")
+        benchmark_companion = bundle["schema"] == BENCHMARK_COMPANION_INPUT_SCHEMA
         reports, seen = [], set()
         for row in bundle["sessions"]:
             if (type(row) is not dict or set(row) != {"source_facts", "assessed_at",
@@ -418,7 +576,8 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
             source_hash = _context_fingerprint(source)
             if source_hash != row["expected_source_sha256"]:
                 refuse("OFFLINE_SOURCE_CONFLICT")
-            values = _completed_context_values(source, assessed_at=assessed)
+            values = _completed_context_values(source, assessed_at=assessed,
+                                                benchmark_companion=benchmark_companion)
             derived_hash = _context_fingerprint(values)
             if derived_hash != row["expected_derived_sha256"]:
                 refuse("OFFLINE_DERIVED_CONFLICT")
@@ -426,7 +585,8 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
             if key in seen:
                 refuse("OFFLINE_DUPLICATE_SESSION")
             seen.add(key)
-            context = CompletedSignalContext(source, values, source_hash, derived_hash)
+            context_type = BenchmarkVolumeCompanionContext if benchmark_companion else CompletedSignalContext
+            context = context_type(source, values, source_hash, derived_hash)
             measurement = measure_completed_atr(context, assessed_at=assessed)
             history = source["history"]
             reports.append(dict(measurement=asdict(measurement), identity=source["identity"],
@@ -439,8 +599,10 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
                 coverage=dict(completed_1m=len(values["bars_1m"]), complete_5m=len(values["bars_5m"]),
                     true_range_count=len(measurement.true_ranges), start=measurement.member_starts[0],
                     end=measurement.update_at[-1]),
-                quote_availability="VALIDATED_CONTEXT_QUOTE", costs_availability="UNAVAILABLE"))
-        return json.dumps(dict(schema="P02_ATR_REPORT_V1", input_sha256=actual_hash,
+                quote_availability=("VALIDATED_COMPLETED_QUOTE_AND_VOLUME_COMPANION" if benchmark_companion
+                                    else "VALIDATED_CONTEXT_QUOTE"), costs_availability="UNAVAILABLE"))
+        schema = BENCHMARK_COMPANION_REPORT_SCHEMA if benchmark_companion else "P02_ATR_REPORT_V1"
+        return json.dumps(dict(schema=schema, input_sha256=actual_hash,
             dataset_id=bundle["dataset_id"], classification=bundle["classification"],
             approved_dataset=False, performance_claims=False, sessions=reports),
             sort_keys=True, allow_nan=False, separators=(",", ":"),
