@@ -172,6 +172,21 @@ def test_missing_conflicting_or_unusable_sources_refuse(facts, fault):
     with pytest.raises(CompletedContextError): build(facts, history=h, quote=q, reference=r)
 
 
+@pytest.mark.parametrize("field", ["received_at_utc", "market_data_type_received_at_utc",
+                                     "request_started_at_utc", "request_completed_at_utc",
+                                     "snapshot_completed_at_utc", "field_received_at_utc"])
+def test_completed_context_refuses_quote_evidence_observed_after_its_snapshot(facts, field):
+    # A fresh market timestamp cannot make a later callback part of an earlier snapshot.
+    later = END + timedelta(seconds=1)
+    assert END < later < NOW
+    value = later if field in {"received_at_utc", "market_data_type_received_at_utc"} else later.isoformat()
+    if field == "field_received_at_utc":
+        value = {"last": value}
+
+    with pytest.raises(CompletedContextError, match="QUOTE_ACQUISITION_CLOCK_CONFLICT"):
+        build(facts, quote=replace(facts.quote, **{field: value}))
+
+
 @pytest.mark.parametrize('target', ['raw', 'derived', 'calendar', 'clock', 'expiry', 'config'])
 def test_consumer_revalidates_detached_raw_derived_and_current_authority(facts, target):
     context = build(facts)
@@ -256,7 +271,9 @@ def test_original_completed_bar_freshness_interval_boundaries(facts,age,eligible
     facts.chain.owner.client._synthetic_history_end=completion
     history=provider_module.get_intraday_bars(symbol='SYNTH',timeframe='1m',limit=40)
     when=completion+timedelta(seconds=age)
-    quote=replace(facts.quote,asof_utc=when,market_timestamp_utc=when)
+    quote = replace(facts.quote, asof_utc=when, market_timestamp_utc=when, received_at_utc=when,
+                    request_completed_at_utc=when.isoformat(), snapshot_completed_at_utc=when.isoformat(),
+                    field_received_at_utc={"last": when.isoformat()})
     if eligible:
         assert build(facts,history=history,quote=quote,assessed_at=when)['bars_1m'][-1]['end_timestamp']==completion
     else:

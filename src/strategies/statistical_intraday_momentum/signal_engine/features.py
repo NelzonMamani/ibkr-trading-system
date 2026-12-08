@@ -196,7 +196,18 @@ def _completed_context_values(source, *, assessed_at):
     if evidence_rejection(quote_evidence(quote["market_timestamp_utc"], quote["timestamp_source"],
                                         quote["data_quality_flags"]), now=now):
         raise CompletedContextError("QUOTE_TIME_REJECTED")
-    if not _context_utc(quote["market_timestamp_utc"]) <= _context_utc(quote["asof_utc"]) <= now:
+    quote_asof = _context_utc(quote["asof_utc"])
+    if not _context_utc(quote["market_timestamp_utc"]) <= quote_asof <= now:
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    field_receipts = quote["field_received_at_utc"]
+    if not isinstance(field_receipts, Mapping):
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    acquisition_stamps = (quote[name] for name in (
+        "request_started_at_utc", "request_completed_at_utc", "snapshot_completed_at_utc",
+        "received_at_utc", "market_data_type_received_at_utc",
+    ))
+    if (any(value is not None and _context_utc(value) > quote_asof for value in acquisition_stamps)
+            or any(_context_utc(value) > quote_asof for value in field_receipts.values())):
         raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
     last, bid, ask = (_context_number(quote[key], positive=True) for key in ("last", "bid", "ask"))
     volume = _context_number(quote["volume"])
