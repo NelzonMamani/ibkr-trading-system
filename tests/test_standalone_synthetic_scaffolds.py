@@ -1,5 +1,7 @@
 """Selected strategy runner keeps market-independent fixtures out of broker modes."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from src.config.config_resolver import set_config_overrides
@@ -41,5 +43,36 @@ def test_selected_synthetic_strategy_dispatch_is_sim_only(key, strategy_name, mo
             assert {intent.strategy_name for intent in intents} == {strategy_name}
         else:
             assert intents == []
+    finally:
+        set_config_overrides(None)
+
+
+@pytest.mark.parametrize("key", [
+    "cross_sectional_relative_strength_rotation",
+    "time_based_seasonality",
+    "trend_following_classic",
+    "long_horizon_quality_compounder",
+])
+def test_research_scaffolds_only_use_nonblank_string_symbols(key):
+    set_config_overrides({
+        "SELECTED_STRATEGY": key, "RUN_MODE": "SIM", "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    try:
+        runner = StrategyRunner()
+        invalid = [{"symbol": i} for i in range(1, 12)] + [
+            {"symbol": "  "}, {"symbol": True}, SimpleNamespace(symbol=["AAPL"]),
+        ]
+        valid = [{"symbol": symbol} for symbol in ("AAPL", "F", "IBM", "MSFT")]
+
+        def dispatch(rows):
+            return runner.process(
+                strategy_key=key, watchlist=rows, snapshots={}, session_label="REG",
+                timestamp_utc="2026-02-14T01:00:00+00:00", mode=RunMode.SIM, session_phase="MORNING",
+            )
+
+        assert dispatch(invalid) == []
+        expected = dispatch(valid)
+        assert expected
+        assert dispatch(invalid + valid + [SimpleNamespace(symbol=" aapl ")]) == expected
     finally:
         set_config_overrides(None)
