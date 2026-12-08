@@ -439,6 +439,43 @@ def test_external_paper_shutdown_refuses_residual_drift_or_foreign_order(engine,
         gate.shutdown_inventory_guard(client, positions, matches, gate.position_revision)
 
 
+@pytest.mark.parametrize(("owned_perm_id", "observed_perm_id", "ready"), [
+    (770001, 770001, True),
+    (770001, 770002, False),
+    (770001, 0, False),
+    (None, 770001, False),
+    (0, 0, False),
+])
+def test_external_paper_shutdown_binds_observed_stop_permanent_id(
+        engine, external_release, monkeypatch, owned_perm_id, observed_perm_id, ready):
+    from src.ibkr.open_order_snapshot import BrokerOpenOrderRow
+
+    gate, client, _, _ = external_release
+    positions, matches = gate.external_inventory.partition(
+        gate.check_start(client, engine, datetime.now(timezone.utc)))
+    gate.attempted = True
+    observed_stop = BrokerOpenOrderRow(
+        account="DU100", con_id=99, symbol="CLEAN", order_id=81, client_id=client.client_id,
+        perm_id=observed_perm_id, parent_id=80, order_ref="ross-one-share", action="SELL",
+        order_type="STP", status="Submitted", total_quantity=Decimal(1), stop_price=Decimal("9.75"),
+    )
+    metadata = dict(client_id=client.client_id, con_id=99, order_ref="ross-one-share",
+                    native_quantity=Decimal(1), stop_price=Decimal("9.75"))
+    if owned_perm_id is not None:
+        metadata["perm_id"] = owned_perm_id
+    owned_stop = SimpleNamespace(order_id=81, parent_order_id=80, status="Submitted", metadata=metadata)
+    monkeypatch.setattr(gate, "observe_account_orders", lambda _: SimpleNamespace(
+        rows=(observed_stop,), completed_at=datetime.now(timezone.utc)))
+
+    if ready:
+        finalize = gate.shutdown_inventory_guard(client, positions, matches, gate.position_revision,
+                                                 owned_stop=owned_stop)
+        finalize()
+    else:
+        with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_ACCOUNT_ORDERS_CONFLICT"):
+            gate.shutdown_inventory_guard(client, positions, matches, gate.position_revision, owned_stop=owned_stop)
+
+
 @pytest.mark.parametrize(("change", "reason"), [
     (lambda client: setattr(client, "_position_connection_epoch", 2), "NATIVE_SCOPE_CHANGED"),
     (lambda client: client.callback({"event_type": "openOrder"}), "UNEXPECTED_ACTIVITY"),
