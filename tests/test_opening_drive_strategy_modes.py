@@ -246,6 +246,39 @@ def test_measured_replay_risk_cannot_be_requested_in_other_modes(measured_openin
         RiskEngine().assess_simulated_trade_intent(intent, assessed_at=now)
 
 
+@pytest.mark.parametrize("filled", [0, 1], ids=["unfilled", "partially-filled"])
+def test_measured_opening_drive_replays_expiry_without_retiring_filled_exposure(measured_opening, filled):
+    entry, quote, now = measured_opening
+    intent, = _run_replay(StrategyRunner(), entry, quote, now)
+    risk = RiskEngine().assess_simulated_trade_intent(intent, assessed_at=now)
+    assert risk.qualified and risk.max_simulated_quantity >= 2
+    cutoff = datetime.fromisoformat(intent.setup_metadata["opening_cutoff_utc"])
+    replay_clock = cutoff - timedelta(microseconds=1)
+    owner = PositionLifecycleEngine(now_fn=lambda: replay_clock)
+    position = PositionLifecycle(symbol=intent.symbol, trader_type=intent.trader_type)
+    opened = owner.apply_intent(
+        position, LifecycleIntent.OPEN, run_mode=RunMode.SIM, requested_quantity=2,
+        filled_quantity_override=filled, fill_status_override="PARTIAL" if filled else "PENDING",
+        strategy_owner=intent.strategy_name, entry_intent_id=intent.decision_id,
+        reason="Measured opening-range entry awaiting a simulated fill", risk_approved=risk.qualified,
+    )
+    assert opened.accepted
+    early = owner.expire_simulated_entry(position, run_mode=RunMode.SIM, expires_at=cutoff)
+    assert not early.accepted
+    replay_clock = cutoff
+    assert not owner.expire_simulated_entry(position, run_mode=RunMode.PAPER, expires_at=cutoff).accepted
+    expired = owner.expire_simulated_entry(position, run_mode=RunMode.SIM, expires_at=cutoff)
+    if filled:
+        assert not expired.accepted and position.state == PositionState.PARTIALLY_FILLED
+        assert position.current_size == filled
+    else:
+        assert early.rejection_reason_code == "SIM_ENTRY_EXPIRY_NOT_DUE"
+        assert expired.accepted and position.state == PositionState.REJECTED
+        assert expired.transitions[0].fill_status == "EXPIRED"
+        assert not position.current_size and position.active_stop_order_id is None
+        assert not owner.expire_simulated_entry(position, run_mode=RunMode.SIM, expires_at=cutoff).accepted
+
+
 @pytest.mark.parametrize(("variant", "expected"), [
     ("stop_and_target", "REPLAY_RANGE_LOW_STOP"), ("target", "REPLAY_TARGET"), ("expired", "REPLAY_TIME_STOP"),
     ("cutoff", "REPLAY_OPENING_CUTOFF"), ("hold", None),

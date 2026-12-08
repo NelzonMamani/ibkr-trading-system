@@ -279,6 +279,29 @@ class PositionLifecycleEngine:
             return PositionState.PARTIALLY_FILLED
         return PositionState.OPEN
 
+    def expire_simulated_entry(self, position: PositionLifecycle, *, run_mode: RunMode,
+                               expires_at: datetime) -> LifecycleResult:
+        """Settle a SIM entry deadline only while the owned entry remains unfilled."""
+        if (run_mode != RunMode.SIM or position.state != PositionState.PENDING_ENTRY
+                or position.quantity != 0 or position.entry_requested_quantity <= 0):
+            return self._reject(position=position, intent=LifecycleIntent.OPEN, run_mode=run_mode,
+                                reason_code="SIM_ENTRY_EXPIRY_REQUIRES_UNFILLED_PENDING_ENTRY",
+                                reason="Only an unfilled pending SIM entry can expire.")
+        observed_at = self._now()
+        if (not isinstance(expires_at, datetime) or expires_at.utcoffset() is None
+                or observed_at.utcoffset() is None or observed_at < expires_at):
+            return self._reject(position=position, intent=LifecycleIntent.OPEN, run_mode=run_mode,
+                                reason_code="SIM_ENTRY_EXPIRY_NOT_DUE",
+                                reason="The replay clock has not reached the entry deadline.")
+        transition = self._apply_transition(
+            position=position, to_state=PositionState.REJECTED, intent=LifecycleIntent.OPEN, run_mode=run_mode,
+            requested_quantity=position.entry_requested_quantity, filled_quantity=0, fill_status="EXPIRED",
+            execution_blocked=True, fill_latency_ms=None, reason_code="SIM_ENTRY_EXPIRED_UNFILLED",
+            reason="The simulated entry expired with zero filled quantity.",
+        )
+        self._persist_transitions([transition])
+        return LifecycleResult(accepted=True, transitions=[transition])
+
     def _simulate_fill(self, requested_quantity: int, run_mode: RunMode) -> tuple[int, str, int | None]:
         if requested_quantity <= 0:
             return 0, "NONE", None
