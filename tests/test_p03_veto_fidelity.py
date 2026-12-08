@@ -401,3 +401,28 @@ def test_p03_runner_binds_snapshot_to_candidate_contract(
     assert [intent.symbol for intent in intents] == (["MRV", "NEXT"] if admitted else ["NEXT"])
     if not admitted:
         assert "symbol=MRV decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("contract_id", [0, -1, True, 123.0, "123"])
+def test_p03_candidate_only_quote_refuses_invalid_contract_id(contract_id, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion",
+        watchlist=[
+            candidate(symbol="BAD", con_id=contract_id),
+            candidate(symbol="IDENTIFIED", con_id=123),
+            candidate(symbol="SYMBOL_ONLY", con_id=None),
+        ],
+        snapshots={}, session_label="RTH", timestamp_utc=NOW.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["IDENTIFIED", "SYMBOL_ONLY"]
+    assert "symbol=BAD decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
