@@ -272,6 +272,79 @@ def _ordinary_facts(reassessment, monkeypatch, tmp_path, *, release=True, candid
     return facts
 
 
+def test_official_sdk_pmh_restart_keeps_owned_protection_quarantined(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+    import test_startup_recovery_and_stop_protection as joined
+
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+    # Stop the existing tape at its protected repeat, before the stop fills.
+    facts.pop("observe_pristine_paper_loss_feedback")
+    facts["paper_memory_plan"].pop("stop_fill_price")
+    facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:3]
+    with monkeypatch.context() as seed_patch:
+        original = _run_modern_tape(seed_patch, tmp_path, runtime_schema_template, facts)
+    entry, stop = original["official_encoded_orders"]
+    root = original["synthetic_memory_dispatches"][0]["root_id"]
+    assert [entry["role"], stop["role"]] == ["entry", "stop"]
+    protected = original["cycles"][-1]["engine"]
+    assert protected["protection"][root]["protected"]
+    assert protected["canonical_trades"][root]["quantity_open"] == 1
+    assert protected["capital_used"] == facts["paper_memory_plan"]["fill_price"]
+
+    protected_step = original["paper_external_steps"][-1]
+    position, = protected_step["positions"]
+    open_stop, = protected_step["open_orders"]
+    assert position["position"] == 1 and position["con_id"] == stop["con_id"]
+    position_client_id = open_stop["order"]["clientId"]
+    inventory = {
+        "orderId": stop["native_id"],
+        "contract": open_stop["contract"],
+        "order": dict(open_stop["order"], parentId=entry["native_id"], orderRef=stop["order_ref"]),
+        "orderState": open_stop["orderState"],
+    }
+
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    for name, positions, orders in (("protected", [position], [inventory]), ("flat", [], [])):
+        database = tmp_path / f"restart-{name}.sqlite3"
+        shutil.copyfile(tmp_path / "official-ordinary.sqlite3", database)
+        inputs = dict(now=protected_step["now"], account=entry["account"], client_id=position_client_id,
+                      positions=positions, open_orders=orders, cycles=2,
+                      inspect_committed_accounting=True, config=facts["config"])
+        path = tmp_path / f"restart-{name}.json"
+        path.write_text(json.dumps(inputs), encoding="utf-8")
+        with monkeypatch.context() as restart_patch:
+            restart_patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+            report = joined.run_native_core_cold_start(database, path, tmp_path / f"child-{name}")
+        summary = {key: report.get(key) for key in (
+            "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor")}
+        assert report["constructor_complete"] and report["constructor_count"] == 1, summary
+        assert not report.get("harness_exception") and not report.get("cycle_exception"), summary
+        for state in (report["after_constructor"], report["after_cycle"]):
+            assert state["startup_recovery_state"] == "RECOVERY_FAILED"
+            assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+            assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+            assert not state["native_orders"] and not state["post_fill"] and not state["registry"]
+        assert root in report["native_before"]["orders"]
+        assert report["native_before"] == report["native_after_constructor"] == report["native_after_cycle"]
+        assert len(report["cycles"]) == 2 and all(not cycle["result"] for cycle in report["cycles"])
+        assert report["cold_accounting_daily_decision"]["status"] == "RECOVERY_NOT_COMPLETE"
+        assert not any(report["runtime_accounting_fences"].values())
+        accounting = report["committed_accounting"]
+        assert accounting["available"] and accounting["verified_historical_roots"] == [root]
+        retained_trade, = accounting["trades"]
+        assert retained_trade["quantity_open"] == 1 and retained_trade["quantity_closed"] == 0
+        for table in ("position_lifecycle_transitions", "trade_lifecycle_trades", "trade_lifecycle_events"):
+            assert original["database_final"][table] == report["database_before"][table] == report["database_final"][table]
+        assert not report["cached_order_status_reads"]
+        assert not report["sdk_attempts"] and not report["wire_attempts"] and not report["network_attempts"]
+        assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+        supervisor = report["supervisor"]
+        assert supervisor["distinct_process"] and supervisor["child_pid_matched"] and supervisor["child_parent_matched"]
+        assert supervisor["returncode"] == 0 and supervisor["reaped"] and supervisor["pipes_closed"], summary
+        assert not supervisor["timed_out"] and not report["cleanup"]["live_threads"], summary
+    assert no_external_activity == []
+
+
 @pytest.mark.parametrize("stop_observation", [
     "working", "missing", "rejected", "wrong-price", "foreign-account", "foreign-client", "foreign-contract",
 ])
