@@ -423,7 +423,7 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
             derived_hash = _context_fingerprint(values)
             if derived_hash != row["expected_derived_sha256"]:
                 refuse("OFFLINE_DERIVED_CONFLICT")
-            key = (_context_identity(source["identity"]), values["completed_context_calendar"]["target_session"])
+            key = (source["reference"]["identity_key"], values["completed_context_calendar"]["target_session"])
             if key in seen:
                 refuse("OFFLINE_DUPLICATE_SESSION")
             seen.add(key)
