@@ -6,11 +6,12 @@ import pytest
 from src.config.runtime_config import RunMode
 from src.core.position_lifecycle_engine import PositionState
 from src.core.replay_engine import ReplayEngine
-from src.core.sim_market_replay import SimMarketCycle, SimReplayExitBar
+from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimReplayExitBar
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.vwap_reclaim.strategy import VwapKeyLevelReplayCandidate
 from test_opening_drive_strategy_modes import measured_opening
+from test_sim_market_replay import forbid_broker
 from test_vwap_reclaim_replay import _dispatch, measured_reclaim
 
 
@@ -34,7 +35,9 @@ def measured_key_reclaim(measured_reclaim):
     return VwapKeyLevelReplayCandidate(replay.candidate, history, replay.target_r, replay.maximum_hold), quote, now
 
 
-def test_key_level_reclaim_protects_only_owned_sim_fill_and_exits_on_key_loss(measured_key_reclaim):
+@pytest.mark.parametrize("later_entry", [False, True], ids=["decision-cycle-fill", "later-fill"])
+def test_key_level_reclaim_protects_only_owned_sim_fill_and_exits_on_key_loss(
+        measured_key_reclaim, later_entry):
     replay, quote, now = measured_key_reclaim
     runner = StrategyRunner()
     intent, = _dispatch(runner, replay, quote, now)
@@ -46,12 +49,30 @@ def test_key_level_reclaim_protects_only_owned_sim_fill_and_exits_on_key_loss(me
     assert not _dispatch(runner, replay, quote, now)
 
     entered = SimMarketCycle(now, "RTH", "RTH_OPEN", (replay,), {quote.symbol: quote}, {intent.decision_id: 2})
+    cycles = [entered]
+    if later_entry:
+        cycles = [replace(entered, entry_fills={})]
+        receipt = SimReplayEntryFill(replay.candidate.con_id, 2, quote.ask)
+        wrong_contract = replace(receipt, contract_id=receipt.contract_id + 1)
+        foreign = SimMarketCycle(
+            now + timedelta(seconds=15), "RTH", "RTH_OPEN",
+            later_entry_fills={intent.decision_id: wrong_contract},
+        )
+        cycles.append(foreign)
+        pending, = ReplayEngine().replay_market_cycles(
+            strategy_key="vwap_reclaim", cycles=cycles, requested_quantity=4,
+        )
+        assert pending.state == PositionState.PENDING_ENTRY
+        assert pending.remaining == pending.working_protection == 0
+        fill = replace(foreign, assessed_at=now + timedelta(seconds=30),
+                       later_entry_fills={intent.decision_id: receipt})
+        cycles.extend([fill, replace(fill, assessed_at=now + timedelta(seconds=45))])
     bar = Candle(10.41, 10.45, 10.35, 10.37, 1300, now + timedelta(minutes=1))
     exit_cycle = SimMarketCycle(
         bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
         exit_bars={intent.decision_id: SimReplayExitBar(replay.candidate.con_id, bar)},
     )
-    trade, = ReplayEngine().replay_market_cycles(strategy_key="vwap_reclaim", cycles=(entered, exit_cycle),
+    trade, = ReplayEngine().replay_market_cycles(strategy_key="vwap_reclaim", cycles=(*cycles, exit_cycle),
                                                  requested_quantity=4)
     assert trade.entry_filled == trade.initial_protection == 2
     assert trade.exit_reason == "REPLAY_KEY_LEVEL_LOSS"
