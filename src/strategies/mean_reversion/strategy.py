@@ -60,7 +60,7 @@ class MeanReversionStrategy(BaseStrategy):
         considered = 0
         for entry in watchlist:
             symbol = getattr(entry, "symbol", None)
-            if not symbol:
+            if not isinstance(symbol, str) or not symbol.strip():
                 continue
             considered += 1
             snapshot = snapshots.get(symbol)

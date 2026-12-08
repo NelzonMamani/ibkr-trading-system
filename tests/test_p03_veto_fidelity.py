@@ -481,3 +481,21 @@ def test_selected_p03_refuses_invalid_session_range(row, monkeypatch, capsys):
     )
     assert [intent.symbol for intent in intents] == ["MRV"]
     assert "symbol=BAD decision=SKIP reason=INVALID_SESSION_RANGE" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbol", [123, True, ["MRV"], "  "], ids=["integer", "bool", "list", "blank"])
+def test_p03_runner_skips_a_malformed_symbol_before_snapshot_lookup(monkeypatch, symbol):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    result = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[candidate(symbol=symbol), candidate()], snapshots={},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in result] == ["MRV"]
