@@ -1,6 +1,7 @@
 """Dispatch isolation using real registered adapters, never prepared intents."""
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -294,3 +295,30 @@ def test_p02_candidate_only_quote_refuses_invalid_contract_id(contract_id, capsy
     )
     assert [intent.symbol for intent in intents] == ["IDENTIFIED", "SYMBOL_ONLY"]
     assert "UNVERIFIED_QUOTE_SECURITY" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("row_type", [dict, SimpleNamespace], ids=["mapping", "object"])
+@pytest.mark.parametrize("changes, reason", [
+    ({"rejection_flags": ["MD_STALE"]}, "MD_STALE"),
+    ({"rejection_flags": ["MD_TIMESTAMP_FUTURE"]}, "MD_TIMESTAMP_FUTURE"),
+    ({"rejection_flags": ["MD_TIMESTAMP_UNKNOWN"]}, "MD_TIMESTAMP_UNKNOWN"),
+    ({"rejection_flags": [True]}, "INVALID_QUOTE_EVIDENCE"),
+    ({"rejection_flags": {"MD_STALE": False}}, "INVALID_QUOTE_EVIDENCE"),
+])
+def test_p02_runner_preserves_supplied_candidate_quote_evidence(row_type, changes, reason, capsys):
+    configure("statistical_intraday_momentum")
+    fresh = {"timestamp_utc": "2026-11-13T16:30:00+00:00", "timestamp_source": "LAST_TRADE",
+             "rejection_flags": []}
+    intents = StrategyRunner().process(
+        strategy_key="statistical_intraday_momentum",
+        watchlist=[
+            row_type(**eligible_candidate(symbol="BAD", spread=.02, quote_evidence={**fresh, **changes})),
+            row_type(**eligible_candidate(symbol="GOOD", spread=.02, quote_evidence=fresh)),
+            row_type(**eligible_candidate(symbol="LEGACY", spread=.02)),
+        ],
+        snapshots={}, session_label="RTH", timestamp_utc="2026-11-13T16:30:00+00:00",
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["GOOD", "LEGACY"]
+    assert "symbol=BAD decision=SKIP" in (output := capsys.readouterr().out)
+    assert reason in output

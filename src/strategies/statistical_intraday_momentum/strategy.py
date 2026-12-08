@@ -43,6 +43,7 @@ class StatisticalIntradayMomentum(BaseStrategy):
             symbol=entry.get("symbol"),
             con_id=entry.get("con_id"),
             data_quality_flags=entry.get("data_quality_flags"),
+            quote_evidence=entry.get("quote_evidence"),
             last_price=entry.get("last_price"),
             gap_pct=entry.get("gap_pct"),
             pct_change=entry.get("pct_change"),
