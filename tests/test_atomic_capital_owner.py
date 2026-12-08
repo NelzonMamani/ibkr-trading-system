@@ -206,6 +206,10 @@ def _concurrent_capital_probe(path, *, unauthorized_storage=storage, unauthorize
     from threading import Event
     from time import monotonic_ns
 
+    # Build the empty schema before the timed ownership handshake. Each worker
+    # still owns its connection and only the authorized worker enrolls a writer.
+    storage(path)._store.close()
+
     ready = Event()
     attempted = Event()  # Successful fence rejection AND unchanged-state check.
     closed = Event()  # Successful cleanup, separately from worker termination.
