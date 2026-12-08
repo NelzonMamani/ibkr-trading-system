@@ -5785,7 +5785,17 @@ class ExecutionEngine:
             return False, "PAPER_RELEASE_SHUTDOWN_ENTRY_ID_UNAVAILABLE"
         native_id = int(native_id)
         client = self._native_callback_client()
-        positions = read_positions()
+        external_inventory = release.external_inventory
+
+        def read_managed_positions():
+            revision = release.position_revision if external_inventory is not None else None
+            observed = read_positions()
+            if external_inventory is None:
+                return observed, True, revision
+            managed, matches = external_inventory.partition(observed)
+            return managed, matches, revision
+
+        positions, external_matches, revision = read_managed_positions()
         if positions.status != "COMPLETE" or positions.account != entry["account"]:
             return False, "PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE"
         self._validate_native_binding(root_id, entry, {})
@@ -5835,10 +5845,14 @@ class ExecutionEngine:
             if (life is not None and life.filled_qty == 0 and canonical is not None
                     and canonical.quantity_open == 0 and canonical.quantity_closed == 1
                     and not positions and not inventory and not self.trade_registry.snapshot()):
+                inventory_guard = release.shutdown_inventory_guard(client, positions, external_matches, revision)
+
                 def finalize_closed():
                     self._validate_native_binding(root_id, entry, {})
                     if self._provider.cached_open_orders(client):
                         raise RuntimeError("PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED")
+                    if inventory_guard is not None:
+                        inventory_guard()
 
                 self._paper_shutdown_finalize = (client, finalize_closed)
                 return True, "PAPER_RELEASE_SHUTDOWN_FILL_CLOSED"
@@ -5860,6 +5874,9 @@ class ExecutionEngine:
                                  or observed_status.get("status_account_generation") != entry["native_account_scope_generation"]))):
                         return False, "PAPER_RELEASE_SHUTDOWN_PROTECTION_UNCONFIRMED"
 
+                    inventory_guard = release.shutdown_inventory_guard(
+                        client, positions, external_matches, revision, owned_stop=row)
+
                     def finalize_protected():
                         with client._lock:
                             self._validate_native_binding(root_id, entry, {})
@@ -5867,6 +5884,8 @@ class ExecutionEngine:
                                     or client.cached_native_executions(stop_id)
                                     or self._provider.cached_open_orders(client) != inventory):
                                 raise RuntimeError("PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED")
+                            if inventory_guard is not None:
+                                inventory_guard()
 
                     self._paper_shutdown_finalize = (client, finalize_protected)
                     return True, "PAPER_RELEASE_SHUTDOWN_FILL_PROTECTED"
@@ -5878,7 +5897,7 @@ class ExecutionEngine:
         if status in {"CANCELLED", "CANCELED", "APICANCELLED"}:
             history = client.execution_snapshot(account=entry["account"], order_id=native_id,
                 con_id=entry["security_id"], symbol=entry["symbol"], side="BUY")
-            positions = read_positions()
+            positions, external_matches, revision = read_managed_positions()
             if (history.status != "COMPLETE" or history.rows or inventory or positions
                     or history.account != entry["account"] or history.con_id != entry["security_id"]
                     or history.order_id != native_id or history.symbol != entry["symbol"] or history.side != "BUY"
@@ -5888,6 +5907,8 @@ class ExecutionEngine:
                     or positions.status != "COMPLETE" or positions.account != entry["account"]
                     or self._pmh_complete_inventory()):
                 return False, "PAPER_RELEASE_SHUTDOWN_CANCELLATION_UNCONFIRMED"
+            inventory_guard = release.shutdown_inventory_guard(client, positions, external_matches, revision)
+
             def finalize_cancelled():
                 with client._lock:
                     self._validate_native_binding(root_id, entry, facts)
@@ -5897,6 +5918,8 @@ class ExecutionEngine:
                             or client.cached_order_status(native_id) != facts or client.cached_native_executions(native_id)
                             or self._provider.cached_open_orders(client)):
                         raise RuntimeError("PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY")
+                    if inventory_guard is not None:
+                        inventory_guard()
                     self.collect_relationship_updates(result_processor=result_processor,
                         shutdown_entry=(root_id, {**facts, "status": "CANCELLED"}))
 

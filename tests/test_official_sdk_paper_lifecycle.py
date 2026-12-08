@@ -209,15 +209,19 @@ def _official_child_source(source):
     return source
 
 
-def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, adapt_source=_official_child_source):
+def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, adapt_source=_official_child_source,
+                     restart=False):
     import test_startup_recovery_and_stop_protection as joined
     source = adapt_source(joined._NATIVE_CORE_COLD_START_CHILD)
-    monkeypatch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", source)
     database = tmp_path / "official-ordinary.sqlite3"
-    shutil.copyfile(runtime_schema_template, database)
-    path = tmp_path / "official-ordinary.json"
+    if not restart:
+        shutil.copyfile(runtime_schema_template, database)
+    path = tmp_path / ("official-restart.json" if restart else "official-ordinary.json")
     path.write_text(json.dumps(facts, default=str), encoding="utf-8")
-    report = joined.run_native_core_cold_start(database, path, tmp_path / "official-child")
+    evidence_dir = tmp_path / ("official-restart" if restart else "official-child")
+    with monkeypatch.context() as patch:
+        patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", source)
+        report = joined.run_native_core_cold_start(database, path, evidence_dir)
     summary = {key: report.get(key) for key in (
         "constructor_exception", "harness_exception", "cycle_exception", "stage", "evidence_dir")}
     if report.get("harness_exception") or report.get("cycle_exception"):
@@ -262,6 +266,136 @@ def _ordinary_facts(reassessment, monkeypatch, tmp_path, *, release=True, candid
         monkeypatch.setenv("ROSS_PAPER_EXCLUSIVE_START_ATTESTED", "1")
         _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch)
     return facts
+
+
+def _external_inventory_tape(source):
+    source = _official_child_source(source)
+    source = _replace_once(source, "        positions = expected_client.positions()\n        require(len(positions) == 1",
+        """        positions = expected_client.positions()
+        external = {row.contract.conId: str(row.position) for row in positions
+                    if row.contract.conId != plan['con_id']}
+        expected = {row['con_id']: row['position'] for row in facts['positions']}
+        require(external == expected and len(positions) == len(expected) + 1, 'EXTERNAL_POSITIONS')
+        positions = [row for row in positions if row.contract.conId == plan['con_id']]
+        require(len(positions) == 1""")
+    source = _replace_once(source, "    report['database_after_constructor'] = database_snapshot()",
+        """    if facts.get('paper_external_case') == 'restart':
+        restart_positions = client.position_snapshot()
+        report['external_restart_positions'] = [(row.contract.conId, str(row.position))
+                                               for row in restart_positions.rows]
+    report['database_after_constructor'] = database_snapshot()""")
+    source = _replace_once(source,
+        "                        contract = scanner_contract_details(row.symbol, candidates[row.symbol]).contract\n"
+        "                        client.positionMulti(request_id, row.account, '', contract, row.position, row.avgCost)",
+        """                        if row.symbol in candidates:
+                            contract = scanner_contract_details(row.symbol, candidates[row.symbol]).contract
+                        else:
+                            contract = Contract()
+                            contract.symbol, contract.conId, contract.secType = row.symbol, row.con_id, 'STK'
+                        from decimal import Decimal
+                        client.positionMulti(request_id, row.account, '', contract, Decimal(str(row.position)), row.avgCost)""")
+    source = _replace_once(source, "    positions = [NS(**row) for row in facts.get('positions', [])]", """
+    from src.adapters.brokers.ibkr import open_order_observer
+    open_order_observer.datetime = Clock
+    report['external_order_reads'] = []
+    def connect_observer(observer):
+        if (observer.host, observer.port, observer.client_id, observer.readonly_enabled) != ('127.0.0.1', 7497, 72, True):
+            raise ForbiddenExternalIO('UNSUPPLIED_DEDICATED_OBSERVER')
+        from ibapi.client import EClient, OUT
+        observer.setConnState(EClient.CONNECTED)
+        observer.conn = NS(isConnected=lambda: True)
+        observer.clientId, observer.serverVersion_ = observer.client_id, 180
+        observer._thread = NS(is_alive=lambda: True)
+        observer._position_transport_available = True
+        observer.managedAccounts(account)
+        def reply(code, *args):
+            if isinstance(code,str):
+                code = int(code.split('\\0',1)[0])
+            if code != OUT.REQ_ALL_OPEN_ORDERS:
+                raise ForbiddenExternalIO('UNSUPPLIED_DEDICATED_ORDER_REQUEST')
+            report['external_order_reads'].append(int(code))
+            if facts.get('paper_external_case') == 'other_client_order':
+                from decimal import Decimal
+                from ibapi.order import Order
+                from ibapi.order_state import OrderState
+                contract = Contract()
+                contract.symbol, contract.conId, contract.secType = 'TESTA', 71001, 'STK'
+                order = Order()
+                order.account, order.clientId, order.permId = account, 18, 91009
+                order.action, order.orderType, order.totalQuantity = 'BUY', 'LMT', Decimal('1')
+                state = OrderState()
+                state.status = 'Submitted'
+                observer.openOrder(19, contract, order, state)
+            observer.openOrderEnd()
+        observer.sendMsg = reply
+    open_order_observer.AccountOpenOrderObserver.connect = connect_observer
+    open_order_observer.AccountOpenOrderObserver.disconnect = lambda observer: observer.reset()
+    positions = [NS(**row) for row in facts.get('positions', [])]""")
+    return _replace_once(source, "    report['stage'] = 'COMPLETE'\nexcept BaseException as exc:", """
+    if facts.get('paper_external_case') == 'round_trip':
+        truth = core._latest_position_truth_snapshot
+        report['external_after_round_trip'] = dict(status=truth.snapshot_status,
+            positions=[(row.con_id, str(row.quantity)) for row in truth.broker_positions.values()],
+            system_positions=plain(truth.system_positions))
+        def read_positions():
+            return core._collect_and_bind_position_scope(as_of=observed, broker_connection_ready=True)
+        ready, gate = core.execution_engine.paper_release_shutdown_step(read_positions=read_positions,
+            result_processor=lambda result: core._apply_execution_results_to_trade_management([result]))
+        report['external_shutdown'] = dict(ready=ready, gate=gate)
+        if ready:
+            core.execution_engine.shutdown()
+    report['stage'] = 'COMPLETE'
+except BaseException as exc:""")
+
+
+@pytest.mark.parametrize("case", ["round_trip", "insufficient_cash", "other_client_order"])
+def test_official_sdk_paper_preserves_reviewed_fractional_inventory(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, case):
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
+    if case == "insufficient_cash":
+        _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch, cash="-10.00")
+    baseline = [{"con_id": 71001, "quantity": "-0.9"}, {"con_id": 71002, "quantity": "-0.1111"}]
+    path = tmp_path / "external-positions.json"
+    path.write_text(json.dumps(dict(schema="ROSS_PAPER_EXTERNAL_FRACTIONS_V1", account=facts["account"],
+                                    positions=baseline)), encoding="utf-8")
+    monkeypatch.setenv("ROSS_PAPER_EXTERNAL_INVENTORY_PATH", str(path))
+    rows = [dict(account=facts["account"], symbol=symbol, con_id=row["con_id"],
+                 position=row["quantity"], avgCost=3.0) for symbol, row in zip(("TESTA", "TESTB"), baseline)]
+    facts["positions"] = rows
+    for step in facts["paper_cycle_steps"]:
+        step["positions"] += rows
+    facts["paper_external_case"] = case
+    if case != "round_trip":
+        facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:1]
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts,
+                              adapt_source=_external_inventory_tape)
+    if case == "other_client_order":
+        assert len(report["external_order_reads"]) == 1
+        assert report["after_constructor"]["startup_recovery_result"]["reason"] == "PAPER_RELEASE_ACCOUNT_ORDERS_PRESENT"
+        assert not report["official_encoded_orders"]
+    elif case == "insufficient_cash":
+        assert len(report["external_order_reads"]) == 1
+        decision, = [row["decision"] for row in report["risk_evaluations"]]
+        assert not decision["allowed"] and decision["reason_code"] == "PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT"
+        assert not report["official_encoded_orders"]
+    else:
+        entry, stop = report["official_encoded_orders"]
+        assert (entry["role"], stop["role"], entry["con_id"], stop["con_id"], stop["parent_id"]) == (
+            "entry", "stop", 123, 123, entry["native_id"])
+        assert len(report["external_order_reads"]) == 3
+        assert report["external_shutdown"] == dict(ready=True, gate="PAPER_RELEASE_SHUTDOWN_FILL_CLOSED")
+        expected_positions = [[row["con_id"], row["quantity"]] for row in baseline]
+        assert report["external_after_round_trip"] == dict(status="HEALTHY", positions=expected_positions,
+                                                          system_positions={})
+        assert len(report["cycles"][-1]["database"]["trade_lifecycle_events"]) == 2
+        facts["paper_external_case"] = "restart"
+        facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:1]
+        restarted = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts,
+                                     adapt_source=_external_inventory_tape, restart=True)
+        assert restarted["after_constructor"]["native_quarantined"]
+        assert not restarted["after_constructor"]["registry"] and not restarted["official_encoded_orders"]
+        assert restarted["external_restart_positions"] == expected_positions
+    assert no_external_activity == []
 
 
 @pytest.mark.parametrize("stop_observation", [
