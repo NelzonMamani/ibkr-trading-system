@@ -137,3 +137,27 @@ def test_runner_preview_reports_invalid_supplied_conviction_without_sizing(tier)
     assert result["trade_intents"] == []
     assert any(report["status"] == "INVALID_CONVICTION_TIER" for report in result["reports"])
     assert all(report["status"] != "CAPITAL_ALLOCATION_SNAPSHOT" for report in result["reports"])
+
+
+@pytest.mark.parametrize(("symbol", "tier_key"), [("AAPL", "aapl"), ("aapl", "AAPL")])
+def test_runner_preview_applies_conviction_tier_regardless_of_symbol_case(symbol, tier_key):
+    result = LongHorizonValueRunner().run({
+        "mode": "SIM", "watchlist": [{"symbol": symbol}],
+        "conviction_tier": {tier_key: "C", "default": "A"},
+    })
+
+    assert result["trade_intents"] == []
+    snapshot, = [report for report in result["reports"] if report["status"] == "CAPITAL_ALLOCATION_SNAPSHOT"]
+    assert snapshot["conviction_tier"] == "C"
+    assert snapshot["proposed_tranche_weight"] == pytest.approx(.015)
+
+
+def test_runner_preview_reports_ambiguous_symbol_conviction_without_sizing():
+    result = LongHorizonValueRunner().run({
+        "mode": "SIM", "watchlist": [{"symbol": "AAPL"}],
+        "conviction_tier": {"AAPL": "A", "aapl": "C"},
+    })
+
+    assert result["trade_intents"] == []
+    assert any(report["status"] == "INVALID_CONVICTION_TIER" for report in result["reports"])
+    assert all(report["status"] != "CAPITAL_ALLOCATION_SNAPSHOT" for report in result["reports"])

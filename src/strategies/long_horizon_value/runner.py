@@ -338,35 +338,26 @@ class LongHorizonValueRunner:
             raw = getattr(context, "session_label", None)
         return str(raw or "UNKNOWN").upper()
 
-    @staticmethod
-    def _resolve_conviction_tier(*, context, symbol: str | None, default_tier: str) -> str:
+    def _resolve_conviction_tier(self, *, context, symbol: str | None, default_tier: str) -> str:
         if isinstance(context, dict):
             payload = context.get("conviction_tier")
         else:
             payload = getattr(context, "conviction_tier", None)
 
         if isinstance(payload, dict):
-            payload = payload.get(symbol, payload.get("default", default_tier))
+            payload = self._allocation_value_for_symbol(payload, symbol, default_tier)
         elif payload is None:
             return default_tier
         return str(payload).upper()
 
-    @staticmethod
-    def _resolve_existing_position_weight(*, context, symbol: str | None) -> float | None:
+    def _resolve_existing_position_weight(self, *, context, symbol: str | None) -> float | None:
         if isinstance(context, dict):
             payload = context.get("existing_position_weight", 0.0)
         else:
             payload = getattr(context, "existing_position_weight", 0.0)
 
         if isinstance(payload, dict):
-            normalized_symbol = str(symbol or "").upper()
-            symbol_weights = [
-                weight for key, weight in payload.items()
-                if key != "default" and isinstance(key, str) and key.upper() == normalized_symbol
-            ]
-            if len(symbol_weights) > 1:
-                return None
-            payload = symbol_weights[0] if symbol_weights else payload.get("default", 0.0)
+            payload = self._allocation_value_for_symbol(payload, symbol, 0.0)
 
         if isinstance(payload, bool):
             return None
@@ -375,6 +366,17 @@ class LongHorizonValueRunner:
         except (TypeError, ValueError, OverflowError):
             return None
         return weight if math.isfinite(weight) and 0.0 <= weight <= 1.0 else None
+
+    @staticmethod
+    def _allocation_value_for_symbol(payload: dict, symbol: str | None, default):
+        normalized_symbol = str(symbol or "").upper()
+        matches = [
+            value for key, value in payload.items()
+            if key != "default" and isinstance(key, str) and key.upper() == normalized_symbol
+        ]
+        if len(matches) > 1:
+            return None
+        return matches[0] if matches else payload.get("default", default)
 
     @staticmethod
     def _symbol_of(row: object) -> str | None:
