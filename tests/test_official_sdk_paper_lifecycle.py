@@ -209,6 +209,14 @@ def _official_child_source(source):
     return source
 
 
+def _official_readonly_child_source(source):
+    """Frame the existing READ_ONLY requests with no order exchange."""
+    source = _replace_once(source,
+        "    client = IbkrClient('offline.invalid', 7497, client_id, 1, 'LIVE', False)",
+        "    client = IbkrClient('offline.invalid', 7497, client_id, 1, 'LIVE', True)")
+    return _replace_once(source, "    client.sendMsg = send_message", _MEMORY_CONNECTION)
+
+
 def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, adapt_source=_official_child_source):
     import test_startup_recovery_and_stop_protection as joined
     source = adapt_source(joined._NATIVE_CORE_COLD_START_CHILD)
