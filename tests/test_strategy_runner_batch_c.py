@@ -114,7 +114,7 @@ def test_malformed_event_measurement_neither_emits_nor_aborts_later_valid_candid
         {"symbol": "MALFORMED", **at_threshold, signal_field: bad_measurement},
         {"symbol": "VALID", **{key: str(value) for key, value in at_threshold.items()}},
     ]
-    intents = _run_selected_event(strategy_key, strategy_name, watchlist, RunMode.PAPER)
+    intents = _run_selected_event(strategy_key, strategy_name, watchlist, RunMode.SIM)
     assert [intent.symbol for intent in intents] == ["VALID"]
 
 
@@ -128,5 +128,25 @@ def test_present_relative_volume_is_neither_replaced_nor_reinterpreted(strategy_
         {"symbol": "ZERO", **qualified, "relative_volume": 0.0, "rvol": 2.0},
         {"symbol": "ALIAS", **qualified, "rvol": 2.0},
     ]
-    intents = _run_selected_event(strategy_key, strategy_name, watchlist, RunMode.PAPER)
+    intents = _run_selected_event(strategy_key, strategy_name, watchlist, RunMode.SIM)
     assert [intent.symbol for intent in intents] == ["ALIAS"]
+
+
+@pytest.mark.parametrize("strategy_key,strategy_name,measurements,reason", [
+    ("event_earnings_reaction", "EventEarningsReactionStrategy",
+     {"earnings_surprise": 0.05, "gap_pct": 2.0}, "EARNINGS_EVENT_UNVERIFIED"),
+    ("event_news_shock_continuation", "EventNewsShockContinuationStrategy",
+     {"news_score": 0.7, "pct_change": 3.0}, "NEWS_EVENT_UNVERIFIED"),
+], ids=["earnings", "news"])
+@pytest.mark.parametrize("mode", list(RunMode), ids=lambda mode: mode.value)
+def test_plain_event_measurements_only_support_a_simulation_fixture(
+    strategy_key, strategy_name, measurements, reason, mode, capsys,
+):
+    watchlist = [{"symbol": "TEST", "relative_volume": 2.0, **measurements}]
+    intents = _run_selected_event(strategy_key, strategy_name, watchlist, mode)
+    if mode == RunMode.SIM:
+        assert [intent.symbol for intent in intents] == ["TEST"]
+        assert intents[0].synthetic
+    else:
+        assert intents == []
+        assert f"reason={reason}" in capsys.readouterr().out

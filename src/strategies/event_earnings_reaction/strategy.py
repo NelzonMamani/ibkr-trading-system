@@ -44,6 +44,10 @@ class EventEarningsReactionStrategy(BaseStrategy):
         mode: RunMode,
         session_phase: str,
     ) -> List[TradeIntent]:
+        if mode != RunMode.SIM:
+            print("[EVENT][BLOCK] reason=EARNINGS_EVENT_UNVERIFIED")
+            return []
+
         intents: List[TradeIntent] = []
         for entry in watchlist:
             candidate = self._candidate(entry)
@@ -71,8 +75,9 @@ class EventEarningsReactionStrategy(BaseStrategy):
                         direction="LONG",
                         strategy_name=self.name,
                         confidence=0.74,
-                        rationale="Post-earnings upside surprise with gap and volume confirmation.",
+                        rationale="Synthetic fixture: Post-earnings upside surprise with gap and volume confirmation.",
                         trader_type=self.trader_type,
+                        synthetic=True,
                     )
                 )
                 break
