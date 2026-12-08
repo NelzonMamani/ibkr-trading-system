@@ -1,0 +1,212 @@
+"""Run measured intraday scenarios through the existing SIM owners in memory."""
+
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+
+from src.config.config_resolver import get_config
+from src.config.runtime_config import RunMode, get_run_mode
+from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycle, PositionLifecycleEngine, PositionState
+from src.domain.market_snapshot import MarketSnapshot
+from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
+from src.models.data_models import TradeIntent
+from src.risk.risk_engine import RiskEngine
+from src.strategy.strategy_runner import StrategyRunner
+from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.intraday_replay import IntradayReplayCandidate, aware_time, positive_number
+
+
+@dataclass(frozen=True)
+class SimReplayExitBar:
+    contract_id: int
+    bar: Candle
+
+
+@dataclass(frozen=True)
+class SimMarketCycle:
+    assessed_at: datetime
+    session_label: str
+    session_phase: str
+    candidates: tuple[IntradayReplayCandidate, ...] = ()
+    snapshots: dict[str, MarketSnapshot] = field(default_factory=dict)
+    entry_fills: dict[str, int] = field(default_factory=dict)
+    exit_bars: dict[str, SimReplayExitBar] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SimReplayTrade:
+    decision_id: str
+    setup_family_id: str
+    trigger_id: str
+    strategy_owner: str
+    contract_id: int
+    entry_filled: int
+    initial_protection: int
+    remaining: int
+    state: PositionState
+    exit_reason: str | None
+
+
+@dataclass
+class _OwnedReplay:
+    intent: TradeIntent
+    position: PositionLifecycle
+    contract_id: int
+    entered_at: datetime
+    expires_at: datetime
+    entry_filled: int
+    initial_protection: int
+    exit_reason: str | None = None
+
+    def receipt(self) -> SimReplayTrade:
+        return SimReplayTrade(
+            self.intent.decision_id, self.intent.setup_family_id, self.intent.trigger_id,
+            self.position.strategy_owner, self.contract_id, self.entry_filled,
+            self.initial_protection, self.position.current_size, self.position.state, self.exit_reason,
+        )
+
+
+def _require_sim() -> None:
+    if get_run_mode() != RunMode.SIM:
+        raise RuntimeError("Measured market replay requires SIM mode")
+
+
+def _open_trade(intent: TradeIntent, cycle: SimMarketCycle, requested_quantity: int,
+                positions: PositionLifecycleEngine, post_fill: PostFillLifecycleEngine) -> _OwnedReplay | None:
+    metadata = intent.setup_metadata or {}
+    contract_id = metadata.get("con_id")
+    expires_at = aware_time(metadata.get("opening_cutoff_utc") or metadata.get("session_close_utc"))
+    if (intent.synthetic is not True or intent.direction != "LONG" or not intent.decision_id
+            or not intent.setup_family_id or not intent.trigger_id or type(contract_id) is not int or contract_id <= 0
+            or expires_at is None or expires_at <= cycle.assessed_at
+            or not all(positive_number(price) for price in
+                       (intent.stop_loss_price, getattr(intent, "entry_price", None), intent.take_profit_price))
+            or not intent.stop_loss_price < intent.entry_price < intent.take_profit_price):
+        return None
+    filled = cycle.entry_fills.get(intent.decision_id, 0)
+    position = PositionLifecycle(symbol=intent.symbol, trader_type=intent.trader_type)
+    applied = positions.apply_intent(
+        position, LifecycleIntent.OPEN, run_mode=RunMode.SIM, requested_quantity=requested_quantity,
+        filled_quantity_override=filled,
+        fill_status_override="FULL" if filled == requested_quantity else "PARTIAL" if filled else "PENDING",
+        strategy_owner=intent.strategy_name, entry_source="MEASURED_SIM_REPLAY",
+        entry_intent_id=intent.decision_id, reason="Measured simulation entry", risk_approved=True,
+        stop_loss_price=intent.stop_loss_price,
+    )
+    if not applied.accepted:
+        raise RuntimeError("SIM position owner refused a qualified replay entry")
+
+    protection = 0
+    if filled:
+        protected = post_fill.activate_trade_management_after_fill(
+            trade_id=intent.decision_id, symbol=intent.symbol, side=intent.direction,
+            strategy_id=intent.strategy_name, intended_qty=requested_quantity, filled_qty=filled,
+            avg_fill_price=intent.entry_price, preserve_selected_protection=True,
+            stop_loss_price=intent.stop_loss_price, take_profit_price=intent.take_profit_price,
+        )
+        stop = protected.get("installed_stop_metadata") or {}
+        protection = stop.get("quantity")
+        if (not protected.get("success") or protection != position.current_size
+                or stop.get("broker_order_id") is not None or stop.get("trigger_price") != intent.stop_loss_price):
+            raise RuntimeError("SIM protection did not match the owned replay fill")
+    return _OwnedReplay(intent, position, contract_id, cycle.assessed_at, expires_at, filled, protection)
+
+
+def _manage_trade(trade, cycle, exit_decision, positions, post_fill):
+    position = trade.position
+    if position.state == PositionState.PENDING_ENTRY and cycle.assessed_at >= trade.expires_at:
+        settled = positions.expire_simulated_entry(position, run_mode=RunMode.SIM, expires_at=trade.expires_at)
+        if not settled.accepted:
+            raise RuntimeError("SIM lifecycle could not expire an unfilled entry")
+        trade.exit_reason = "SIM_ENTRY_EXPIRED_UNFILLED"
+    if not position.current_size:
+        return
+
+    intent = trade.intent
+    source = cycle.exit_bars.get(intent.decision_id)
+    if (not isinstance(source, SimReplayExitBar) or type(source.contract_id) is not int
+            or source.contract_id != trade.contract_id or not isinstance(source.bar, Candle)):
+        return
+    bar = source.bar
+    started_at = aware_time(bar.timestamp)
+    minute = timedelta(minutes=1)
+    if started_at is None or not started_at + minute <= cycle.assessed_at < started_at + minute * 2:
+        return
+    reason = exit_decision(intent, bar=bar, assessed_at=cycle.assessed_at, filled_at=trade.entered_at)
+    if reason is None:
+        return
+    if reason == "REPLAY_TARGET":
+        fill_price = intent.take_profit_price
+    elif bar.low <= intent.stop_loss_price:
+        fill_price = min(bar.open, intent.stop_loss_price)
+    else:
+        fill_price = bar.close
+    quantity = position.current_size
+    closed = post_fill.record_exit_fill(
+        trade_id=intent.decision_id, fill_price=fill_price, fill_time=cycle.assessed_at.isoformat(),
+        actual_qty=quantity, reason=reason,
+    )
+    if not closed.get("success"):
+        raise RuntimeError("SIM protection owner could not record the exit")
+    settled = positions.apply_intent(
+        position, LifecycleIntent.FULL_EXIT, run_mode=RunMode.SIM, requested_quantity=quantity,
+        filled_quantity_override=quantity, fill_status_override="FULL", strategy_owner=intent.strategy_name,
+        reason=reason,
+    )
+    if not settled.accepted or position.current_size or post_fill.get_trade(intent.decision_id).filled_qty:
+        raise RuntimeError("SIM exit left exposure in a lifecycle owner")
+    trade.exit_reason = reason
+
+
+def run_sim_market_cycles(*, strategy_key: str, cycles: Iterable[SimMarketCycle],
+                          requested_quantity: int) -> tuple[SimReplayTrade, ...]:
+    """Use only entry fills supplied for the decision ID on its own market cycle."""
+    _require_sim()
+    if get_config("SELECTED_STRATEGY") != strategy_key:
+        raise ValueError("Market replay requires the selected strategy")
+    if type(requested_quantity) is not int or requested_quantity <= 0:
+        raise ValueError("Requested simulation quantity must be a positive integer")
+
+    runner = StrategyRunner()
+    strategies = [strategy for strategy in runner.strategies if callable(getattr(strategy, "replay_exit_reason", None))]
+    if len(strategies) != 1:
+        raise ValueError("The selected strategy has no unique measured SIM replay adapter")
+    strategy, = strategies
+    risk = RiskEngine()
+    post_fill = PostFillLifecycleEngine(run_mode="SIM")
+    cycle_time = None
+    positions = PositionLifecycleEngine(now_fn=lambda: cycle_time)
+    trades: dict[str, _OwnedReplay] = {}
+    for cycle in cycles:
+        _require_sim()
+        if (not isinstance(cycle, SimMarketCycle) or not isinstance(cycle.assessed_at, datetime)
+                or aware_time(cycle.assessed_at) is None or (cycle_time is not None and cycle.assessed_at <= cycle_time)):
+            raise ValueError("Market cycles require strictly increasing timezone-aware times")
+        if any(type(filled) is not int or not 0 <= filled <= requested_quantity for filled in cycle.entry_fills.values()):
+            raise ValueError("A declared entry fill must be within its requested quantity")
+        cycle_time = cycle.assessed_at
+        for trade in trades.values():
+            _manage_trade(trade, cycle, strategy.replay_exit_reason, positions, post_fill)
+        watchlist = [candidate for candidate in cycle.candidates if isinstance(candidate, IntradayReplayCandidate)]
+        if not watchlist:
+            continue
+        intents = runner.process(
+            strategy_key=strategy_key, watchlist=watchlist, snapshots=cycle.snapshots,
+            session_label=cycle.session_label, session_phase=cycle.session_phase,
+            timestamp_utc=cycle_time.isoformat(), mode=RunMode.SIM,
+        )
+        for intent in intents:
+            if intent.strategy_name != strategy.name or intent.decision_id in trades:
+                continue
+            contract_id = (intent.setup_metadata or {}).get("con_id")
+            if any(trade.contract_id == contract_id and
+                   (trade.position.current_size or trade.position.state == PositionState.PENDING_ENTRY)
+                   for trade in trades.values()):
+                continue
+            decision = risk.assess_simulated_trade_intent(intent, assessed_at=cycle_time)
+            if not decision.qualified or requested_quantity > decision.max_simulated_quantity:
+                continue
+            entered = _open_trade(intent, cycle, requested_quantity, positions, post_fill)
+            if entered is not None:
+                trades[intent.decision_id] = entered
+    return tuple(trade.receipt() for trade in trades.values())
