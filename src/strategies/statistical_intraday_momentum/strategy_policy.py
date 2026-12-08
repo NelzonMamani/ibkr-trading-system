@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from math import isfinite
 from typing import Iterable
@@ -168,6 +169,20 @@ def decide_trade_intent(
             reasons.append(f"DATA_QUALITY_BLOCKED:{','.join(blocked_flags)}")
     if reasons:
         return None, reasons
+
+    retained_evidence = getattr(candidate, "quote_evidence", None)
+    if retained_evidence is not None:
+        if not isinstance(retained_evidence, Mapping):
+            return None, ["INVALID_QUOTE_EVIDENCE"]
+        retained_flags = retained_evidence.get("rejection_flags")
+        if retained_flags is not None and (
+            not isinstance(retained_flags, (list, tuple, set, frozenset))
+            or not all(isinstance(flag, str) for flag in retained_flags)
+        ):
+            return None, ["INVALID_QUOTE_EVIDENCE"]
+        rejected_times = sorted(TIME_REJECTIONS.intersection(retained_flags or ()))
+        if rejected_times:
+            return None, [f"QUOTE_EVIDENCE_BLOCKED:{','.join(rejected_times)}"]
 
     candidate_con_id = getattr(candidate, "con_id", None)
     if candidate_con_id is not None and (type(candidate_con_id) is not int or candidate_con_id <= 0):
