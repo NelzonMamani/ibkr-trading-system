@@ -3318,35 +3318,38 @@ def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_eviden
         reassessment, monkeypatch, tmp_path, no_external_activity, runtime_schema_template, outcome):
     import json
     import shutil
-    from test_next_session_catalyst import receipt
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+    from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
 
-    facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path,
-        candidate='ABCD', account='DU10001', bounded_entry=True)
-    facts['config'].update(RISK_PROFILE='MICRO', FORCE_EXECUTION_ON_TRADE_READY=False,
-        FORCE_RISK_APPROVAL_FOR_TRADE_READY=False,
-        MARKET_SESSION_COVERAGE=json.dumps(receipt('2026-10-19', '2026-10-20')))
-    monkeypatch.setenv('ROSS_PAPER_RELEASE_ENABLED', '1')
-    monkeypatch.setenv('ROSS_PAPER_EXPECTED_ACCOUNT', facts['account'])
-    monkeypatch.setenv('ROSS_PAPER_EXCLUSIVE_START_ATTESTED', '1')
-    supply_paper_release_volume_comparison(facts)
-    _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch)
-    facts['observe_pristine_native_scanner'] = True
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
     facts['paper_pending_shutdown'] = outcome
     facts['paper_shutdown_fill'] = facts['paper_cycle_steps'][1]['executions'][0]
     facts['paper_cycle_steps'] = facts['paper_cycle_steps'][:1]
-    database = tmp_path / 'pending-shutdown.sqlite3'
-    shutil.copyfile(runtime_schema_template, database)
-    path = tmp_path / 'pending-shutdown.json'
-    path.write_text(json.dumps(facts, default=str), encoding='utf-8')
-    report = run_native_core_cold_start(database, path, tmp_path / 'pending-shutdown-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database = tmp_path / 'pending-shutdown.sqlite3'
+        shutil.copyfile(runtime_schema_template, database)
+        path = tmp_path / 'pending-shutdown.json'
+        path.write_text(json.dumps(facts, default=str), encoding='utf-8')
+        report = run_native_core_cold_start(database, path, tmp_path / 'pending-shutdown-child')
     assert not report.get('harness_exception') and not report.get('cycle_exception'), {
         key: report.get(key) for key in ('constructor_exception', 'harness_exception',
             'cycle_exception', 'stage', 'evidence_dir')}
     shutdown = report['pending_shutdown']
     entry, *protection = report['synthetic_memory_dispatches']
     assert entry['role'] == 'entry' and shutdown['cancel_calls'] == [entry['native_id']]
-    assert not report['network_attempts'] and not report['sdk_attempts'] and not no_external_activity
+    assert not report["network_attempts"] and not no_external_activity
+    if official:
+        expected_roles = ["entry", "cancel", "stop"] if protection else ["entry", "cancel"]
+        assert [row["role"] for row in report["official_encoded_orders"]] == expected_roles
+        assert report["mutation_attempts"] == dict(place=1, modify=0, cancel=0)
+        assert shutdown["official_mutation_attempts_after"] == dict(
+            place=2 if protection else 1, modify=0, cancel=1)
+    else:
+        assert not report["sdk_attempts"]
     ack = report['cycles'][0]['engine']
     assert not ack['position_records'] and ack['capital_reserved'] == 11.50
     assert shutdown['disconnected']
