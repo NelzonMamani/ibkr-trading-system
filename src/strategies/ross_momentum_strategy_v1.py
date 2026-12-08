@@ -8,8 +8,11 @@ from __future__ import annotations
 
 from src.domain.quote_freshness import (
     evidence_rejection,
+    quote_row_contract_ids,
+    quote_row_symbol,
     selection_quote_evidence,
     snapshot_quote_evidence,
+    snapshot_quote_security_rejection,
 )
 
 import json
@@ -547,7 +550,7 @@ class RossMomentumStrategyV1(BaseStrategy):
         print(f"[ROSS][PROCESS_START] symbols={len(watchlist)}")
         if not watchlist:
             print("[ROSS][CRITICAL] EMPTY_WATCHLIST_NO_TRADING_POSSIBLE")
-        symbols = list(watchlist)
+        symbols = [row for row in watchlist if quote_row_symbol(row) is not None]
         print(f"[ROSS][EVALUATE_START] symbols_received={len(symbols)}")
         if not symbols:
             print("[ROSS][ERROR] EMPTY_SYMBOL_LIST")
@@ -693,8 +696,8 @@ class RossMomentumStrategyV1(BaseStrategy):
         def _actionability(symbol: str, classification: str, reason: str) -> None:
             print(f"[ROSS][ACTIONABILITY] symbol={symbol} classification={classification} reason={reason}")
         for row in symbols:
-            symbol = row.get("symbol") if isinstance(row, dict) else getattr(row, "symbol", None)
-            if not symbol:
+            symbol = quote_row_symbol(row)
+            if symbol is None:
                 continue
             # Production runner entrypoints require canonical authority. Recheck
             # each handed-off row here too: earlier symbols can cross its expiry
@@ -721,11 +724,6 @@ class RossMomentumStrategyV1(BaseStrategy):
             setup_evaluated = False
             print(f"[SETUP][EVAL] symbol={symbol}")
             snapshot = snapshots.get(symbol) if isinstance(snapshots, dict) else None
-            if isinstance(row, dict):
-                camel_con_id, snake_con_id = row.get("conId"), row.get("con_id")
-            else:
-                camel_con_id, snake_con_id = getattr(row, "conId", None), getattr(row, "con_id", None)
-            row_con_id = camel_con_id if camel_con_id is not None else snake_con_id
             production_mode = str(getattr(mode, "value", mode)).upper() in {"READ_ONLY", "PAPER", "LIVE"}
             row_quote = selection_quote_evidence(row, snapshot)
             snapshot_quote = snapshot_quote_evidence(snapshot) if isinstance(snapshot, MarketSnapshot) else None
@@ -736,16 +734,7 @@ class RossMomentumStrategyV1(BaseStrategy):
                 if reason is None and snapshot is not None:
                     reason = evidence_rejection(snapshot_quote)
                 if reason is None:
-                    snapshot_con_id = snapshot.con_id if isinstance(snapshot, MarketSnapshot) else None
-                    if isinstance(snapshot, MarketSnapshot) and snapshot.symbol != symbol:
-                        reason = "FOREIGN_QUOTE_SYMBOL"
-                    elif any(type(value) is not int or value <= 0
-                             for value in (camel_con_id, snake_con_id, snapshot_con_id) if value is not None):
-                        reason = "UNVERIFIED_QUOTE_SECURITY"
-                    elif camel_con_id is not None and snake_con_id is not None and camel_con_id != snake_con_id:
-                        reason = "CONFLICTING_QUOTE_SECURITY"
-                    elif row_con_id is not None and snapshot_con_id is not None and row_con_id != snapshot_con_id:
-                        reason = "FOREIGN_QUOTE_SECURITY"
+                    reason = snapshot_quote_security_rejection(row, snapshot)
                 if reason:
                     _terminal(str(symbol), "DATA_BLOCKED", reason, stage="quote")
                     classification_counts["DATA_BLOCKED"] += 1
@@ -1063,6 +1052,8 @@ class RossMomentumStrategyV1(BaseStrategy):
             relationship_manager = getattr(self, "relationship_manager", None)
             if relationship_manager is not None:
                 from src.strategies.ross_momentum.patterns import pattern_trace as runtime_trace
+                camel_con_id, snake_con_id = quote_row_contract_ids(row)
+                row_con_id = camel_con_id if camel_con_id is not None else snake_con_id
                 security_id = f"conId:{row_con_id}" if type(row_con_id) is int and row_con_id > 0 else ""
                 registry_context["bull_flag_composer"] = lambda pattern, pattern_inputs: relationship_manager.compose_bull_flag(
                     pattern, pattern_inputs, security_id=security_id, now=runtime_trace.datetime.now(timezone.utc),

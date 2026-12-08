@@ -858,3 +858,58 @@ def test_failed_future_refresh_retains_origin_after_native_trace_saturation(nati
     assert 'MarketDataClient._snapshot_stock_uncached' in log
     assert row['quote_timestamp_utc']==(NOW-timedelta(seconds=90)).isoformat()
     assert scanner._stale_market_data_drop(row)=='DROP_STALE_MARKET_DATA'
+
+
+@pytest.mark.parametrize("symbol", [["AEMD"], {"symbol": "AEMD"}, 7, True, " ", None])
+@pytest.mark.parametrize("stage", ["cached_focus", "setup_handoff", "strategy_use"])
+def test_ross_quote_filter_preserves_valid_row_after_malformed_symbol(symbol, stage):
+    evidence = freshness.quote_evidence(NOW, "LAST_TRADE")
+    malformed = {"symbol": symbol, "quote_evidence": evidence}
+    valid = NS(symbol="AEMD", quote_evidence=evidence)
+    rejections = {}
+    assert freshness.filter_quote_rows(
+        [malformed, valid], stage=stage, snapshots={"AEMD": None}, rejection_reasons=rejections,
+    ) == [valid]
+    assert not rejections
+
+
+@pytest.mark.parametrize("symbol", [["AEMD"], 7, "   "])
+def test_direct_ross_admission_preserves_a_valid_row_after_malformed_symbol(symbol, monkeypatch, tmp_path):
+    from src.strategies import ross_momentum_strategy_v1 as runtime
+    from test_pr1082_trigger_to_intent_terminal_semantics import _base_strategy, _watchlist_row
+
+    evidence = freshness.quote_evidence(NOW, "LAST_TRADE")
+    valid = dict(_watchlist_row(), symbol="AEMD", con_id=123, quote_evidence=evidence)
+    malformed = dict(valid, symbol=symbol)
+    foreign = MarketSnapshot(
+        symbol="AEMD", con_id=456, last=5.0, bid=4.99, ask=5.01, asof_utc=NOW,
+        market_timestamp_utc=NOW, timestamp_source="LAST_TRADE",
+    )
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    monkeypatch.setattr(runtime, "build_runtime_pattern_inputs",
+                        lambda **_: pytest.fail("Invalid symbol or foreign quote reached setup"))
+
+    assert strategy.process_watchlist(watchlist=[malformed, valid], snapshots={"AEMD": foreign},
+                                     session_label="RTH_OPEN", timestamp_utc=NOW.isoformat(),
+                                     mode=RunMode.READ_ONLY, session_phase="RTH_OPEN") == []
+    assert strategy.last_evaluated_symbols == ["AEMD"]
+    assert strategy.last_symbol_terminal_outcomes["AEMD"]["reason"] == "FOREIGN_QUOTE_SECURITY"
+
+
+@pytest.mark.parametrize("changes", [
+    {"symbol": "FOREIGN"}, {"con_id": 456}, {"con_id": True},
+    {"asof_utc": NOW + timedelta(microseconds=1)},
+    {"field_received_at_utc": {"ask": NOW + timedelta(microseconds=1)}},
+])
+def test_manual_fallback_rejects_foreign_or_causally_invalid_snapshot(changes):
+    manual = NS(symbol="AEMD", con_id=123, watchlist_source="MANUAL_FOCUS", quote_evidence=None)
+    snapshot = MarketSnapshot(
+        symbol="AEMD", con_id=123, last=5.0, bid=4.99, ask=5.01, asof_utc=NOW,
+        market_timestamp_utc=NOW, timestamp_source="LAST_TRADE",
+    )
+    assert freshness.filter_quote_rows(
+        [manual], snapshots={"AEMD": replace(snapshot, **changes)}, stage="setup_handoff",
+    ) == []
+    valid, = freshness.filter_quote_rows([manual], snapshots={"AEMD": snapshot}, stage="setup_handoff")
+    assert valid.quote_evidence["timestamp_utc"] == NOW.isoformat()
+    assert manual.quote_evidence is None
