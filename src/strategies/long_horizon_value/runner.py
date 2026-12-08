@@ -233,7 +233,7 @@ class LongHorizonValueRunner:
                     "price": snapshot.price,
                     "mos": snapshot.implied_margin_of_safety,
                     "band": snapshot.action_band,
-                    "buy_gate_passed": bool(snapshot.implied_margin_of_safety is not None and snapshot.implied_margin_of_safety >= 0.15),
+                    "buy_gate_passed": snapshot.buy_gate_passed,
                 }
             )
 
@@ -261,7 +261,7 @@ class LongHorizonValueRunner:
                         "price": snapshot.price,
                         "mos": snapshot.implied_margin_of_safety,
                         "band": snapshot.action_band,
-                        "buy_gate_passed": bool(snapshot.implied_margin_of_safety is not None and snapshot.implied_margin_of_safety >= 0.15),
+                        "buy_gate_passed": snapshot.buy_gate_passed,
                     }
                 )
 
@@ -272,11 +272,7 @@ class LongHorizonValueRunner:
             setattr(intent, "valuation_mos", snapshot.implied_margin_of_safety)
             setattr(intent, "valuation_band", snapshot.action_band)
             setattr(intent, "valuation_scenarios", dict(snapshot.intrinsic_value_by_scenario))
-            setattr(
-                intent,
-                "buy_gate_passed",
-                bool(snapshot.implied_margin_of_safety is not None and snapshot.implied_margin_of_safety >= 0.15),
-            )
+            setattr(intent, "buy_gate_passed", snapshot.buy_gate_passed)
 
         return intents, reports
 
