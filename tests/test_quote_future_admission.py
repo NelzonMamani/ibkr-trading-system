@@ -216,6 +216,48 @@ def test_actual_ross_setup_rejects_before_pattern_acquisition(monkeypatch, tmp_p
     assert ('MD_TIMESTAMP_FUTURE' if which in {'row','snapshot'} else 'MD_TIMESTAMP_UNKNOWN') in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("symbol, con_id, reason", [
+    ("OTHER", 123, "FOREIGN_QUOTE_SYMBOL"),
+    ("UPC", 456, "FOREIGN_QUOTE_SECURITY"),
+    ("UPC", True, "UNVERIFIED_QUOTE_SECURITY"),
+])
+def test_ross_setup_refuses_foreign_snapshot_before_pattern_acquisition(monkeypatch, tmp_path, symbol, con_id, reason):
+    from src.strategies import ross_momentum_strategy_v1 as runtime
+    from test_pr1082_trigger_to_intent_terminal_semantics import _base_strategy, _watchlist_row, _snapshot
+
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    row = dict(_watchlist_row(), con_id=123, quote_evidence=freshness.quote_evidence(NOW, "LAST_TRADE"))
+    snapshot = replace(_snapshot(), symbol=symbol, con_id=con_id, market_timestamp_utc=NOW,
+                       timestamp_source="LAST_TRADE")
+    monkeypatch.setattr(runtime, "build_runtime_pattern_inputs", lambda **_: pytest.fail("foreign quote reached setup"))
+
+    assert strategy.process_watchlist(watchlist=[row], snapshots={"UPC": snapshot}, session_label="RTH_OPEN",
+                                      timestamp_utc=NOW.isoformat(), mode=RunMode.READ_ONLY,
+                                      session_phase="RTH_OPEN") == []
+    outcome = strategy.last_symbol_terminal_outcomes["UPC"]
+    assert outcome["outcome"] == "DATA_BLOCKED" and outcome["reason"] == reason
+
+
+def test_ross_setup_keeps_matching_snapshot_eligible_for_pattern_acquisition(monkeypatch, tmp_path):
+    from src.strategies import ross_momentum_strategy_v1 as runtime
+    from test_pr1082_trigger_to_intent_terminal_semantics import _base_strategy, _watchlist_row, _snapshot
+
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    row = dict(_watchlist_row(), con_id=123, quote_evidence=freshness.quote_evidence(NOW, "LAST_TRADE"))
+    snapshot = replace(_snapshot(), con_id=123, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE")
+    received = []
+
+    def capture(**kwargs):
+        received.append(kwargs["snapshot"])
+        return None, ["synthetic_test_no_pattern_data"]
+
+    monkeypatch.setattr(runtime, "build_runtime_pattern_inputs", capture)
+    assert strategy.process_watchlist(watchlist=[row], snapshots={"UPC": snapshot}, session_label="RTH_OPEN",
+                                      timestamp_utc=NOW.isoformat(), mode=RunMode.READ_ONLY,
+                                      session_phase="RTH_OPEN") == []
+    assert received == [snapshot]
+
+
 @pytest.mark.parametrize('alias', ['RossMomentumStrategyV1', 'ross_momentum', 'RossMomentumStrategy'])
 @pytest.mark.parametrize('mode', ['READ_ONLY', 'PAPER', 'LIVE'])
 def test_risk_future_rejection_precedes_force_execute(alias, mode):
