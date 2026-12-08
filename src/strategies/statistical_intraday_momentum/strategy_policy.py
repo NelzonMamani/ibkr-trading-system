@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from math import isfinite
+from math import isclose, isfinite, ulp
 from typing import Iterable
 
 from src.config.runtime_config import RunMode
@@ -231,13 +231,19 @@ def decide_trade_intent(
             or (complete_quote and bid > ask)):
         reasons.append("INVALID_BID_ASK")
     else:
-        if complete_quote:
-            spread = ask - bid
-        if spread is not None:
-            if not _finite_number(spread) or spread < 0:
-                reasons.append("INVALID_SPREAD")
-            elif mode != RunMode.SIM and (spread / last_price) * 10000.0 > policy.universe.max_spread_bps:
-                reasons.append("SPREAD_TOO_WIDE")
+        measured_spread = ask - bid if complete_quote else spread
+        if spread is not None and (
+            not _finite_number(spread) or spread < 0
+            # Scanner publications round the spread to four decimals.
+            or (complete_quote and not isclose(
+                spread, measured_spread, rel_tol=0.0, abs_tol=0.00005 + ulp(bid) + ulp(ask),
+            ))
+        ):
+            reasons.append("INVALID_SPREAD")
+        elif measured_spread is not None and mode != RunMode.SIM and (
+            (measured_spread / last_price) * 10000.0 > policy.universe.max_spread_bps
+        ):
+            reasons.append("SPREAD_TOO_WIDE")
 
     if reasons:
         return None, reasons
