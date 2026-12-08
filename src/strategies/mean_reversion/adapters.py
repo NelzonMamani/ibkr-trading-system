@@ -51,11 +51,11 @@ def _coalesce(*values: Optional[float]) -> Optional[float]:
     return None
 
 
-def _parse_timestamp(timestamp_utc: str | None) -> Optional[datetime]:
+def _parse_timestamp(timestamp_utc: datetime | str | None) -> Optional[datetime]:
     if not timestamp_utc:
         return None
     try:
-        parsed = datetime.fromisoformat(timestamp_utc)
+        parsed = timestamp_utc if isinstance(timestamp_utc, datetime) else datetime.fromisoformat(timestamp_utc)
     except (TypeError, ValueError):
         return None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
@@ -94,6 +94,26 @@ def _valid_quote_time(evidence: object, assessed: datetime | None) -> bool:
         and _valid_quality_flags(evidence.get("rejection_flags"))
         and evidence_rejection(evidence, now=assessed) is None
     )
+
+
+def _valid_snapshot_receipts(snapshot: MarketSnapshot, acquired_at: datetime) -> bool:
+    started_at = _parse_timestamp(snapshot.request_started_at_utc)
+    if snapshot.request_started_at_utc is not None and started_at is None:
+        return False
+    completed_at = (acquired_at if snapshot.request_completed_at_utc is None
+                    else _parse_timestamp(snapshot.request_completed_at_utc))
+    if (completed_at is None or completed_at > acquired_at
+            or (started_at is not None and started_at > completed_at)
+            or not isinstance(snapshot.field_received_at_utc, Mapping)):
+        return False
+    receipts = [value for value in (snapshot.snapshot_completed_at_utc, snapshot.received_at_utc,
+                                    snapshot.market_data_type_received_at_utc) if value is not None]
+    receipts.extend(snapshot.field_received_at_utc.values())
+    for value in receipts:
+        stamp = _parse_timestamp(value)
+        if stamp is None or stamp > completed_at or (started_at is not None and stamp < started_at):
+            return False
+    return True
 
 
 def build_scanner_facts(
@@ -148,6 +168,7 @@ def build_scanner_facts(
             isinstance(acquired, datetime) and acquired.utcoffset() is not None
             and market_time is not None and assessed is not None
             and market_time <= acquired <= assessed
+            and _valid_snapshot_receipts(snapshot, acquired)
         )
         if retained_evidence is not None:
             quote_time_valid = quote_time_valid and _valid_quote_time(retained_evidence, assessed)
