@@ -209,3 +209,25 @@ def test_p02_adapter_preserves_retained_quote_time_veto(owner, flag, capsys):
     assert dispatch(StrategyRunner(), "statistical_intraday_momentum",
                     candidate=candidate, snapshots={"TEST": snapshot}) == []
     assert f"DATA_QUALITY_BLOCKED:{flag}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("owner", ["candidate", "snapshot"])
+@pytest.mark.parametrize("flags", [True, 0, "MD_STALE", ["MD_STALE", []], {"MD_STALE": False}])
+def test_p02_malformed_quality_flags_refuse_without_aborting_next_symbol(owner, flags, capsys):
+    configure("statistical_intraday_momentum")
+    bad = eligible_candidate(
+        symbol="BAD", data_quality_flags=flags if owner == "candidate" else [],
+    )
+    snapshot = MarketSnapshot(
+        symbol="BAD", last=100., bid=99.99, ask=100.01,
+        asof_utc=datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc),
+        data_quality_flags=flags if owner == "snapshot" else (),
+    )
+    intents = StrategyRunner().process(
+        strategy_key="statistical_intraday_momentum",
+        watchlist=[bad, eligible_candidate(symbol="GOOD")], snapshots={"BAD": snapshot},
+        session_label="RTH", timestamp_utc="2026-11-13T16:30:00+00:00", mode=RunMode.SIM,
+        session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["GOOD"]
+    assert "INVALID_DATA_QUALITY_FLAGS" in capsys.readouterr().out

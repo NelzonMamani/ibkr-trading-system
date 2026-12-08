@@ -42,7 +42,7 @@ class StatisticalIntradayMomentum(BaseStrategy):
         return SimpleNamespace(
             symbol=entry.get("symbol"),
             con_id=entry.get("con_id"),
-            data_quality_flags=list(entry.get("data_quality_flags") or []),
+            data_quality_flags=entry.get("data_quality_flags"),
             last_price=entry.get("last_price"),
             gap_pct=entry.get("gap_pct"),
             pct_change=entry.get("pct_change"),
