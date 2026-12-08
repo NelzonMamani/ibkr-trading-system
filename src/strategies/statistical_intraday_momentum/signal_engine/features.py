@@ -197,17 +197,23 @@ def _completed_context_values(source, *, assessed_at):
                                         quote["data_quality_flags"]), now=now):
         raise CompletedContextError("QUOTE_TIME_REJECTED")
     quote_asof = _context_utc(quote["asof_utc"])
-    if not _context_utc(quote["market_timestamp_utc"]) <= quote_asof <= now:
+    if quote_asof > now:
         raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
     field_receipts = quote["field_received_at_utc"]
     if not isinstance(field_receipts, Mapping):
         raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
-    acquisition_stamps = (quote[name] for name in (
-        "request_started_at_utc", "request_completed_at_utc", "snapshot_completed_at_utc",
-        "received_at_utc", "market_data_type_received_at_utc",
-    ))
-    if (any(value is not None and _context_utc(value) > quote_asof for value in acquisition_stamps)
-            or any(_context_utc(value) > quote_asof for value in field_receipts.values())):
+    request_started_at = quote["request_started_at_utc"]
+    request_completed_at = quote["request_completed_at_utc"]
+    started_at = _context_utc(request_started_at) if request_started_at is not None else None
+    completed_at = _context_utc(request_completed_at) if request_completed_at is not None else quote_asof
+    callback_receipts = [_context_utc(quote[name]) for name in (
+        "snapshot_completed_at_utc", "received_at_utc", "market_data_type_received_at_utc",
+    ) if quote[name] is not None]
+    callback_receipts.extend(_context_utc(value) for value in field_receipts.values())
+    market_time = _context_utc(quote["market_timestamp_utc"])
+    if (not market_time <= completed_at <= quote_asof or (started_at is not None and started_at > completed_at)
+            or any((started_at is not None and stamp < started_at) or stamp > completed_at
+                   for stamp in callback_receipts)):
         raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
     last, bid, ask = (_context_number(quote[key], positive=True) for key in ("last", "bid", "ask"))
     volume = _context_number(quote["volume"])
