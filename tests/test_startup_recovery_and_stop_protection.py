@@ -896,7 +896,8 @@ def validate_pristine_first_sdk_packet(payload, *, client_id, seen):
     if not seen:
         sdk = _FIRST_SDK_CONNECT.__globals__
         version = 'v%d..%d' % (sdk['MIN_CLIENT_VER'],sdk['MAX_CLIENT_VER'])
-        require(payload == b'API\0' + comm.make_msg(version), 'NEGOTIATION')
+        frame_initial = getattr(comm, 'make_initial_msg', comm.make_msg)
+        require(payload == b'API\0' + frame_initial(version), 'NEGOTIATION')
         opcode = 'API'
     else:
         size,body,rest = comm.read_msg(payload)

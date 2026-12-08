@@ -1976,13 +1976,20 @@ def test_pristine_first_sdk_bootstrap_packet_certificate_denies_unprovided_bytes
     from ibapi import comm
     from ibapi.message import OUT
     f=_pristine_first_sdk_functions();seen=[]
-    version='v%d..%d'%(_FIRST_SDK_CONNECT.__globals__['MIN_CLIENT_VER'],_FIRST_SDK_CONNECT.__globals__['MAX_CLIENT_VER'])
-    provided=[b'API\0'+comm.make_msg(version),comm.make_msg('71\x002\x00999\x00\x00'),comm.make_msg('59\x001\x001\x00')]
+    frame_initial = getattr(comm, "make_initial_msg", comm.make_msg)
+
+    def packet(opcode, fields=""):
+        if hasattr(comm, "make_initial_msg"):
+            return comm.make_msg(opcode, False, fields)
+        return comm.make_msg(f"{opcode}\0{fields}")
+
+    protocol_version='v%d..%d'%(_FIRST_SDK_CONNECT.__globals__['MIN_CLIENT_VER'],_FIRST_SDK_CONNECT.__globals__['MAX_CLIENT_VER'])
+    provided=[b'API\0'+frame_initial(protocol_version),packet(71,'2\x00999\x00\x00'),packet(59,'1\x001\x00')]
     for payload in provided[:phase]:f.packet(payload,client_id=999,seen=seen)
     opcode={'order':OUT.PLACE_ORDER,'cancel':OUT.CANCEL_ORDER,'global_cancel':OUT.REQ_GLOBAL_CANCEL,'unknown':999}.get(kind)
-    if opcode is not None:payload=comm.make_msg(str(opcode)+'\0')
-    elif kind=='wrong_client':payload=comm.make_msg('71\x002\x001\x00\x00')
-    elif kind=='wrong_mode':payload=comm.make_msg('59\x001\x002\x00')
+    if opcode is not None:payload=packet(opcode)
+    elif kind=='wrong_client':payload=packet(71,'2\x001\x00\x00')
+    elif kind=='wrong_mode':payload=packet(59,'1\x002\x00')
     else:payload=provided[min(phase,2)]+b'unprovided'
     before=list(seen)
     with pytest.raises(f.Denied):f.packet(payload,client_id=999,seen=seen)

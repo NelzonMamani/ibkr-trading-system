@@ -64,6 +64,7 @@ jobs:
               tests\test_quote_transport_operator.py::test_exact_live_volume_retries_only_a_stale_completed_quote `
               tests\test_official_sdk_commission_presence.py tests\test_official_sdk_paper_lifecycle.py `
               tests\test_native_stop_price_prerequisite.py::test_official_sdk_refuses_legacy_joined_stop_fixture_before_transport `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_bootstrap_packet_certificate_denies_unprovided_bytes `
               tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_currency_read_requires_exact_owned_sdk_packet `
               tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_currency_cancel_requires_retired_end_complete_owner `
               tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_callback_requires_exact_cached_execution `
