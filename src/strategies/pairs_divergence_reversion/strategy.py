@@ -34,7 +34,6 @@ class PairsDivergenceReversionStrategy(BaseStrategy):
         return entry
 
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
-        intents: List[TradeIntent] = []
         for entry in watchlist:
             candidate = self._candidate(entry)
             symbol = getattr(candidate, "symbol", None)
@@ -47,16 +46,7 @@ class PairsDivergenceReversionStrategy(BaseStrategy):
             zscore = finite_measurement(getattr(candidate, "zscore", None))
             reversion = getattr(candidate, "spread_reversion_signal", None)
             if zscore is not None and zscore <= -2.0 and reversion is True:
-                intents.append(
-                    TradeIntent(
-                        symbol=symbol,
-                        direction="LONG",
-                        strategy_name=self.name,
-                        confidence=0.73,
-                        rationale="Pair spread divergence reached extreme and reverted toward mean.",
-                        trader_type=self.trader_type,
-                    )
-                )
+                print(f"[PAIRS][BLOCK] symbol={symbol} reason=COORDINATED_PAIR_LIFECYCLE_UNAVAILABLE")
                 break
 
-        return intents
+        return []
