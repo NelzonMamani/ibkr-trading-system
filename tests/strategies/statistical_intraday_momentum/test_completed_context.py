@@ -338,6 +338,25 @@ def report(bundle):
     return offline_atr_report(raw, expected_sha256=hashlib.sha256(raw).hexdigest())
 
 
+@pytest.mark.parametrize("con_id, symbol, duplicate", [(123, "ALT", True), (456, "SYNTH", False)])
+def test_offline_atr_uses_canonical_security_for_session_uniqueness(facts, con_id, symbol, duplicate):
+    first = build(facts)
+    identity = replace(facts.identity, con_id=con_id, symbol=symbol)
+    second = build(
+        facts, identity=identity,
+        history=replace(facts.history, contract_identity=identity, dispatched_contract_identity=identity),
+        quote=replace(facts.quote, con_id=con_id, symbol=symbol),
+        reference=replace(facts.reference, qualified_identity=identity, identity_key=f"conid:{con_id}", symbol=symbol),
+    )
+    bundle = bundle_for(first)
+    bundle["sessions"].extend(bundle_for(second)["sessions"])
+    if duplicate:
+        with pytest.raises(CompletedContextError, match="OFFLINE_DUPLICATE_SESSION"):
+            report(bundle)
+    else:
+        assert [row["identity"]["con_id"] for row in json.loads(report(bundle))["sessions"]] == [123, 456]
+
+
 def arithmetic_context(facts, *, value=100.):
     h = facts.history
     bars = tuple(replace(b, open=value, close=value,
