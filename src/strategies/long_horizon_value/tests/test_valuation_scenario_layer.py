@@ -176,6 +176,7 @@ def test_runner_preserves_finite_diagnostics_and_reports_unknown_unsupplied_pric
 
 
 @pytest.mark.parametrize("intrinsic,weights,missing", [
+    pytest.param({"BASE": 130., "BEAR": 90., "BULL": 170.}, {}, "scenario_weights", id="empty-supplied-weights"),
     ({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 0., "BEAR": 0.}, "scenario_weights"),
     ({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 1., "OUTSIDE": 1.}, "scenario_weights"),
     ({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 1., "base": 2.}, "scenario_weights"),
