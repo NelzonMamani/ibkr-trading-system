@@ -3227,21 +3227,12 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
     """Discover ABCD in RTH and account a one-share MICRO round trip."""
     import json
     import shutil
-    from test_next_session_catalyst import receipt
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+    from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
 
-    facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path,
-        candidate='ABCD', account='DU10001', bounded_entry=release_profile)
-    facts['config'].update(RISK_PROFILE='MICRO', FORCE_EXECUTION_ON_TRADE_READY=False,
-        FORCE_RISK_APPROVAL_FOR_TRADE_READY=False,
-        MARKET_SESSION_COVERAGE=json.dumps(receipt('2026-10-19', '2026-10-20')))
-    monkeypatch.setenv('ROSS_PAPER_RELEASE_ENABLED', '1' if release_profile else '0')
-    if release_profile:
-        supply_paper_release_volume_comparison(facts)
-        monkeypatch.setenv('ROSS_PAPER_EXPECTED_ACCOUNT', facts['account'])
-        monkeypatch.setenv('ROSS_PAPER_EXCLUSIVE_START_ATTESTED', '1')
-        _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch)
-    facts['observe_pristine_native_scanner'] = True
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=release_profile)
     facts['force_stdlib_socketpair'] = force_stdlib_socketpair
     if stop_observation != 'working':
         facts['paper_initial_stop_observation'] = stop_observation
@@ -3249,11 +3240,14 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
         unverified.update(name='REPLAY_WITHOUT_VERIFIED_STOP', open_orders=[],
             executions=failed_fill['executions'])
         facts['paper_cycle_steps'] = [ack, failed_fill, unverified]
-    database = tmp_path / 'ordinary-micro.sqlite3'
-    shutil.copyfile(runtime_schema_template, database)
-    path = tmp_path / 'ordinary-micro.json'
-    path.write_text(json.dumps(facts, default=str), encoding='utf-8')
-    report = run_native_core_cold_start(database, path, tmp_path / 'ordinary-micro-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database = tmp_path / 'ordinary-micro.sqlite3'
+        shutil.copyfile(runtime_schema_template, database)
+        path = tmp_path / 'ordinary-micro.json'
+        path.write_text(json.dumps(facts, default=str), encoding='utf-8')
+        report = run_native_core_cold_start(database, path, tmp_path / 'ordinary-micro-child')
     summary = {key: report.get(key) for key in (
         'constructor_exception', 'harness_exception', 'cycle_exception', 'stage', 'evidence_dir',
     )}
@@ -3276,7 +3270,13 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
         stdlib_fallback_forced=force_stdlib_socketpair)
     assert report['cleanup']['native_scanner_loop_closed']
     assert not report['capital_enrollment_attempts']
-    assert not report['network_attempts'] and not report['sdk_attempts'] and not no_external_activity
+    assert not report["network_attempts"] and not no_external_activity
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [row["role"] for row in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations
 
     buy, stop = report['synthetic_memory_dispatches']
     assert (buy['role'], stop['role']) == ('entry', 'stop')
@@ -3309,7 +3309,6 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
             assert not cycle['engine']['protection'][root]['protected']
             assert cycle['engine']['position_records'][root]['filled_qty'] == 1
             assert cycle['engine']['capital_used'] == facts['paper_memory_plan']['fill_price']
-        assert not any(row['mutation'] for row in report['wire_attempts'])
         return
 
     protected, closed, replayed = remaining
