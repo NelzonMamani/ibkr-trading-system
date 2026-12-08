@@ -3835,19 +3835,31 @@ def test_pristine_fresh_process_pmh_first_sdk_zero_and_positive_fees_reach_real_
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
     from src.adapters.brokers.ibkr.ibkr_client import SDK_COMMISSION_PRESENCE_SOURCE,SDK_COMMISSION_SCHEMA
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,loss_limit=.26)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts["config"]["DAILY_RISK_MAX_LOSS_AMOUNT"] = .26
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path, loss_limit=.26)
     facts['observe_pristine_paper_positive_fee_feedback']=True
     facts['observe_pristine_paper_first_sdk_zero_fee_feedback']=True
-    facts['paper_currency_response']=dict(account='SYNTHETIC_TEST',end_received=True,rows=[
+    facts['paper_currency_response']=dict(account=facts['account'],end_received=True,rows=[
         dict(tag='CashBalance',value='123.45',currency='USD'),
         dict(tag='AccruedCash',value='0',currency='USD')])
     steps=facts['paper_cycle_steps']
     steps[1]['commissions']=[dict(leg='entry',execId='pristine-loss-entry',commission=raw_zero,currency='USD')]
     steps[3]['commissions']=[dict(leg='stop',execId='pristine-loss-stop',commission=.02,currency='USD')]
-    database=tmp_path/'pristine-first-sdk-mixed-fee.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-first-sdk-mixed-fee-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-first-sdk-mixed-fee-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-first-sdk-mixed-fee.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-first-sdk-mixed-fee-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-first-sdk-mixed-fee-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception',
         'cycle_exception','stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -3858,11 +3870,16 @@ def test_pristine_fresh_process_pmh_first_sdk_zero_and_positive_fees_reach_real_
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations, summary
     assert not report.get('capital_enrollment_attempts'),summary
     bootstrap=report['first_sdk_bootstrap']
     assert bootstrap['server_version']==151 and bootstrap['client_id']==999 and bootstrap['epoch']==0
-    assert bootstrap['account']==['SYNTHETIC_TEST'] and bootstrap['attempts']==1
+    assert bootstrap['account']==[facts['account']] and bootstrap['attempts']==1
     assert bootstrap['global_denies_restored'] and bootstrap['reader_alive'] and bootstrap['worker_alive']
     assert [row['opcode'] for row in bootstrap['packets']]==['API','71','59']
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
@@ -3926,7 +3943,7 @@ def test_pristine_fresh_process_pmh_first_sdk_zero_and_positive_fees_reach_real_
             assert feedback['required'] and feedback['available'] and feedback['states'][root]['state']=='COMPLETE'
             assert len(feedback['evidence'])==1 and feedback['evidence'][0]['matched_current_basis']
             evidence=feedback['evidence'][0]
-            assert evidence['root_order_id']==root and evidence['account']=='SYNTHETIC_TEST' and evidence['currency']=='USD'
+            assert evidence['root_order_id']==root and evidence['account']==facts['account'] and evidence['currency']=='USD'
             assert evidence['gross_realized_pnl']==pytest.approx(-.25) and evidence['total_commission']==pytest.approx(.02)
             charges=feedback['covered_charges']
             assert len(charges)==2 and sorted(float(row['amount']) for row in charges)==[0,.02]
