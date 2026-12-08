@@ -8,7 +8,15 @@ from src.config.config_resolver import get_config
 
 _DATETIME_TYPE = datetime
 
-TIME_REJECTIONS = frozenset({'MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNKNOWN'})
+_TIME_REJECTION_PRIORITY = ('MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNKNOWN')
+TIME_REJECTIONS = frozenset(_TIME_REJECTION_PRIORITY)
+
+
+def _aware_timestamp(value):
+    stamp = datetime.fromisoformat(value.replace('Z', '+00:00')) if isinstance(value, str) else value
+    if isinstance(stamp, _DATETIME_TYPE) and stamp.tzinfo is not None and stamp.utcoffset() is not None:
+        return stamp
+    raise ValueError('expected a timezone-aware timestamp')
 
 
 def quote_time_rejection(timestamp, source, *, now=None):
@@ -16,10 +24,7 @@ def quote_time_rejection(timestamp, source, *, now=None):
     if source != 'LAST_TRADE':
         return 'MD_TIMESTAMP_UNKNOWN'
     try:
-        stamp = (datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-                 if isinstance(timestamp, str) else timestamp)
-        if not isinstance(stamp, _DATETIME_TYPE) or stamp.tzinfo is None or stamp.utcoffset() is None:
-            return 'MD_TIMESTAMP_UNKNOWN'
+        stamp = _aware_timestamp(timestamp)
         age = ((now if now is not None else datetime.now(timezone.utc)) - stamp).total_seconds()
     except (ValueError, TypeError, OverflowError):
         return 'MD_TIMESTAMP_UNKNOWN'
@@ -30,10 +35,42 @@ def quote_time_rejection(timestamp, source, *, now=None):
     return None
 
 
+def snapshot_acquisition_rejection(acquired_at, market_timestamp):
+    """Require a snapshot to be acquired between its trade and its use."""
+    try:
+        acquisition = _aware_timestamp(acquired_at)
+        trade = _aware_timestamp(market_timestamp)
+        if acquisition > datetime.now(timezone.utc):
+            return 'MD_SNAPSHOT_ASOF_FUTURE'
+        if acquisition < trade:
+            return 'MD_SNAPSHOT_ASOF_BEFORE_TRADE'
+    except (ValueError, TypeError, OverflowError):
+        return 'MD_SNAPSHOT_ASOF_UNKNOWN'
+    return None
+
+
 def quote_evidence(timestamp, source, flags=()):
     # Historical rejection stays attached even if a later clock would admit it.
-    return {'timestamp_utc': timestamp.isoformat() if isinstance(timestamp, _DATETIME_TYPE) else timestamp, 'timestamp_source': source,
-            'rejection_flags': sorted(TIME_REJECTIONS.intersection(flags or ()))}
+    retained = ['MD_TIMESTAMP_UNKNOWN']
+    if _valid_flag_collection(flags):
+        retained = sorted(TIME_REJECTIONS.intersection(flags or ()))
+    return {
+        'timestamp_utc': timestamp.isoformat() if isinstance(timestamp, _DATETIME_TYPE) else timestamp,
+        'timestamp_source': source,
+        'rejection_flags': retained,
+    }
+
+
+def _valid_flag_collection(flags):
+    return flags is None or (
+        isinstance(flags, (list, tuple, set, frozenset)) and all(isinstance(flag, str) for flag in flags)
+    )
+
+
+def _retained_time_rejection(flags):
+    if not _valid_flag_collection(flags):
+        return 'MD_TIMESTAMP_UNKNOWN'
+    return next((flag for flag in _TIME_REJECTION_PRIORITY if flag in (flags or ())), None)
 
 
 def evidence_rejection(evidence, *, now=None):
@@ -42,8 +79,7 @@ def evidence_rejection(evidence, *, now=None):
     current = quote_time_rejection(evidence.get('timestamp_utc'), evidence.get('timestamp_source'), now=now)
     if current:
         return current
-    return next((flag for flag in ('MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNKNOWN')
-                 if flag in (evidence.get('rejection_flags') or ())), None)
+    return _retained_time_rejection(evidence.get('rejection_flags'))
 
 
 def selection_quote_evidence(row, snapshot=None):
@@ -92,8 +128,7 @@ def ross_intent_quote_rejection(intent, mode):
         return None
     if str(getattr(intent, 'strategy_name', '')).lower() not in {'rossmomentumstrategyv1', 'ross_momentum', 'rossmomentumstrategy'}:
         return None
-    flags = getattr(intent, 'data_quality_flags', ()) or ()
-    retained = next((flag for flag in ('MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNKNOWN') if flag in flags), None)
+    retained = _retained_time_rejection(getattr(intent, 'data_quality_flags', None))
     if retained:
         return retained
     evidence = getattr(intent, 'quote_evidence', None)

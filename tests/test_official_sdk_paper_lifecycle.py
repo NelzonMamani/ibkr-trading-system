@@ -6,9 +6,12 @@ Only its external memory exchange is adapted to the official SDK transport
 signature and public decoder. Every network entry remains denied by the same
 fresh-process guard. These are synthetic compatibility proofs, not readiness.
 """
+from contextlib import closing
+from copy import deepcopy
 from importlib.metadata import version
 import json
 import shutil
+import sqlite3
 
 import pytest
 
@@ -209,6 +212,14 @@ def _official_child_source(source):
     return source
 
 
+def _official_readonly_child_source(source):
+    """Frame the existing READ_ONLY requests with no order exchange."""
+    source = _replace_once(source,
+        "    client = IbkrClient('offline.invalid', 7497, client_id, 1, 'LIVE', False)",
+        "    client = IbkrClient('offline.invalid', 7497, client_id, 1, 'LIVE', True)")
+    return _replace_once(source, "    client.sendMsg = send_message", _MEMORY_CONNECTION)
+
+
 def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, adapt_source=_official_child_source,
                      restart=False):
     import test_startup_recovery_and_stop_protection as joined
@@ -224,6 +235,13 @@ def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, a
         report = joined.run_native_core_cold_start(database, path, evidence_dir)
     summary = {key: report.get(key) for key in (
         "constructor_exception", "harness_exception", "cycle_exception", "stage", "evidence_dir")}
+    supervisor = report.get("supervisor", {})
+    summary["supervisor"] = {
+        "returncode": supervisor.get("returncode"),
+        "timed_out": supervisor.get("timed_out"),
+        "reaped": supervisor.get("reaped"),
+        "errors": [(error["stage"], error["type"]) for error in supervisor.get("errors", ())],
+    }
     if report.get("harness_exception") or report.get("cycle_exception"):
         summary["patterns"] = [
             (result.get("setup_id"), result.get("detected"), result.get("rejection_reason"))
@@ -242,7 +260,8 @@ def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, a
                 "[DATA_CONTRACT_BLOCK]", "[ROSS][SETUP_REJECT]", "[PIPELINE][RISK_OUTPUT]",
                 "[EXECUTION][ORDER_", "[TRADE_INTENT][SKIP]"))][-36:]
         pytest.fail(repr(summary), pytrace=False)
-    assert report["constructor_complete"] and not report.get("harness_exception"), summary
+    if not report.get("constructor_complete"):
+        pytest.fail(repr(summary), pytrace=False)
     assert not report.get("cycle_exception"), summary
     assert not report["network_attempts"] and not report.get("native_curl_denials"), summary
     assert not report["capital_enrollment_attempts"], summary
@@ -398,6 +417,369 @@ def test_official_sdk_paper_preserves_reviewed_fractional_inventory(
     assert no_external_activity == []
 
 
+def _seed_official_pmh_protected_restart(reassessment, monkeypatch, tmp_path, runtime_schema_template):
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+    # Stop the existing tape at its protected repeat, before the stop fills.
+    facts.pop("observe_pristine_paper_loss_feedback")
+    facts["paper_memory_plan"].pop("stop_fill_price")
+    facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:3]
+    with monkeypatch.context() as seed_patch:
+        original = _run_modern_tape(seed_patch, tmp_path, runtime_schema_template, facts)
+    entry, stop = original["official_encoded_orders"]
+    root = original["synthetic_memory_dispatches"][0]["root_id"]
+    assert [entry["role"], stop["role"]] == ["entry", "stop"]
+    protected = original["cycles"][-1]["engine"]
+    assert protected["protection"][root]["protected"]
+    assert protected["canonical_trades"][root]["quantity_open"] == 1
+    assert protected["capital_used"] == facts["paper_memory_plan"]["fill_price"]
+
+    protected_step = original["paper_external_steps"][-1]
+    position, = protected_step["positions"]
+    open_stop, = protected_step["open_orders"]
+    assert position["position"] == 1 and position["con_id"] == stop["con_id"]
+    position_client_id = open_stop["order"]["clientId"]
+    inventory = {
+        "orderId": stop["native_id"],
+        "contract": open_stop["contract"],
+        "order": dict(open_stop["order"], parentId=entry["native_id"], orderRef=stop["order_ref"]),
+        "orderState": open_stop["orderState"],
+    }
+
+    inputs = dict(now=protected_step["now"], account=entry["account"], client_id=position_client_id,
+                  positions=[position], open_orders=[inventory], cycles=2, config=facts["config"])
+    return original, root, inputs
+
+
+def test_official_sdk_pmh_restart_keeps_owned_protection_quarantined(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, protected_inputs = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+    )
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    for name, positions, orders in (
+        ("protected", protected_inputs["positions"], protected_inputs["open_orders"]),
+        ("flat", [], []),
+    ):
+        database = tmp_path / f"restart-{name}.sqlite3"
+        shutil.copyfile(tmp_path / "official-ordinary.sqlite3", database)
+        inputs = dict(protected_inputs, positions=positions, open_orders=orders,
+                      inspect_committed_accounting=True)
+        path = tmp_path / f"restart-{name}.json"
+        path.write_text(json.dumps(inputs), encoding="utf-8")
+        with monkeypatch.context() as restart_patch:
+            restart_patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+            report = joined.run_native_core_cold_start(database, path, tmp_path / f"child-{name}")
+        summary = {key: report.get(key) for key in (
+            "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor")}
+        assert report["constructor_complete"] and report["constructor_count"] == 1, summary
+        assert not report.get("harness_exception") and not report.get("cycle_exception"), summary
+        for state in (report["after_constructor"], report["after_cycle"]):
+            assert state["startup_recovery_state"] == "RECOVERY_FAILED"
+            assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+            assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+            assert not state["native_orders"] and not state["post_fill"] and not state["registry"]
+        assert root in report["native_before"]["orders"]
+        assert report["native_before"] == report["native_after_constructor"] == report["native_after_cycle"]
+        assert len(report["cycles"]) == 2 and all(not cycle["result"] for cycle in report["cycles"])
+        assert report["cold_accounting_daily_decision"]["status"] == "RECOVERY_NOT_COMPLETE"
+        assert not any(report["runtime_accounting_fences"].values())
+        accounting = report["committed_accounting"]
+        assert accounting["available"] and accounting["verified_historical_roots"] == [root]
+        retained_trade, = accounting["trades"]
+        assert retained_trade["quantity_open"] == 1 and retained_trade["quantity_closed"] == 0
+        for table in ("position_lifecycle_transitions", "trade_lifecycle_trades", "trade_lifecycle_events"):
+            assert original["database_final"][table] == report["database_before"][table] == report["database_final"][table]
+        assert not report["cached_order_status_reads"]
+        assert not report["sdk_attempts"] and not report["wire_attempts"] and not report["network_attempts"]
+        assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+        supervisor = report["supervisor"]
+        assert supervisor["distinct_process"] and supervisor["child_pid_matched"] and supervisor["child_parent_matched"]
+        assert supervisor["returncode"] == 0 and supervisor["reaped"] and supervisor["pipes_closed"], summary
+        assert not supervisor["timed_out"] and not report["cleanup"]["live_threads"], summary
+    assert no_external_activity == []
+
+
+@pytest.mark.parametrize("include_execution", [False, True], ids=["status-only", "matching-execution"])
+def test_official_sdk_pmh_restart_keeps_stop_callbacks_quarantined(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, include_execution):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, inputs = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+    )
+    stop, = inputs["open_orders"]
+    stop_id = stop["orderId"]
+    stop_key = f"{root}:stop:{stop_id}"
+    protected_namespace = original["cycles"][-1]["native"]
+    retained_stop = protected_namespace["orders"][stop_key]
+    assert retained_stop["status"] == "SUBMITTED" and retained_stop["filled"] == 0
+    stop_order = stop["order"]
+    status = dict(
+        status="Filled", filled=1, remaining=0, avgFillPrice=stop_order["auxPrice"],
+        lastFillPrice=stop_order["auxPrice"], permId=retained_stop.get("broker_perm_id", 0),
+        parentId=stop_order["parentId"],
+        clientId=stop_order["clientId"],
+    )
+    inputs.update(positions=[], open_orders=[], callbacks={str(stop_id): status},
+                  paper_order_status_protobuf=True, inspect_committed_accounting=True)
+    if include_execution:
+        inputs["cold_stop_execution"] = {
+            "contract": stop["contract"],
+            "execution": dict(orderId=stop_id, execId="offline-restart-stop-fill", time=inputs["now"],
+                              acctNumber=inputs["account"], exchange=stop["contract"]["exchange"],
+                              side="SLD", price=status["avgFillPrice"], avgPrice=status["avgFillPrice"],
+                              permId=status["permId"], clientId=status["clientId"],
+                              orderRef=stop_order["orderRef"], shares="1", cumQty="1"),
+        }
+    seed = tmp_path / "official-ordinary.sqlite3"
+    seed_bytes = seed.read_bytes()
+    database = tmp_path / "status-only.sqlite3"
+    shutil.copyfile(seed, database)
+    path = tmp_path / "status-only.json"
+    path.write_text(json.dumps(inputs), encoding="utf-8")
+
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    if include_execution:
+        restart_source = _replace_once(restart_source, "    apply_callback_frames(facts)\n", """
+    apply_callback_frames(facts)
+    from decimal import Decimal
+    from ibapi.execution import Execution
+    supplied = facts['cold_stop_execution']
+    contract = Contract()
+    for name, value in supplied['contract'].items():
+        setattr(contract, name, value)
+    execution = Execution()
+    for name, value in supplied['execution'].items():
+        setattr(execution, name, Decimal(value) if name in {'shares', 'cumQty'} else value)
+    official_execution(-1, contract, execution)
+""")
+    with monkeypatch.context() as patch:
+        patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+        report = joined.run_native_core_cold_start(database, path, tmp_path / "status-only-child")
+    summary = {key: report.get(key) for key in (
+        "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor")}
+    assert report["constructor_complete"] and report["constructor_count"] == 1, summary
+    assert not report.get("harness_exception") and not report.get("cycle_exception"), summary
+    expected_callbacks = [
+        dict(kind="status", order_id=stop_id, format="protobuf", has_perm_id=True),
+    ]
+    if include_execution:
+        expected_callbacks.append(dict(kind="execution", order_id=stop_id))
+        assert f"event=execDetails order_id={stop_id} exec_id=offline-restart-stop-fill" in report["stdout"]
+    assert report["official_decoder_callbacks"] == expected_callbacks
+    assert f"event=orderStatus order_id={stop_id} status=Filled" in report["stdout"]
+    assert not report["cached_order_status_reads"]
+    assert not report["official_encoded_orders"]
+    assert not report["sdk_attempts"] and not report["wire_attempts"] and not report["network_attempts"]
+    assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+
+    cycles = report["cycles"]
+    assert len(cycles) == 2 and all(not cycle["result"] for cycle in cycles)
+    for state in (report["after_constructor"], *(cycle["engine"] for cycle in cycles)):
+        assert state["startup_recovery_state"] == "RECOVERY_FAILED"
+        assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+        assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+        assert not state["native_orders"] and not state["post_fill"] and not state["registry"]
+    assert report["native_before"] == protected_namespace == report["native_after_constructor"]
+    assert all(cycle["native"] == protected_namespace for cycle in cycles)
+    accounting = report["committed_accounting"]
+    assert accounting["available"] and accounting["verified_historical_roots"] == [root]
+    trade, = accounting["trades"]
+    assert trade["quantity_open"] == 1 and trade["quantity_closed"] == 0
+    assert trade["gross_realized_pnl"] == 0
+    assert report["daily_risk_after_constructor"]["realized_pnl"] == 0
+    assert all(cycle["daily_risk"]["state"]["realized_pnl"] == 0 for cycle in cycles)
+
+    events = report["database_final"]["trade_lifecycle_events"]
+    assert [row["event_type"] for row in events] == ["ENTRY_FILL"]
+    journals = ("position_lifecycle_transitions", "trade_lifecycle_trades", "trade_lifecycle_events")
+    for snapshot in (report["database_before"], report["database_after_constructor"],
+                     *(cycle["database"] for cycle in cycles), report["database_final"]):
+        assert all(snapshot[table] == original["database_final"][table] for table in journals)
+    supervisor = report["supervisor"]
+    assert supervisor["distinct_process"] and supervisor["child_pid_matched"] and supervisor["child_parent_matched"]
+    assert supervisor["returncode"] == 0 and supervisor["reaped"] and supervisor["pipes_closed"], summary
+    assert not supervisor["timed_out"] and not report["cleanup"]["live_threads"], summary
+    assert seed.read_bytes() == seed_bytes and no_external_activity == []
+
+
+def test_official_sdk_pmh_restart_quarantines_conflicting_broker_facts(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, baseline = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+    )
+    seed = tmp_path / "official-ordinary.sqlite3"
+    seed_bytes = seed.read_bytes()
+    database = tmp_path / "conflicting-copy.sqlite3"
+    shutil.copyfile(seed, database)
+    journal_tables = ("position_lifecycle_transitions", "trade_lifecycle_trades", "trade_lifecycle_events")
+    expected_journal = {table: original["database_final"][table] for table in journal_tables}
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+
+    def scenario(name, *, account=False, client=False, position=False, order=False):
+        supplied = deepcopy(baseline)
+        supplied["name"] = name
+        supplied_position, = supplied["positions"]
+        supplied_stop, = supplied["open_orders"]
+        if account:
+            supplied["account"] = "DU10002"
+            supplied_position["account"] = supplied["account"]
+            supplied_stop["order"]["account"] = supplied["account"]
+        if client:
+            supplied["client_id"] += 1
+            supplied_stop["order"]["clientId"] = supplied["client_id"]
+        if position:
+            supplied_position["position"] += 1
+        if order:
+            supplied_stop["orderId"] += 1000
+        return supplied
+
+    def assert_quarantined(state):
+        assert state["startup_recovery_state"] == "RECOVERY_FAILED"
+        assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+        assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+        assert not state["native_orders"] and not state["post_fill"] and not state["registry"]
+
+    def assert_journal(snapshot):
+        assert {table: snapshot[table] for table in journal_tables} == expected_journal
+
+    def restart(name, initial, scenarios):
+        inputs = dict(initial, cycle_scenarios=scenarios)
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(inputs), encoding="utf-8")
+        with monkeypatch.context() as patch:
+            patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+            report = joined.run_native_core_cold_start(database, path, tmp_path / f"child-{name}")
+        summary = {key: report.get(key) for key in (
+            "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor",
+        )}
+        assert report["constructor_complete"] and report["constructor_count"] == 1, summary
+        assert not report.get("constructor_exception") and not report.get("harness_exception"), summary
+        assert not report.get("cycle_exception") and not report.get("snapshot_exception"), summary
+        assert report["scenario_scope"] == "EXTERNAL_ADVERSITY_AFTER_ONE_FRESH_CONSTRUCTOR"
+        for key in ("account", "client_id"):
+            assert report["initial_external_scope"][key] == initial[key]
+        assert root in report["native_before"]["orders"]
+        assert_quarantined(report["after_constructor"])
+        assert_quarantined(report["after_cycle"])
+        assert report["native_before"] == report["native_after_constructor"] == report["native_after_cycle"]
+        for phase in ("database_before", "database_after_constructor", "database_after_cycle", "database_final"):
+            assert_journal(report[phase])
+
+        assert len(report["cycles"]) == 2 * len(scenarios)
+        for observed, expected in zip(report["scenarios"], scenarios, strict=True):
+            assert observed["name"] == expected["name"]
+            for key in ("account", "client_id", "positions", "open_orders"):
+                assert observed["applied_external_facts"][key] == expected[key]
+            assert len(observed["cycle_indices"]) == 2
+            for index in observed["cycle_indices"]:
+                cycle = report["cycles"][index - 1]
+                assert cycle["scenario"] == expected["name"] and not cycle["result"]
+                assert_quarantined(cycle["engine"])
+                assert_journal(cycle["database"])
+                assert cycle["native"] == report["native_before"]
+                assert cycle["sdk_attempts_after"] == cycle["cached_reads_after"] == 0
+
+        assert not report["registry"] and not report["cached_order_status_reads"]
+        assert not report["sdk_attempts"] and not report["wire_attempts"] and not report["network_attempts"]
+        assert not report["official_encoded_orders"]
+        assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+        supervisor = report["supervisor"]
+        assert supervisor["distinct_process"] and supervisor["child_pid_matched"]
+        assert supervisor["child_parent_matched"] and supervisor["reaped"] and supervisor["pipes_closed"]
+        assert supervisor["returncode"] == 0 and not supervisor["timed_out"], summary
+        assert not report["cleanup"]["live_threads"], summary
+        return report["pid"]
+
+    first = restart("individual-facts", baseline, [
+        scenario("matching"),
+        scenario("foreign-account", account=True),
+        scenario("foreign-client", client=True),
+        scenario("position-quantity", position=True),
+        scenario("stop-identity", order=True),
+    ])
+    combined = scenario("combined", account=True, client=True, position=True, order=True)
+    assert restart("fresh-conflict", combined, [combined]) != first
+    assert seed.read_bytes() == seed_bytes and no_external_activity == []
+
+
+@pytest.mark.parametrize("raw", ["{not-json", "null", "[]", "42", "{}"],
+                         ids=["invalid-json", "null", "list", "scalar", "empty-object"])
+def test_official_sdk_pmh_corrupt_restart_preserves_unresolved_order_state(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, raw):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, inputs = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+    )
+    seed = tmp_path / "official-ordinary.sqlite3"
+    seed_bytes = seed.read_bytes()
+    database = tmp_path / "corrupt-copy.sqlite3"
+    shutil.copyfile(seed, database)
+    state_id = "execution.native_orders.v1:PAPER"
+    read_state = "SELECT reason FROM position_lifecycle_transitions WHERE transition_id=?"
+    with closing(sqlite3.connect(database)) as db, db:
+        stored, = db.execute(read_state, (state_id,)).fetchone()
+        assert root in json.loads(stored)["orders"]
+        assert db.execute(
+            "UPDATE position_lifecycle_transitions SET reason=? WHERE transition_id=?", (raw, state_id),
+        ).rowcount == 1
+
+    path = tmp_path / "corrupt-facts.json"
+    path.write_text(json.dumps(inputs), encoding="utf-8")
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    with monkeypatch.context() as restart_patch:
+        restart_patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+        report = joined.run_native_core_cold_start(database, path, tmp_path / "corrupt-child")
+    summary = {key: report.get(key) for key in (
+        "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor")}
+    supervisor = report["supervisor"]
+    assert supervisor["distinct_process"] and supervisor["child_pid_matched"]
+    assert supervisor["child_parent_matched"] and supervisor["reaped"] and supervisor["pipes_closed"]
+    assert supervisor["returncode"] == 0 and not supervisor["timed_out"], summary
+    assert report["constructor_count"] == 1 and not report.get("harness_exception"), summary
+    assert not report.get("cycle_exception") and not report.get("snapshot_exception"), summary
+    assert report["initial_external_scope"]["account"] == inputs["account"]
+    assert not report["sdk_attempts"] and not report["wire_attempts"] and not report["network_attempts"]
+    assert not report["official_encoded_orders"] and not report["cached_order_status_reads"]
+    assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+    assert not report.get("registry")
+    assert not report["cleanup"]["live_threads"] and no_external_activity == []
+
+    if raw == "{}":
+        assert report["constructor_complete"] and not report.get("constructor_exception"), summary
+        assert len(report["cycles"]) == 2 and all(not cycle["result"] for cycle in report["cycles"])
+        for state in (report["after_constructor"], report["after_cycle"]):
+            assert state["startup_recovery_state"] == "RECOVERY_FAILED"
+            assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+            assert not state["native_orders"] and not state["post_fill"] and not state["registry"]
+        assert report["native_before"] == report["native_after_constructor"] == report["native_after_cycle"] == {}
+    else:
+        assert not report["constructor_complete"] and not report["cycle_attempted"], summary
+        assert report["cycles"] == [] and "after_constructor" not in report
+        error = report["constructor_exception"]
+        assert "fetch_management_state" in error["traceback"], summary
+        if raw == "{not-json":
+            assert error["type"] == "JSONDecodeError", summary
+        else:
+            assert error["type"] == "ValueError" and error["message"] == "MANAGEMENT_STATE_NOT_OBJECT", summary
+
+    records = report["database_before"]["position_lifecycle_transitions"]
+    corrupt_record, = [record for record in records if record["transition_id"] == state_id]
+    assert corrupt_record["reason"] == raw
+    assert report["database_final"]["position_lifecycle_transitions"] == records
+    for table in ("trade_lifecycle_trades", "trade_lifecycle_events"):
+        assert original["database_final"][table] == report["database_before"][table] == report["database_final"][table]
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute(read_state, (state_id,)).fetchone() == (raw,)
+    assert seed.read_bytes() == seed_bytes
+
+
+
 @pytest.mark.parametrize("stop_observation", [
     "working", "missing", "rejected", "wrong-price", "foreign-account", "foreign-client", "foreign-contract",
 ])
@@ -533,7 +915,8 @@ def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
         ack, filled, repeated, *_ = facts["paper_cycle_steps"]
         repeated.update(name="REPLAY_WITHOUT_VERIFIED_STOP", open_orders=[], executions=filled["executions"])
         facts["paper_cycle_steps"] = [ack, filled, repeated]
-    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    with monkeypatch.context() as seed_patch:
+        report = _run_modern_tape(seed_patch, tmp_path, runtime_schema_template, facts)
     buy, stop = report["synthetic_memory_dispatches"]
     root = buy["root_id"]
     pending = buy["committed_before_ack"]["orders"][root]
@@ -560,6 +943,9 @@ def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
         assert not filled["engine"]["protection"][root]["protected"]
         assert "pending_initial_stop_identity" not in filled["native"]["orders"][root]
         assert all("broker_perm_id" not in order for order in filled["native"]["orders"].values())
+        if stop_observation == "missing" and not release:
+            _assert_unconfirmed_abcd_restart(monkeypatch, tmp_path, facts, report, root)
+        assert no_external_activity == []
         return
     protected, closed, replayed = later
     assert filled["engine"]["protection"][root]["protected"]
@@ -583,12 +969,64 @@ def test_official_sdk_ordinary_abcd_ack_later_fill_original_stop_and_replay(
     assert no_external_activity == []
 
 
+def _assert_unconfirmed_abcd_restart(monkeypatch, tmp_path, facts, original, root):
+    import test_startup_recovery_and_stop_protection as joined
+
+    # The broker fill was visible in the seed. Its unconfirmed stop prevented
+    # canonical accounting, so the retained order still needs reconciliation.
+    external = original["paper_external_steps"][-1]
+    position, = external["positions"]
+    assert position["position"] == 1 and not external["open_orders"]
+    pending = original["native_after_cycle"]["orders"][root]
+    assert pending["status"] == "DISPATCH_UNCERTAIN" and pending["filled"] == 0
+    assert not original["database_final"]["trade_lifecycle_events"]
+
+    seed = tmp_path / "official-ordinary.sqlite3"
+    seed_bytes = seed.read_bytes()
+    database = tmp_path / "unconfirmed-abcd.sqlite3"
+    shutil.copyfile(seed, database)
+    inputs = dict(now=external["now"], account=position["account"],
+                  client_id=facts["paper_memory_plan"]["client_id"], positions=[position],
+                  open_orders=[], cycles=2, config=facts["config"])
+    inputs["cycle_scenarios"] = [dict(inputs, name="unprotected-position")]
+    path = tmp_path / "unconfirmed-abcd.json"
+    path.write_text(json.dumps(inputs), encoding="utf-8")
+    with monkeypatch.context() as restart_patch:
+        source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+        restart_patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", source)
+        restarted = joined.run_native_core_cold_start(database, path, tmp_path / "unconfirmed-abcd-child")
+
+    summary = {key: restarted.get(key) for key in ("stage", "constructor_exception", "harness_exception",
+                                                    "cycle_exception", "supervisor")}
+    assert restarted["constructor_complete"] and not restarted.get("harness_exception"), summary
+    assert not restarted.get("cycle_exception"), summary
+    scenario, = restarted["scenarios"]
+    assert scenario["applied_external_facts"]["positions"] == [position]
+    assert not scenario["applied_external_facts"]["open_orders"]
+    assert restarted["native_before"]["orders"][root] == pending
+    assert restarted["native_before"] == restarted["native_after_constructor"] == restarted["native_after_cycle"]
+    assert len(restarted["cycles"]) == 2 and all(not cycle["result"] for cycle in restarted["cycles"])
+    for state in (restarted["after_constructor"], *(cycle["engine"] for cycle in restarted["cycles"])):
+        assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+        assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+        assert not state["native_orders"] and not state["position_records"] and not state["post_fill"]
+        assert not state["registry"] and not state["protection"]
+    for table in ("position_lifecycle_transitions", "trade_lifecycle_trades", "trade_lifecycle_events"):
+        assert original["database_final"][table] == restarted["database_final"][table]
+    assert not restarted["sdk_attempts"] and not restarted["wire_attempts"] and not restarted["network_attempts"]
+    assert not restarted["cached_order_status_reads"]
+    assert restarted["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+    supervisor = restarted["supervisor"]
+    assert supervisor["child_pid_matched"] and supervisor["child_parent_matched"] and supervisor["reaped"], summary
+    assert supervisor["returncode"] == 0 and supervisor["pipes_closed"] and not supervisor["timed_out"], summary
+    assert not restarted["cleanup"]["live_threads"] and seed.read_bytes() == seed_bytes
+
+
 @pytest.mark.parametrize("fault", ["missing", "wrong-id"])
-def test_official_sdk_ambiguous_entry_retains_allocated_id_without_binding_response(
+def test_official_sdk_ambiguous_entry_remains_unbound_across_cold_restart(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, fault):
-    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
-    facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:1]
-    facts["paper_entry_response_fault"] = fault
+    import test_startup_recovery_and_stop_protection as joined
+
     def with_response_fault(source):
         return _replace_once(_official_child_source(source), "        official_memory_exchange = memory_place_order", """
         official_memory_exchange = memory_place_order
@@ -603,8 +1041,12 @@ def test_official_sdk_ambiguous_entry_retains_allocated_id_without_binding_respo
         IbkrLiveBroker.place_order = incomplete_place_order
 """)
 
-    report = _run_modern_tape(
-        monkeypatch, tmp_path, runtime_schema_template, facts, adapt_source=with_response_fault)
+    with monkeypatch.context() as seed_patch:
+        facts = _ordinary_facts(reassessment, seed_patch, tmp_path)
+        facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:1]
+        facts["paper_entry_response_fault"] = fault
+        report = _run_modern_tape(
+            seed_patch, tmp_path, runtime_schema_template, facts, adapt_source=with_response_fault)
     entry, = report["synthetic_memory_dispatches"]
     root = entry["root_id"]
     cycle, = report["cycles"]
@@ -616,6 +1058,54 @@ def test_official_sdk_ambiguous_entry_retains_allocated_id_without_binding_respo
     assert state["native_quarantined"] is (fault == "wrong-id")
     if fault == "wrong-id":
         assert pending["unresolved_update"]["orderId"] == str(entry["native_id"] + 1)
+
+    seed = tmp_path / "official-ordinary.sqlite3"
+    seed_bytes = seed.read_bytes()
+    database = tmp_path / "ambiguous-entry.sqlite3"
+    shutil.copyfile(seed, database)
+    contract = {key: entry["contract"][key] for key in ("symbol", "conId", "secType", "exchange", "currency")}
+    order = {key: entry["order"][key] for key in (
+        "account", "action", "clientId", "lmtPrice", "orderRef", "orderType", "parentId", "tif", "totalQuantity",
+    )}
+    inventory = {"orderId": entry["native_id"], "contract": contract, "order": order,
+                 "orderState": {"status": "Submitted"}}
+    cold = {"now": facts["paper_cycle_steps"][0]["now"], "account": facts["account"],
+            "client_id": facts["paper_memory_plan"]["client_id"], "positions": [],
+            "open_orders": [inventory], "config": facts["config"]}
+    cold["cycle_scenarios"] = [dict(cold, name="working-entry"), dict(cold, name="flat", open_orders=[])]
+    path = tmp_path / "ambiguous-entry-facts.json"
+    path.write_text(json.dumps(cold), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        # The new process starts in ordinary Paper without a new release window.
+        patch.setenv("ROSS_PAPER_RELEASE_ENABLED", "0")
+        patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD))
+        restarted = joined.run_native_core_cold_start(database, path, tmp_path / "ambiguous-entry-child")
+
+    summary = {key: restarted.get(key) for key in (
+        "stage", "constructor_exception", "harness_exception", "cycle_exception", "supervisor",
+    )}
+    assert restarted["constructor_complete"] and restarted["constructor_count"] == 1, summary
+    assert not restarted.get("harness_exception") and not restarted.get("cycle_exception"), summary
+    assert restarted["native_before"]["orders"][root] == pending
+    assert restarted["native_before"] == restarted["native_after_constructor"] == restarted["native_after_cycle"]
+    assert [row["applied_external_facts"]["open_orders"] for row in restarted["scenarios"]] == [[inventory], []]
+    assert len(restarted["cycles"]) == 4 and all(not item["result"] for item in restarted["cycles"])
+    for observed in (restarted["after_constructor"], *(item["engine"] for item in restarted["cycles"])):
+        assert observed["startup_recovery_state"] == "RECOVERY_FAILED"
+        assert observed["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+        assert observed["native_quarantined"] and observed["failsafe_block_new_entries"]
+        assert not observed["native_orders"] and not observed["position_records"] and not observed["registry"]
+        assert observed["capital_used"] == observed["capital_reserved"] == 0
+        assert not observed["capital_reservations"] and not observed["allocation_reservations"]
+    for table in ("position_lifecycle_transitions", "trade_lifecycle_trades", "trade_lifecycle_events"):
+        assert report["database_final"][table] == restarted["database_final"][table]
+    assert not restarted["sdk_attempts"] and not restarted["wire_attempts"] and not restarted["network_attempts"]
+    assert not restarted["cached_order_status_reads"]
+    assert restarted["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+    supervisor = restarted["supervisor"]
+    assert supervisor["child_pid_matched"] and supervisor["child_parent_matched"] and supervisor["reaped"], summary
+    assert supervisor["returncode"] == 0 and supervisor["pipes_closed"] and not supervisor["timed_out"], summary
+    assert seed.read_bytes() == seed_bytes
     assert no_external_activity == []
 
 

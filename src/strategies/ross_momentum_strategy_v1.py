@@ -6,7 +6,12 @@ Consumes SignalEvent(s) and emits TradeIntent(s) using teaching-safe rules.
 
 from __future__ import annotations
 
-from src.domain.quote_freshness import evidence_rejection, quote_evidence, selection_quote_evidence
+from src.domain.quote_freshness import (
+    evidence_rejection,
+    quote_evidence,
+    selection_quote_evidence,
+    snapshot_acquisition_rejection,
+)
 
 import json
 from math import isfinite
@@ -717,6 +722,11 @@ class RossMomentumStrategyV1(BaseStrategy):
             setup_evaluated = False
             print(f"[SETUP][EVAL] symbol={symbol}")
             snapshot = snapshots.get(symbol) if isinstance(snapshots, dict) else None
+            if isinstance(row, dict):
+                camel_con_id, snake_con_id = row.get("conId"), row.get("con_id")
+            else:
+                camel_con_id, snake_con_id = getattr(row, "conId", None), getattr(row, "con_id", None)
+            row_con_id = camel_con_id if camel_con_id is not None else snake_con_id
             production_mode = str(getattr(mode, "value", mode)).upper() in {"READ_ONLY", "PAPER", "LIVE"}
             row_quote = selection_quote_evidence(row, snapshot)
             snapshot_quote = (quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source, snapshot.data_quality_flags)
@@ -727,6 +737,19 @@ class RossMomentumStrategyV1(BaseStrategy):
                 reason = evidence_rejection(row_quote)
                 if reason is None and snapshot is not None:
                     reason = evidence_rejection(snapshot_quote)
+                if reason is None:
+                    snapshot_con_id = snapshot.con_id if isinstance(snapshot, MarketSnapshot) else None
+                    if isinstance(snapshot, MarketSnapshot) and snapshot.symbol != symbol:
+                        reason = "FOREIGN_QUOTE_SYMBOL"
+                    elif any(type(value) is not int or value <= 0
+                             for value in (camel_con_id, snake_con_id, snapshot_con_id) if value is not None):
+                        reason = "UNVERIFIED_QUOTE_SECURITY"
+                    elif camel_con_id is not None and snake_con_id is not None and camel_con_id != snake_con_id:
+                        reason = "CONFLICTING_QUOTE_SECURITY"
+                    elif row_con_id is not None and snapshot_con_id is not None and row_con_id != snapshot_con_id:
+                        reason = "FOREIGN_QUOTE_SECURITY"
+                    elif isinstance(snapshot, MarketSnapshot):
+                        reason = snapshot_acquisition_rejection(snapshot.asof_utc, snapshot.market_timestamp_utc)
                 if reason:
                     _terminal(str(symbol), "DATA_BLOCKED", reason, stage="quote")
                     classification_counts["DATA_BLOCKED"] += 1
@@ -1044,9 +1067,7 @@ class RossMomentumStrategyV1(BaseStrategy):
             relationship_manager = getattr(self, "relationship_manager", None)
             if relationship_manager is not None:
                 from src.strategies.ross_momentum.patterns import pattern_trace as runtime_trace
-                raw_conid = (row.get("conId", row.get("con_id")) if isinstance(row, dict)
-                             else getattr(row, "conId", getattr(row, "con_id", None)))
-                security_id = f"conId:{raw_conid}" if isinstance(raw_conid, int) and not isinstance(raw_conid, bool) and raw_conid > 0 else ""
+                security_id = f"conId:{row_con_id}" if type(row_con_id) is int and row_con_id > 0 else ""
                 registry_context["bull_flag_composer"] = lambda pattern, pattern_inputs: relationship_manager.compose_bull_flag(
                     pattern, pattern_inputs, security_id=security_id, now=runtime_trace.datetime.now(timezone.utc),
                     allow_standalone=True)
