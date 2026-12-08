@@ -200,6 +200,8 @@ def test_runner_preserves_finite_diagnostics_and_reports_unknown_unsupplied_pric
     pytest.param({"BASE": 130., "BEAR": 90., "BULL": 170.}, {}, "scenario_weights", id="empty-supplied-weights"),
     ({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 0., "BEAR": 0.}, "scenario_weights"),
     ({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 1., "OUTSIDE": 1.}, "scenario_weights"),
+    pytest.param({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 1., "OUTSIDE": 0.},
+                 "scenario_weights", id="unconfigured-zero-weight"),
     ({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 1., "base": 2.}, "scenario_weights"),
     ({"BASE": 130., "BULL": 170.}, {"BASE": 1., "BEAR": 1.}, "intrinsic_value_by_symbol"),
     ({"BASE": 130., "BULL": 170.}, None, "intrinsic_value_by_symbol"),
