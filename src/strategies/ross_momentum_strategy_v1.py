@@ -727,6 +727,16 @@ class RossMomentumStrategyV1(BaseStrategy):
                 reason = evidence_rejection(row_quote)
                 if reason is None and snapshot is not None:
                     reason = evidence_rejection(snapshot_quote)
+                if reason is None and isinstance(snapshot, MarketSnapshot):
+                    row_con_id = (row.get("con_id", row.get("conId")) if isinstance(row, dict)
+                                  else getattr(row, "con_id", getattr(row, "conId", None)))
+                    if snapshot.symbol != symbol:
+                        reason = "FOREIGN_QUOTE_SYMBOL"
+                    elif any(type(value) is not int or value <= 0
+                             for value in (row_con_id, snapshot.con_id) if value is not None):
+                        reason = "UNVERIFIED_QUOTE_SECURITY"
+                    elif row_con_id is not None and snapshot.con_id is not None and row_con_id != snapshot.con_id:
+                        reason = "FOREIGN_QUOTE_SECURITY"
                 if reason:
                     _terminal(str(symbol), "DATA_BLOCKED", reason, stage="quote")
                     classification_counts["DATA_BLOCKED"] += 1
