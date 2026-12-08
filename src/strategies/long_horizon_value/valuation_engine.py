@@ -49,13 +49,10 @@ def compute_valuation_snapshot(
         return None, missing
 
     scenario_set = tuple(s.upper() for s in default_scenarios) or tuple(sorted(normalized_intrinsic.keys()))
-    if not scenario_set:
-        scenario_set = tuple(sorted(normalized_intrinsic.keys()))
 
     filtered_intrinsic = {scenario: normalized_intrinsic[scenario] for scenario in scenario_set if scenario in normalized_intrinsic}
     if not filtered_intrinsic:
-        filtered_intrinsic = {k: normalized_intrinsic[k] for k in sorted(normalized_intrinsic.keys())}
-        scenario_set = tuple(filtered_intrinsic.keys())
+        return None, ["intrinsic_value_by_symbol"]
 
     weights_payload = _context_value(context, "scenario_weights")
     weights = _resolve_weights(weights_payload=weights_payload, scenario_set=scenario_set)
