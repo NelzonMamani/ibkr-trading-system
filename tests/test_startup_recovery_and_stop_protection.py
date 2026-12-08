@@ -2630,6 +2630,53 @@ finally:
 '''
 
 
+def native_child_supervisor_summary(report):
+    supervisor = report.get("supervisor", {})
+    return {
+        "returncode": supervisor.get("returncode"),
+        "timed_out": supervisor.get("timed_out"),
+        "reaped": supervisor.get("reaped"),
+        "errors": [(error["stage"], error["type"]) for error in supervisor.get("errors", ())],
+    }
+
+
+def require_native_child_section(report, section):
+    failures = {key: report[key].get("type") for key in (
+        "constructor_exception", "harness_exception", "cycle_exception") if report.get(key)}
+    payload = report.get(section)
+    if failures or not report.get("constructor_complete") or not isinstance(payload, dict):
+        summary = {
+            "required_section": section,
+            "constructor_complete": report.get("constructor_complete"),
+            "stage": report.get("stage"),
+            "failure_types": failures,
+            "supervisor": native_child_supervisor_summary(report),
+        }
+        pytest.fail(repr(summary), pytrace=False)
+    return payload
+
+
+@pytest.mark.parametrize("timed_out,returncode", [(True, 1), (False, 3)])
+def test_native_shutdown_missing_receipt_reports_only_bounded_supervisor_facts(timed_out, returncode):
+    report = {
+        "stage": "BOOTSTRAP",
+        "stderr": "PRIVATE_CHILD_STDERR",
+        "supervisor": {
+            "timed_out": timed_out, "returncode": returncode, "reaped": True,
+            "errors": [{"stage": "communicate", "type": "OSError", "message": "PRIVATE_CHILD_TEXT"}],
+        },
+    }
+    with pytest.raises(pytest.fail.Exception) as failure:
+        require_native_child_section(report, "pending_shutdown")
+    message = str(failure.value)
+    assert all(str(value) in message for value in (
+        "pending_shutdown", "BOOTSTRAP", f"'timed_out': {timed_out}",
+        f"'returncode': {returncode}", "communicate", "OSError"))
+    assert "PRIVATE_CHILD" not in message
+    report.update(constructor_complete=True, pending_shutdown={"entry_id": 1})
+    assert require_native_child_section(report, "pending_shutdown") == {"entry_id": 1}
+
+
 def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,
                                fault='none', timeout=20):
     """Supervise a real offline Core boot; return evidence without asserting policy.
@@ -2819,3 +2866,33 @@ sys.stderr.write('stderr \u2192 \u2014 \u00e9')
     root = Path(__file__).resolve().parents[1]
     assert Path(result['guard_file']).resolve() == root / 'tests' / 'offline' / 'sitecustomize.py'
     assert captured['PYTHONPATH'].split(os.pathsep)[0] == str(root / 'tests' / 'offline')
+
+
+@pytest.mark.parametrize("timed_out,returncode", [(True, 1), (False, 3)])
+def test_official_tape_failure_reports_child_supervisor(monkeypatch, tmp_path, timed_out, returncode):
+    from test_official_sdk_paper_lifecycle import _run_modern_tape
+
+    # The supervisor always returns these fields, even if the killed child
+    # only managed to write its initial BOOTSTRAP packet.
+    def interrupted(*args):
+        return {
+            "constructor_complete": False,
+            "stage": "BOOTSTRAP",
+            "supervisor": {
+                "timed_out": timed_out, "returncode": returncode, "reaped": True,
+                "errors": [{"stage": "communicate", "type": "OSError", "message": "PRIVATE_CHILD_TEXT"}],
+            },
+            "stderr": "PRIVATE_CHILD_STDERR",
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "run_native_core_cold_start", interrupted)
+    template = tmp_path / "source.sqlite3"
+    template.touch()
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _run_modern_tape(monkeypatch, tmp_path, template, {})
+    message = str(failure.value)
+    assert f"'timed_out': {timed_out}" in message
+    assert f"'returncode': {returncode}" in message
+    assert "'reaped': True" in message
+    assert "communicate" in message and "OSError" in message
+    assert "PRIVATE_CHILD" not in message
