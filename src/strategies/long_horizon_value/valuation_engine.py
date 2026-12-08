@@ -61,6 +61,8 @@ def compute_valuation_snapshot(
     weights = _resolve_weights(weights_payload=weights_payload, scenario_set=scenario_set)
     if weights is None:
         return None, ["scenario_weights"]
+    if any(weight > 0.0 and scenario not in filtered_intrinsic for scenario, weight in weights.items()):
+        return None, ["intrinsic_value_by_symbol"]
     weighted_intrinsic = sum(filtered_intrinsic[scenario] * weights[scenario] for scenario in filtered_intrinsic)
     if not isfinite(weighted_intrinsic):
         return None, ["weighted_intrinsic_value"]
@@ -106,24 +108,26 @@ def _resolve_weights(*, weights_payload, scenario_set: tuple[str, ...]) -> dict[
     normalized_weights = _normalize_float_map(weights_payload or {})
     if normalized_weights is None or any(weight < 0 for weight in normalized_weights.values()):
         return None
-    selected = {scenario: normalized_weights[scenario] for scenario in scenario_set if scenario in normalized_weights and normalized_weights[scenario] > 0.0}
-    if not selected:
+    if not normalized_weights:
         equal_weight = 1.0 / float(len(scenario_set))
         return {scenario: equal_weight for scenario in scenario_set}
 
-    total = sum(selected.values())
-    if not isfinite(total):
+    if any(weight > 0.0 and scenario not in scenario_set for scenario, weight in normalized_weights.items()):
         return None
-    return {scenario: selected.get(scenario, 0.0) / total for scenario in scenario_set}
+    total = sum(normalized_weights.values())
+    if not isfinite(total) or total <= 0.0:
+        return None
+    return {scenario: normalized_weights.get(scenario, 0.0) / total for scenario in scenario_set}
 
 
 def _normalize_float_map(payload: dict) -> dict[str, float] | None:
     normalized: dict[str, float] = {}
     for key, value in payload.items():
         numeric = _safe_float(value)
-        if numeric is None:
+        scenario = str(key).upper()
+        if numeric is None or scenario in normalized:
             return None
-        normalized[str(key).upper()] = numeric
+        normalized[scenario] = numeric
     return normalized
 
 
