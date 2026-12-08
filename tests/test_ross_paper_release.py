@@ -1,5 +1,11 @@
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
-from contextlib import ExitStack
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import stat
+import sqlite3
 import sys
 from types import SimpleNamespace
 
@@ -9,6 +15,177 @@ from src.config.runtime_config import RunMode
 from src.core import paper_release
 from src.ibkr.position_snapshot import BrokerPositionResult
 from scripts.certification import ross_paper_release_operator as release_operator
+from scripts.certification import capture_ross_paper_external_inventory as inventory_capture
+
+
+@pytest.mark.parametrize("case, status", [
+    ("fractional", "PAPER_EXTERNAL_CANDIDATE_SAVED"),
+    ("flat", "PAPER_EXTERNAL_ACCOUNT_FLAT"),
+    ("working_order", "PAPER_EXTERNAL_WORKING_ORDERS_PRESENT"),
+    ("changed", "PAPER_EXTERNAL_POSITIONS_CHANGED"),
+    ("whole_share", "PAPER_EXTERNAL_INVENTORY_NOT_ELIGIBLE"),
+    ("wrong_account", "PAPER_EXTERNAL_ACCOUNT_UNVERIFIED"),
+    ("position_incomplete", "PAPER_EXTERNAL_POSITIONS_UNVERIFIED"),
+    ("disconnect_unverified", "PAPER_EXTERNAL_DISCONNECT_UNVERIFIED"),
+    ("mutation_attempt", "PAPER_EXTERNAL_MUTATION_AUDIT_UNVERIFIED"),
+])
+def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypatch, capsys, case, status):
+    from ibapi.client import EClient
+    from ibapi.contract import Contract
+
+    from src.adapters.brokers.ibkr.open_order_observer import AccountOpenOrderObserver
+    from src.ibkr import mutation_audit, sdk_profile
+    from test_account_open_order_observer import order_row
+
+    account = "DU90001"
+    traces = []
+
+    def connect(observer):
+        assert (observer.host, observer.port, observer.client_id, observer.readonly_enabled) == ("127.0.0.1", 7497, 73, True)
+        assert inventory_capture.os.environ["IBKR_API_WRITE_ALLOWED"] == "false"
+        observer.setConnState(EClient.CONNECTED)
+        observer.conn = SimpleNamespace(isConnected=lambda: True)
+        observer.clientId = observer.client_id
+        observer._thread = SimpleNamespace(is_alive=lambda: True)
+        observer._position_transport_available = True
+        observer.managedAccounts("DU90002" if case == "wrong_account" else account)
+        traces.append("connect")
+
+    def positions(observer, request_id, requested_account, model):
+        assert requested_account == account and model == ""
+        traces.append("positions")
+        quantity = {"whole_share": "-1", "changed": "-0.8" if traces.count("positions") == 2 else "-0.9"}.get(case, "-0.9")
+        if case != "flat":
+            for symbol, con_id, amount in [("TESTA", 11, quantity), ("TESTB", 12, "-0.1111")]:
+                contract = Contract()
+                contract.symbol, contract.conId, contract.secType = symbol, con_id, "STK"
+                observer.positionMulti(request_id, "DU90002" if case == "position_incomplete" else account,
+                                       "", contract, Decimal(amount), 3.0)
+        observer.positionMultiEnd(request_id)
+
+    def orders(observer):
+        traces.append("orders")
+        if case == "working_order":
+            observer.openOrder(*order_row(account=account, client_id=999))
+        observer.openOrderEnd()
+
+    def disconnect(observer):
+        traces.append("disconnect")
+        if case != "disconnect_unverified":
+            observer._thread = None
+            observer.setConnState(EClient.DISCONNECTED)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Inventory capture unexpectedly attempted broker mutation or transport")
+
+    monkeypatch.setattr(inventory_capture.os, "environ", inventory_capture.os.environ.copy())
+    monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", account)
+    monkeypatch.setattr(sdk_profile, "require_supported_sdk", lambda: "10.50.2")
+    monkeypatch.setattr(AccountOpenOrderObserver, "connect", connect)
+    monkeypatch.setattr(AccountOpenOrderObserver, "disconnect", disconnect)
+    monkeypatch.setattr(EClient, "reqPositionsMulti", positions)
+    monkeypatch.setattr(EClient, "cancelPositionsMulti", lambda *_: traces.append("retire-position-query"))
+    monkeypatch.setattr(EClient, "reqAllOpenOrders", orders)
+    for name in ("connect", "placeOrder", "cancelOrder", "reqGlobalCancel"):
+        monkeypatch.setattr(EClient, name, forbidden)
+    if case == "mutation_attempt":
+        monkeypatch.setattr(mutation_audit, "snapshot", lambda: {"place": 1, "modify": 0, "cancel": 0})
+
+    ready = case in {"fractional", "flat"}
+    previous_umask = os.umask(0o022) if os.name == "posix" else None
+    try:
+        assert inventory_capture.main(["--private-dir", str(tmp_path)]) == (0 if ready else 2)
+    finally:
+        if previous_umask is not None:
+            os.umask(previous_umask)
+    output = capsys.readouterr()
+    assert json.loads(output.out)["status"] == status
+    assert not output.err and all(secret not in output.out for secret in (account, "TESTA", "-0.1111", str(tmp_path)))
+    assert traces[0] == "connect" and traces[-1] == "disconnect"
+    path = tmp_path / inventory_capture.CANDIDATE_NAME
+    assert not (tmp_path / "external-positions.json").exists()
+    if case == "fractional":
+        if os.name == "posix":
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert traces == ["connect", "positions", "retire-position-query", "orders", "positions",
+                          "retire-position-query", "disconnect"]
+        assert paper_release.ExternalPaperInventory.load(path, expected_account=account).quantities == (
+            (11, Decimal("-0.9")), (12, Decimal("-0.1111")))
+    else:
+        assert not path.exists()
+
+
+def test_paper_external_inventory_cli_keeps_existing_files(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", "DU90001")
+    monkeypatch.setattr(inventory_capture, "_capture", lambda *_: pytest.fail("An existing candidate triggered a query"))
+    path = tmp_path / inventory_capture.CANDIDATE_NAME
+    path.write_bytes(b"private review in progress\n")
+    assert inventory_capture.main(["--private-dir", str(tmp_path)]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "PAPER_EXTERNAL_CANDIDATE_EXISTS"
+    assert path.read_bytes() == b"private review in progress\n"
+
+
+def _create_private_state(state):
+    state.mkdir()
+    with closing(sqlite3.connect(state / "ibkr_system.db")) as db:
+        db.execute("CREATE TABLE fixture (value INTEGER)")
+    (state / "order-id.json").write_text('{"last_reserved_order_id":361}', encoding="utf-8")
+    (state / "submission-guard.json").write_text('{"submitted_count":0,"client_order_ids":[]}', encoding="utf-8")
+
+
+@pytest.mark.parametrize("guard", [{"submitted_count": 2}, {"client_order_ids": ["prior-order"]}])
+def test_state_check_preserves_existing_wal_database_and_legacy_guard(tmp_path, guard):
+    state = tmp_path / "private-state"
+    _create_private_state(state)
+    with closing(sqlite3.connect(state / "ibkr_system.db")) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    (state / "order-id.json").write_text('{"last_reserved_order_id":"361"}', encoding="utf-8")
+    (state / "submission-guard.json").write_text(json.dumps(guard), encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in state.iterdir()}
+    assert not any(name.endswith(("-shm", "-wal")) for name in before)
+
+    release_operator._require_state_files(state)
+
+    assert {path.name: path.read_bytes() for path in state.iterdir()} == before
+
+
+@pytest.mark.parametrize("filename,contents,reason", [
+    ("ibkr_system.db", b"", "PAPER_RELEASE_STATE_DATABASE_FORMAT_INVALID"),
+    ("ibkr_system.db", b"SQLite format 3\x00", "PAPER_RELEASE_STATE_DATABASE_FORMAT_INVALID"),
+    ("order-id.json", b"", "PAPER_RELEASE_ORDER_ID_STATE_INVALID"),
+    ("order-id.json", b'{"last_reserved_order_id":true}', "PAPER_RELEASE_ORDER_ID_STATE_INVALID"),
+    ("submission-guard.json", b"{}", "PAPER_RELEASE_SUBMISSION_GUARD_STATE_INVALID"),
+    ("submission-guard.json", b'{"client_order_ids":[null]}', "PAPER_RELEASE_SUBMISSION_GUARD_STATE_INVALID"),
+    ("submission-guard.json", b'{"submitted_count":1,"submitted_count":0}',
+     "PAPER_RELEASE_SUBMISSION_GUARD_STATE_INVALID"),
+])
+def test_invalid_private_state_blocks_checks_and_runtime_before_broker_import(
+        tmp_path, monkeypatch, capsys, filename, contents, reason):
+    from hashlib import sha256
+    import socket
+
+    state = tmp_path / "private-state"
+    _create_private_state(state)
+    (state / filename).write_bytes(contents)
+    before = {path.name: path.read_bytes() for path in state.iterdir()}
+    calendar = tmp_path / "calendar.json"
+    calendar.write_text('{"coverage":{},"holidays":"","half_days":"","early_close":"13:00"}', encoding="utf-8")
+    checksum = sha256(calendar.read_bytes()).hexdigest()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Paper input validation tried to connect")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(release_operator, "runtime_inventory", lambda **_: {"completed": True, "runtimes": []})
+    monkeypatch.setattr(release_operator, "_verified_sdk", lambda: "10.50.2")
+    monkeypatch.setitem(sys.modules, "src.main", None)
+    monkeypatch.setattr(sys, "argv", ["operator", "--check-only", "--state", str(state)])
+    assert release_operator.cli() == 2
+    output = capsys.readouterr()
+    assert json.loads(output.out)["checks"]["state_files"] == reason
+    assert output.err == "" and str(state) not in output.out
+    assert release_operator.run(state, tmp_path, calendar, checksum) == (reason, 2)
+    assert {path.name: path.read_bytes() for path in state.iterdir()} == before
 
 
 @pytest.mark.parametrize("change", ["verified", "arguments", "exe", "image", "reused", "exited", "unavailable"])
@@ -135,6 +312,104 @@ def test_legacy_positions_latch_refusal(engine, quantity):
         gate.check_start(client, engine, datetime.now(timezone.utc))
 
 
+@pytest.fixture
+def external_release(tmp_path, monkeypatch):
+    path = tmp_path / "external-positions.json"
+    path.write_text(json.dumps({"schema": "ROSS_PAPER_EXTERNAL_FRACTIONS_V1", "account": "DU100",
+        "positions": [{"con_id": 11, "quantity": "-0.9"}, {"con_id": 12, "quantity": "-0.1111"}]}),
+        encoding="utf-8")
+    baseline = paper_release.ExternalPaperInventory.load(path, expected_account="DU100")
+    gate = paper_release.PaperRelease("DU100", external_inventory=baseline)
+    client = Client()
+    client.rows = tuple(SimpleNamespace(account="DU100", symbol=symbol, position=quantity,
+        contract=SimpleNamespace(conId=con_id)) for symbol, (con_id, quantity) in
+        zip(("ONE", "TWO"), baseline.quantities))
+    monkeypatch.setattr(client, "position_snapshot", lambda: BrokerPositionResult(
+        client.rows, "COMPLETE", "DU100", datetime.now(timezone.utc), (7, 1, 0)))
+    order_queries = []
+
+    def account_orders(client):
+        order_queries.append(client)
+        return SimpleNamespace(rows=tuple(client.orders), completed_at=datetime.now(timezone.utc))
+
+    monkeypatch.setattr(gate, "observe_account_orders", account_orders)
+    return gate, client, order_queries, path
+
+
+@pytest.mark.parametrize("change, reason", [
+    ("missing", "EXTERNAL_INVENTORY_MISMATCH"),
+    ("quantity", "EXTERNAL_INVENTORY_MISMATCH"),
+    ("extra", "EXTERNAL_INVENTORY_MISMATCH"),
+    ("orders", "ACCOUNT_ORDERS_PRESENT"),
+])
+def test_external_paper_start_requires_exact_inventory_and_all_orders_empty(engine, external_release, change, reason):
+    gate, client, queries, _ = external_release
+    if change == "missing":
+        client.rows = client.rows[1:]
+    elif change == "quantity":
+        client.rows[0].position = Decimal("-0.9000001")
+    elif change == "extra":
+        client.rows += (SimpleNamespace(account="DU100", symbol="NEW", position=1,
+            contract=SimpleNamespace(conId=42)),)
+    else:
+        client.orders.append(object())
+    with pytest.raises(RuntimeError, match=f"PAPER_RELEASE_{reason}"):
+        gate.check_start(client, engine, datetime.now(timezone.utc), require_recovery=False)
+    assert queries == [client] and not gate.attempted
+
+
+def test_external_paper_uses_native_contract_id_and_rechecks_callbacks(engine, external_release):
+    gate, client, queries, _ = external_release
+    positions = gate.check_start(client, engine, datetime.now(timezone.utc), require_recovery=False)
+    assert set(positions) == {"ONE", "TWO"}
+    managed, matches = gate.external_inventory.partition(positions)
+    assert matches and not managed
+    assert tuple(Decimal(str(row.quantity)) for row in positions.values()) == (Decimal("-0.9"), Decimal("-0.1111"))
+    event = dict(event_type="position", account="DU100", contract=SimpleNamespace(conId=11))
+    client.callback({**event, "position": Decimal("-0.900")})
+    request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
+                              quantity=1, stop_loss_price=10, take_profit_price=None)
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_CONTRACT_OCCUPIED"):
+        gate.authorize(request, client, SimpleNamespace(secType="STK", conId=11, symbol="RENAMED"),
+                       order, datetime.now(timezone.utc), engine)
+    consume = gate.authorize(request, client, SimpleNamespace(secType="STK", conId=99, symbol="CLEAN"),
+                             order, datetime.now(timezone.utc), engine)
+    client.callback({**event, "position": Decimal("0")})
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_UNEXPECTED_ACTIVITY"):
+        consume()
+    assert queries == [client, client, client] and not gate.attempted
+
+
+def test_external_paper_inventory_is_private_and_exact_account_only(external_release):
+    _, _, _, path = external_release
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_EXTERNAL_INVENTORY_WRONG_ACCOUNT"):
+        paper_release.ExternalPaperInventory.load(path, expected_account="DU101")
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    for quantity in (0.9, "1", "-1.9", "-0.0", "nan"):
+        receipt["positions"][0]["quantity"] = quantity
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="PAPER_RELEASE_EXTERNAL_INVENTORY_INVALID"):
+            paper_release.ExternalPaperInventory.load(path, expected_account="DU100")
+
+
+def test_external_paper_shutdown_refuses_residual_drift_or_foreign_order(engine, external_release):
+    gate, client, _, _ = external_release
+    original = gate.check_start(client, engine, datetime.now(timezone.utc))
+    positions, matches = gate.external_inventory.partition(original)
+    gate.attempted = True
+    finalize = gate.shutdown_inventory_guard(client, positions, matches, gate.position_revision)
+    finalize()
+    client.orders.append(object())
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_ACCOUNT_ORDERS_CONFLICT"):
+        gate.shutdown_inventory_guard(client, positions, matches, gate.position_revision)
+    client.callback(dict(event_type="position", account="DU100", contract=SimpleNamespace(conId=11), position=0))
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_EXTERNAL_INVENTORY_UNCERTAIN"):
+        finalize()
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_EXTERNAL_INVENTORY_MISMATCH"):
+        gate.shutdown_inventory_guard(client, positions, matches, gate.position_revision)
+
+
 @pytest.mark.parametrize(("change", "reason"), [
     (lambda client: setattr(client, "_position_connection_epoch", 2), "NATIVE_SCOPE_CHANGED"),
     (lambda client: client.callback({"event_type": "openOrder"}), "UNEXPECTED_ACTIVITY"),
@@ -213,9 +488,7 @@ def test_laptop_preflight_refuses_missing_private_evidence(tmp_path, monkeypatch
 
     monkeypatch.setattr(operator, "runtime_inventory", lambda **_: {"completed": True, "runtimes": []})
     state = tmp_path / "state"
-    state.mkdir()
-    for name in ("ibkr_system.db", "order-id.json", "submission-guard.json"):
-        (state / name).touch()
+    _create_private_state(state)
     calendar = tmp_path / "calendar.json"
     calendar.write_text(json.dumps({
         "coverage": {}, "holidays": "", "half_days": "", "early_close": "13:00",
@@ -306,9 +579,7 @@ def test_offline_preflight_checks_inputs_before_opening_without_mutation(
         "holidays": "2026-11-26", "half_days": "2026-11-27", "early_close": "13:00",
     }), encoding="utf-8")
     state = tmp_path / "private-state"
-    state.mkdir()
-    for name in ("ibkr_system.db", "order-id.json", "submission-guard.json"):
-        (state / name).touch()
+    _create_private_state(state)
     if private_evidence:
         (state / "entry-fee-ceiling.json").write_text(json.dumps({
             "schema": "IBKR_CONFIRMED_USD_ENTRY_FEE_CEILING_V1", "account": "DU987654321",
@@ -356,7 +627,7 @@ def test_offline_preflight_checks_inputs_before_opening_without_mutation(
         assert result["checks"]["current_volume_witness"] == "PAPER_RELEASE_VOLUME_CALIBRATION_REQUIRED"
     assert result["checks"]["entry_fee"] == ("VALID_THROUGH_PLANNED_CLOSE" if private_evidence
                                             else "PAPER_RELEASE_ENTRY_COST_AUTHORITY_REQUIRED")
-    assert result["checks"]["state_files"] == "PRESENT"
+    assert result["checks"]["state_files"] == "LOCAL_FORMAT_VERIFIED"
     assert result["checks"]["sdk"] == "VERIFIED"
     assert "DU987654321" not in captured.out and str(tmp_path) not in captured.out
     assert "private-value-that-must-not-print" not in captured.out
@@ -470,3 +741,92 @@ exit $code
     assert json.loads(result.stdout) == receipt
     assert not list(state.iterdir())
     assert git("status", "--porcelain=v1", "--untracked-files=all") == ""
+
+
+@pytest.mark.parametrize("failure", ["concurrent-candidate", "publication-error"])
+def test_inventory_capture_publication_failure_keeps_candidate_consistent(
+    tmp_path, monkeypatch, capsys, failure,
+):
+    target = tmp_path / inventory_capture.CANDIDATE_NAME
+    account = "DU90001"
+    receipt = {"schema": paper_release.EXTERNAL_PAPER_INVENTORY_SCHEMA, "account": account,
+               "positions": [{"con_id": 11, "quantity": "-0.9"}]}
+    monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", account)
+    monkeypatch.setattr(inventory_capture, "_capture", lambda _: (
+        {"status": "PAPER_EXTERNAL_CANDIDATE_SAVED"}, receipt,
+    ))
+    operation = "rename" if os.name == "nt" else "link"
+    publish = getattr(os, operation)
+
+    def fail_publication(staged, destination):
+        assert destination == target
+        assert json.loads(staged.read_text(encoding="utf-8")) == receipt
+        if failure == "concurrent-candidate":
+            destination.write_text("existing candidate", encoding="utf-8")
+            return publish(staged, destination)
+        raise OSError("simulated filesystem publication failure")
+
+    monkeypatch.setattr(inventory_capture.os, operation, fail_publication)
+    assert inventory_capture.main(["--private-dir", str(tmp_path)]) == 2
+    status = json.loads(capsys.readouterr().out)["status"]
+    if failure == "concurrent-candidate":
+        assert status == "PAPER_EXTERNAL_CANDIDATE_EXISTS"
+        assert target.read_text(encoding="utf-8") == "existing candidate"
+        assert list(tmp_path.iterdir()) == [target]
+    else:
+        assert status == "PAPER_EXTERNAL_CANDIDATE_WRITE_FAILED"
+        assert not list(tmp_path.iterdir())
+        monkeypatch.setattr(inventory_capture.os, operation, publish)
+        assert inventory_capture.main(["--private-dir", str(tmp_path)]) == 0
+        assert json.loads(target.read_text(encoding="utf-8")) == receipt
+
+
+@pytest.mark.parametrize("publication", [
+    pytest.param("published", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX hard-link publication")),
+    "write-failed",
+    "concurrent-candidate",
+])
+def test_inventory_capture_reports_failed_staging_cleanup(tmp_path, monkeypatch, capsys, publication):
+    target = tmp_path / inventory_capture.CANDIDATE_NAME
+    account = "DU90001"
+    receipt = {"schema": paper_release.EXTERNAL_PAPER_INVENTORY_SCHEMA, "account": account,
+               "positions": [{"con_id": 11, "quantity": "-0.9"}]}
+    monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", account)
+    monkeypatch.setattr(inventory_capture, "_capture", lambda _: (
+        {"status": "PAPER_EXTERNAL_CANDIDATE_SAVED"}, receipt,
+    ))
+    operation = "rename" if os.name == "nt" else "link"
+    publish = getattr(os, operation)
+    unlink = Path.unlink
+
+    def publish_candidate(staged, destination):
+        if publication == "write-failed":
+            raise OSError("simulated publication failure")
+        if publication == "concurrent-candidate":
+            destination.write_bytes(b"candidate from another observer\n")
+        return publish(staged, destination)
+
+    def fail_staging_cleanup(path, *args, **kwargs):
+        if path.parent == tmp_path and path.name.startswith(".ross-paper-inventory-"):
+            raise PermissionError(f"cannot remove {path}")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(inventory_capture.os, operation, publish_candidate)
+    monkeypatch.setattr(Path, "unlink", fail_staging_cleanup)
+
+    assert inventory_capture.main(["--private-dir", str(tmp_path)]) == 2
+    output = capsys.readouterr()
+    expected = ("PAPER_EXTERNAL_CANDIDATE_PUBLISHED_CLEANUP_FAILED" if publication == "published"
+                else "PAPER_EXTERNAL_CANDIDATE_CLEANUP_FAILED")
+    assert json.loads(output.out) == {"status": expected}
+    assert output.err == ""
+    staged, = tmp_path.glob(".ross-paper-inventory-*")
+    if os.name == "posix":
+        assert stat.S_IMODE(staged.stat().st_mode) == 0o600
+    if publication == "published":
+        assert target.samefile(staged)
+        assert json.loads(target.read_text(encoding="utf-8")) == receipt
+    elif publication == "concurrent-candidate":
+        assert target.read_bytes() == b"candidate from another observer\n"
+    else:
+        assert not target.exists()
