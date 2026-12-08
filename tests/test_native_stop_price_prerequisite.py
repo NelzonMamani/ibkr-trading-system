@@ -3464,8 +3464,19 @@ def test_actual_core_cold_restart_inspects_committed_accounting_without_native_a
         reassessment,monkeypatch,tmp_path,capsys,no_external_activity,runtime_schema_template,fees,expected):
     """Generate real journal in one Core process, inspect it in another."""
     import json,shutil
+    import test_startup_recovery_and_stop_protection as joined
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,loss_limit=.26)
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _official_child_source, _ordinary_facts
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts["config"]["DAILY_RISK_MAX_LOSS_AMOUNT"] = .26
+        monkeypatch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD",
+                            _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD))
+    else:
+        facts = _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,loss_limit=.26)
     partial=fees=='partial_gross'
     if partial:
         # Existing synthetic-only producer opt-in, real quality sizing and cap;
@@ -3488,7 +3499,7 @@ def test_actual_core_cold_restart_inspects_committed_accounting_without_native_a
             step['name']='PARTIAL_STOP_FILL' if step is steps[3] else 'PARTIAL_STOP_REPLAY'
     if fees not in {'gross','partial_gross'}:
         facts['observe_pristine_paper_positive_fee_feedback']=True
-        facts['paper_currency_response']=dict(account='SYNTHETIC_TEST',end_received=True,rows=[
+        facts['paper_currency_response']=dict(account=facts['account'],end_received=True,rows=[
             dict(tag='CashBalance',value='123.45',currency='USD'),dict(tag='AccruedCash',value='0',currency='USD')])
         entry_fee=.01
         if fees=='known_zero':
@@ -3501,14 +3512,30 @@ def test_actual_core_cold_restart_inspects_committed_accounting_without_native_a
     database=tmp_path/'committed-accounting.sqlite3';shutil.copyfile(runtime_schema_template,database)
     path=tmp_path/'generation-facts.json';path.write_text(json.dumps(facts,default=str))
     original=run_native_core_cold_start(database,path,tmp_path/'generation-child')
+    if official and partial:
+        assert original["constructor_complete"]
+        assert original["harness_exception"]["message"] == "PRISTINE_PAPER_QUANTITY_CERTIFICATE:ENROLLMENT"
+        assert not original["sdk_attempts"] and not original["official_encoded_orders"]
+        assert not original["synthetic_memory_dispatches"] and not original["network_attempts"]
+        assert original["supervisor"]["reaped"] and original["cleanup"]["live_threads"] == []
+        assert no_external_activity == []
+        return
     assert original.get('constructor_complete') and not original.get('harness_exception'),original
     assert not original.get('cycle_exception') and len(original['cycles'])==5
+    if official:
+        assert [order["role"] for order in original["official_encoded_orders"]] == ["entry", "stop"]
+        if fees == "known_zero":
+            assert original["first_sdk_bootstrap"]["server_version"] == 151
+            assert original["cleanup"]["first_sdk_source"] == {
+                "closed": True, "reader_alive": False, "retained_connection_closed": True,
+                "worker_alive": False,
+            }
     root=original['synthetic_memory_dispatches'][0]['root_id']
     assert original['cycles'][-1]['daily_risk']['decision']['realized_pnl']==pytest.approx(expected)
     assert original['supervisor']['reaped'] and original['cleanup']['live_threads']==[]
     # Separate fresh constructor receives external clock/flat inventory only.
     # Native state remains quarantined; no prepared TradeClosed/PnL/NET fields.
-    cold=dict(now=facts['paper_cycle_steps'][-1]['now'],account='SYNTHETIC_TEST',client_id=999,
+    cold=dict(now=facts['paper_cycle_steps'][-1]['now'],account=facts['account'],client_id=999,
         positions=[],open_orders=[],cycles=2,inspect_committed_accounting=True,
         config=dict(facts['config']))
     if partial:

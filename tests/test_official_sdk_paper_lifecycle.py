@@ -101,8 +101,14 @@ _MEMORY_CONNECTION = r'''
                 raise ForbiddenExternalIO('OFFICIAL_MEMORY_FRAME_INVALID')
             self.frames += 1
             send_message(payload.decode('utf-8'))
-    client.conn = OfficialMemoryConnection()
-    client.setConnState(EClient.CONNECTED)
+    memory_exchange = OfficialMemoryConnection()
+    if first_sdk_source is None:
+        client.conn = memory_exchange
+        client.setConnState(EClient.CONNECTED)
+    else:
+        # The fee witness owns this exact connection and reader after bootstrap.
+        # Route serialization into memory without changing their identity.
+        client.conn.sendMsg = memory_exchange.sendMsg
     # Use the unchanged official framing method, not an encoder replacement.
     client.sendMsg = MethodType(EClient.sendMsg,client)
 '''
