@@ -101,3 +101,15 @@ def test_qualified_measurements_do_not_create_an_unsupported_single_leg(
     candidates = [{"symbol": "QUALIFIED", **USABLE[strategy_key]}]
     assert _run_selected_strategy(strategy_key, mode, candidates) == []
     assert f"symbol=QUALIFIED reason={reason}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad_symbol", [True, 123, ["QUALIFIED"], "   "])
+@pytest.mark.parametrize("mode", list(RunMode), ids=lambda mode: mode.value)
+def test_carry_invalid_symbol_does_not_hide_the_next_qualified_diagnostic(bad_symbol, mode, capsys):
+    rows = [
+        {"symbol": bad_symbol, **USABLE[CARRY]},
+        {"symbol": "QUALIFIED", **USABLE[CARRY]},
+    ]
+    assert _run_selected_strategy(CARRY, mode, rows) == []
+    blocks = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[VOLATILITY_CARRY][BLOCK]")]
+    assert blocks == ["[VOLATILITY_CARRY][BLOCK] symbol=QUALIFIED reason=VOLATILITY_INSTRUMENT_UNQUALIFIED"]
