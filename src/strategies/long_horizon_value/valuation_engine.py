@@ -18,6 +18,11 @@ class ValuationSnapshot:
     implied_margin_of_safety: float | None
     action_band: str
 
+    @property
+    def buy_gate_passed(self) -> bool:
+        mos = self.implied_margin_of_safety
+        return mos is not None and mos >= STRONG_BUY_MOS_THRESHOLD
+
 
 def compute_valuation_snapshot(
     *,

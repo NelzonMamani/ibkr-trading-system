@@ -46,27 +46,30 @@ def test_computes_mos_when_price_present() -> None:
     assert getattr(intents[0], "valuation_mos") == 0.3
 
 
-def test_buy_gate_passed_threshold() -> None:
+@pytest.mark.parametrize(("intrinsic", "expected"), [(115., False), (120., False), (129., False), (130., True), (131., True)])
+@pytest.mark.parametrize("watchlist", [[{"symbol": "AAPL"}], []], ids=["watchlist", "intent-only"])
+def test_buy_gate_passed_threshold(intrinsic, expected, watchlist) -> None:
     runner = LongHorizonValueRunner()
-    high_mos_intents, _ = runner._apply_valuation_scenario_layer(
-        watchlist=[{"symbol": "AAPL"}],
-        intents=[_intent("BUY")],
-        context={
-            "price_by_symbol": {"AAPL": 100.0},
-            "intrinsic_value_by_symbol": {"AAPL": {"BASE": 120.0, "BEAR": 120.0, "BULL": 120.0}},
-        },
-    )
-    low_mos_intents, _ = runner._apply_valuation_scenario_layer(
-        watchlist=[{"symbol": "AAPL"}],
-        intents=[_intent("BUY")],
-        context={
-            "price_by_symbol": {"AAPL": 100.0},
-            "intrinsic_value_by_symbol": {"AAPL": {"BASE": 104.0, "BEAR": 104.0, "BULL": 104.0}},
-        },
+    context = {
+        "price_by_symbol": {"AAPL": 100.0},
+        "intrinsic_value_by_symbol": {"AAPL": {"BASE": intrinsic, "BEAR": intrinsic, "BULL": intrinsic}},
+        "scenario_weights": {"BASE": .5, "BEAR": .25, "BULL": .25},
+    }
+    intents, reports = runner._apply_valuation_scenario_layer(
+        watchlist=watchlist,
+        intents=[_intent("ADD")],
+        context=context,
     )
 
-    assert getattr(high_mos_intents[0], "buy_gate_passed") is True
-    assert getattr(low_mos_intents[0], "buy_gate_passed") is False
+    snapshots = [report for report in reports if report["status"] == "VALUATION_SCENARIO_SNAPSHOT"]
+    assert len(snapshots) == 1
+    assert snapshots[0]["buy_gate_passed"] is expected
+    assert getattr(intents[0], "buy_gate_passed") is expected
+
+    preview = runner.run({**context, "watchlist": [{"symbol": "AAPL"}], "mode": "SIM", "session_label": "CLOSED"})
+    snapshot = next(report for report in preview["reports"] if report["status"] == "VALUATION_SCENARIO_SNAPSHOT")
+    assert snapshot["buy_gate_passed"] is expected
+    assert preview["trade_intents"] == []
 
 
 def test_missing_intrinsic_data_emits_report_without_crash() -> None:
