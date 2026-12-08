@@ -111,7 +111,7 @@ def _resolve_weights(*, weights_payload, scenario_set: tuple[str, ...]) -> dict[
     if normalized_weights is None or any(weight < 0 for weight in normalized_weights.values()):
         return None
 
-    if any(weight > 0.0 and scenario not in scenario_set for scenario, weight in normalized_weights.items()):
+    if not normalized_weights.keys() <= set(scenario_set):
         return None
     total = sum(normalized_weights.values())
     if not isfinite(total) or total <= 0.0:
