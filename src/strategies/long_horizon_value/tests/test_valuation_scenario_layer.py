@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from src.models.data_models import TradeIntent
@@ -279,3 +281,39 @@ def test_p04_runner_allows_zero_weight_for_an_unpriced_scenario():
     assert len(snapshots) == 1
     assert snapshots[0]["weighted_intrinsic"] == 150.
     assert result["trade_intents"] == []
+
+
+@pytest.mark.parametrize("bad_symbol", [123, True, ["AAPL"], "  "], ids=["integer", "bool", "list", "blank"])
+def test_valuation_preview_skips_a_malformed_symbol_before_selecting_the_first_diagnostic(bad_symbol):
+    runner = LongHorizonValueRunner()
+    context = {
+        "mode": "SIM", "session_label": "CLOSED",
+        "price_by_symbol": {"AAPL": 100.},
+        "intrinsic_value_by_symbol": {"AAPL": {"BASE": 140., "BEAR": 100., "BULL": 180.}},
+        "scenario_weights": {"BASE": .5, "BEAR": .25, "BULL": .25},
+    }
+    invalid = {"symbol": bad_symbol}
+    empty = runner.run({**context, "watchlist": [invalid]})
+    assert empty["trade_intents"] == []
+    assert not any(row["status"] in {
+        "FALLBACK_DIAGNOSTIC", "VALUATION_SCENARIO_SNAPSHOT", "VALUATION_DATA_MISSING",
+    } for row in empty["reports"])
+    assert any(row["status"] == "NO_SYMBOLS" for row in empty["reports"])
+
+    result = runner.run({**context, "watchlist": [invalid, {"symbol": "AAPL"}]})
+    assert result["trade_intents"] == []
+    assert [row["symbol"] for row in result["reports"] if row["status"] == "FALLBACK_DIAGNOSTIC"] == ["AAPL"]
+    assert [row["symbol"] for row in result["reports"] if row["status"] == "VALUATION_SCENARIO_SNAPSHOT"] == ["AAPL"]
+
+
+@pytest.mark.parametrize("bad_flags", [True, "STALE", [[]], {"STALE": True}],
+                         ids=["bool", "text", "nested", "mapping"])
+@pytest.mark.parametrize("row_type", [dict, SimpleNamespace], ids=["mapping", "scanner-object"])
+def test_invalid_quality_flags_do_not_abort_or_occupy_the_p04_preview(bad_flags, row_type):
+    result = LongHorizonValueRunner().run({
+        "mode": "SIM", "session_label": "CLOSED",
+        "watchlist": [row_type(symbol="BAD", data_quality_flags=bad_flags), row_type(symbol="AAPL")],
+    })
+    assert result["trade_intents"] == []
+    assert [row["symbol"] for row in result["reports"] if row["status"] == "INVALID_WATCHLIST_QUALITY_FLAGS"] == ["BAD"]
+    assert [row["symbol"] for row in result["reports"] if row["status"] == "FALLBACK_DIAGNOSTIC"] == ["AAPL"]

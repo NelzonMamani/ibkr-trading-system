@@ -48,11 +48,20 @@ class LongHorizonValueRunner:
                 }
             )
 
+        found_symbol = False
         for row in watchlist:
             if not fallback_allowed:
                 break
             symbol = self._symbol_of(row)
             if not symbol:
+                continue
+            found_symbol = True
+            flags = row.get("data_quality_flags") if isinstance(row, dict) else getattr(row, "data_quality_flags", None)
+            if flags is None:
+                flags = ()
+            if (not isinstance(flags, (list, tuple, set, frozenset))
+                    or any(not isinstance(flag, str) or not flag.strip() for flag in flags)):
+                reports.append({"status": "INVALID_WATCHLIST_QUALITY_FLAGS", "symbol": symbol})
                 continue
             candidate = TradeIntent(
                 symbol=symbol,
@@ -62,18 +71,18 @@ class LongHorizonValueRunner:
                 rationale="Watchlist-only placeholder for a long-horizon value preview.",
                 trader_type="LONG_HORIZON_VALUE",
                 pattern_name="LHV_DETERMINISTIC_FALLBACK",
-                data_quality_flags=list(getattr(row, "data_quality_flags", []) or []),
+                data_quality_flags=list(flags),
                 synthetic=True,
             )
             candidates.append(candidate)
             # Keep the preview deterministic: one candidate per cycle.
             break
 
-        if fallback_allowed and not candidates and watchlist:
+        if fallback_allowed and not found_symbol and watchlist:
             reports.append(
                 {
                     "status": "NO_SYMBOLS",
-                    "reason": "Watchlist rows missing symbol field.",
+                    "reason": "Watchlist has no nonblank text symbol.",
                 }
             )
 
@@ -213,7 +222,7 @@ class LongHorizonValueRunner:
             symbol = self._symbol_of(row)
             if not symbol:
                 continue
-            normalized = str(symbol).upper()
+            normalized = symbol.upper()
             if normalized not in watchlist_symbols:
                 watchlist_symbols.append(normalized)
 
@@ -367,9 +376,8 @@ class LongHorizonValueRunner:
 
     @staticmethod
     def _symbol_of(row: object) -> str | None:
-        if isinstance(row, dict):
-            return row.get("symbol")
-        return getattr(row, "symbol", None)
+        symbol = row.get("symbol") if isinstance(row, dict) else getattr(row, "symbol", None)
+        return symbol if isinstance(symbol, str) and symbol.strip() else None
 
     @staticmethod
     def _resolve_intent_action(intent: TradeIntent) -> str:
