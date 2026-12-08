@@ -5311,23 +5311,45 @@ def positive_fee_native_source(h,monkeypatch,*,currency='USD',connected_native_s
         client.nextValidId(71)
         client.managedAccounts('SYNTHETIC_TEST')
     else:
-        assert client.serverVersion()==151 and client.isConnected()
+        assert client.isConnected() and client.decoder.serverVersion == client.serverVersion()
         assert client._managed_accounts==['SYNTHETIC_TEST']
     facts=NS(requests=[],cancels=[],currency=currency,on_request=None,on_cancel=None)
-    def send(message):
-        fields=message.split('\0')
+    def requested(request_id, group, tags):
+        facts.requests.append((request_id, group, tags))
+        assert group == 'All' and tags == '$LEDGER'
+        if facts.on_request is not None:
+            facts.on_request(request_id)
+        else:
+            client.accountSummary(request_id,'SYNTHETIC_TEST','CashBalance','123.45',facts.currency)
+            client.accountSummary(request_id,'SYNTHETIC_TEST','AccruedCash','0',facts.currency)
+            client.accountSummaryEnd(request_id)
+    def cancelled(request_id):
+        facts.cancels.append(request_id)
+        if facts.on_cancel is not None:
+            facts.on_cancel(request_id)
+    def send(opcode_or_message, message=None):
+        wire = opcode_or_message if message is None else f"{opcode_or_message}\0{message}"
+        fields=wire.split('\0')
         if fields[0]=='62':
-            request_id=int(fields[2]);facts.requests.append((request_id,fields[3],fields[4]))
-            assert fields[3:] == ['All','$LEDGER','']
-            if facts.on_request is not None:facts.on_request(request_id)
-            else:
-                client.accountSummary(request_id,'SYNTHETIC_TEST','CashBalance','123.45',facts.currency)
-                client.accountSummary(request_id,'SYNTHETIC_TEST','AccruedCash','0',facts.currency)
-                client.accountSummaryEnd(request_id)
+            assert fields[5:] == ['']
+            requested(int(fields[2]), fields[3], fields[4])
         elif fields[0]=='63':
-            request_id=int(fields[2]);facts.cancels.append(request_id)
-            if facts.on_cancel is not None:facts.on_cancel(request_id)
+            cancelled(int(fields[2]))
         else:pytest.fail('Unexpected native SDK message '+fields[0])
+    if hasattr(client, 'sendMsgProtoBuf'):
+        from ibapi.common import PROTOBUF_MSG_ID
+        from ibapi.message import OUT
+        from ibapi.protobuf.AccountSummaryRequest_pb2 import AccountSummaryRequest
+        from ibapi.protobuf.CancelAccountSummary_pb2 import CancelAccountSummary
+
+        def send_protobuf(opcode, payload):
+            if opcode == OUT.REQ_ACCOUNT_SUMMARY + PROTOBUF_MSG_ID:
+                request = AccountSummaryRequest.FromString(payload)
+                requested(request.reqId, request.group, request.tags)
+            else:
+                assert opcode == OUT.CANCEL_ACCOUNT_SUMMARY + PROTOBUF_MSG_ID
+                cancelled(CancelAccountSummary.FromString(payload).reqId)
+        monkeypatch.setattr(client, 'sendMsgProtoBuf', send_protobuf)
     monkeypatch.setattr(client,'sendMsg',send)
     monkeypatch.setattr(client,'reqAccountSummary',lambda *args:_AUDITED_SDK_REQ_ACCOUNT_SUMMARY(client,*args))
     monkeypatch.setattr(client,'cancelAccountSummary',lambda *args:_AUDITED_SDK_CANCEL_ACCOUNT_SUMMARY(client,*args))
