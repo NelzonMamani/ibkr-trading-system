@@ -453,7 +453,8 @@ def test_p03_runner_requires_causal_snapshot_acquisition(asof, monkeypatch, caps
 
 
 @pytest.mark.parametrize("fault", [None, "future_return", "type_before_start",
-                                  "last_after_return", "snapshot_end_before_start", "naive_field"])
+                                  "last_after_return", "snapshot_end_before_start", "naive_field",
+                                  "market_trade_after_return", "market_trade_at_return"])
 def test_p03_runner_rejects_conflicting_snapshot_receipts(fault, monkeypatch, capsys):
     monkeypatch.setattr("src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm())
     set_config_overrides({
@@ -479,14 +480,19 @@ def test_p03_runner_rejects_conflicting_snapshot_receipts(fault, monkeypatch, ca
         "last_after_return": {"received_at_utc": returned + timedelta(microseconds=1)},
         "snapshot_end_before_start": {"snapshot_completed_at_utc": (started - timedelta(microseconds=1)).isoformat()},
         "naive_field": {"field_received_at_utc": {"last": observed.replace(tzinfo=None).isoformat()}},
+        "market_trade_after_return": {"market_timestamp_utc": returned + timedelta(microseconds=1)},
+        "market_trade_at_return": {"market_timestamp_utc": returned, "received_at_utc": returned,
+                                   "snapshot_completed_at_utc": returned.isoformat(),
+                                   "field_received_at_utc": {"last": returned.isoformat()}},
     }
     intents = StrategyRunner().process(
         strategy_key="mean_reversion", watchlist=[candidate(con_id=123), candidate(symbol="NEXT")],
         snapshots={"MRV": replace(snapshot, **changes[fault])},
         session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM, session_phase="RTH_MID",
     )
-    assert [intent.symbol for intent in intents] == (["MRV", "NEXT"] if fault is None else ["NEXT"])
-    if fault is not None:
+    admitted = fault in {None, "market_trade_at_return"}
+    assert [intent.symbol for intent in intents] == (["MRV", "NEXT"] if admitted else ["NEXT"])
+    if not admitted:
         assert "symbol=MRV decision=SKIP reason=QUOTE_TIME_UNKNOWN_OR_INVALID" in capsys.readouterr().out
 
 

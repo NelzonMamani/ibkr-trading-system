@@ -96,13 +96,13 @@ def _valid_quote_time(evidence: object, assessed: datetime | None) -> bool:
     )
 
 
-def _valid_snapshot_receipts(snapshot: MarketSnapshot, acquired_at: datetime) -> bool:
+def _valid_snapshot_receipts(snapshot: MarketSnapshot, acquired_at: datetime, market_time: datetime) -> bool:
     started_at = _parse_timestamp(snapshot.request_started_at_utc)
     if snapshot.request_started_at_utc is not None and started_at is None:
         return False
     completed_at = (acquired_at if snapshot.request_completed_at_utc is None
                     else _parse_timestamp(snapshot.request_completed_at_utc))
-    if (completed_at is None or completed_at > acquired_at
+    if (completed_at is None or not market_time <= completed_at <= acquired_at
             or (started_at is not None and started_at > completed_at)
             or not isinstance(snapshot.field_received_at_utc, Mapping)):
         return False
@@ -168,7 +168,7 @@ def build_scanner_facts(
             isinstance(acquired, datetime) and acquired.utcoffset() is not None
             and market_time is not None and assessed is not None
             and market_time <= acquired <= assessed
-            and _valid_snapshot_receipts(snapshot, acquired)
+            and _valid_snapshot_receipts(snapshot, acquired, market_time)
         )
         if retained_evidence is not None:
             quote_time_valid = quote_time_valid and _valid_quote_time(retained_evidence, assessed)
