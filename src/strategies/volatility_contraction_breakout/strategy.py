@@ -29,6 +29,7 @@ from src.strategies.common.intraday_replay import (
     positive_number,
     validate_replay_evidence,
 )
+from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbol
 from src.strategies.common.watchlist_measurement import finite_measurement
 from src.strategies.ross_momentum.strategy_policy import RangeMeasurementSpec
 from src.strategies.volatility_contraction_breakout.strategy_policy_v2 import POLICY_V2
@@ -99,7 +100,7 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         intents: List[TradeIntent] = []
         for entry in watchlist:
             candidate = self._candidate(entry)
-            symbol = getattr(candidate, "symbol", None)
+            symbol = synthetic_watchlist_symbol(candidate, canonical=False)
             if not symbol:
                 continue
             contraction_pct = finite_measurement(getattr(candidate, "contraction_pct", None))

@@ -6,7 +6,6 @@ import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import isfinite
-from types import SimpleNamespace
 from typing import List
 
 from src.config.runtime_config import RunMode
@@ -28,6 +27,7 @@ from src.strategies.common.intraday_replay import (
     covered_regular_session_window,
     fresh_trigger_bar_end, long_replay_exit_reason, validate_replay_evidence,
 )
+from src.strategies.common.synthetic_watchlist import first_synthetic_watchlist_symbol
 from src.strategies.power_hour.strategy_policy_v2 import POLICY_V2
 from src.strategies.ross_momentum.strategy_policy import RangeMeasurementSpec
 
@@ -61,12 +61,6 @@ class PowerHourStrategy(BaseStrategy):
         return []
 
     @staticmethod
-    def _candidate(entry: object) -> object:
-        if isinstance(entry, dict):
-            return SimpleNamespace(symbol=entry.get("symbol"))
-        return entry
-
-    @staticmethod
     def _score(seed: str, *, scale: int = 10_000) -> float:
         digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
         return (int(digest[:8], 16) % scale) / scale
@@ -79,13 +73,6 @@ class PowerHourStrategy(BaseStrategy):
         except ValueError:
             return -1
 
-    def _first_symbol(self, watchlist: List[object]) -> str | None:
-        for entry in watchlist:
-            symbol = getattr(self._candidate(entry), "symbol", None)
-            if symbol:
-                return str(symbol)
-        return None
-
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
         if mode != RunMode.SIM:
             return []
@@ -94,7 +81,7 @@ class PowerHourStrategy(BaseStrategy):
             return self._evaluate_replay(replay_candidates, snapshots, session_label, timestamp_utc)
 
         # Ordinary SIM callers retain the explicitly synthetic timestamp scaffold.
-        symbol = self._first_symbol(watchlist)
+        symbol = first_synthetic_watchlist_symbol(watchlist)
         if not symbol:
             return []
         if not self._qualifies(symbol=symbol, timestamp_utc=timestamp_utc, session_phase=session_phase):
