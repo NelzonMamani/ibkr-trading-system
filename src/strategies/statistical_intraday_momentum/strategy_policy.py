@@ -9,6 +9,7 @@ from typing import Iterable
 from src.config.runtime_config import RunMode
 from src.core.take_profit_authority import TakeProfitAuthority
 from src.domain.market_snapshot import MarketSnapshot
+from src.domain.quote_freshness import TIME_REJECTIONS
 from src.models.data_models import TradeIntent
 from src.scanner.result_models import CandidateMetrics
 from src.strategy_portfolio.contracts import StrategyIdentity
@@ -268,7 +269,8 @@ def _blocked_data_quality_flags(flags: Iterable[str], mode: RunMode) -> list[str
         "MD_TIMEOUT",
         "CONTRACT_QUALIFY_FAILED",
         "QUOTE_UNAVAILABLE",
-    }
+        "STALE_SNAPSHOT",
+    } | TIME_REJECTIONS
     blocked = []
     for flag in flags:
         if flag == "MOCK" and mode == RunMode.SIM:
