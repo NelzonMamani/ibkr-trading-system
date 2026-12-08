@@ -211,10 +211,12 @@ class PaperRelease:
             correct_orders = not orders.rows
         else:
             meta = owned_stop.metadata
-            correct_orders = len(orders.rows) == 1 and any(
-                (row.account, row.order_id, row.client_id, row.con_id, row.parent_id, row.order_ref,
+            perm_id = meta.get("perm_id")
+            correct_orders = type(perm_id) is int and 0 < perm_id < 2**63 - 1 and len(orders.rows) == 1 and any(
+                type(row.perm_id) is int and
+                (row.account, row.order_id, row.client_id, row.perm_id, row.con_id, row.parent_id, row.order_ref,
                  row.action.upper(), row.order_type.upper(), row.status.upper(), row.total_quantity, row.stop_price)
-                == (self.expected_account, int(owned_stop.order_id), meta["client_id"], meta["con_id"],
+                == (self.expected_account, int(owned_stop.order_id), meta["client_id"], perm_id, meta["con_id"],
                     int(owned_stop.parent_order_id), meta["order_ref"], "SELL", "STP", owned_stop.status.upper(),
                     meta["native_quantity"], Decimal(str(meta["stop_price"])))
                 for row in orders.rows
