@@ -28,6 +28,8 @@ from src.strategies.common.triggers.trigger_pullback_variants import (
 from src.strategies.common.triggers.trigger_stair_step import evaluate_stair_step_trigger
 from src.strategies.common.triggers.trigger_vwap_pullback import evaluate_vwap_pullback_trigger
 
+from src.strategies.common.triggers.trigger_vwap_reclaim import evaluate_vwap_reclaim_trigger
+
 TriggerEvaluator = Callable[[dict, dict], dict]
 
 TRIGGER_EVALUATOR_REGISTRY: dict[str, TriggerEvaluator] = {
@@ -46,6 +48,7 @@ TRIGGER_EVALUATOR_REGISTRY: dict[str, TriggerEvaluator] = {
     "CUP_HANDLE": evaluate_cup_handle_trigger,
     "EMA_PULLBACK": evaluate_ema_pullback_trigger,
     "MOMENTUM_RECLAIM": evaluate_momentum_reclaim_trigger,
+    "SF_VWAP_RECLAIM": evaluate_vwap_reclaim_trigger,
     "VWAP_RECLAIM_CONTINUATION": evaluate_momentum_reclaim_trigger,
     "PARABOLIC_EXHAUSTION": evaluate_parabolic_exhaustion_trigger,
     "TREND_CONTINUATION_STAIR_STEP": evaluate_stair_step_trigger,
