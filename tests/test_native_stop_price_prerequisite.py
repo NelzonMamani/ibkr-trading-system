@@ -1752,13 +1752,13 @@ def test_pristine_first_sdk_opt_in_requires_bounded_explicit_paper_scope(fault):
     assert facts==before
 
 
-def _pristine_first_sdk_paper_client(monkeypatch, order_id_path):
+def _pristine_first_sdk_paper_client(monkeypatch, order_id_path, *, client_id=999):
     from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     from src.config import runtime_config
 
     monkeypatch.setenv("IBKR_ORDER_ID_STATE_PATH", str(order_id_path))
     monkeypatch.setattr(runtime_config, "_resolve_runtime_authority", lambda: ("PAPER", True))
-    return IbkrClient("127.0.0.1", 7497, 999, 1, "LIVE", False)
+    return IbkrClient("127.0.0.1", 7497, client_id, 1, "LIVE", False)
 
 
 def _pristine_first_sdk_observed_patch(monkeypatch, installed):
@@ -1778,10 +1778,11 @@ def test_pristine_first_sdk_bootstrap_closes_retained_connection_after_sdk_reset
     """An actual SDK reset must not hide a still-blocked memory reader."""
     from ibapi import comm
     from ibapi.connection import Connection
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
+    class StartupInterrupted(BaseException):
+        """Simulate an interruption that crosses either SDK's send handler."""
+
     f=_pristine_first_sdk_functions();owned={}
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-reset-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-reset-order-ids.json")
     previous_sdk,previous_connection=EClient.connect,Connection.connect
     def installed(obj,name,value):
         if obj is not Connection or name!='connect':return value
@@ -1793,12 +1794,12 @@ def test_pristine_first_sdk_bootstrap_closes_retained_connection_after_sdk_reset
                 if not payload.startswith(b'API\0') and comm.read_fields(comm.read_msg(payload)[1])[0]==b'71':
                     owned.update(connection=connection,reader=client.reader,socket=connection.socket)
                     client.reset()  # The real SDK reset clears the client's refs.
-                    raise RuntimeError('Synthetic startup interrupted after SDK reset')
+                    raise StartupInterrupted('Synthetic startup interrupted after SDK reset')
                 return result
             connection.socket.send=reset_after_reader
         return connect
     try:
-        with pytest.raises(RuntimeError,match='Synthetic startup interrupted'):
+        with pytest.raises(StartupInterrupted,match='Synthetic startup interrupted'):
             f.bootstrap(client,_pristine_first_sdk_observed_patch(monkeypatch,installed),account='SYNTHETIC_TEST')
         assert client.conn is None and owned['connection'].socket is None
         assert not owned['reader'].is_alive()
@@ -1813,10 +1814,8 @@ def test_pristine_first_sdk_bootstrap_closes_retained_connection_after_sdk_reset
 
 def test_pristine_first_sdk_cleanup_attempts_both_retained_joins_after_one_failure(
         monkeypatch,tmp_path,no_external_activity):
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     f=_pristine_first_sdk_functions();joined=[]
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-join-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-join-order-ids.json")
     source=f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
     reader,worker=source.initial_reader,source.initial_worker
     reader_join,worker_join=reader.join,worker.join
@@ -1843,11 +1842,12 @@ def test_pristine_first_sdk_temporary_wrappers_deny_foreign_reentry_and_mutation
     from ibapi import comm
     from ibapi.connection import Connection
     from threading import Thread
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     f=_pristine_first_sdk_functions();denied=[]
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-exclusive-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
-    foreign=IbkrClient('offline.invalid',7497,998,1,'LIVE',False)
+    frame_text = getattr(comm, 'make_initial_msg', comm.make_msg)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-exclusive-order-ids.json")
+    foreign = _pristine_first_sdk_paper_client(
+        monkeypatch, tmp_path / "first-sdk-peer-order-ids.json", client_id=998,
+    )
     peer=Connection(client.host,client.port)
     previous_sdk,previous_connection=EClient.connect,Connection.connect
     original_ack=client.connectAck
@@ -1869,7 +1869,7 @@ def test_pristine_first_sdk_temporary_wrappers_deny_foreign_reentry_and_mutation
         thread=Thread(target=other_thread);thread.start();thread.join(2)
         assert not thread.is_alive() and cross==['thread']
         for opcode in ('3','4','58','987654'):
-            reject('packet_'+opcode,lambda opcode=opcode:client.conn.sendMsg(comm.make_msg(opcode+'\0')))
+            reject('packet_'+opcode,lambda opcode=opcode:client.conn.sendMsg(frame_text(opcode+'\0')))
         assert peer.socket is None and foreign.conn is None and foreign._commission_connection_attempts==0
     monkeypatch.setattr(client,'connectAck',acknowledgement)
     source=f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
@@ -1886,10 +1886,8 @@ def test_pristine_first_sdk_temporary_wrappers_deny_foreign_reentry_and_mutation
 def test_pristine_first_sdk_startup_failure_releases_workers_and_restores_denies(
         monkeypatch,tmp_path,no_external_activity,stage):
     from ibapi.connection import Connection
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     f=_pristine_first_sdk_functions();owned={}
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-startup-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-startup-order-ids.json")
     previous_sdk,previous_connection=EClient.connect,Connection.connect
     original=client.connectAck if stage=='reader' else client.reqMarketDataType
     def interrupted(*args):
@@ -1913,10 +1911,8 @@ def test_pristine_first_sdk_bootstrap_preserves_real_scope_and_retained_reset_cl
     from decimal import Decimal
     from ibapi.connection import Connection
     from ibapi.execution import Execution
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     f=_pristine_first_sdk_functions()
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-order-ids.json")
     denied_sdk,denied_connection=EClient.connect,Connection.connect
     source=f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
     reader,worker=source.initial_reader,source.initial_worker
@@ -2017,10 +2013,8 @@ def test_pristine_first_sdk_bootstrap_packet_certificate_denies_unprovided_bytes
 @pytest.mark.parametrize('fault',['epoch','account','queue','reader','decoder','connection'])
 def test_pristine_first_sdk_observed_scope_loss_cannot_rearm(monkeypatch,tmp_path,fault,no_external_activity):
     from queue import Queue
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     f=_pristine_first_sdk_functions()
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-scope-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-scope-order-ids.json")
     source=f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
     attribute={'epoch':'_position_connection_epoch','account':'_managed_accounts','queue':'msg_queue',
         'reader':'reader','decoder':'decoder','connection':'conn'}[fault]

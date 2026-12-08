@@ -66,6 +66,12 @@ jobs:
               tests\test_native_stop_price_prerequisite.py::test_official_sdk_refuses_legacy_joined_stop_fixture_before_transport `
               tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_bootstrap_packet_certificate_denies_unprovided_bytes `
               tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_bootstrap_rejects_unproved_initial_state `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_bootstrap_closes_retained_connection_after_sdk_reset `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_cleanup_attempts_both_retained_joins_after_one_failure `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_temporary_wrappers_deny_foreign_reentry_and_mutation `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_startup_failure_releases_workers_and_restores_denies `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_bootstrap_preserves_real_scope_and_retained_reset_cleanup `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_observed_scope_loss_cannot_rearm `
               tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_151_history_preserves_original_packet_and_owning_source `
               tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_151_ledger_uses_real_request_end_and_cleanup `
               tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_fee_delivery_keeps_actual_raw_zero_support_boundary `
