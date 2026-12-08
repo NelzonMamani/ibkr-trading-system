@@ -54,3 +54,48 @@ def test_allocate_risk_bounded_when_overallocated():
     assert sum(result.budget_usd for result in results) == pytest.approx(100.0)
     assert results[0].budget_usd == pytest.approx(50.0)
     assert results[1].budget_usd == pytest.approx(50.0)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, "50", 10**1000])
+def test_global_risk_budget_refuses_invalid_cap_values(value):
+    with pytest.raises(ValueError):
+        compute_global_risk_budget(100.0, global_max_risk_usd=value)
+
+
+@pytest.mark.parametrize(("equity", "pct"), [(float("nan"), .1), (100.0, float("inf")), (1e308, 2.0), (100, True)])
+def test_global_risk_budget_refuses_invalid_percent_outputs(equity, pct):
+    with pytest.raises(ValueError):
+        compute_global_risk_budget(equity, global_max_risk_pct=pct)
+
+
+@pytest.mark.parametrize(("budget", "pct", "limit"), [
+    (float("nan"), .5, None),
+    (100.0, float("nan"), None),
+    (100.0, .5, float("nan")),
+    (100.0, .5, float("inf")),
+    (100.0, True, None),
+    (1e308, 2.0, None),
+])
+def test_allocation_refuses_invalid_arithmetic(budget, pct, limit):
+    with pytest.raises(ValueError):
+        allocate(budget, [AllocationConfig("alpha", pct, max_allocation_usd=limit)])
+
+
+def test_allocation_refuses_an_unrepresentable_total_instead_of_scaling_to_zero():
+    with pytest.raises(ValueError):
+        allocate(1e308, [AllocationConfig("alpha", 1), AllocationConfig("beta", 1)])
+
+
+def test_fixed_and_candidate_allocations_share_both_caps_and_keep_the_rest_unallocated():
+    budget = compute_global_risk_budget(1_000.0, global_max_risk_usd=100.0)
+    fixed = allocate(budget, [
+        AllocationConfig("alpha", .5, max_allocation_usd=55.0),
+        AllocationConfig("beta", .5, max_allocation_usd=70.0),
+    ])
+    candidate = allocate(budget, [
+        AllocationConfig("alpha", .65, max_allocation_usd=55.0),
+        AllocationConfig("beta", .35, max_allocation_usd=70.0),
+    ])
+    assert [allocation.budget_usd for allocation in fixed] == [50.0, 50.0]
+    assert [allocation.budget_usd for allocation in candidate] == [55.0, 35.0]
+    assert budget - sum(allocation.budget_usd for allocation in candidate) == 10.0
