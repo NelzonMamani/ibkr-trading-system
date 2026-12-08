@@ -49,6 +49,27 @@ def _run(runner, entry, quote, now, *, mode=RunMode.SIM):
                           session_label="RTH", timestamp_utc=now.isoformat(), mode=mode, session_phase="RTH_MID")
 
 
+def _run_proxy(now):
+    return StrategyRunner().process(
+        strategy_key="power_hour", watchlist=[{"symbol": "TEST"}], snapshots={},
+        session_label="RTH", timestamp_utc=now, mode=RunMode.SIM, session_phase="LATE",
+    )
+
+
+def test_power_hour_proxy_normalizes_equivalent_aware_timestamps(measured_opening, monkeypatch):
+    configure_measured_replay(monkeypatch, "power_hour")
+    canonical, = _run_proxy("2026-11-13T19:38:00+00:00")
+    for alias in ("2026-11-13T19:38:00Z", "2026-11-13T14:38:00-05:00"):
+        same, = _run_proxy(alias)
+        assert same.synthetic and same.confidence == canonical.confidence
+
+
+@pytest.mark.parametrize("invalid", [None, True, [], "", "2026-11-13T19:38:00"])
+def test_power_hour_proxy_refuses_invalid_or_naive_clock(measured_opening, monkeypatch, invalid):
+    configure_measured_replay(monkeypatch, "power_hour")
+    assert not _run_proxy(invalid)
+
+
 @pytest.mark.parametrize("early_close,quantity", [(False, 1), (True, 4)])
 def test_power_hour_risk_owned_fill_protection_and_exit(measured_opening, monkeypatch, early_close, quantity):
     entry, quote, now, close = _replay(measured_opening, monkeypatch, early_close=early_close)

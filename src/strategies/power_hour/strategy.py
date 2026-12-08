@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 from types import SimpleNamespace
 from typing import List
@@ -71,14 +71,6 @@ class PowerHourStrategy(BaseStrategy):
         digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
         return (int(digest[:8], 16) % scale) / scale
 
-    @staticmethod
-    def _parse_hour(timestamp_utc: str) -> int:
-        normalized = timestamp_utc.replace("Z", "+00:00")
-        try:
-            return datetime.fromisoformat(normalized).hour
-        except ValueError:
-            return -1
-
     def _first_symbol(self, watchlist: List[object]) -> str | None:
         for entry in watchlist:
             symbol = getattr(self._candidate(entry), "symbol", None)
@@ -95,11 +87,13 @@ class PowerHourStrategy(BaseStrategy):
 
         # Ordinary SIM callers retain the explicitly synthetic timestamp scaffold.
         symbol = self._first_symbol(watchlist)
-        if not symbol:
+        assessed_at = aware_time(timestamp_utc)
+        if not symbol or assessed_at is None:
             return []
-        if not self._qualifies(symbol=symbol, timestamp_utc=timestamp_utc, session_phase=session_phase):
+        utc_time = assessed_at.astimezone(timezone.utc)
+        if not self._qualifies(utc_time):
             return []
-        confidence = 0.55 + self._score(f"{self.name}:{symbol}:{timestamp_utc}", scale=1000) * 0.2
+        confidence = 0.55 + self._score(f"{self.name}:{symbol}:{utc_time.isoformat()}", scale=1000) * 0.2
         return [
             TradeIntent(
                 symbol=symbol,
@@ -238,10 +232,8 @@ class PowerHourStrategy(BaseStrategy):
             cutoff_key="session_close_utc", cutoff_reason="REPLAY_SESSION_CLOSE",
         )
 
-    def _qualifies(self, *, symbol: str, timestamp_utc: str, session_phase: str) -> bool:
-        del symbol, session_phase
-        hour = self._parse_hour(timestamp_utc)
-        if 19 <= hour <= 20:
+    def _qualifies(self, utc_time: datetime) -> bool:
+        if 19 <= utc_time.hour <= 20:
             return True
-        bucket = self._score(f"power-hour:{timestamp_utc}", scale=100)
+        bucket = self._score(f"power-hour:{utc_time.isoformat()}", scale=100)
         return bucket >= 0.85
