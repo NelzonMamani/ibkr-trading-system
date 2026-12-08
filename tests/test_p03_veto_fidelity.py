@@ -452,6 +452,50 @@ def test_p03_runner_requires_causal_snapshot_acquisition(asof, monkeypatch, caps
         assert "symbol=MRV decision=SKIP reason=QUOTE_TIME_UNKNOWN_OR_INVALID" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("fault", [None, "future_return", "type_before_start",
+                                  "last_after_return", "snapshot_end_before_start", "naive_field",
+                                  "market_trade_after_return", "market_trade_at_return"])
+def test_p03_runner_rejects_conflicting_snapshot_receipts(fault, monkeypatch, capsys):
+    monkeypatch.setattr("src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm())
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    started = NOW - timedelta(seconds=1)
+    observed = NOW - timedelta(milliseconds=600)
+    returned = NOW - timedelta(milliseconds=200)
+    snapshot = MarketSnapshot(
+        symbol="MRV", con_id=123, last=110., bid=109.99, ask=110.01,
+        asof_utc=NOW, market_timestamp_utc=NOW - timedelta(seconds=2), timestamp_source="LAST_TRADE",
+        request_started_at_utc=started.isoformat(), request_completed_at_utc=returned.isoformat(),
+        snapshot_completed_at_utc=observed.isoformat(), received_at_utc=observed,
+        market_data_type_received_at_utc=started, field_received_at_utc={"last": observed.isoformat()},
+    )
+    changes = {
+        None: {},
+        "future_return": {"request_completed_at_utc": (NOW + timedelta(microseconds=1)).isoformat()},
+        "type_before_start": {"market_data_type_received_at_utc": started - timedelta(microseconds=1)},
+        "last_after_return": {"received_at_utc": returned + timedelta(microseconds=1)},
+        "snapshot_end_before_start": {"snapshot_completed_at_utc": (started - timedelta(microseconds=1)).isoformat()},
+        "naive_field": {"field_received_at_utc": {"last": observed.replace(tzinfo=None).isoformat()}},
+        "market_trade_after_return": {"market_timestamp_utc": returned + timedelta(microseconds=1)},
+        "market_trade_at_return": {"market_timestamp_utc": returned, "received_at_utc": returned,
+                                   "snapshot_completed_at_utc": returned.isoformat(),
+                                   "field_received_at_utc": {"last": returned.isoformat()}},
+    }
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[candidate(con_id=123), candidate(symbol="NEXT")],
+        snapshots={"MRV": replace(snapshot, **changes[fault])},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    admitted = fault in {None, "market_trade_at_return"}
+    assert [intent.symbol for intent in intents] == (["MRV", "NEXT"] if admitted else ["NEXT"])
+    if not admitted:
+        assert "symbol=MRV decision=SKIP reason=QUOTE_TIME_UNKNOWN_OR_INVALID" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("contract_id", [0, -1, True, 123.0, "123"])
 def test_p03_candidate_only_quote_refuses_invalid_contract_id(contract_id, monkeypatch, capsys):
     monkeypatch.setattr(
