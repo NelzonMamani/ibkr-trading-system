@@ -156,8 +156,11 @@ def decide_trade_intent(
 ) -> tuple[TradeIntent | None, list[str]]:
     reasons: list[str] = []
     flags: list[str] = []
-    for source in (candidate, snapshot):
-        source_flags = getattr(source, "data_quality_flags", None)
+    for source_flags in (
+        getattr(candidate, "data_quality_flags", None),
+        getattr(candidate, "data_integrity_flags", None),
+        getattr(snapshot, "data_quality_flags", None),
+    ):
         if source_flags is None:
             continue
         if not isinstance(source_flags, (list, tuple, set, frozenset)) or not all(
