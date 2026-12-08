@@ -1,20 +1,115 @@
 """Bounded, operator-attested PAPER entry for the standalone ABCD setup."""
 
+import json
 import os
 import re
+import stat
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from threading import Lock
 
 from src.config.config_resolver import get_config
-from src.config.runtime_config import RunMode, get_force_clean_start
-from src.execution.position_truth import PositionTruthConfig, collect_broker_position_snapshot
-from src.core.acquisition import AcquisitionCancelled, AcquisitionDeadlineExceeded, checkpoint
+from src.config.runtime_config import RunMode, get_force_clean_start, get_ibkr_snapshot_max_age_seconds
+from src.execution.position_truth import BrokerPositionCollection, PositionTruthConfig, collect_broker_position_snapshot
+from src.core.acquisition import AcquisitionCancelled, AcquisitionDeadlineExceeded, checkpoint, wait_event
 from src.core.capital_management_authority import PaperEntryFeeCeiling
 from src.market_data.session_pct_change import covered_opening_window
 
 
+EXTERNAL_PAPER_INVENTORY_SCHEMA = "ROSS_PAPER_EXTERNAL_FRACTIONS_V1"
+EXTERNAL_PAPER_INVENTORY_MAX_CHARS = 16_384
+
+
+def _fresh(completed_at):
+    return (completed_at is not None
+            and 0 <= (datetime.now(timezone.utc) - completed_at).total_seconds()
+            <= get_ibkr_snapshot_max_age_seconds())
+
+
+@dataclass(frozen=True)
+class ExternalPaperInventory:
+    """Operator-reviewed, strictly fractional residuals on one Paper account."""
+
+    account: str
+    quantities: tuple[tuple[int, Decimal], ...]
+
+    @classmethod
+    def load(cls, path, *, expected_account, optional=False):
+        if path is None or path == "":
+            return None
+
+        def unique_object(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError
+            return result
+
+        try:
+            source_path = Path(path)
+            if not stat.S_ISREG(source_path.lstat().st_mode):
+                raise ValueError
+            with source_path.open(encoding="utf-8-sig") as source:
+                raw = source.read(EXTERNAL_PAPER_INVENTORY_MAX_CHARS + 1)
+            if len(raw) > EXTERNAL_PAPER_INVENTORY_MAX_CHARS:
+                raise ValueError
+            receipt = json.loads(raw, object_pairs_hook=unique_object)
+        except FileNotFoundError:
+            if optional:
+                return None
+            raise RuntimeError("PAPER_RELEASE_EXTERNAL_INVENTORY_REQUIRED") from None
+        except (OSError, TypeError, ValueError, InvalidOperation):
+            raise RuntimeError("PAPER_RELEASE_EXTERNAL_INVENTORY_INVALID") from None
+        return cls.from_receipt(receipt, expected_account=expected_account)
+
+    @classmethod
+    def from_receipt(cls, receipt, *, expected_account):
+        error = "PAPER_RELEASE_EXTERNAL_INVENTORY_INVALID"
+        if (type(receipt) is not dict or set(receipt) != {"schema", "account", "positions"}
+                or receipt["schema"] != EXTERNAL_PAPER_INVENTORY_SCHEMA
+                or type(receipt["account"]) is not str or not re.fullmatch(r"DUK?[0-9]+", receipt["account"])
+                or type(receipt["positions"]) is not list or not receipt["positions"]):
+            raise RuntimeError(error)
+        if receipt["account"] != expected_account:
+            raise RuntimeError("PAPER_RELEASE_EXTERNAL_INVENTORY_WRONG_ACCOUNT")
+        quantities = {}
+        for row in receipt["positions"]:
+            if type(row) is not dict or set(row) != {"con_id", "quantity"}:
+                raise RuntimeError(error)
+            con_id, raw_quantity = row["con_id"], row["quantity"]
+            if (type(con_id) is not int or not 0 < con_id < 2**31 - 1 or con_id in quantities
+                    or type(raw_quantity) is not str or not re.fullmatch(r"-?0\.[0-9]{1,16}", raw_quantity)):
+                raise RuntimeError(error)
+            quantity = Decimal(raw_quantity)
+            if quantity == 0:
+                raise RuntimeError(error)
+            quantities[con_id] = quantity
+        return cls(expected_account, tuple(sorted(quantities.items())))
+
+    def partition(self, positions):
+        """Keep broker truth intact and give reconciliation its owned projection."""
+        expected = dict(self.quantities)
+        if (positions.status != "COMPLETE" or positions.account != self.account
+                or positions.scope_identity is None or not _fresh(positions.completed_at)
+                or any(type(row.con_id) is not int or not 0 < row.con_id < 2**31 - 1
+                       for row in positions.values())):
+            return BrokerPositionCollection(), False
+        managed = BrokerPositionCollection(status=positions.status, completed_at=positions.completed_at)
+        managed.account, managed.scope_identity = positions.account, positions.scope_identity
+        external = {}
+        for symbol, row in positions.items():
+            if row.con_id in expected:
+                # Position truth already rejects any conversion that changes the
+                # broker's decimal quantity. Reconstruct only that exact value.
+                external[row.con_id] = Decimal(str(row.quantity))
+            else:
+                managed[symbol] = row
+        return managed, external == expected
+
+
 class PaperRelease:
-    def __init__(self, expected_account, *, entry_fee_ceiling=None):
+    def __init__(self, expected_account, *, entry_fee_ceiling=None, external_inventory=None):
         self.expected_account = expected_account
         self.entry_fee_ceiling = entry_fee_ceiling
         self.scope = None
@@ -22,6 +117,11 @@ class PaperRelease:
         self.rejection = None
         self.last_gate = None
         self.lock = Lock()
+        self.external_inventory = external_inventory
+        self.position_revision = 0
+        self.external_activity = False
+        self._account_orders_observed_at = None
+        self._entry_con_id = None
 
     @classmethod
     def from_environment(cls, mode, allow_orders, strategy_keys):
@@ -45,15 +145,91 @@ class PaperRelease:
             raise RuntimeError("PAPER_RELEASE_EXPECTED_ACCOUNT_REQUIRED")
         fee_ceiling = PaperEntryFeeCeiling.load(
             os.environ.get("ROSS_PAPER_ENTRY_FEE_CEILING_PATH"), expected_account=account, now=datetime.now(timezone.utc))
-        return cls(account, entry_fee_ceiling=fee_ceiling)
+        external_inventory = ExternalPaperInventory.load(
+            os.environ.get("ROSS_PAPER_EXTERNAL_INVENTORY_PATH"), expected_account=account)
+        return cls(account, entry_fee_ceiling=fee_ceiling, external_inventory=external_inventory)
 
     def _observe(self, event):
         event_type = event.get("event_type")
-        if event_type in {"openOrder", "orderStatus", "execDetails"} or (
-                event_type == "position" and event.get("position") != 0):
+        if event_type not in {"openOrder", "orderStatus", "execDetails", "position"}:
+            return
+        with self.lock:
+            if event_type == "position" and self.external_inventory is not None:
+                expected = dict(self.external_inventory.quantities)
+                con_id = getattr(event.get("contract"), "conId", None)
+                try:
+                    quantity = Decimal(str(event.get("position")))
+                except InvalidOperation:
+                    quantity = None
+                valid_quantity = quantity is not None and quantity.is_finite()
+                known_contract = type(con_id) is int and 0 < con_id < 2**31 - 1
+                is_external = known_contract and con_id in expected
+                correct_account = event.get("account") == self.expected_account
+                if (correct_account and known_contract and valid_quantity
+                        and (is_external or not self.attempted) and quantity == expected.get(con_id, 0)):
+                    return
+                self.position_revision += 1
+                if (is_external or not known_contract or not correct_account or not valid_quantity
+                        or (self.attempted and con_id != self._entry_con_id and quantity != 0)):
+                    self.external_activity = True
+            if not self.attempted and (event_type in {"openOrder", "orderStatus", "execDetails"}
+                    or (event_type == "position" and (self.external_inventory is not None
+                                                       or event.get("position") != 0))):
+                self.rejection = "PAPER_RELEASE_UNEXPECTED_ACTIVITY"
+
+    def observe_account_orders(self, client):
+        """Use a dedicated nonbinding observer, independent of the execution client."""
+        from src.adapters.brokers.ibkr.open_order_observer import AccountOpenOrderObserver
+
+        if (client.host, client.port) != ("127.0.0.1", 7497) or client.client_id == 72:
+            raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_SCOPE_UNAVAILABLE")
+        observer = AccountOpenOrderObserver(client.host, client.port, 72, client.snapshot_timeout_seconds)
+        try:
+            observer.connect()
+            if not wait_event(observer._managed_accounts_event, observer.snapshot_timeout_seconds):
+                raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_SCOPE_UNAVAILABLE")
+            result = observer.account_open_order_snapshot(expected_account=self.expected_account)
+            if (result.status != "COMPLETE" or result.account != self.expected_account
+                    or result.scope_identity != observer.account_capital_scope(self.expected_account)
+                    or result.scope_identity is None or not _fresh(result.completed_at)):
+                raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE")
+            return result
+        except (AcquisitionCancelled, AcquisitionDeadlineExceeded):
+            raise
+        except (OSError, ValueError):
+            raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE") from None
+        finally:
+            observer.disconnect()
+
+    def shutdown_inventory_guard(self, client, positions, matches, revision, *, owned_stop=None):
+        if self.external_inventory is None:
+            return None
+        if not matches or self.external_activity:
+            raise RuntimeError("PAPER_RELEASE_SHUTDOWN_EXTERNAL_INVENTORY_MISMATCH")
+        orders = self.observe_account_orders(client)
+        if owned_stop is None:
+            correct_orders = not orders.rows
+        else:
+            meta = owned_stop.metadata
+            correct_orders = len(orders.rows) == 1 and any(
+                (row.account, row.order_id, row.client_id, row.con_id, row.parent_id, row.order_ref,
+                 row.action.upper(), row.order_type.upper(), row.status.upper(), row.total_quantity, row.stop_price)
+                == (self.expected_account, int(owned_stop.order_id), meta["client_id"], meta["con_id"],
+                    int(owned_stop.parent_order_id), meta["order_ref"], "SELL", "STP", owned_stop.status.upper(),
+                    meta["native_quantity"], Decimal(str(meta["stop_price"])))
+                for row in orders.rows
+            )
+        if not correct_orders:
+            raise RuntimeError("PAPER_RELEASE_SHUTDOWN_ACCOUNT_ORDERS_CONFLICT")
+
+        def recheck():
             with self.lock:
-                if not self.attempted:
-                    self.rejection = "PAPER_RELEASE_UNEXPECTED_ACTIVITY"
+                if (self.position_revision != revision or self.external_activity
+                        or not _fresh(positions.completed_at) or not _fresh(orders.completed_at)):
+                    raise RuntimeError("PAPER_RELEASE_SHUTDOWN_EXTERNAL_INVENTORY_UNCERTAIN")
+
+        recheck()
+        return recheck
 
     def _scope(self, client):
         if (client is None or not client.is_connected()
@@ -86,16 +262,27 @@ class PaperRelease:
             raise RuntimeError(self.rejection)
         return scope
 
-    def check_start(self, client, engine, now, *, require_recovery=True):
+    def check_start(self, client, engine, now, *, require_recovery=True, final_entry=False):
         scope = self._check(client, engine, now, require_recovery=require_recovery)
         if self.scope is None:
             client.register_reconciliation_callback(self._observe)
             self.scope = scope
+        all_orders = None
+        if self.external_inventory is not None and (not require_recovery or final_entry):
+            all_orders = self.observe_account_orders(client)
+            if all_orders.rows:
+                self.rejection = "PAPER_RELEASE_ACCOUNT_ORDERS_PRESENT"
+                raise RuntimeError(self.rejection)
         positions = collect_broker_position_snapshot(
             client, as_of=now, config=PositionTruthConfig(broker_required=True, run_mode=RunMode.PAPER))
         if positions.status != "COMPLETE" or positions.account != self.expected_account:
             raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
-        if positions:
+        if self.external_inventory is not None:
+            managed, matches = self.external_inventory.partition(positions)
+            if not matches or managed or positions.scope_identity != scope[1:]:
+                self.rejection = "PAPER_RELEASE_EXTERNAL_INVENTORY_MISMATCH"
+                raise RuntimeError(self.rejection)
+        elif positions:
             self.rejection = "PAPER_RELEASE_START_NOT_FLAT"
             raise RuntimeError(self.rejection)
         try:
@@ -108,6 +295,10 @@ class PaperRelease:
             self.rejection = "PAPER_RELEASE_CURRENT_CLIENT_ORDERS_PRESENT"
             raise RuntimeError(self.rejection)
         self._check(client, engine, datetime.now(timezone.utc), require_recovery=require_recovery)
+        if all_orders is not None and not _fresh(all_orders.completed_at):
+            raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE")
+        if final_entry and all_orders is not None:
+            self._account_orders_observed_at = all_orders.completed_at
         return positions
 
     def authorize(self, request, client, contract, order, now, engine):
@@ -116,10 +307,23 @@ class PaperRelease:
                 or order.account != self.expected_account or contract.secType != "STK"
                 or not request.stop_loss_price or request.take_profit_price is not None):
             raise RuntimeError("PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE")
-        self.check_start(client, engine, now)
+        positions = self.check_start(client, engine, now, final_entry=True)
+        orders_observed_at = self._account_orders_observed_at
+        con_id = getattr(contract, "conId", None)
+        if self.external_inventory is not None:
+            if type(con_id) is not int or not 0 < con_id < 2**31 - 1:
+                raise RuntimeError("PAPER_RELEASE_ENTRY_CONTRACT_UNAVAILABLE")
+            if (con_id in dict(self.external_inventory.quantities)
+                    or str(getattr(contract, "symbol", "")).upper() in positions):
+                raise RuntimeError("PAPER_RELEASE_ENTRY_CONTRACT_OCCUPIED")
         def consume():
             with self.lock:
                 checkpoint()
                 self._check(client, engine, datetime.now(timezone.utc))
+                if self.external_inventory is not None and not _fresh(positions.completed_at):
+                    raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
+                if self.external_inventory is not None and not _fresh(orders_observed_at):
+                    raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE")
+                self._entry_con_id = con_id
                 self.attempted = True
         return consume

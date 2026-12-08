@@ -105,6 +105,57 @@ def _load_reviewed_calendar(calendar, calendar_sha256):
 def _require_state_files(state):
     if state is None or not all((state / name).is_file() for name in _STATE_FILES):
         raise _ReleaseInputError("PAPER_RELEASE_EXISTING_STATE_FILES_REQUIRED")
+    database, order_id, submission_guard = (state / name for name in _STATE_FILES)
+
+    # Read the file header directly. Even SQLite's read-only connection can
+    # create WAL sidecars. Database recovery remains the storage owner's job.
+    database_error = "PAPER_RELEASE_STATE_DATABASE_FORMAT_INVALID"
+    try:
+        with database.open("rb") as handle:
+            header = handle.read(100)
+            size = os.fstat(handle.fileno()).st_size
+    except OSError:
+        raise _ReleaseInputError(database_error) from None
+    page_size = int.from_bytes(header[16:18], "big")
+    if page_size == 1:
+        page_size = 65536
+    if (len(header) != 100 or not header.startswith(b"SQLite format 3\x00")
+            or not 512 <= page_size <= 65536 or page_size & (page_size - 1) or size < page_size
+            or header[18] not in {1, 2} or header[19] not in {1, 2}):
+        raise _ReleaseInputError(database_error)
+
+    order_id_error = "PAPER_RELEASE_ORDER_ID_STATE_INVALID"
+    reserved_id = _read_state_json(order_id, order_id_error).get("last_reserved_order_id")
+    try:
+        if type(reserved_id) not in {int, str} or int(reserved_id) <= 0:
+            raise ValueError
+    except ValueError:
+        raise _ReleaseInputError(order_id_error) from None
+
+    guard_error = "PAPER_RELEASE_SUBMISSION_GUARD_STATE_INVALID"
+    guard = _read_state_json(submission_guard, guard_error)
+    count_key, ids_key = "submitted_count", "client_order_ids"
+    count = guard.get(count_key, 0)
+    ids = guard.get(ids_key, [])
+    if (not ({count_key, ids_key} & guard.keys()) or type(count) is not int or count < 0
+            or not isinstance(ids, list) or any(not isinstance(value, str) or not value.strip() for value in ids)):
+        raise _ReleaseInputError(guard_error)
+
+
+def _read_state_json(path, reason):
+    def unique_keys(pairs):
+        payload = dict(pairs)
+        if len(payload) != len(pairs):
+            raise ValueError
+        return payload
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+    except (OSError, ValueError, RecursionError):
+        raise _ReleaseInputError(reason) from None
+    if not isinstance(payload, dict):
+        raise _ReleaseInputError(reason)
+    return payload
 
 
 def _opening_envelope(start_time, read_window):
@@ -177,6 +228,7 @@ def _planned_start(value, now):
 def _check_only(state, calendar, calendar_sha256, witness, planned_start):
     """Collect all local checks without enabling PAPER or writing any files."""
     from src.core.capital_management_authority import PaperEntryFeeCeiling
+    from src.core.paper_release import ExternalPaperInventory
     from src.ibkr.volume_calibration import load_paper_volume_calibration
 
     checks = {}
@@ -198,7 +250,7 @@ def _check_only(state, calendar, calendar_sha256, witness, planned_start):
     account_valid = re.fullmatch(r"DUK?[0-9]+", account) is not None
     checks["account_format"] = ("PRESENT" if account_valid else "PAPER_RELEASE_EXPECTED_ACCOUNT_REQUIRED")
     check("process_inventory", _require_exclusive_process, "CLEAR_AT_CHECK_TIME")
-    check("state_files", lambda: _require_state_files(state), "PRESENT")
+    check("state_files", lambda: _require_state_files(state), "LOCAL_FORMAT_VERIFIED")
     sdk = check("sdk", _verified_sdk, "VERIFIED")
     receipt = check("calendar", lambda: _load_reviewed_calendar(calendar, calendar_sha256),
                     "HASH_AND_FORMAT_VERIFIED")
@@ -221,6 +273,12 @@ def _check_only(state, calendar, calendar_sha256, witness, planned_start):
             fee.require_rth_close(window.current_close)
 
     check("entry_fee", read_fee, "VALID_THROUGH_PLANNED_CLOSE" if window is not None else "VALID_AT_CHECK_TIME")
+
+    inventory_path = state / "external-positions.json" if state is not None else None
+    external = check("external_positions", lambda: ExternalPaperInventory.load(
+        inventory_path, expected_account=account, optional=True), "REVIEWED_FILE_VALID")
+    if external is None and checks["external_positions"] == "REVIEWED_FILE_VALID":
+        checks["external_positions"] = "FLAT_START_REQUIRED"
 
     def read_volume():
         witness_path = witness if witness is not None else state / "volume-witness.json" if state is not None else None
@@ -246,6 +304,8 @@ def _check_only(state, calendar, calendar_sha256, witness, planned_start):
 
 
 def run(state, evidence, calendar, calendar_sha256, witness=None):
+    from src.core.paper_release import ExternalPaperInventory
+
     try:
         _require_exclusive_process()
         receipt = _load_reviewed_calendar(calendar, calendar_sha256)
@@ -258,6 +318,9 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
     fee_ceiling = state / "entry-fee-ceiling.json"
     if not fee_ceiling.is_file():
         return "PAPER_RELEASE_ENTRY_COST_AUTHORITY_REQUIRED", 2
+    inventory_path = state / "external-positions.json"
+    external_inventory = ExternalPaperInventory.load(inventory_path, optional=True,
+        expected_account=os.environ.get("ROSS_PAPER_EXPECTED_ACCOUNT"))
 
     # Apply only the controlled PAPER profile and the explicit calendar receipt.
     env_keys = {name for item in CONFIG_REGISTRY.values() for name in item["env"]}
@@ -289,6 +352,8 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
         PR1090_EVIDENCE_DIR=str(evidence),
         **_calendar_environment(receipt),
     )
+    if external_inventory is not None:
+        os.environ["ROSS_PAPER_EXTERNAL_INVENTORY_PATH"] = str(inventory_path)
     from src.core.capital_management_authority import PaperEntryFeeCeiling
     from src.ibkr.volume_calibration import load_paper_volume_calibration
     from src.market_data.session_pct_change import covered_opening_window
