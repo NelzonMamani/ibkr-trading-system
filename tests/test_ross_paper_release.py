@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import os
+from pathlib import Path
 import stat
 import sqlite3
 import sys
@@ -778,3 +779,54 @@ def test_inventory_capture_publication_failure_keeps_candidate_consistent(
         monkeypatch.setattr(inventory_capture.os, operation, publish)
         assert inventory_capture.main(["--private-dir", str(tmp_path)]) == 0
         assert json.loads(target.read_text(encoding="utf-8")) == receipt
+
+
+@pytest.mark.parametrize("publication", [
+    pytest.param("published", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX hard-link publication")),
+    "write-failed",
+    "concurrent-candidate",
+])
+def test_inventory_capture_reports_failed_staging_cleanup(tmp_path, monkeypatch, capsys, publication):
+    target = tmp_path / inventory_capture.CANDIDATE_NAME
+    account = "DU90001"
+    receipt = {"schema": paper_release.EXTERNAL_PAPER_INVENTORY_SCHEMA, "account": account,
+               "positions": [{"con_id": 11, "quantity": "-0.9"}]}
+    monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", account)
+    monkeypatch.setattr(inventory_capture, "_capture", lambda _: (
+        {"status": "PAPER_EXTERNAL_CANDIDATE_SAVED"}, receipt,
+    ))
+    operation = "rename" if os.name == "nt" else "link"
+    publish = getattr(os, operation)
+    unlink = Path.unlink
+
+    def publish_candidate(staged, destination):
+        if publication == "write-failed":
+            raise OSError("simulated publication failure")
+        if publication == "concurrent-candidate":
+            destination.write_bytes(b"candidate from another observer\n")
+        return publish(staged, destination)
+
+    def fail_staging_cleanup(path, *args, **kwargs):
+        if path.parent == tmp_path and path.name.startswith(".ross-paper-inventory-"):
+            raise PermissionError(f"cannot remove {path}")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(inventory_capture.os, operation, publish_candidate)
+    monkeypatch.setattr(Path, "unlink", fail_staging_cleanup)
+
+    assert inventory_capture.main(["--private-dir", str(tmp_path)]) == 2
+    output = capsys.readouterr()
+    expected = ("PAPER_EXTERNAL_CANDIDATE_PUBLISHED_CLEANUP_FAILED" if publication == "published"
+                else "PAPER_EXTERNAL_CANDIDATE_CLEANUP_FAILED")
+    assert json.loads(output.out) == {"status": expected}
+    assert output.err == ""
+    staged, = tmp_path.glob(".ross-paper-inventory-*")
+    if os.name == "posix":
+        assert stat.S_IMODE(staged.stat().st_mode) == 0o600
+    if publication == "published":
+        assert target.samefile(staged)
+        assert json.loads(target.read_text(encoding="utf-8")) == receipt
+    elif publication == "concurrent-candidate":
+        assert target.read_bytes() == b"candidate from another observer\n"
+    else:
+        assert not target.exists()

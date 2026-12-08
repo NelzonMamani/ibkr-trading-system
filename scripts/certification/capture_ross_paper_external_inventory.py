@@ -150,6 +150,7 @@ def main(argv=None):
             # Publish the completed private file without replacing another
             # observer's candidate if both finish at the same time.
             staged = None
+            published = False
             try:
                 with NamedTemporaryFile(
                     mode="w", encoding="utf-8", newline="\n", dir=directory,
@@ -159,15 +160,26 @@ def main(argv=None):
                     output.write(contents)
                 if os.name == "nt":
                     os.rename(staged, target)  # Windows rename refuses an existing destination.
+                    staged = None
                 else:
                     os.link(staged, target)
+                published = True
             except FileExistsError:
                 raise CaptureRefusal("PAPER_EXTERNAL_CANDIDATE_EXISTS") from None
             except OSError:
                 raise CaptureRefusal("PAPER_EXTERNAL_CANDIDATE_WRITE_FAILED") from None
             finally:
                 if staged is not None:
-                    staged.unlink(missing_ok=True)
+                    try:
+                        staged.unlink(missing_ok=True)
+                    except OSError:
+                        # Keep the destination untouched. It may already be
+                        # under review or belong to another observer.
+                        cleanup_status = (
+                            "PAPER_EXTERNAL_CANDIDATE_PUBLISHED_CLEANUP_FAILED"
+                            if published else "PAPER_EXTERNAL_CANDIDATE_CLEANUP_FAILED"
+                        )
+                        raise CaptureRefusal(cleanup_status) from None
         print(json.dumps(report, separators=(",", ":")))
         return 0 if report["status"] in {"PAPER_EXTERNAL_CANDIDATE_SAVED", "PAPER_EXTERNAL_ACCOUNT_FLAT"} else 2
     except CaptureRefusal as exc:
