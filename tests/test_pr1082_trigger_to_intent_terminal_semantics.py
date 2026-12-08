@@ -263,14 +263,15 @@ def _watchlist_row(state: str = "ready", symbol: str = "UPC") -> dict:
 
 def _snapshot(state: str = "ready", symbol: str = "UPC") -> MarketSnapshot:
     last = _rows(state)[-1][3]
+    market_time = datetime.fromisoformat(current_broker_quote()['timestamp_utc'])
     return MarketSnapshot(
         symbol=symbol,
         bid=round(last - 0.01, 2),
         ask=round(last + 0.01, 2),
         last=last,
         volume=1_800_000,
-        asof_utc=datetime.now(timezone.utc),
-        market_timestamp_utc=datetime.fromisoformat(current_broker_quote()['timestamp_utc']),
+        asof_utc=market_time,
+        market_timestamp_utc=market_time,
         timestamp_source='LAST_TRADE',
     )
 

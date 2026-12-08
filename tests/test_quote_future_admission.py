@@ -199,7 +199,7 @@ def test_actual_ross_setup_rejects_before_pattern_acquisition(monkeypatch, tmp_p
     from test_pr1082_trigger_to_intent_terminal_semantics import _base_strategy, _watchlist_row, _snapshot
     strategy = _base_strategy(monkeypatch, tmp_path, state='ready')
     row = dict(_watchlist_row(), quote_evidence=freshness.quote_evidence(NOW.isoformat(), 'LAST_TRADE'))
-    snapshot = replace(_snapshot(), market_timestamp_utc=NOW, timestamp_source='LAST_TRADE')
+    snapshot = replace(_snapshot(), asof_utc=NOW, market_timestamp_utc=NOW, timestamp_source='LAST_TRADE')
     if which == 'row':
         row['quote_evidence'] = freshness.quote_evidence((NOW + timedelta(microseconds=1)).isoformat(), 'LAST_TRADE')
     elif which == 'snapshot':
@@ -227,7 +227,7 @@ def test_ross_setup_refuses_foreign_snapshot_before_pattern_acquisition(monkeypa
 
     strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
     row = dict(_watchlist_row(), con_id=123, quote_evidence=freshness.quote_evidence(NOW, "LAST_TRADE"))
-    snapshot = replace(_snapshot(), symbol=symbol, con_id=con_id, market_timestamp_utc=NOW,
+    snapshot = replace(_snapshot(), symbol=symbol, con_id=con_id, asof_utc=NOW, market_timestamp_utc=NOW,
                        timestamp_source="LAST_TRADE")
     monkeypatch.setattr(runtime, "build_runtime_pattern_inputs", lambda **_: pytest.fail("foreign quote reached setup"))
 
@@ -238,13 +238,15 @@ def test_ross_setup_refuses_foreign_snapshot_before_pattern_acquisition(monkeypa
     assert outcome["outcome"] == "DATA_BLOCKED" and outcome["reason"] == reason
 
 
-def test_ross_setup_keeps_matching_snapshot_eligible_for_pattern_acquisition(monkeypatch, tmp_path):
+@pytest.mark.parametrize("market_time", [NOW, NOW - timedelta(seconds=1)])
+def test_ross_setup_keeps_matching_snapshot_eligible_for_pattern_acquisition(monkeypatch, tmp_path, market_time):
     from src.strategies import ross_momentum_strategy_v1 as runtime
     from test_pr1082_trigger_to_intent_terminal_semantics import _base_strategy, _watchlist_row, _snapshot
 
     strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
     row = dict(_watchlist_row(), con_id=123, quote_evidence=freshness.quote_evidence(NOW, "LAST_TRADE"))
-    snapshot = replace(_snapshot(), con_id=123, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE")
+    snapshot = replace(_snapshot(), con_id=123, asof_utc=NOW, market_timestamp_utc=market_time,
+                       timestamp_source="LAST_TRADE")
     received = []
 
     def capture(**kwargs):
@@ -253,9 +255,31 @@ def test_ross_setup_keeps_matching_snapshot_eligible_for_pattern_acquisition(mon
 
     monkeypatch.setattr(runtime, "build_runtime_pattern_inputs", capture)
     assert strategy.process_watchlist(watchlist=[row], snapshots={"UPC": snapshot}, session_label="RTH_OPEN",
-                                      timestamp_utc=NOW.isoformat(), mode=RunMode.READ_ONLY,
+                                      timestamp_utc=(NOW - timedelta(seconds=2)).isoformat(), mode=RunMode.READ_ONLY,
                                       session_phase="RTH_OPEN") == []
     assert received == [snapshot]
+
+
+@pytest.mark.parametrize("asof, reason", [
+    (NOW + timedelta(microseconds=1), "MD_SNAPSHOT_ASOF_FUTURE"),
+    (NOW - timedelta(microseconds=1), "MD_SNAPSHOT_ASOF_BEFORE_TRADE"),
+    (NOW.replace(tzinfo=None), "MD_SNAPSHOT_ASOF_UNKNOWN"),
+])
+def test_ross_setup_refuses_inconsistent_snapshot_acquisition(monkeypatch, tmp_path, asof, reason):
+    from src.strategies import ross_momentum_strategy_v1 as runtime
+    from test_pr1082_trigger_to_intent_terminal_semantics import _base_strategy, _watchlist_row, _snapshot
+
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    row = dict(_watchlist_row(), quote_evidence=freshness.quote_evidence(NOW, "LAST_TRADE"))
+    snapshot = replace(_snapshot(), asof_utc=asof, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE")
+    monkeypatch.setattr(runtime, "build_runtime_pattern_inputs",
+                        lambda **_: pytest.fail("inconsistent acquisition reached setup"))
+
+    assert strategy.process_watchlist(watchlist=[row], snapshots={"UPC": snapshot}, session_label="RTH_OPEN",
+                                      timestamp_utc=NOW.isoformat(), mode=RunMode.READ_ONLY,
+                                      session_phase="RTH_OPEN") == []
+    outcome = strategy.last_symbol_terminal_outcomes["UPC"]
+    assert outcome["outcome"] == "DATA_BLOCKED" and outcome["reason"] == reason
 
 
 @pytest.mark.parametrize('alias', ['RossMomentumStrategyV1', 'ross_momentum', 'RossMomentumStrategy'])
