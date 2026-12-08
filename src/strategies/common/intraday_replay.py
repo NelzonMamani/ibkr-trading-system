@@ -6,7 +6,7 @@ from math import isfinite
 from numbers import Real
 
 from src.domain.market_snapshot import MarketSnapshot
-from src.domain.quote_freshness import evidence_rejection, quote_evidence
+from src.domain.quote_freshness import evidence_rejection, snapshot_quote_evidence
 from src.ibkr.market_data_client import HistoricalDataResult, HistoricalRequestSpec
 from src.market_data.candidate_identity import CandidateIdentity
 from src.market_data.session_pct_change import covered_opening_window, normalize_session_label
@@ -32,7 +32,7 @@ class IntradayReplayCandidate:
 @dataclass(frozen=True)
 class ReplayReceiptTimes:
     history_completed_at: datetime
-    quote_acquired_at: datetime
+    quote_trade_at: datetime
 
 
 def aware_time(value: datetime | str | None) -> datetime | None:
@@ -81,12 +81,10 @@ def validate_replay_evidence(
             or (snapshot.ask - snapshot.bid) / snapshot.last * 100 > spread_max_pct):
         return None
     trade_at = aware_time(snapshot.market_timestamp_utc)
-    acquired_at = aware_time(snapshot.asof_utc)
-    if (trade_at is None or acquired_at is None or not trade_at <= acquired_at <= assessed_at
-            or evidence_rejection(quote_evidence(trade_at, snapshot.timestamp_source), now=assessed_at) is not None):
+    if trade_at is None or evidence_rejection(snapshot_quote_evidence(snapshot), now=assessed_at) is not None:
         return None
 
-    if (not isinstance(history, HistoricalDataResult) or history.status != "COMPLETE_BARS"
+    if (not isinstance(history, HistoricalDataResult) or history.status != "COMPLETE_BARS" or history.end_received is not True
             or type(history.request_id) is not int or history.request_id <= 0):
         return None
     identity, request = history.contract_identity, history.request_spec
@@ -104,7 +102,7 @@ def validate_replay_evidence(
             or not dispatched <= completed <= assessed_at or not all(isinstance(bar, Candle) for bar in history)
             or abcd_candle_rejection(history, observed_at_utc=completed, require_clock=True)):
         return None
-    return ReplayReceiptTimes(completed, acquired_at)
+    return ReplayReceiptTimes(completed, trade_at)
 
 
 def long_replay_exit_reason(intent: TradeIntent, *, bar: Candle, assessed_at: datetime,

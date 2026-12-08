@@ -115,7 +115,7 @@ class VwapReclaimStrategy(BaseStrategy):
             return None
         previous, current = bars[-2:]
         trigger_completed = current.timestamp + minute
-        if (trigger_completed > evidence.history_completed_at or trigger_completed > evidence.quote_acquired_at
+        if (trigger_completed > evidence.history_completed_at or trigger_completed > evidence.quote_trade_at
                 or current.volume < sum(bar.volume for bar in bars[:-1]) / (len(bars) - 1)):
             return None
         # Freeze the session VWAP before the trigger bar can change the threshold.

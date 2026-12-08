@@ -161,7 +161,7 @@ def test_measured_reclaim_refuses_invalid_symbol_without_losing_the_next_row(mea
     assert [intent.symbol for intent in result] == [valid.symbol]
 
 
-@pytest.mark.parametrize("fault", ["candidate", "identity", "dispatch_identity", "request", "format"])
+@pytest.mark.parametrize("fault", ["candidate", "identity", "dispatch_identity", "request", "format", "end"])
 def test_measured_reclaim_rejects_malformed_receipts_and_preserves_next_row(measured_reclaim, fault):
     valid, quote, now = measured_reclaim
     history = valid.history
@@ -176,8 +176,10 @@ def test_measured_reclaim_rejects_malformed_receipts_and_preserves_next_row(meas
         history = replace(history, dispatched_contract_identity={"con_id": candidate.con_id})
     elif fault == "request":
         history = replace(history, request_spec={"bar_size_setting": "1 min", "what_to_show": "TRADES"})
-    else:
+    elif fault == "format":
         history = replace(history, request_spec=replace(history.request_spec, format_date=2.0))
+    else:
+        history = replace(history, end_received="False")
     malformed = replace(valid, candidate=candidate, history=history)
     assert not _dispatch(StrategyRunner(), malformed, quote, now)
     returned = StrategyRunner().process(
@@ -186,3 +188,36 @@ def test_measured_reclaim_rejects_malformed_receipts_and_preserves_next_row(meas
     )
     assert len(returned) == 1
     assert returned[0].trigger_id == "XL_VWAP_RECLAIM"
+
+
+@pytest.mark.parametrize(("fault", "admitted"), [
+    ("request_before_trade", False), ("request_started_late", False),
+    ("field_received_late", False), ("malformed_field_receipts", False),
+    ("matching_callback_boundaries", True),
+])
+def test_p06_replay_checks_optional_owned_quote_receipt_times(measured_reclaim, fault, admitted):
+    replay, quote, now = measured_reclaim
+    if fault == "request_before_trade":
+        quote = replace(quote, request_completed_at_utc=now - timedelta(seconds=2))
+    elif fault == "request_started_late":
+        quote = replace(quote, request_started_at_utc=now + timedelta(seconds=1))
+    elif fault == "field_received_late":
+        quote = replace(quote, field_received_at_utc={"bid": now + timedelta(seconds=1)})
+    elif fault == "malformed_field_receipts":
+        quote = replace(quote, field_received_at_utc=["unverified"])
+    else:
+        quote = replace(
+            quote, request_started_at_utc=now - timedelta(seconds=2), request_completed_at_utc=now,
+            field_received_at_utc={"bid": now, "ask": now},
+        )
+    assert bool(_dispatch(StrategyRunner(), replay, quote, now)) is admitted
+
+
+def test_p06_trade_must_follow_the_reclaim_bar_close(measured_reclaim):
+    entry, quote, now = measured_reclaim
+    bar_end = entry.history.bars[-1].timestamp + timedelta(minutes=1)
+    for trade_time, accepted in (
+        (bar_end - timedelta(microseconds=1), False), (bar_end, True),
+    ):
+        snapshot = replace(quote, market_timestamp_utc=trade_time)
+        assert bool(_dispatch(StrategyRunner(), entry, snapshot, now)) is accepted

@@ -304,3 +304,13 @@ def test_measured_opening_drive_replay_exit_uses_post_fill_completed_bar(measure
     bar = Candle(10.40, high, low, 10.40, 1200, begun)
     assert runner.strategies[0].replay_exit_reason(intent, bar=bar, assessed_at=begun + timedelta(minutes=1),
                                                    filled_at=filled_at) == expected
+
+
+def test_p05_trade_must_follow_the_opening_break_bar_close(measured_opening):
+    entry, quote, now = measured_opening
+    bar_end = entry.history.bars[-1].timestamp + timedelta(minutes=1)
+    for trade_time, accepted in (
+        (bar_end - timedelta(microseconds=1), False), (bar_end, True),
+    ):
+        snapshot = replace(quote, market_timestamp_utc=trade_time)
+        assert bool(_run_replay(StrategyRunner(), entry, snapshot, now)) is accepted

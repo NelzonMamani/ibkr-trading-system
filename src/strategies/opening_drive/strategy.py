@@ -127,7 +127,7 @@ class OpeningDriveStrategy(BaseStrategy):
             return None
         last = subsequent[-1]
         bar_end = last.timestamp + minute
-        if bar_end > evidence.history_completed_at or bar_end > evidence.quote_acquired_at:
+        if bar_end > evidence.history_completed_at or bar_end > evidence.quote_trade_at:
             return None
         orh = max(bar.high for bar in frozen)
         orl = min(bar.low for bar in frozen)
