@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from src.config.config_resolver import set_config_overrides
@@ -122,11 +124,14 @@ def test_malformed_event_measurement_neither_emits_nor_aborts_later_valid_candid
     ("event_earnings_reaction", "EventEarningsReactionStrategy", {"earnings_surprise": 0.05, "gap_pct": 2.0}),
     ("event_news_shock_continuation", "EventNewsShockContinuationStrategy", {"news_score": 0.7, "pct_change": 3.0}),
 ], ids=["earnings", "news-shock"])
-def test_present_relative_volume_is_neither_replaced_nor_reinterpreted(strategy_key, strategy_name, qualified):
+@pytest.mark.parametrize("row_factory", [dict, SimpleNamespace], ids=["mapping", "scanner-object"])
+def test_present_relative_volume_is_neither_replaced_nor_reinterpreted(
+    strategy_key, strategy_name, qualified, row_factory,
+):
     watchlist = [
-        {"symbol": "BOOLEAN", **qualified, "relative_volume": False, "rvol": 2.0},
-        {"symbol": "ZERO", **qualified, "relative_volume": 0.0, "rvol": 2.0},
-        {"symbol": "ALIAS", **qualified, "rvol": 2.0},
+        row_factory(symbol="BOOLEAN", **qualified, relative_volume=False, rvol=2.0),
+        row_factory(symbol="ZERO", **qualified, relative_volume=0.0, rvol=2.0),
+        row_factory(symbol="ALIAS", **qualified, relative_volume=None, rvol=2.0),
     ]
     intents = _run_selected_event(strategy_key, strategy_name, watchlist, RunMode.SIM)
     assert [intent.symbol for intent in intents] == ["ALIAS"]
