@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import List
 
 from src.config.runtime_config import RunMode
+from src.core.engines.level_engine import LevelEngine
 from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
@@ -24,6 +25,7 @@ from src.strategies.common.intraday_replay import (
     fresh_trigger_bar_end,
     long_replay_exit_reason,
     opening_replay_window,
+    positive_number,
     validate_replay_evidence,
 )
 from src.strategies.range_bound_fade.strategy_policy_v2 import POLICY_V2
@@ -34,6 +36,11 @@ class RangeBoundFadeReplayCandidate(IntradayReplayCandidate):
     """Use target_r as the required reward-to-risk floor for the box midpoint."""
 
     baseline_bars: int
+
+
+@dataclass(frozen=True)
+class RangeBoundVwapReclaimReplayCandidate(RangeBoundFadeReplayCandidate):
+    """Require a prior-only VWAP reclaim inside the frozen range."""
 
 
 class RangeBoundFadeStrategy(BaseStrategy):
@@ -140,8 +147,17 @@ class RangeBoundFadeStrategy(BaseStrategy):
             return None
 
         family = "SF_KEY_LEVEL_RECLAIM"
+        vwap_reclaim = isinstance(replay, RangeBoundVwapReclaimReplayCandidate)
+        trigger_family, expected_trigger, threshold = family, "XL_LIQUIDITY_SWEEP_RECLAIM", lower
+        if vwap_reclaim:
+            vwap = LevelEngine().compute_levels(row.symbol, bars[:-1], {"session": "RTH"}, {})["vwap"]
+            if (not positive_number(vwap) or not lower < vwap < quote.bid or probe.close >= lower
+                    or reclaim.close <= reclaim.open
+                    or reclaim.volume <= sum(bar.volume / length for bar in baseline)):
+                return None
+            trigger_family, expected_trigger, threshold = "SF_VWAP_RECLAIM", "XL_VWAP_RECLAIM", vwap
         setup = {
-            "setup_family_id": family, "trigger_level": lower,
+            "setup_family_id": trigger_family, "trigger_level": threshold,
             "stop_level": probe.low, "invalidation_level": probe.low,
             "source": "canonical_pattern_result",
             "execution_stream": {
@@ -153,7 +169,7 @@ class RangeBoundFadeStrategy(BaseStrategy):
         trigger, = TriggerEngine().evaluate_triggers(
             symbol=row.symbol, candles=[probe, reclaim], levels={}, structure={}, setups=[setup],
         )
-        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "XL_LIQUIDITY_SWEEP_RECLAIM":
+        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != expected_trigger:
             return None
         reward, risk = midpoint - quote.ask, quote.ask - probe.low
         if reward / risk < replay.target_r:
@@ -163,7 +179,8 @@ class RangeBoundFadeStrategy(BaseStrategy):
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.55,
             rationale="Measured SIM rejection below a prior box. Midpoint and holding window are replay hypotheses.",
-            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="Lower-edge range reclaim",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol,
+            pattern_name="Range fade with VWAP reclaim" if vwap_reclaim else "Lower-edge range reclaim",
             setup_family_id=family, trigger_id=trigger["trigger_type"],
             decision_id=f"P09:{row.con_id}:{trigger_completed.isoformat()}",
             stop_loss_price=probe.low, take_profit_price=midpoint, invalidation_level=probe.low,
@@ -175,6 +192,7 @@ class RangeBoundFadeStrategy(BaseStrategy):
                 "range_lower": lower,
                 "range_upper": upper,
                 "range_midpoint": midpoint,
+                **({"vwap": threshold} if vwap_reclaim else {}),
                 "opening_cutoff_utc": window.opening_end.isoformat(),
                 "replay_minimum_target_r": replay.target_r,
                 "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds(),
@@ -186,7 +204,7 @@ class RangeBoundFadeStrategy(BaseStrategy):
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
         if (intent.strategy_name != self.name or intent.setup_family_id != "SF_KEY_LEVEL_RECLAIM"
-                or intent.trigger_id != "XL_LIQUIDITY_SWEEP_RECLAIM"):
+                or intent.trigger_id not in {"XL_LIQUIDITY_SWEEP_RECLAIM", "XL_VWAP_RECLAIM"}):
             return None
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
