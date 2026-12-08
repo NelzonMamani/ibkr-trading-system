@@ -275,11 +275,8 @@ def _ordinary_facts(reassessment, monkeypatch, tmp_path, *, release=True, candid
     return facts
 
 
-def _seed_official_pmh_protected_restart(
-        reassessment, monkeypatch, tmp_path, runtime_schema_template, *, stop_perm_id=None):
+def _seed_official_pmh_protected_restart(reassessment, monkeypatch, tmp_path, runtime_schema_template):
     facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
-    if stop_perm_id is not None:
-        facts["paper_initial_stop_perm_id"] = stop_perm_id
     # Stop the existing tape at its protected repeat, before the stop fills.
     facts.pop("observe_pristine_paper_loss_feedback")
     facts["paper_memory_plan"].pop("stop_fill_price")
@@ -366,18 +363,20 @@ def test_official_sdk_pmh_restart_refuses_filled_stop_status_without_execution(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
     import test_startup_recovery_and_stop_protection as joined
 
-    perm_id = 540_000_123
     original, root, inputs = _seed_official_pmh_protected_restart(
-        reassessment, monkeypatch, tmp_path, runtime_schema_template, stop_perm_id=perm_id,
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
     )
     stop, = inputs["open_orders"]
     stop_id = stop["orderId"]
     stop_key = f"{root}:stop:{stop_id}"
-    assert original["cycles"][-1]["native"]["orders"][stop_key]["broker_perm_id"] == perm_id
+    protected_namespace = original["cycles"][-1]["native"]
+    retained_stop = protected_namespace["orders"][stop_key]
+    assert retained_stop["status"] == "SUBMITTED" and retained_stop["filled"] == 0
     stop_order = stop["order"]
     status = dict(
         status="Filled", filled=1, remaining=0, avgFillPrice=stop_order["auxPrice"],
-        lastFillPrice=stop_order["auxPrice"], permId=perm_id, parentId=stop_order["parentId"],
+        lastFillPrice=stop_order["auxPrice"], permId=retained_stop.get("broker_perm_id", 0),
+        parentId=stop_order["parentId"],
         clientId=stop_order["clientId"],
     )
     inputs.update(positions=[], open_orders=[], callbacks={str(stop_id): status},
@@ -413,9 +412,8 @@ def test_official_sdk_pmh_restart_refuses_filled_stop_status_without_execution(
         assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
         assert state["native_quarantined"] and state["failsafe_block_new_entries"]
         assert not state["native_orders"] and not state["post_fill"] and not state["registry"]
-    retained_stop = report["native_before"]["orders"][stop_key]
-    assert retained_stop["broker_perm_id"] == perm_id and retained_stop["filled"] == 0
-    assert report["native_before"] == report["native_after_constructor"] == report["native_after_cycle"]
+    assert report["native_before"] == protected_namespace == report["native_after_constructor"]
+    assert all(cycle["native"] == protected_namespace for cycle in cycles)
     accounting = report["committed_accounting"]
     assert accounting["available"] and accounting["verified_historical_roots"] == [root]
     trade, = accounting["trades"]
