@@ -124,6 +124,40 @@ def test_actual_wire_end_provider_context_and_native_component(facts):
     assert 'setup_family_id' not in context and 'atr' not in context
 
 
+@pytest.mark.parametrize("fault", [
+    "request_completion_before_start",
+    "snapshot_end_before_start",
+    "last_receipt_before_start",
+    "type_receipt_before_start",
+    "field_receipt_before_start",
+    "snapshot_end_after_return",
+    "field_receipt_after_return",
+])
+def test_completed_quote_requires_a_coherent_request_interval(facts, fault):
+    before = END - timedelta(seconds=2)
+    started = END - timedelta(seconds=1)
+    returned = END - timedelta(milliseconds=100)
+    late = END - timedelta(milliseconds=50)
+    quote = replace(facts.quote, request_started_at_utc=started.isoformat(),
+                    request_completed_at_utc=returned.isoformat(),
+                    snapshot_completed_at_utc=returned.isoformat(), received_at_utc=returned,
+                    market_timestamp_utc=returned - timedelta(milliseconds=10),
+                    market_data_type_received_at_utc=started,
+                    field_received_at_utc={"last": returned.isoformat()})
+    assert build(facts, quote=quote)
+    changes = {
+        "request_completion_before_start": {"request_completed_at_utc": before.isoformat()},
+        "snapshot_end_before_start": {"snapshot_completed_at_utc": before.isoformat()},
+        "last_receipt_before_start": {"received_at_utc": before},
+        "type_receipt_before_start": {"market_data_type_received_at_utc": before},
+        "field_receipt_before_start": {"field_received_at_utc": {"last": before.isoformat()}},
+        "snapshot_end_after_return": {"snapshot_completed_at_utc": late.isoformat()},
+        "field_receipt_after_return": {"field_received_at_utc": {"last": late.isoformat()}},
+    }
+    with pytest.raises(CompletedContextError, match="QUOTE_ACQUISITION_CLOCK_CONFLICT"):
+        build(facts, quote=replace(quote, **changes[fault]))
+
+
 @pytest.mark.parametrize('fault', ['unknown_spec', 'custom_size', 'midpoint', 'format1', 'streaming',
     'missing_end', 'missing_request', 'foreign', 'wrong_symbol', 'missing_identity', 'quote_foreign',
     'reference_foreign', 'reference_old', 'reference_degraded', 'naive', 'bool_price', 'nan',
