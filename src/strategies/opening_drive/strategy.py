@@ -176,7 +176,8 @@ class OpeningDriveStrategy(BaseStrategy):
             return None
         orh = max(bar.high for bar in frozen)
         orl = min(bar.low for bar in frozen)
-        if (snapshot.bid <= orh or any(bar.close > orh for bar in subsequent[:-1])
+        if (snapshot.bid <= orh or any(bar.low <= orl for bar in subsequent)
+                or any(bar.close > orh for bar in subsequent[:-1])
                 or last.volume <= sum(bar.volume for bar in frozen) / len(frozen)):
             return None
         setup = {
