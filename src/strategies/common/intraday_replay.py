@@ -88,12 +88,14 @@ def validate_replay_evidence(
             or type(history.request_id) is not int or history.request_id <= 0):
         return None
     identity, request = history.contract_identity, history.request_spec
+    dispatched_identity = history.dispatched_contract_identity
     dispatched = aware_time(history.request_dispatched_at_utc)
     completed = aware_time(history.completed_at_utc)
     if (not isinstance(identity, CandidateIdentity)
-            or not isinstance(history.dispatched_contract_identity, CandidateIdentity)
-            or identity != history.dispatched_contract_identity
+            or not isinstance(dispatched_identity, CandidateIdentity)
             or type(identity.con_id) is not int
+            or type(dispatched_identity.con_id) is not int
+            or identity != dispatched_identity
             or (identity.symbol, identity.con_id, identity.sec_type, identity.currency) != (row.symbol, con_id, "STK", "USD")
             or not isinstance(request, HistoricalRequestSpec)
             or request.bar_size_setting != "1 min" or request.what_to_show != "TRADES"

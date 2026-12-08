@@ -221,3 +221,17 @@ def test_p06_trade_must_follow_the_reclaim_bar_close(measured_reclaim):
     ):
         snapshot = replace(quote, market_timestamp_utc=trade_time)
         assert bool(_dispatch(StrategyRunner(), entry, snapshot, now)) is accepted
+
+
+@pytest.mark.parametrize("alias", [1.0, True])
+def test_p06_replay_requires_literal_integer_contract_on_dispatched_history(measured_reclaim, alias):
+    entry, quote, now = measured_reclaim
+    contract = replace(entry.history.contract_identity, con_id=1)
+    malformed_contract = replace(contract, con_id=alias)
+    valid = replace(entry, candidate=replace(entry.candidate, con_id=1),
+                    history=replace(entry.history, contract_identity=contract,
+                                    dispatched_contract_identity=contract))
+    malformed = replace(valid, history=replace(valid.history, dispatched_contract_identity=malformed_contract))
+    quote = replace(quote, con_id=1)
+    assert not _dispatch(StrategyRunner(), malformed, quote, now)
+    assert _dispatch(StrategyRunner(), valid, quote, now)[0].trigger_id == "XL_VWAP_RECLAIM"
