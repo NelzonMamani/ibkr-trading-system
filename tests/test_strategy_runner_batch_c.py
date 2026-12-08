@@ -155,3 +155,20 @@ def test_plain_event_measurements_only_support_a_simulation_fixture(
     else:
         assert intents == []
         assert f"reason={reason}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("strategy_key", "strategy_name", "measurements"), [
+    ("event_earnings_reaction", "EventEarningsReactionStrategy",
+     {"earnings_surprise": 0.05, "gap_pct": 2.0, "relative_volume": 2.0}),
+    ("event_news_shock_continuation", "EventNewsShockContinuationStrategy",
+     {"news_score": 0.7, "pct_change": 3.0, "relative_volume": 2.0}),
+], ids=["earnings", "news"])
+@pytest.mark.parametrize("row_factory", [dict, SimpleNamespace], ids=["mapping", "scanner-object"])
+@pytest.mark.parametrize("bad_symbol", [123, True, ["AAPL"], "  "], ids=["integer", "bool", "list", "blank"])
+def test_event_scaffold_requires_a_canonical_string_symbol(
+        strategy_key, strategy_name, measurements, row_factory, bad_symbol):
+    malformed = row_factory(symbol=bad_symbol, **measurements)
+    qualified = row_factory(symbol=" aapl ", **measurements)
+    assert not _run_selected_event(strategy_key, strategy_name, [malformed], RunMode.SIM)
+    intent, = _run_selected_event(strategy_key, strategy_name, [malformed, qualified], RunMode.SIM)
+    assert intent.symbol == "AAPL" and intent.synthetic
