@@ -135,10 +135,6 @@ def build_scanner_facts(
                 _safe_float(supplied_spread) is None or supplied_spread <= 0 or
                 (spread is not None and not quote_spread_consistent(bid, ask, supplied_spread))):
             errors.append("INVALID_OR_CONFLICTING_SPREAD")
-    # Missing optional markers are absence of support, never positive evidence.
-    def marker(name):
-        return getattr(candidate, name, None) is True
-
     def status(name):
         value = getattr(candidate, name, None)
         if value is not None and type(value) is not bool:
@@ -192,11 +188,11 @@ def build_scanner_facts(
         dist_from_ema20=dist_from_ema20,
         rvol=rvol,
         impulse_strength=_safe_float(getattr(candidate, "impulse_strength", None)),
-        volume_deceleration_flag=marker("volume_deceleration_flag"),
-        failed_breakout_up_flag=marker("failed_breakout_up_flag"),
-        failed_breakout_down_flag=marker("failed_breakout_down_flag"),
-        rejection_wick_up_flag=marker("rejection_wick_up_flag"),
-        rejection_wick_down_flag=marker("rejection_wick_down_flag"),
+        volume_deceleration_flag=status("volume_deceleration_flag") is True,
+        failed_breakout_up_flag=status("failed_breakout_up_flag") is True,
+        failed_breakout_down_flag=status("failed_breakout_down_flag") is True,
+        rejection_wick_up_flag=status("rejection_wick_up_flag") is True,
+        rejection_wick_down_flag=status("rejection_wick_down_flag") is True,
         has_fresh_news=status("catalyst_present"),
         halt_flag=status("halted"),
         ssr_flag=status("ssr"),
