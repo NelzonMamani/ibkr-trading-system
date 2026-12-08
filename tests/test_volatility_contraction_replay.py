@@ -54,6 +54,23 @@ def test_foreign_replay_cannot_fall_back_to_coil_proxy(measured_coil):
     assert _dispatch(StrategyRunner(), opening, quote, now) == []
 
 
+@pytest.mark.parametrize("invalid_pct", [-0.01, "-200", 0, 2.01])
+def test_contraction_proxy_refuses_values_outside_positive_magnitude_range(measured_coil, invalid_pct):
+    _, _, _, now = measured_coil
+    signal = {"breakout_triggered": True, "breakout_volume_ratio": 1.5}
+    intents = StrategyRunner().process(
+        strategy_key="volatility_contraction_breakout",
+        watchlist=[
+            {"symbol": "BAD", "contraction_pct": invalid_pct, **signal},
+            {"symbol": "QUALIFIED", "contraction_pct": 2.0, **signal},
+        ],
+        snapshots={}, session_label="RTH", timestamp_utc=now.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    intent, = intents
+    assert intent.symbol == "QUALIFIED" and intent.synthetic
+
+
 @pytest.mark.parametrize("fault", ["no_compression", "wrong_units", "expanding_coil", "wick_only", "weak_break",
                                   "invalidated", "old_trade", "replayed_old_break", "wrong_history", "gap"])
 def test_coil_refuses_contaminated_or_unconfirmed_breaks(measured_coil, fault):
