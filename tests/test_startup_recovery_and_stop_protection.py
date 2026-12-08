@@ -1470,6 +1470,48 @@ try:
         client._managed_accounts = [account]
         client._managed_accounts_event.set()
         client.nextValidId(int(facts.get('next_order_id', 1000)))
+    if os.environ.get('ROSS_PAPER_RELEASE_ENABLED') == '1':
+        from decimal import Decimal
+        from ibapi.client import OUT
+        from ibapi.order_state import OrderState
+        from src.adapters.brokers.ibkr import open_order_observer
+
+        client.host = '127.0.0.1'
+        if observe_pristine_cycle:
+            open_order_observer.datetime = Clock
+        report['account_order_reads'] = []
+
+        def connect_observer(observer):
+            if (observer.host, observer.port, observer.client_id, observer.readonly_enabled) != ('127.0.0.1', 7497, 72, True):
+                raise ForbiddenExternalIO('UNSUPPLIED_DEDICATED_OBSERVER')
+            observer.setConnState(EClient.CONNECTED)
+            observer.conn = NS(isConnected=lambda: True)
+            observer.clientId, observer.serverVersion_ = observer.client_id, 180
+            observer._thread = NS(is_alive=lambda: True)
+            observer._position_transport_available = True
+            observer.managedAccounts(account)
+
+            def reply(code, *args):
+                if isinstance(code, str):
+                    code = int(code.split('\0', 1)[0])
+                if code != OUT.REQ_ALL_OPEN_ORDERS:
+                    raise ForbiddenExternalIO('UNSUPPLIED_DEDICATED_ORDER_REQUEST')
+                report['account_order_reads'].append(int(code))
+                if len(report['account_order_reads']) == facts.get('foreign_order_on_read'):
+                    contract = Contract()
+                    contract.symbol, contract.conId, contract.secType = 'TESTA', 71001, 'STK'
+                    order = Order()
+                    order.account, order.clientId, order.permId = account, 18, 91009
+                    order.action, order.orderType, order.totalQuantity = 'BUY', 'LMT', Decimal('1')
+                    state = OrderState()
+                    state.status = 'Submitted'
+                    observer.openOrder(19, contract, order, state)
+                observer.openOrderEnd()
+
+            observer.sendMsg = reply
+
+        open_order_observer.AccountOpenOrderObserver.connect = connect_observer
+        open_order_observer.AccountOpenOrderObserver.disconnect = lambda observer: observer.reset()
     positions = [NS(**row) for row in facts.get('positions', [])]
     def native_inventory(rows):
         result = []
@@ -2630,6 +2672,53 @@ finally:
 '''
 
 
+def native_child_supervisor_summary(report):
+    supervisor = report.get("supervisor", {})
+    return {
+        "returncode": supervisor.get("returncode"),
+        "timed_out": supervisor.get("timed_out"),
+        "reaped": supervisor.get("reaped"),
+        "errors": [(error["stage"], error["type"]) for error in supervisor.get("errors", ())],
+    }
+
+
+def require_native_child_section(report, section):
+    failures = {key: report[key].get("type") for key in (
+        "constructor_exception", "harness_exception", "cycle_exception") if report.get(key)}
+    payload = report.get(section)
+    if failures or not report.get("constructor_complete") or not isinstance(payload, dict):
+        summary = {
+            "required_section": section,
+            "constructor_complete": report.get("constructor_complete"),
+            "stage": report.get("stage"),
+            "failure_types": failures,
+            "supervisor": native_child_supervisor_summary(report),
+        }
+        pytest.fail(repr(summary), pytrace=False)
+    return payload
+
+
+@pytest.mark.parametrize("timed_out,returncode", [(True, 1), (False, 3)])
+def test_native_shutdown_missing_receipt_reports_only_bounded_supervisor_facts(timed_out, returncode):
+    report = {
+        "stage": "BOOTSTRAP",
+        "stderr": "PRIVATE_CHILD_STDERR",
+        "supervisor": {
+            "timed_out": timed_out, "returncode": returncode, "reaped": True,
+            "errors": [{"stage": "communicate", "type": "OSError", "message": "PRIVATE_CHILD_TEXT"}],
+        },
+    }
+    with pytest.raises(pytest.fail.Exception) as failure:
+        require_native_child_section(report, "pending_shutdown")
+    message = str(failure.value)
+    assert all(str(value) in message for value in (
+        "pending_shutdown", "BOOTSTRAP", f"'timed_out': {timed_out}",
+        f"'returncode': {returncode}", "communicate", "OSError"))
+    assert "PRIVATE_CHILD" not in message
+    report.update(constructor_complete=True, pending_shutdown={"entry_id": 1})
+    assert require_native_child_section(report, "pending_shutdown") == {"entry_id": 1}
+
+
 def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,
                                fault='none', timeout=20):
     """Supervise a real offline Core boot; return evidence without asserting policy.
@@ -2675,10 +2764,16 @@ def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,
     # Retain the exact launched source alongside its existing private evidence.
     child_source = evidence_dir / 'native-core-child.py'
     child_source.write_text(_NATIVE_CORE_COLD_START_CHILD, encoding='utf-8')
+    launch_options = {}
+    if os.name == 'nt' and sys.prefix != sys.base_prefix:
+        # The Windows venv executable starts the actual interpreter as a child.
+        # Use the same venv metadata with the interpreter as the process we own.
+        env['__PYVENV_LAUNCHER__'] = sys.executable
+        launch_options['executable'] = sys._base_executable
     process = subprocess.Popen([sys.executable, str(child_source),
         str(database_path), str(facts_path), str(report_path), str(fault)],
         cwd=sandbox, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding='utf-8')
+        text=True, encoding='utf-8', **launch_options)
     timed_out = False
     supervisor_errors = []
     stdout = stderr = ''
@@ -2739,6 +2834,7 @@ def test_native_core_child_absolute_offline_guard_blocks_fake_backends(monkeypat
         captured_argv.extend(argv)
         captured.update(kwargs['env'])
         captured_stdio['encoding'] = kwargs.get('encoding')
+        captured_stdio['executable'] = kwargs.get('executable')
         raise CapturedEnvironment()
     facts = tmp_path / 'guard-facts.json'
     facts.write_text('{}')
@@ -2755,6 +2851,11 @@ def test_native_core_child_absolute_offline_guard_blocks_fake_backends(monkeypat
         str((tmp_path / 'capture-env' / 'child-report.json').resolve()), 'none']
     assert child_source.read_text(encoding='utf-8') == _NATIVE_CORE_COLD_START_CHILD
     assert len(subprocess.list2cmdline(captured_argv)) < 32767
+    if os.name == 'nt' and sys.prefix != sys.base_prefix:
+        assert captured_stdio['executable'] == sys._base_executable
+        assert captured['__PYVENV_LAUNCHER__'] == sys.executable
+    else:
+        assert captured_stdio['executable'] is None
     backends = tmp_path / 'fake-backends'
     backends.mkdir()
     (backends / 'socket.py').write_text("""import sys
@@ -2819,3 +2920,33 @@ sys.stderr.write('stderr \u2192 \u2014 \u00e9')
     root = Path(__file__).resolve().parents[1]
     assert Path(result['guard_file']).resolve() == root / 'tests' / 'offline' / 'sitecustomize.py'
     assert captured['PYTHONPATH'].split(os.pathsep)[0] == str(root / 'tests' / 'offline')
+
+
+@pytest.mark.parametrize("timed_out,returncode", [(True, 1), (False, 3)])
+def test_official_tape_failure_reports_child_supervisor(monkeypatch, tmp_path, timed_out, returncode):
+    from test_official_sdk_paper_lifecycle import _run_modern_tape
+
+    # The supervisor always returns these fields, even if the killed child
+    # only managed to write its initial BOOTSTRAP packet.
+    def interrupted(*args):
+        return {
+            "constructor_complete": False,
+            "stage": "BOOTSTRAP",
+            "supervisor": {
+                "timed_out": timed_out, "returncode": returncode, "reaped": True,
+                "errors": [{"stage": "communicate", "type": "OSError", "message": "PRIVATE_CHILD_TEXT"}],
+            },
+            "stderr": "PRIVATE_CHILD_STDERR",
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "run_native_core_cold_start", interrupted)
+    template = tmp_path / "source.sqlite3"
+    template.touch()
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _run_modern_tape(monkeypatch, tmp_path, template, {})
+    message = str(failure.value)
+    assert f"'timed_out': {timed_out}" in message
+    assert f"'returncode': {returncode}" in message
+    assert "'reaped': True" in message
+    assert "communicate" in message and "OSError" in message
+    assert "PRIVATE_CHILD" not in message

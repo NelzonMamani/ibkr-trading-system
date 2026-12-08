@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import pytest
 
 from src.adapters.data import historical_data_provider
-from src.adapters.data.historical_data_provider import get_intraday_bars as _canonical_get_intraday_bars
 from src.adapters.data.historical_bar_timeframes import (
     normalize_intraday_timeframe,
     resolve_intraday_timeframe_request,
@@ -71,13 +70,6 @@ class _HistoryIB:
             }
         )
         return HistoricalDataResult("COMPLETE_BARS" if self.bars else "COMPLETE_EMPTY",tuple(self.bars),True)
-
-
-@pytest.fixture(autouse=True)
-def _restore_canonical_historical_provider_function():
-    historical_data_provider.get_intraday_bars = _canonical_get_intraday_bars
-    yield
-    historical_data_provider.get_intraday_bars = _canonical_get_intraday_bars
 
 
 @pytest.fixture
@@ -263,6 +255,7 @@ def test_pr1085_runtime_pattern_bundle_marks_all_real_timeframes_present(
         calls.append((str(kwargs["timeframe"]), int(kwargs["limit"])))
         return by_timeframe[str(kwargs["timeframe"])]
 
+    shared_provider = historical_data_provider.get_intraday_bars
     monkeypatch.setattr(
         "src.strategies.ross_momentum.patterns.pattern_trace.get_intraday_bars",
         fake_get_intraday_bars,
@@ -278,6 +271,7 @@ def test_pr1085_runtime_pattern_bundle_marks_all_real_timeframes_present(
 
     assert inputs is not None
     assert flags == []
+    assert historical_data_provider.get_intraday_bars is shared_provider
     assert calls == [("10s", 120), ("1m", expected_minute_limit), ("5m", 50)]
     assert inputs.observed_at_utc == now_utc
     assert len(inputs.candles) == len(inputs.timeframe_candles["1m"]) == 50

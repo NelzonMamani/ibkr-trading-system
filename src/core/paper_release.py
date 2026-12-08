@@ -211,10 +211,12 @@ class PaperRelease:
             correct_orders = not orders.rows
         else:
             meta = owned_stop.metadata
-            correct_orders = len(orders.rows) == 1 and any(
-                (row.account, row.order_id, row.client_id, row.con_id, row.parent_id, row.order_ref,
+            perm_id = meta.get("perm_id")
+            correct_orders = type(perm_id) is int and 0 < perm_id < 2**63 - 1 and len(orders.rows) == 1 and any(
+                type(row.perm_id) is int and
+                (row.account, row.order_id, row.client_id, row.perm_id, row.con_id, row.parent_id, row.order_ref,
                  row.action.upper(), row.order_type.upper(), row.status.upper(), row.total_quantity, row.stop_price)
-                == (self.expected_account, int(owned_stop.order_id), meta["client_id"], meta["con_id"],
+                == (self.expected_account, int(owned_stop.order_id), meta["client_id"], perm_id, meta["con_id"],
                     int(owned_stop.parent_order_id), meta["order_ref"], "SELL", "STP", owned_stop.status.upper(),
                     meta["native_quantity"], Decimal(str(meta["stop_price"])))
                 for row in orders.rows
@@ -268,7 +270,8 @@ class PaperRelease:
             client.register_reconciliation_callback(self._observe)
             self.scope = scope
         all_orders = None
-        if self.external_inventory is not None and (not require_recovery or final_entry):
+        # A clean position snapshot can coexist with another client's working order.
+        if not require_recovery or final_entry:
             all_orders = self.observe_account_orders(client)
             if all_orders.rows:
                 self.rejection = "PAPER_RELEASE_ACCOUNT_ORDERS_PRESENT"
@@ -322,7 +325,7 @@ class PaperRelease:
                 self._check(client, engine, datetime.now(timezone.utc))
                 if self.external_inventory is not None and not _fresh(positions.completed_at):
                     raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
-                if self.external_inventory is not None and not _fresh(orders_observed_at):
+                if not _fresh(orders_observed_at):
                     raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE")
                 self._entry_con_id = con_id
                 self.attempted = True

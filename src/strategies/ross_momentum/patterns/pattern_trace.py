@@ -13,7 +13,6 @@ from src.ibkr.market_data_client import HistoricalDataResult
 from src.market_data.candidate_identity import CandidateIdentity
 from src.market_data.reference_resolver import PersistentReferenceCache
 from src.adapters.data import historical_data_provider
-from src.adapters.data.historical_data_provider import get_intraday_bars
 from src.market_data.float_provider import FloatProvider
 from src.domain.market_snapshot import MarketSnapshot
 from src.domain.volume_evidence import READ_ONLY_VOLUME_DIAGNOSTIC, verified_volume_shares
@@ -31,12 +30,14 @@ from src.strategies.ross_momentum.patterns.pattern_inputs import (
 )
 from src.strategies.ross_momentum.patterns.pattern_types import PatternResult
 
-# Restore test monkeypatch compatibility
-historical_data_provider.get_intraday_bars = get_intraday_bars
 _PRE_VOLUME_MIN = 10_000.0
 _RTH_VOLUME_MIN = 50_000.0
 _PRE_RVOL_MIN = 0.8
 _RTH_RVOL_MIN = 1.5
+
+
+def get_intraday_bars(**request):
+    return historical_data_provider.get_intraday_bars(**request)
 
 
 def _safe_float(value: Any) -> float | None:
@@ -529,7 +530,6 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
         quality_flags.append("missing_last_price")
     if volume is None:
         quality_flags.append("missing_volume")
-    historical_data_provider.get_intraday_bars = get_intraday_bars
     observed_at_utc = datetime.now(timezone.utc)
     runtime_session = session_label or session_phase or _get_value(row, "session_label")
     identity = CandidateIdentity(symbol=symbol.upper(), con_id=_get_value(row, "con_id"))
@@ -541,7 +541,7 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
         if local.weekday()<5 and time(4) <= local.time() < time(16):
             limit = max(2,min(722,int((local-start).total_seconds()//60)+2))
             try:
-                bootstrap = historical_data_provider.get_intraday_bars(symbol=symbol,timeframe="1m",limit=limit)
+                bootstrap = get_intraday_bars(symbol=symbol,timeframe="1m",limit=limit)
             except Exception:
                 bootstrap = HistoricalDataResult("UNVERIFIED")
             reference_cache.retain_premarket(identity,bootstrap,observed_at=observed_at_utc)
@@ -807,7 +807,7 @@ def _fetch_runtime_timeframe_bars(symbol: str, *, observed_at_utc: datetime | No
     fetched: dict[str, list[Candle]] = {}
     for timeframe, limit in (("10s", 120), ("1m", minute_limit), ("5m", 50)):
         try:
-            bars = historical_data_provider.get_intraday_bars(
+            bars = get_intraday_bars(
                 symbol=symbol,
                 timeframe=timeframe,
                 limit=limit,

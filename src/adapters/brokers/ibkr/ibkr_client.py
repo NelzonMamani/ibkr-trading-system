@@ -3527,7 +3527,7 @@ class IbkrClient(EWrapper, EClient):
                 retained[request_id] = dict(basis)
             return basis
 
-    def snapshot_volume_evidence(self, ticker):
+    def snapshot_volume_evidence(self, ticker, *, retain_for_calibration=True):
         """Capture native volume facts separately from the unqualified quote value."""
         tick_type = getattr(ticker, "volumeTickType", None)
         if tick_type is None:
@@ -3562,6 +3562,8 @@ class IbkrClient(EWrapper, EClient):
             "unit_source": "UNVERIFIED_NATIVE_VOLUME_SETTING",
             "shares": None,
         }
+        if not retain_for_calibration:
+            return evidence
         with self._lock:
             scope = (self.client_id, self._position_connection_epoch, self.serverVersion())
             if scope == (ticker.volumeClientId, ticker.volumeConnectionEpoch, ticker.volumeServerVersion):
@@ -3695,6 +3697,7 @@ class IbkrClient(EWrapper, EClient):
         snapshot = MarketSnapshot(
             symbol=symbol,
             **fields,
+            con_id=contract.conId,
             bid_size=_clean(ticker.bidSize),
             ask_size=_clean(ticker.askSize),
             last_size=_clean(ticker.lastSize),
@@ -3721,6 +3724,7 @@ class IbkrClient(EWrapper, EClient):
         snapshot = self.get_market_snapshot(symbol)
         return MarketDataSnapshot(
             symbol=symbol,
+            con_id=snapshot.con_id,
             bid=snapshot.bid,
             ask=snapshot.ask,
             last=snapshot.last,

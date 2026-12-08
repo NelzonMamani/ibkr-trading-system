@@ -1197,7 +1197,8 @@ def assert_full_core_cold_refusal(report,*,expected_cycles=2):
 
 @pytest.mark.parametrize('progress_failure',['before_write','lost_write_ack'])
 def test_native_canonical_commit_progress_interruption_retains_cold_quarantine(
-        reassessment,monkeypatch,tmp_path,capsys,no_external_activity,progress_failure):
+        reassessment,monkeypatch,tmp_path,capsys,no_external_activity,progress_failure,
+        official_cold_start_transport):
     """Canonical commit does not imply cross-owner native progress committed."""
     import json,sqlite3
     from datetime import timedelta
@@ -1441,28 +1442,70 @@ def test_full_core_cold_start_corrupt_records_remain_unresolved(reassessment,mon
     assert report['supervisor']['reaped'] and not report['supervisor']['timed_out']
 
 
-def test_full_core_no_retained_native_state_preserves_real_startup_control(runtime_schema_template,tmp_path):
-    import json,shutil
+def _empty_cold_start_inputs(runtime_schema_template, tmp_path):
+    import json
+    import shutil
+
+    database = tmp_path / "empty-core.sqlite3"
+    shutil.copyfile(runtime_schema_template, database)
+    path = tmp_path / "empty-facts.json"
+    path.write_text(json.dumps(dict(positions=[], open_orders=[], cycles=0)), encoding="utf-8")
+    return database, path
+
+
+@pytest.fixture
+def official_cold_start_transport(monkeypatch):
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+    import test_startup_recovery_and_stop_protection as joined
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _official_child_source
+
+        monkeypatch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD",
+                            _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD))
+    return official
+
+
+def test_full_core_no_retained_native_state_preserves_real_startup_control(
+        runtime_schema_template, tmp_path, official_cold_start_transport):
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    database=tmp_path/'empty-core.sqlite3';shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'empty-facts.json';path.write_text(json.dumps(dict(positions=[],open_orders=[],cycles=0)))
+
+    database, path = _empty_cold_start_inputs(runtime_schema_template, tmp_path)
     report=run_native_core_cold_start(database,path,tmp_path/'empty-child')
     assert report['constructor_complete'],report.get('constructor_exception') or report.get('harness_exception')
     state=report['after_constructor']
     assert state['startup_recovery_state']=='RECOVERY_COMPLETE' and not state['native_quarantined']
     assert state['native_state'] is None and not report['sdk_attempts'] and not report['network_attempts']
+    assert not report['wire_attempts']
+    assert report['supervisor']['returncode'] == 0 and not report['supervisor']['timed_out']
     assert not report['cycle_attempted']  # Constructor control, NOT a new admission proof.
     assert report['supervisor']['reaped'] and report['cleanup']['live_threads']==[]
 
 
-def test_full_core_child_failure_and_timeout_are_owned_and_reaped(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
+def test_full_core_child_failure_and_timeout_are_owned_and_reaped(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity,
+        runtime_schema_template, official_cold_start_transport):
     import sqlite3
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    h,request,life,database,path=retained_native_cold_start_case(reassessment,monkeypatch,tmp_path,capsys)
+
+    if official_cold_start_transport:
+        # Reaching the supervisor fault needs a valid native endpoint and a DB,
+        # but does not require dispatching a multi-unit seed order.
+        database, path = _empty_cold_start_inputs(runtime_schema_template, tmp_path)
+    else:
+        _, _, _, database, path = retained_native_cold_start_case(reassessment, monkeypatch, tmp_path, capsys)
     failed=run_native_core_cold_start(database,path,tmp_path/'failed-child',fault='constructor_failure')
     assert not failed['constructor_complete'] and 'SYNTHETIC_EXTERNAL_MANAGER_FACTORY_FAILURE' in str(failed['constructor_exception'])
     assert failed['supervisor']['reaped'] and failed['supervisor']['pipes_closed']
-    timed=run_native_core_cold_start(database,path,tmp_path/'timed-child',fault='timeout',timeout=3)
+    # The official SDK may take longer to import on the Windows runner. The
+    # child's deliberate 30-second timeout still exceeds either budget.
+    timeout = 12 if official_cold_start_transport else 3
+    timed = run_native_core_cold_start(database, path, tmp_path / "timed-child", fault="timeout", timeout=timeout)
+    if official_cold_start_transport:
+        assert timed["stage"] == "SUPERVISION_TIMEOUT_BEFORE_CORE_CONSTRUCTION"
+    assert not timed["network_attempts"] and not failed["network_attempts"]
+    assert not failed["sdk_attempts"] and not failed["wire_attempts"]
     assert timed['supervisor']['timed_out'] and timed['supervisor']['reaped'] and timed['supervisor']['pipes_closed']
     assert timed['supervisor']['child_pid_matched'] and timed['supervisor']['child_parent_matched']
     assert not timed.get('sdk_attempts') and not timed.get('wire_attempts')
@@ -1652,13 +1695,20 @@ def test_pristine_fresh_process_first_cycle_reaches_actual_readonly_risk(
         reassessment, monkeypatch, tmp_path, capsys, no_external_activity, runtime_schema_template):
     """New process proof; no retained native permission or prepared decision."""
     import json, shutil
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
     facts = _pristine_native_cycle_facts(reassessment,monkeypatch,tmp_path)
-    database = tmp_path / 'pristine-first-cycle.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path = tmp_path / 'pristine-first-cycle-facts.json'
-    path.write_text(json.dumps(facts, default=str))
-    report = run_native_core_cold_start(database, path, tmp_path / 'pristine-first-cycle-child')
+    if require_supported_sdk() == OFFICIAL_SDK_VERSION:
+        from test_official_sdk_paper_lifecycle import _official_readonly_child_source, _run_modern_tape
+
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts,
+                                  adapt_source=_official_readonly_child_source)
+    else:
+        database = tmp_path / 'pristine-first-cycle.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path = tmp_path / 'pristine-first-cycle-facts.json'
+        path.write_text(json.dumps(facts, default=str))
+        report = run_native_core_cold_start(database, path, tmp_path / 'pristine-first-cycle-child')
     summary = {key: report.get(key) for key in ('constructor_exception', 'harness_exception',
         'cycle_exception', 'stage', 'supervisor', 'evidence_dir')}
     assert report.get('constructor_complete') and report.get('cycle_attempted'), summary
@@ -2917,24 +2967,36 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
     """Synthetic PAPER owns new state in one fresh process; no recovery grant."""
     import json,shutil
     from datetime import timedelta
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_native_cycle_facts(reassessment,monkeypatch,tmp_path)
-    facts.pop('observe_pristine_readonly_cycle')
-    facts['observe_pristine_paper_cycle']=True
-    facts['config'].update(RUN_MODE='PAPER',RUN_MODE_EFFECTIVE='PAPER',EXECUTION_ENABLED=True,
-        RISK_PROFILE='SMALL',IBKR_READONLY_ENABLED=False,IBKR_ORDER_SUBMISSION_ENABLED=True,
-        IBKR_ORDER_TRANSLATION_ENABLED=True,IBKR_API_WRITE_ALLOWED=True,IBKR_KILL_SWITCH=False)
-    facts['paper_memory_plan']=dict(account='SYNTHETIC_TEST',client_id=999,epoch=0,symbol='JPM',
-        con_id=123,currency='USD',exchange='SMART',entry_price=10.3,stop_price=10.2897,fill_price=10.53)
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts.pop("observe_pristine_paper_loss_feedback")
+        facts["config"].pop("DAILY_RISK_MAX_LOSS_AMOUNT")
+        facts["paper_memory_plan"].pop("stop_fill_price")
+    else:
+        facts=_pristine_native_cycle_facts(reassessment,monkeypatch,tmp_path)
+        facts.pop('observe_pristine_readonly_cycle')
+        facts['observe_pristine_paper_cycle']=True
+        facts['config'].update(RUN_MODE='PAPER',RUN_MODE_EFFECTIVE='PAPER',EXECUTION_ENABLED=True,
+            RISK_PROFILE='SMALL',IBKR_READONLY_ENABLED=False,IBKR_ORDER_SUBMISSION_ENABLED=True,
+            IBKR_ORDER_TRANSLATION_ENABLED=True,IBKR_API_WRITE_ALLOWED=True,IBKR_KILL_SWITCH=False)
+        facts['paper_memory_plan']=dict(account='SYNTHETIC_TEST',client_id=999,epoch=0,symbol='JPM',
+            con_id=123,currency='USD',exchange='SMART',entry_price=10.3,stop_price=10.2897,fill_price=10.53)
+    account = facts["account"]
     stamp=datetime.fromisoformat(facts['now'])
     contract=dict(symbol='JPM',conId=123,exchange='SMART',currency='USD',secType='STK')
-    position=dict(symbol='JPM',position=1,con_id=123,avgCost=10.53,account='SYNTHETIC_TEST')
+    position=dict(symbol='JPM',position=1,con_id=123,avgCost=10.53,account=account)
     stop=dict(leg='stop',contract=contract,
         order=dict(orderType='STP',parentId='$ENTRY_NATIVE_ID',orderRef='PROTECT|$RETAINED_ROOT',
-            action='SELL',totalQuantity=1,auxPrice=10.2897,account='SYNTHETIC_TEST',clientId=999),
+            action='SELL',totalQuantity=1,auxPrice=10.2897,account=account,clientId=999),
         orderState=dict(status='Submitted'))
     execution=dict(leg='entry',contract=contract,
-        execution=dict(execId='pristine-paper-entry',acctNumber='SYNTHETIC_TEST',clientId=999,
+        execution=dict(execId='pristine-paper-entry',acctNumber=account,clientId=999,
             side='BOT',shares=1,cumQty=1,price=10.53,avgPrice=10.53,
             time=(stamp+timedelta(seconds=1)).isoformat()),
         status=dict(status='Filled',filled=1,remaining=0,avgFillPrice=10.53))
@@ -2947,10 +3009,13 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
         dict(name='PROTECTED_REPEAT_TWO',now=(stamp+timedelta(seconds=3)).isoformat(),
             positions=[position],open_orders=[stop]),
     ]
-    database=tmp_path/'pristine-paper-first-fill.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-paper-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-paper-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-paper-first-fill.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-paper-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-paper-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception',
         'cycle_exception','stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -2961,7 +3026,12 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations
     assert not report.get('capital_enrollment_attempts'),summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     dispatches=report['synthetic_memory_dispatches']
@@ -3025,7 +3095,7 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
         assert parent['canonical_feedback'][0]['state']=='COMPLETE' and parent['canonical_feedback'][0]['accounting_complete']
         binding=parent['canonical_feedback'][0]['identity']
         assert binding['root_order_id']==root and binding['native_order_id']==str(dispatches[0]['native_id'])
-        assert binding['account']=='SYNTHETIC_TEST' and binding['client_id']==999 and binding['connection_epoch']==0
+        assert binding['account']==account and binding['client_id']==999 and binding['connection_epoch']==0
         assert binding['symbol']=='JPM' and binding['con_id']==123
         assert canonical['lifecycle_trade_id']==life['trade_id']==root
         assert canonical['quantity_open']==1 and canonical['quantity_closed']==0
@@ -3207,21 +3277,12 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
     """Discover ABCD in RTH and account a one-share MICRO round trip."""
     import json
     import shutil
-    from test_next_session_catalyst import receipt
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+    from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
 
-    facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path,
-        candidate='ABCD', account='DU10001', bounded_entry=release_profile)
-    facts['config'].update(RISK_PROFILE='MICRO', FORCE_EXECUTION_ON_TRADE_READY=False,
-        FORCE_RISK_APPROVAL_FOR_TRADE_READY=False,
-        MARKET_SESSION_COVERAGE=json.dumps(receipt('2026-10-19', '2026-10-20')))
-    monkeypatch.setenv('ROSS_PAPER_RELEASE_ENABLED', '1' if release_profile else '0')
-    if release_profile:
-        supply_paper_release_volume_comparison(facts)
-        monkeypatch.setenv('ROSS_PAPER_EXPECTED_ACCOUNT', facts['account'])
-        monkeypatch.setenv('ROSS_PAPER_EXCLUSIVE_START_ATTESTED', '1')
-        _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch)
-    facts['observe_pristine_native_scanner'] = True
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=release_profile)
     facts['force_stdlib_socketpair'] = force_stdlib_socketpair
     if stop_observation != 'working':
         facts['paper_initial_stop_observation'] = stop_observation
@@ -3229,11 +3290,14 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
         unverified.update(name='REPLAY_WITHOUT_VERIFIED_STOP', open_orders=[],
             executions=failed_fill['executions'])
         facts['paper_cycle_steps'] = [ack, failed_fill, unverified]
-    database = tmp_path / 'ordinary-micro.sqlite3'
-    shutil.copyfile(runtime_schema_template, database)
-    path = tmp_path / 'ordinary-micro.json'
-    path.write_text(json.dumps(facts, default=str), encoding='utf-8')
-    report = run_native_core_cold_start(database, path, tmp_path / 'ordinary-micro-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database = tmp_path / 'ordinary-micro.sqlite3'
+        shutil.copyfile(runtime_schema_template, database)
+        path = tmp_path / 'ordinary-micro.json'
+        path.write_text(json.dumps(facts, default=str), encoding='utf-8')
+        report = run_native_core_cold_start(database, path, tmp_path / 'ordinary-micro-child')
     summary = {key: report.get(key) for key in (
         'constructor_exception', 'harness_exception', 'cycle_exception', 'stage', 'evidence_dir',
     )}
@@ -3256,7 +3320,13 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
         stdlib_fallback_forced=force_stdlib_socketpair)
     assert report['cleanup']['native_scanner_loop_closed']
     assert not report['capital_enrollment_attempts']
-    assert not report['network_attempts'] and not report['sdk_attempts'] and not no_external_activity
+    assert not report["network_attempts"] and not no_external_activity
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [row["role"] for row in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations
 
     buy, stop = report['synthetic_memory_dispatches']
     assert (buy['role'], stop['role']) == ('entry', 'stop')
@@ -3289,7 +3359,6 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
             assert not cycle['engine']['protection'][root]['protected']
             assert cycle['engine']['position_records'][root]['filled_qty'] == 1
             assert cycle['engine']['capital_used'] == facts['paper_memory_plan']['fill_price']
-        assert not any(row['mutation'] for row in report['wire_attempts'])
         return
 
     protected, closed, replayed = remaining
@@ -3318,35 +3387,35 @@ def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_eviden
         reassessment, monkeypatch, tmp_path, no_external_activity, runtime_schema_template, outcome):
     import json
     import shutil
-    from test_next_session_catalyst import receipt
-    from test_startup_recovery_and_stop_protection import run_native_core_cold_start
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+    from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+    from test_startup_recovery_and_stop_protection import require_native_child_section, run_native_core_cold_start
 
-    facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path,
-        candidate='ABCD', account='DU10001', bounded_entry=True)
-    facts['config'].update(RISK_PROFILE='MICRO', FORCE_EXECUTION_ON_TRADE_READY=False,
-        FORCE_RISK_APPROVAL_FOR_TRADE_READY=False,
-        MARKET_SESSION_COVERAGE=json.dumps(receipt('2026-10-19', '2026-10-20')))
-    monkeypatch.setenv('ROSS_PAPER_RELEASE_ENABLED', '1')
-    monkeypatch.setenv('ROSS_PAPER_EXPECTED_ACCOUNT', facts['account'])
-    monkeypatch.setenv('ROSS_PAPER_EXCLUSIVE_START_ATTESTED', '1')
-    supply_paper_release_volume_comparison(facts)
-    _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch)
-    facts['observe_pristine_native_scanner'] = True
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
     facts['paper_pending_shutdown'] = outcome
     facts['paper_shutdown_fill'] = facts['paper_cycle_steps'][1]['executions'][0]
     facts['paper_cycle_steps'] = facts['paper_cycle_steps'][:1]
-    database = tmp_path / 'pending-shutdown.sqlite3'
-    shutil.copyfile(runtime_schema_template, database)
-    path = tmp_path / 'pending-shutdown.json'
-    path.write_text(json.dumps(facts, default=str), encoding='utf-8')
-    report = run_native_core_cold_start(database, path, tmp_path / 'pending-shutdown-child')
-    assert not report.get('harness_exception') and not report.get('cycle_exception'), {
-        key: report.get(key) for key in ('constructor_exception', 'harness_exception',
-            'cycle_exception', 'stage', 'evidence_dir')}
-    shutdown = report['pending_shutdown']
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database = tmp_path / 'pending-shutdown.sqlite3'
+        shutil.copyfile(runtime_schema_template, database)
+        path = tmp_path / 'pending-shutdown.json'
+        path.write_text(json.dumps(facts, default=str), encoding='utf-8')
+        report = run_native_core_cold_start(database, path, tmp_path / 'pending-shutdown-child')
+    shutdown = require_native_child_section(report, 'pending_shutdown')
     entry, *protection = report['synthetic_memory_dispatches']
     assert entry['role'] == 'entry' and shutdown['cancel_calls'] == [entry['native_id']]
-    assert not report['network_attempts'] and not report['sdk_attempts'] and not no_external_activity
+    assert not report["network_attempts"] and not no_external_activity
+    if official:
+        expected_roles = ["entry", "cancel", "stop"] if protection else ["entry", "cancel"]
+        assert [row["role"] for row in report["official_encoded_orders"]] == expected_roles
+        assert report["mutation_attempts"] == dict(place=1, modify=0, cancel=0)
+        assert shutdown["official_mutation_attempts_after"] == dict(
+            place=2 if protection else 1, modify=0, cancel=1)
+    else:
+        assert not report["sdk_attempts"]
     ack = report['cycles'][0]['engine']
     assert not ack['position_records'] and ack['capital_reserved'] == 11.50
     assert shutdown['disconnected']
@@ -4135,9 +4204,17 @@ def test_pristine_native_paper_graceful_shutdown_preserves_accounted_owned_posit
     """Causal invariant: resource shutdown cannot stand in for a native fill."""
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
     # Reuse the existing raw entry/protection tape and stop BEFORE any supplied
     # exit. No target, flat snapshot, cancellation or broker outcome is added.
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path)
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path)
     facts.pop('observe_pristine_paper_loss_feedback')
     facts['config'].pop('DAILY_RISK_MAX_LOSS_AMOUNT')
     facts['paper_memory_plan'].pop('stop_fill_price')
@@ -4145,10 +4222,14 @@ def test_pristine_native_paper_graceful_shutdown_preserves_accounted_owned_posit
     facts['observe_pristine_native_graceful_shutdown']=True
     assert [row['name'] for row in facts['paper_cycle_steps']]==['ACK_ONLY','LATER_ENTRY_FILL','PROTECTED_REPEAT']
     assert all(raw['leg']=='entry' for step in facts['paper_cycle_steps'] for raw in step['executions'])
-    database=tmp_path/'native-graceful-shutdown.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'native-graceful-shutdown-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'native-graceful-shutdown-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database = tmp_path / "native-graceful-shutdown.sqlite3"
+        shutil.copyfile(runtime_schema_template, database)
+        path = tmp_path / "native-graceful-shutdown-facts.json"
+        path.write_text(json.dumps(facts, default=str), encoding="utf-8")
+        report = run_native_core_cold_start(database, path, tmp_path / "native-graceful-shutdown-child")
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception','cycle_exception',
         'stage','supervisor','evidence_dir','native_graceful_shutdown')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -4157,7 +4238,12 @@ def test_pristine_native_paper_graceful_shutdown_preserves_accounted_owned_posit
     assert [row['role'] for row in report['synthetic_memory_dispatches']]==['entry','stop'],summary
     assert [row['leg'] for row in report['paper_execution_callbacks']]==['entry'],summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts'])
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations
     assert not report['network_attempts'] and not report.get('native_curl_denials')
     assert not report.get('capital_enrollment_attempts') and no_external_activity==[]
     assert report['supervisor']['returncode']==0 and report['supervisor']['reaped'] and not report['supervisor']['timed_out']
@@ -4184,9 +4270,8 @@ def test_pristine_native_paper_graceful_shutdown_preserves_accounted_owned_posit
     for table in ('trade_lifecycle_events','trade_lifecycle_trades','trade_records','trades','trade_outcomes','capital_audit_events'):
         assert before['database'][table]==after['database'][table],(table,summary)
     assert not any(event['event_type']=='TRADE_CLOSED' for event in probe['events']),summary
-    # Expected pre-repair failure: legacy shutdown mutates this real registry
-    # before its later hook exception. Do not turn that exception into a pass or
-    # infer a successful synthetic exit/PnL event which never occurred.
+    # Disconnection preserves the owned registry entry until a native exit
+    # confirms closure.
     assert after['engine']['registry']==before['engine']['registry'],summary
     assert len(after['engine']['registry'])==1
     assert len(probe['verify_empty_calls'])==1 and probe['verify_empty_calls'][0]['result'] is False,summary
@@ -4200,7 +4285,15 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     """An empty filled registry does not erase an acknowledged native liability."""
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path)
     facts.pop('observe_pristine_paper_loss_feedback')
     facts['config'].pop('DAILY_RISK_MAX_LOSS_AMOUNT')
     facts['paper_memory_plan'].pop('stop_fill_price')
@@ -4209,10 +4302,13 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     assert [row['name'] for row in facts['paper_cycle_steps']]==['ACK_ONLY']
     assert facts['paper_cycle_steps'][0]['executions']==[]
     assert facts['paper_cycle_steps'][0]['positions']==facts['paper_cycle_steps'][0]['open_orders']==[]
-    database=tmp_path/'native-ack-graceful-shutdown.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'native-ack-graceful-shutdown-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'native-ack-graceful-shutdown-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'native-ack-graceful-shutdown.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'native-ack-graceful-shutdown-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'native-ack-graceful-shutdown-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception','cycle_exception',
         'stage','supervisor','evidence_dir','native_graceful_shutdown')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -4222,7 +4318,12 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     assert report['paper_execution_callbacks']==[],summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     assert report['native_before'] is report['native_after_constructor'] is None
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts'])
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 1
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations
     assert not report['network_attempts'] and not report.get('native_curl_denials')
     assert not report.get('capital_enrollment_attempts') and no_external_activity==[]
     assert report['supervisor']['returncode']==0 and report['supervisor']['reaped'] and not report['supervisor']['timed_out']
@@ -4247,7 +4348,7 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     assert working['order']['action']=='BUY' and working['order']['orderType']=='MKT'
     assert working['order']['totalQuantity']==1 and working['order']['parentId']==0
     assert working['order']['orderRef']==root
-    assert working['order']['account']=='SYNTHETIC_TEST' and working['order']['clientId']==999
+    assert working['order']['account']==facts['account'] and working['order']['clientId']==999
     assert working['orderState']['status']=='Submitted'
     assert request['quantity']==1 and request['setup_family_id']=='PREMARKET_HIGH_BREAK'
     assert request['invalidation_level']==10.3 and request['stop_loss_price']==10.2897
@@ -4319,7 +4420,16 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
     """A real source LAST marks owned exposure before a later factual stop fill."""
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,loss_limit=loss_limit)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts["config"]["DAILY_RISK_MAX_LOSS_AMOUNT"] = loss_limit
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path, loss_limit=loss_limit)
     facts['config']['DAILY_RISK_INCLUDE_UNREALIZED']=include_unrealized
     quote=facts['paper_cycle_steps'][2]['market_quote']
     quote.update(bid=10.31,ask=10.33,last_price=10.32)
@@ -4327,10 +4437,13 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
     assert facts['paper_cycle_steps'][2]['executions']==[]
     assert datetime.fromisoformat(quote['quote_timestamp_utc'])>datetime.fromisoformat(
         facts['paper_cycle_steps'][1]['executions'][0]['execution']['time'])
-    database=tmp_path/'pristine-open-valuation.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-open-valuation-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-open-valuation-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-open-valuation.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-open-valuation-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-open-valuation-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception','cycle_exception',
         'stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -4341,7 +4454,12 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations, summary
     assert not report.get('capital_enrollment_attempts'),summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     dispatches=report['synthetic_memory_dispatches']
@@ -4389,7 +4507,7 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
             assert row['quantity']==0 and row['execution_id'] is None and row['event_type']=='NATIVE_MARK'
             witness=json.loads(row['payload_json'])['native_valuation']
             assert witness['root_order_id']==root and witness['basis_event_ids']==[entry['event_id']]
-            assert witness['account']=='SYNTHETIC_TEST' and witness['con_id']==123 and witness['client_id']==999
+            assert witness['account']==facts['account'] and witness['con_id']==123 and witness['client_id']==999
             assert witness['connection_epoch']==0 and witness['symbol']=='JPM'
             assert witness['quantity']==1 and witness['entry_avg_price']==10.53
             assert witness['market_timestamp']==quote['quote_timestamp_utc']
