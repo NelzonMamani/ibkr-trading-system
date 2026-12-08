@@ -114,7 +114,8 @@ class LongHorizonValueRunner:
 
         reports: list[dict] = []
         mode_label = str(getattr(mode, "value", mode) or "").upper()
-        manual_approval = bool(context.get("manual_approval")) if isinstance(context, dict) else bool(getattr(context, "manual_approval", False))
+        manual_approval = (context.get("manual_approval") if isinstance(context, dict)
+                           else getattr(context, "manual_approval", None))
         gated_actions = {str(action).upper() for action in POLICY_V2.long_horizon_underwriting_batch.manual_approval_required_for}
 
         for intent in intents:
@@ -127,7 +128,7 @@ class LongHorizonValueRunner:
             if action not in gated_actions:
                 continue
 
-            if mode_label == RunMode.READ_ONLY.value or not manual_approval:
+            if mode_label == RunMode.READ_ONLY.value or manual_approval is not True:
                 setattr(intent, "executable", False)
                 setattr(intent, "approval_status", "PENDING_MANUAL_APPROVAL")
                 reports.append(
