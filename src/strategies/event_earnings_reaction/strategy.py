@@ -10,6 +10,7 @@ from src.config.runtime_config import RunMode
 from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
+from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbol
 
 
 class EventEarningsReactionStrategy(BaseStrategy):
@@ -26,7 +27,6 @@ class EventEarningsReactionStrategy(BaseStrategy):
     def _candidate(entry: object) -> object:
         if isinstance(entry, dict):
             return SimpleNamespace(
-                symbol=entry.get("symbol"),
                 earnings_surprise=entry.get("earnings_surprise"),
                 gap_pct=entry.get("gap_pct"),
                 relative_volume=entry.get("relative_volume"),
@@ -50,10 +50,10 @@ class EventEarningsReactionStrategy(BaseStrategy):
 
         intents: List[TradeIntent] = []
         for entry in watchlist:
-            candidate = self._candidate(entry)
-            symbol = getattr(candidate, "symbol", None)
+            symbol = synthetic_watchlist_symbol(entry)
             if not symbol:
                 continue
+            candidate = self._candidate(entry)
             relative_volume = getattr(candidate, "relative_volume", None)
             if relative_volume is None:
                 relative_volume = getattr(candidate, "rvol", None)
