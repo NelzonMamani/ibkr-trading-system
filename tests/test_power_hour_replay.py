@@ -9,10 +9,11 @@ from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycl
 from src.core.replay_engine import ReplayEngine
 from src.core.sim_market_replay import SimMarketCycle, SimReplayExitBar
 from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
-from src.market_data.session_pct_change import covered_opening_window, covered_regular_session_window
+from src.market_data.session_pct_change import covered_opening_window
 from src.risk.risk_engine import RiskEngine
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.intraday_replay import covered_regular_session_window
 from src.strategies.power_hour.strategy import PowerHourRangeExpansionReplayCandidate, PowerHourReplayCandidate
 from test_next_session_catalyst import receipt
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
@@ -211,3 +212,17 @@ def test_power_hour_range_expansion_fails_closed(measured_opening, monkeypatch, 
 def test_power_hour_range_expansion_is_sim_only(measured_opening, monkeypatch, mode):
     entry, quote, now, _ = _range_expansion(measured_opening, monkeypatch)
     assert not _run(StrategyRunner(), entry, quote, now, mode=mode)
+
+
+@pytest.mark.parametrize("fault", ["no_coverage", "override", "naive_clock", "premarket"])
+def test_power_hour_regular_window_refuses_unreviewed_context(measured_opening, monkeypatch, fault):
+    _, _, now, _ = _replay(measured_opening, monkeypatch)
+    if fault == "no_coverage":
+        configure_measured_replay(monkeypatch, "power_hour", MARKET_SESSION_COVERAGE="")
+    elif fault == "override":
+        monkeypatch.setenv("FORCE_SESSION", "RTH")
+    elif fault == "naive_clock":
+        now = now.replace(tzinfo=None)
+    else:
+        now = now.replace(hour=13)
+    assert covered_regular_session_window(now) is None
