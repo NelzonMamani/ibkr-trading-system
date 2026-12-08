@@ -83,7 +83,7 @@ def snapshot_quote_evidence(snapshot):
     return evidence
 
 
-def _snapshot_receipt_rejection(receipts, acquired_at):
+def _snapshot_receipt_rejection(receipts, acquired_at, market_time):
     """Validate supplied local receipt clocks against their request interval."""
     invalid = 'MD_SNAPSHOT_RECEIPT_CHRONOLOGY'
     if not isinstance(receipts, Mapping):
@@ -93,7 +93,7 @@ def _snapshot_receipt_rejection(receipts, acquired_at):
         stamps = {name: _aware_timestamp(stamp) for name, stamp in receipts.items()}
         started = stamps.pop('request_started_at_utc', None)
         completed = stamps.pop('request_completed_at_utc', acquired)
-        if completed > acquired or (started is not None and started > completed):
+        if not _aware_timestamp(market_time) <= completed <= acquired or (started is not None and started > completed):
             return invalid
         if any(stamp > completed or (started is not None and stamp < started) for stamp in stamps.values()):
             return invalid
@@ -124,7 +124,7 @@ def evidence_rejection(evidence, *, now=None):
     if reason is None and 'snapshot_asof_utc' in evidence:
         reason = snapshot_acquisition_rejection(evidence['snapshot_asof_utc'], market_time, now=assessed_at)
     if reason is None and 'snapshot_receipts' in evidence:
-        reason = _snapshot_receipt_rejection(evidence['snapshot_receipts'], evidence.get('snapshot_asof_utc'))
+        reason = _snapshot_receipt_rejection(evidence['snapshot_receipts'], evidence.get('snapshot_asof_utc'), market_time)
     return reason
 
 

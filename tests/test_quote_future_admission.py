@@ -449,6 +449,9 @@ def test_ross_rechecks_snapshot_acquisition_after_the_clock_moves_back(monkeypat
 
 
 @pytest.mark.parametrize("receipt_overrides", [
+    pytest.param({"request_started_at_utc": (NOW - timedelta(seconds=2)).isoformat(),
+                  "request_completed_at_utc": (NOW - timedelta(seconds=1, microseconds=1)).isoformat()},
+                 id="trade-after-request-completion"),
     {"request_started_at_utc": (NOW + timedelta(microseconds=1)).isoformat()},
     {"request_started_at_utc": NOW.isoformat()},
     {"request_completed_at_utc": (NOW + timedelta(microseconds=1)).isoformat()},
