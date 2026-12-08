@@ -282,6 +282,55 @@ def test_ross_setup_refuses_inconsistent_snapshot_acquisition(monkeypatch, tmp_p
     assert outcome["outcome"] == "DATA_BLOCKED" and outcome["reason"] == reason
 
 
+@pytest.mark.parametrize("snake_id, camel_id, reason", [
+    (123, 456, "CONFLICTING_QUOTE_SECURITY"),
+    (456, 123, "CONFLICTING_QUOTE_SECURITY"),
+    (None, 456, "FOREIGN_QUOTE_SECURITY"),
+    (123, True, "UNVERIFIED_QUOTE_SECURITY"),
+])
+def test_ross_setup_rejects_conflicting_contract_aliases(monkeypatch, tmp_path, snake_id, camel_id, reason):
+    from src.strategies import ross_momentum_strategy_v1 as runtime
+    from test_pr1082_trigger_to_intent_terminal_semantics import _base_strategy, _watchlist_row, _snapshot
+
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    row = dict(_watchlist_row(), con_id=snake_id, conId=camel_id,
+               quote_evidence=freshness.quote_evidence(NOW, "LAST_TRADE"))
+    snapshot = replace(_snapshot(), con_id=123, asof_utc=NOW, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE")
+    monkeypatch.setattr(runtime, "build_runtime_pattern_inputs",
+                        lambda **_: pytest.fail("ambiguous contract identity reached setup"))
+
+    assert strategy.process_watchlist(watchlist=[row], snapshots={"UPC": snapshot}, session_label="RTH_OPEN",
+                                      timestamp_utc=NOW.isoformat(), mode=RunMode.READ_ONLY,
+                                      session_phase="RTH_OPEN") == []
+    outcome = strategy.last_symbol_terminal_outcomes["UPC"]
+    assert outcome["outcome"] == "DATA_BLOCKED" and outcome["reason"] == reason
+
+
+@pytest.mark.parametrize("snake_id, camel_id", [(123, 123), (123, None), (None, 123)])
+def test_ross_setup_and_bull_flag_composition_use_the_same_contract(monkeypatch, tmp_path, snake_id, camel_id):
+    from test_pr1082_trigger_to_intent_terminal_semantics import _base_strategy, _watchlist_row, _snapshot
+
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    row = dict(_watchlist_row(), con_id=snake_id, conId=camel_id,
+               quote_evidence=freshness.quote_evidence(NOW, "LAST_TRADE"))
+    snapshot = replace(_snapshot(), con_id=123, asof_utc=NOW, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE")
+    composed_security_ids = []
+
+    def compose_bull_flag(_pattern, _inputs, *, security_id, **_kwargs):
+        composed_security_ids.append(security_id)
+
+    def record_registry_handoff(inputs, *, trace_context, **_kwargs):
+        trace_context["bull_flag_composer"](None, inputs)
+        return []
+
+    strategy.relationship_manager = NS(compose_bull_flag=compose_bull_flag)
+    monkeypatch.setattr(strategy._pattern_registry, "run", record_registry_handoff)
+
+    strategy.process_watchlist(watchlist=[row], snapshots={"UPC": snapshot}, session_label="RTH_OPEN",
+                               timestamp_utc=NOW.isoformat(), mode=RunMode.READ_ONLY, session_phase="RTH_OPEN")
+    assert composed_security_ids == ["conId:123"]
+
+
 @pytest.mark.parametrize('alias', ['RossMomentumStrategyV1', 'ross_momentum', 'RossMomentumStrategy'])
 @pytest.mark.parametrize('mode', ['READ_ONLY', 'PAPER', 'LIVE'])
 def test_risk_future_rejection_precedes_force_execute(alias, mode):
