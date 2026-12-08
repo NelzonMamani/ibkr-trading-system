@@ -27,9 +27,11 @@ def compute_valuation_snapshot(
 ) -> tuple[ValuationSnapshot | None, list[str]]:
     price_field = "price_by_symbol"
     price_payload = _context_value(context, price_field)
-    if not isinstance(price_payload, dict):
+    if price_payload is None:
         price_field = "last_price_by_symbol"
         price_payload = _context_value(context, price_field)
+    if price_payload is not None and not isinstance(price_payload, dict):
+        return None, [price_field]
 
     intrinsic_payload = _context_value(context, "intrinsic_value_by_symbol")
 
