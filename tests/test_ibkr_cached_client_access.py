@@ -784,8 +784,9 @@ def native_commission_decoder_source(client, monkeypatch, *, account='SYNTHETIC_
     progress = threading.Condition()
     state = NS(processed=0, closed=False, reader=None, decoder=None, connection=None,
         constructor_queued=threading.Event(), sent=[])
+    frame_text = getattr(comm, 'make_initial_msg', comm.make_msg)
     def encoded(fields):
-        return comm.make_msg(''.join(comm.make_field(value.decode('ascii') if isinstance(value, bytes) else value)
+        return frame_text(''.join(comm.make_field(value.decode('ascii') if isinstance(value, bytes) else value)
             for value in fields))
     constructor_frames = tuple(constructor_frames)
     constructor_bodies = {comm.read_msg(encoded(fields))[1] for fields in constructor_frames}
@@ -829,7 +830,7 @@ def native_commission_decoder_source(client, monkeypatch, *, account='SYNTHETIC_
         state.connection = connection
         # The actual EClient.connect consumes this real SDK handshake frame,
         # sets clientId/connstate/version and constructs its decoder and EReader.
-        packets.put(comm.make_msg('151\00020261111 18:00:00 UTC\0'))
+        packets.put(frame_text('151\00020261111 18:00:00 UTC\0'))
     def loop_received():
         with progress:
             state.processed += 1

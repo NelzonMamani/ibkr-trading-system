@@ -853,11 +853,24 @@ def deliver_pristine_paper_fee_fact(*, client, core, plan, dispatches, raw, deli
         expected_client=client,core=core,plan=plan,dispatches=dispatches,
         raw=raw,delivered=delivered,now=now,first_sdk_source=first_sdk_source)
     if first_sdk_source is None:
-        from ibapi.commission_report import CommissionReport
-        commission = CommissionReport()
-        commission.execId,commission.commission,commission.currency = raw['execId'],raw['commission'],raw['currency']
+        from src.ibkr.sdk_profile import LEGACY_SDK_VERSION, require_supported_sdk
+
+        if require_supported_sdk() == LEGACY_SDK_VERSION:
+            from ibapi.commission_report import CommissionReport
+
+            report = CommissionReport()
+            report.commission = raw['commission']
+            callback = client.commissionReport
+        else:
+            from ibapi.commission_and_fees_report import CommissionAndFeesReport
+
+            report = CommissionAndFeesReport()
+            report.commissionAndFees = raw['commission']
+            callback = client.commissionAndFeesReport
+        report.execId = raw['execId']
+        report.currency = raw['currency']
         delivered.add(raw['execId'])
-        client.commissionReport(commission)
+        callback(report)
     else:
         delivered.add(raw['execId'])
         first_sdk_source.deliver_commission_frame(raw['execId'],raw['commission'],raw['currency'])
@@ -968,7 +981,9 @@ def bootstrap_pristine_first_sdk(client, patcher, *, account, clock=None):
         and client._position_transport_available is False
         and client.msg_queue is client._commission_constructor_queue and client.msg_queue.empty()
         and not any(name in vars(client) for name in ('isConnected','serverVersion'))
-        and not client.connectionOptions and not client.optCapab
+        and ('connectionOptions' in vars(client) or 'connectOptions' in vars(client))
+        and not getattr(client, 'connectionOptions', None)
+        and not getattr(client, 'connectOptions', None) and not client.optCapab
         and client.market_data_type == 'LIVE', 'PRISTINE')
     owner_thread = threading.get_ident()
     original_queue = client.msg_queue

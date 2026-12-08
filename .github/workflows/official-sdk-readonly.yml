@@ -66,9 +66,13 @@ jobs:
               tests\test_native_stop_price_prerequisite.py::test_official_sdk_refuses_legacy_joined_stop_fixture_before_transport `
               tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_bootstrap_packet_certificate_denies_unprovided_bytes `
               tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_bootstrap_rejects_unproved_initial_state `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_151_history_preserves_original_packet_and_owning_source `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_151_ledger_uses_real_request_end_and_cleanup `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_fee_delivery_keeps_actual_raw_zero_support_boundary `
               tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_currency_read_requires_exact_owned_sdk_packet `
               tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_currency_cancel_requires_retired_end_complete_owner `
               tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_callback_requires_exact_cached_execution `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledger_owner `
               tests\test_native_stop_price_prerequisite.py::test_pristine_paper_history_boundary_uses_owned_sdk_request_and_original_bars `
               tests\test_official_sdk_local_fee_settlement.py `
               tests\test_completed_daily_volume.py `
