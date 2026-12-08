@@ -2,6 +2,8 @@ from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
+import os
+import stat
 import sqlite3
 import sys
 from types import SimpleNamespace
@@ -89,7 +91,12 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
         monkeypatch.setattr(mutation_audit, "snapshot", lambda: {"place": 1, "modify": 0, "cancel": 0})
 
     ready = case in {"fractional", "flat"}
-    assert inventory_capture.main(["--private-dir", str(tmp_path)]) == (0 if ready else 2)
+    previous_umask = os.umask(0o022) if os.name == "posix" else None
+    try:
+        assert inventory_capture.main(["--private-dir", str(tmp_path)]) == (0 if ready else 2)
+    finally:
+        if previous_umask is not None:
+            os.umask(previous_umask)
     output = capsys.readouterr()
     assert json.loads(output.out)["status"] == status
     assert not output.err and all(secret not in output.out for secret in (account, "TESTA", "-0.1111", str(tmp_path)))
@@ -97,6 +104,8 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
     path = tmp_path / inventory_capture.CANDIDATE_NAME
     assert not (tmp_path / "external-positions.json").exists()
     if case == "fractional":
+        if os.name == "posix":
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert traces == ["connect", "positions", "retire-position-query", "orders", "positions",
                           "retire-position-query", "disconnect"]
         assert paper_release.ExternalPaperInventory.load(path, expected_account=account).quantities == (
@@ -731,3 +740,41 @@ exit $code
     assert json.loads(result.stdout) == receipt
     assert not list(state.iterdir())
     assert git("status", "--porcelain=v1", "--untracked-files=all") == ""
+
+
+@pytest.mark.parametrize("failure", ["concurrent-candidate", "publication-error"])
+def test_inventory_capture_publication_failure_keeps_candidate_consistent(
+    tmp_path, monkeypatch, capsys, failure,
+):
+    target = tmp_path / inventory_capture.CANDIDATE_NAME
+    account = "DU90001"
+    receipt = {"schema": paper_release.EXTERNAL_PAPER_INVENTORY_SCHEMA, "account": account,
+               "positions": [{"con_id": 11, "quantity": "-0.9"}]}
+    monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", account)
+    monkeypatch.setattr(inventory_capture, "_capture", lambda _: (
+        {"status": "PAPER_EXTERNAL_CANDIDATE_SAVED"}, receipt,
+    ))
+    operation = "rename" if os.name == "nt" else "link"
+    publish = getattr(os, operation)
+
+    def fail_publication(staged, destination):
+        assert destination == target
+        assert json.loads(staged.read_text(encoding="utf-8")) == receipt
+        if failure == "concurrent-candidate":
+            destination.write_text("existing candidate", encoding="utf-8")
+            return publish(staged, destination)
+        raise OSError("simulated filesystem publication failure")
+
+    monkeypatch.setattr(inventory_capture.os, operation, fail_publication)
+    assert inventory_capture.main(["--private-dir", str(tmp_path)]) == 2
+    status = json.loads(capsys.readouterr().out)["status"]
+    if failure == "concurrent-candidate":
+        assert status == "PAPER_EXTERNAL_CANDIDATE_EXISTS"
+        assert target.read_text(encoding="utf-8") == "existing candidate"
+        assert list(tmp_path.iterdir()) == [target]
+    else:
+        assert status == "PAPER_EXTERNAL_CANDIDATE_WRITE_FAILED"
+        assert not list(tmp_path.iterdir())
+        monkeypatch.setattr(inventory_capture.os, operation, publish)
+        assert inventory_capture.main(["--private-dir", str(tmp_path)]) == 0
+        assert json.loads(target.read_text(encoding="utf-8")) == receipt
