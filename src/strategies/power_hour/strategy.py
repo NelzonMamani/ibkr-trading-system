@@ -17,19 +17,31 @@ from src.market_data.session_pct_change import (
     CoveredOpeningWindow, covered_regular_session_window, normalize_session_label,
 )
 from src.models.data_models import PatternResult, TradeIntent
+from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.candles.functional import average_range
+from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
 from src.strategies.common.intraday_replay import (
-    IntradayReplayCandidate, aware_time, contiguous_regular_bars, fresh_trigger_bar_end, long_replay_exit_reason,
-    validate_replay_evidence,
+    IntradayReplayCandidate, aware_time, confirmed_rectangle_break, contiguous_regular_bars,
+    fresh_trigger_bar_end, long_replay_exit_reason, validate_replay_evidence,
 )
 from src.strategies.power_hour.strategy_policy_v2 import POLICY_V2
+from src.strategies.ross_momentum.strategy_policy import RangeMeasurementSpec
+
+
+_REPLAY_RANGE = RangeMeasurementSpec(confirmation_window_bars=2)
 
 
 @dataclass(frozen=True)
 class PowerHourReplayCandidate(IntradayReplayCandidate):
     """An explicit SIM input for a standalone late-session high break."""
+
+
+@dataclass(frozen=True)
+class PowerHourRangeExpansionReplayCandidate(PowerHourReplayCandidate):
+    """An explicit SIM input for a late expansion out of a completed rectangle."""
 
 
 class PowerHourStrategy(BaseStrategy):
@@ -39,6 +51,7 @@ class PowerHourStrategy(BaseStrategy):
     def __init__(self) -> None:
         self._replay_session: str | None = None
         self._replay_entries: set[int] = set()
+        self._range_pattern = RangeBreakoutPattern(measurement_policy=_REPLAY_RANGE)
 
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
         return []
@@ -140,36 +153,64 @@ class PowerHourStrategy(BaseStrategy):
         trigger_completed = fresh_trigger_bar_end(current, evidence, assessed_at)
         if trigger_completed is None or current.timestamp < window.current_close - timedelta(hours=1):
             return None
-        levels = LevelEngine().compute_levels(row.symbol, bars[:-1], {"session": "RTH"}, {})
-        high = levels["hod"]
-        stop = previous.low
-        average_volume = sum(bar.volume for bar in bars[-6:-1]) / 5
-        if high is None or not stop < high < snapshot.bid or not 0 < average_volume <= current.volume:
-            return None
-        setup = {
-            "setup_family_id": "SF_HIGH_OF_DAY_BREAK", "trigger_level": high,
-            "stop_level": stop, "invalidation_level": stop, "source": "canonical_pattern_result",
-            "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
-                                 "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
-        }
-        trigger, = TriggerEngine().evaluate_triggers(
-            symbol=row.symbol, candles=bars, levels={**levels, "avg_volume": average_volume},
-            structure={}, setups=[setup],
-        )
-        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "XL_HOD_BREAK":
+        if isinstance(replay, PowerHourRangeExpansionReplayCandidate):
+            baseline = bars[-(_REPLAY_RANGE.formation_bars + 1):-1]
+            baseline_range = average_range(baseline)
+            family = "SF_RANGE_EXPANSION"
+            measured = detect_setup_family(
+                family, SetupContext(candles=[current], indicators={"avg_range": baseline_range}),
+            )
+            if not measured.detected or current.close <= current.open:
+                return None
+            pattern = confirmed_rectangle_break(
+                self._range_pattern, bars=bars, symbol=row.symbol, spread=snapshot.ask - snapshot.bid,
+                assessed_at=assessed_at,
+            )
+            if pattern is None or current.low <= pattern.stop_level:
+                return None
+            high, stop = pattern.trigger_level, pattern.stop_level
+            trigger_id, name, confidence = "XL_RANGE_BREAK", "Range Expansion", measured.confidence
+            setup_metadata = {
+                "range_high": high,
+                "range_low": stop,
+                "range_started_at_utc": baseline[0].timestamp.isoformat(),
+                "baseline_mean_range": baseline_range,
+                "trigger_bar_range": current.range,
+            }
+        else:
+            family, trigger_id, name, confidence = "SF_HIGH_OF_DAY_BREAK", "XL_HOD_BREAK", "High of Day Break", 0.70
+            levels = LevelEngine().compute_levels(row.symbol, bars[:-1], {"session": "RTH"}, {})
+            high, stop = levels["hod"], previous.low
+            average_volume = sum(bar.volume for bar in bars[-6:-1]) / 5
+            if high is None or not 0 < average_volume <= current.volume:
+                return None
+            setup = {
+                "setup_family_id": family, "trigger_level": high,
+                "stop_level": stop, "invalidation_level": stop, "source": "canonical_pattern_result",
+                "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
+                                     "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
+            }
+            trigger, = TriggerEngine().evaluate_triggers(
+                symbol=row.symbol, candles=bars, levels={**levels, "avg_volume": average_volume},
+                structure={}, setups=[setup],
+            )
+            if not trigger["trigger_ready_now"] or trigger["trigger_type"] != trigger_id:
+                return None
+            setup_metadata = {"session_high": high}
+        if not stop < high < snapshot.bid:
             return None
         target = snapshot.ask + replay.target_r * (snapshot.ask - stop)
         if not isfinite(target) or target <= snapshot.ask:
             return None
         self._replay_entries.add(row.con_id)
         intent = TradeIntent(
-            symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.70,
-            rationale="Measured SIM Power Hour high break. Target and holding time are replay hypotheses.",
-            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="High of Day Break",
-            setup_family_id=setup["setup_family_id"], trigger_id=trigger["trigger_type"],
+            symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=confidence,
+            rationale=f"Measured SIM Power Hour {name.lower()}. Target and holding time are replay hypotheses.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=name,
+            setup_family_id=family, trigger_id=trigger_id,
             decision_id=f"P07:{row.con_id}:{trigger_completed.isoformat()}",
             stop_loss_price=stop, take_profit_price=target, invalidation_level=stop,
-            setup_metadata={"con_id": row.con_id, "session_high": high,
+            setup_metadata={**setup_metadata, "con_id": row.con_id,
                             "trigger_completed_at_utc": trigger_completed.isoformat(),
                             "session_close_utc": window.current_close.isoformat(),
                             "replay_target_r": replay.target_r,
@@ -180,12 +221,19 @@ class PowerHourStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if intent.strategy_name != self.name or intent.trigger_id != "XL_HOD_BREAK":
+        if intent.strategy_name != self.name:
+            return None
+        setup = (intent.setup_family_id, intent.trigger_id)
+        if setup == ("SF_HIGH_OF_DAY_BREAK", "XL_HOD_BREAK"):
+            level_key, stop_reason, failure_reason = "session_high", "REPLAY_HOD_STRUCTURE_STOP", "REPLAY_HOD_FAILURE"
+        elif setup == ("SF_RANGE_EXPANSION", "XL_RANGE_BREAK"):
+            level_key, stop_reason, failure_reason = "range_high", "REPLAY_RANGE_LOW_STOP", "REPLAY_RANGE_EXPANSION_FAILED"
+        else:
             return None
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
-            failure_level=(intent.setup_metadata or {}).get("session_high"),
-            stop_reason="REPLAY_HOD_STRUCTURE_STOP", failure_reason="REPLAY_HOD_FAILURE",
+            failure_level=(intent.setup_metadata or {}).get(level_key),
+            stop_reason=stop_reason, failure_reason=failure_reason,
             cutoff_key="session_close_utc", cutoff_reason="REPLAY_SESSION_CLOSE",
         )
 

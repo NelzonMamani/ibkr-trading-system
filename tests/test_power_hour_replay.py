@@ -6,12 +6,14 @@ import pytest
 
 from src.config.runtime_config import RunMode
 from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycle, PositionLifecycleEngine, PositionState
+from src.core.replay_engine import ReplayEngine
+from src.core.sim_market_replay import SimMarketCycle, SimReplayExitBar
 from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
 from src.market_data.session_pct_change import covered_opening_window, covered_regular_session_window
 from src.risk.risk_engine import RiskEngine
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
-from src.strategies.power_hour.strategy import PowerHourReplayCandidate
+from src.strategies.power_hour.strategy import PowerHourRangeExpansionReplayCandidate, PowerHourReplayCandidate
 from test_next_session_catalyst import receipt
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 
@@ -139,3 +141,73 @@ def test_early_close_window_uses_same_calendar_as_opening(measured_opening, monk
     assert covered_regular_session_window(close) is None
     opening = covered_opening_window(regular.current_open)
     assert opening is not None and opening.fingerprint == regular.fingerprint
+
+
+def _range_expansion(measured_opening, monkeypatch, *, early_close=False, before_final_hour=False):
+    candidate, quote, now, close = _replay(measured_opening, monkeypatch, early_close=early_close,
+                                          before_final_hour=before_final_hour)
+    bars = list(candidate.history.bars)
+    bars[0] = replace(bars[0], high=11.00)
+    bars[-1] = Candle(10.26, 10.56, 10.17, 10.48, 1850, bars[-1].timestamp)
+    history = replace(candidate.history, bars=tuple(bars))
+    quote = replace(quote, last=10.48, bid=10.47, ask=10.49)
+    return PowerHourRangeExpansionReplayCandidate(
+        candidate.candidate, history, candidate.target_r, candidate.maximum_hold,
+    ), quote, now, close
+
+
+@pytest.mark.parametrize("early_close", [False, True])
+def test_power_hour_range_expansion_uses_shared_market_replay(measured_opening, monkeypatch, early_close):
+    entry, quote, now, close = _range_expansion(measured_opening, monkeypatch, early_close=early_close)
+    intent, = _run(StrategyRunner(), entry, quote, now)
+    assert intent.setup_family_id == "SF_RANGE_EXPANSION" and intent.trigger_id == "XL_RANGE_BREAK"
+    assert intent.setup_metadata["range_high"] == 10.30 < entry.history.bars[0].high
+    assert intent.stop_loss_price == intent.invalidation_level == 10.10
+    assert intent.setup_metadata["baseline_mean_range"] == pytest.approx(0.20)
+    assert intent.setup_metadata["trigger_bar_range"] == pytest.approx(0.39)
+    cycle = SimMarketCycle(now, "RTH", "RTH_MID", (entry,), {entry.symbol: quote}, {intent.decision_id: 2})
+    exit_started = close - timedelta(minutes=1) if early_close else now + timedelta(minutes=1)
+    exit_close = 10.35 if early_close else 10.29
+    bar = Candle(10.38, 10.41, 10.25, exit_close, 1300, exit_started)
+    exit_cycle = SimMarketCycle(
+        exit_started + timedelta(minutes=1), "RTH", "RTH_LATE",
+        exit_bars={intent.decision_id: SimReplayExitBar(entry.candidate.con_id, bar)},
+    )
+    trade, = ReplayEngine().replay_market_cycles(strategy_key="power_hour", cycles=[cycle, exit_cycle],
+                                                requested_quantity=4)
+    assert trade.state == PositionState.CLOSED and trade.remaining == 0
+    assert trade.initial_protection == trade.entry_filled == 2
+    assert trade.exit_reason == ("REPLAY_SESSION_CLOSE" if early_close else "REPLAY_RANGE_EXPANSION_FAILED")
+
+
+@pytest.mark.parametrize("fault", ["early", "ordinary_range", "wick_only", "thin", "invalidated", "stale", "foreign",
+                                  "quote_inside", "sloped_baseline"])
+def test_power_hour_range_expansion_fails_closed(measured_opening, monkeypatch, fault):
+    entry, quote, now, _ = _range_expansion(measured_opening, monkeypatch, before_final_hour=fault == "early")
+    bars = list(entry.history.bars)
+    current = bars[-1]
+    if fault == "ordinary_range":
+        current = replace(current, high=10.38, close=10.36)
+    if fault == "wick_only":
+        current = replace(current, close=10.30)
+    if fault == "thin":
+        current = replace(current, volume=1000)
+    if fault == "invalidated":
+        current = replace(current, low=10.10)
+    if fault == "stale":
+        quote = replace(quote, market_timestamp_utc=now - timedelta(minutes=5))
+    if fault == "foreign":
+        quote = replace(quote, con_id=999)
+    if fault == "quote_inside":
+        quote = replace(quote, last=10.29, bid=10.28, ask=10.30)
+    if fault == "sloped_baseline":
+        bars[-3] = replace(bars[-3], high=10.35)
+    bars[-1] = current
+    entry = replace(entry, history=replace(entry.history, bars=tuple(bars)))
+    assert not _run(StrategyRunner(), entry, quote, now)
+
+
+@pytest.mark.parametrize("mode", [RunMode.READ_ONLY, RunMode.PAPER, RunMode.LIVE])
+def test_power_hour_range_expansion_is_sim_only(measured_opening, monkeypatch, mode):
+    entry, quote, now, _ = _range_expansion(measured_opening, monkeypatch)
+    assert not _run(StrategyRunner(), entry, quote, now, mode=mode)
