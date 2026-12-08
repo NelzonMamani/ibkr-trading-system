@@ -54,6 +54,11 @@ class VolatilityExpansionBullFlagReplayCandidate(VolatilityExpansionReplayCandid
     """Require directional range expansion through the prior bull flag."""
 
 
+@dataclass(frozen=True)
+class VolatilityExpansionTightFlagReplayCandidate(VolatilityExpansionBullFlagReplayCandidate):
+    """Require the prior flag to narrow against its preceding impulse bars."""
+
+
 class VolatilityExpansionStrategy(BaseStrategy):
     name = "VolatilityExpansionStrategy"
     trader_type = "VOLATILITY_EXPANSION"
@@ -169,6 +174,18 @@ class VolatilityExpansionStrategy(BaseStrategy):
             family = "SF_BULL_FLAG"
             if length != 5 or not detect_setup_family(family, SetupContext(candles=prior_bars[-8:])).detected:
                 return None
+            pattern_name = "Bull Flag Expansion"
+            if isinstance(replay, VolatilityExpansionTightFlagReplayCandidate):
+                impulse = prior_bars[-8:-5]
+                if len(impulse) != 3 or any(bar.volume <= 0 for bar in impulse):
+                    return None
+                impulse_range = average_range(impulse)
+                if not isfinite(impulse_range) or impulse_range <= 0:
+                    return None
+                family, pattern_name = "SF_TIGHT_FLAG", "Tight Flag Expansion"
+                context = SetupContext(candles=baseline, indicators={"avg_range": impulse_range})
+                if not detect_setup_family(family, context).detected:
+                    return None
             pattern = confirmed_flag_break(
                 self._flag_pattern, symbol=row.symbol, bars=bars, formation=baseline,
                 spread=quote.ask - quote.bid, assessed_at=assessed_at,
@@ -176,7 +193,7 @@ class VolatilityExpansionStrategy(BaseStrategy):
             if pattern is None:
                 return None
             anchor, stop = pattern.trigger_level, pattern.stop_level
-            trigger_id, pattern_name = "XL_FLAG_BREAK", "Bull Flag Expansion"
+            trigger_id = "XL_FLAG_BREAK"
             structural_levels = {"flag_resistance": anchor}
         elif coil:
             family = "SF_COMPRESSION_COIL"
@@ -247,7 +264,7 @@ class VolatilityExpansionStrategy(BaseStrategy):
         if intent.strategy_name != self.name:
             return None
         metadata = intent.setup_metadata or {}
-        if (intent.setup_family_id, intent.trigger_id) == ("SF_BULL_FLAG", "XL_FLAG_BREAK"):
+        if intent.setup_family_id in {"SF_BULL_FLAG", "SF_TIGHT_FLAG"} and intent.trigger_id == "XL_FLAG_BREAK":
             failure_level = metadata.get("flag_resistance")
             failure_reason = "REPLAY_FLAG_RESISTANCE_LOSS"
         elif (intent.setup_family_id, intent.trigger_id) == ("SF_COMPRESSION_COIL", "XL_RANGE_BREAK"):

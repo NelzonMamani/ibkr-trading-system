@@ -9,7 +9,10 @@ from src.core.replay_engine import ReplayEngine
 from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimReplayExitBar
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
-from src.strategies.volatility_expansion.strategy import VolatilityExpansionBullFlagReplayCandidate
+from src.strategies.volatility_expansion.strategy import (
+    VolatilityExpansionBullFlagReplayCandidate,
+    VolatilityExpansionTightFlagReplayCandidate,
+)
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 from test_volatility_contraction_replay import (
     _dispatch as dispatch_contraction,
@@ -30,17 +33,31 @@ def measured_flag_expansion(measured_bull_flag, monkeypatch):
     return replay, quote, now
 
 
-def test_p08_flag_expansion_replays_owned_later_fill_and_resistance_exit(measured_flag_expansion):
-    replay, quote, now = measured_flag_expansion
+@pytest.fixture
+def measured_tight_flag_expansion(measured_tight_flag, monkeypatch):
+    tight, quote, now = measured_tight_flag
+    configure_measured_replay(monkeypatch, "volatility_expansion")
+    replay = VolatilityExpansionTightFlagReplayCandidate(
+        tight.candidate, tight.history, tight.target_r, tight.maximum_hold, baseline_bars=5,
+    )
+    return replay, quote, now
+
+
+@pytest.mark.parametrize(("fixture", "family", "stop"), [
+    ("measured_flag_expansion", "SF_BULL_FLAG", 10.47),
+    ("measured_tight_flag_expansion", "SF_TIGHT_FLAG", 10.63),
+])
+def test_p08_flag_expansion_replays_owned_later_fill_and_resistance_exit(request, fixture, family, stop):
+    replay, quote, now = request.getfixturevalue(fixture)
     runner = StrategyRunner()
     intent, = _dispatch(runner, replay, quote, now)
     contract_id = replay.candidate.con_id
     decision_id = intent.decision_id
     assert intent.synthetic and intent.strategy_name == "VolatilityExpansionStrategy"
-    assert (intent.setup_family_id, intent.trigger_id) == ("SF_BULL_FLAG", "XL_FLAG_BREAK")
+    assert (intent.setup_family_id, intent.trigger_id) == (family, "XL_FLAG_BREAK")
     assert intent.setup_metadata["flag_resistance"] == 10.79
     assert intent.setup_metadata["trigger_bar_range"] > intent.setup_metadata["baseline_average_range"]
-    assert intent.stop_loss_price == intent.invalidation_level == 10.47
+    assert intent.stop_loss_price == intent.invalidation_level == stop
     assert not _dispatch(runner, replay, quote, now)
 
     entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (replay,), {replay.symbol: quote})
@@ -94,4 +111,21 @@ def test_p08_flag_expansion_requires_a_closed_qualified_expansion(measured_flag_
 @pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
 def test_p08_flag_expansion_is_sim_only(measured_flag_expansion, mode):
     replay, quote, now = measured_flag_expansion
+    assert not _dispatch(StrategyRunner(), replay, quote, now, mode=mode)
+
+
+
+def test_p08_tight_flag_requires_the_width_filter(measured_flag_expansion):
+    bull, quote, now = measured_flag_expansion
+    assert _dispatch(StrategyRunner(), bull, quote, now)
+
+    wide = VolatilityExpansionTightFlagReplayCandidate(
+        bull.candidate, bull.history, bull.target_r, bull.maximum_hold, bull.baseline_bars,
+    )
+    assert not _dispatch(StrategyRunner(), wide, quote, now)
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_p08_tight_flag_is_sim_only(measured_tight_flag_expansion, mode):
+    replay, quote, now = measured_tight_flag_expansion
     assert not _dispatch(StrategyRunner(), replay, quote, now, mode=mode)
