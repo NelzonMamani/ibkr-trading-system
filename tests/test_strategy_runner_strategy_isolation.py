@@ -297,6 +297,29 @@ def test_p02_candidate_only_quote_refuses_invalid_contract_id(contract_id, capsy
     assert "UNVERIFIED_QUOTE_SECURITY" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("spread", [float("nan"), float("inf"), -0.02, True, 0.50],
+                         ids=["nan", "infinity", "negative", "boolean", "contradicts-quote"])
+def test_p02_candidate_only_quote_refuses_invalid_supplied_spread(spread, capsys):
+    configure("statistical_intraday_momentum")
+    snapshot = MarketSnapshot(
+        symbol="SNAPSHOT", last=100., bid=99.99, ask=100.01,
+        asof_utc=datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc),
+    )
+    intents = StrategyRunner().process(
+        strategy_key="statistical_intraday_momentum",
+        watchlist=[
+            eligible_candidate(symbol="BAD", spread=spread),
+            eligible_candidate(symbol="ROUNDED", bid=99.99998, ask=100.00001, spread=0.),
+            eligible_candidate(symbol="SNAPSHOT", spread=spread),
+        ],
+        snapshots={"SNAPSHOT": snapshot},
+        session_label="RTH", timestamp_utc="2026-11-13T16:30:00+00:00",
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["ROUNDED", "SNAPSHOT"]
+    assert "symbol=BAD decision=SKIP reasons=['INVALID_SPREAD']" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("row_type", [dict, SimpleNamespace], ids=["mapping", "object"])
 @pytest.mark.parametrize("changes, reason", [
     ({"rejection_flags": ["MD_STALE"]}, "MD_STALE"),
