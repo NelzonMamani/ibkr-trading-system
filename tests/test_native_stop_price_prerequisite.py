@@ -2013,6 +2013,19 @@ def test_pristine_first_sdk_observed_scope_loss_cannot_rearm(monkeypatch,tmp_pat
     assert no_external_activity==[]
 
 
+def _legacy_wire_recording_client(packets):
+    """Record actual legacy-wire requests from either SDK without a socket."""
+    sdk = EClient(NS(error=lambda *args: pytest.fail("Unexpected synthetic SDK error")))
+    sdk.isConnected = lambda: True
+    sdk.serverVersion_ = 180
+
+    def record(opcode_or_message, message=None):
+        packets.append(opcode_or_message if message is None else f"{opcode_or_message}\0{message}")
+
+    sdk.sendMsg = record
+    return sdk
+
+
 def _pristine_positive_fee_boundary_case(monkeypatch):
     """Fake owners plus actual SDK packets; no Core or child application."""
     import os
@@ -2051,8 +2064,8 @@ def _pristine_positive_fee_boundary_case(monkeypatch):
     context=dict(request_type='ACCOUNT_CURRENCY_STRICT',account_currency_query=query)
     client._request_context_by_req_id={91:context}
     client._request_type_by_req_id={91:'ACCOUNT_CURRENCY_STRICT'}
-    packets=[];sdk=EClient(NS(error=lambda *args:pytest.fail('Unexpected synthetic SDK error')))
-    sdk.isConnected=lambda:True;sdk.serverVersion_=180;sdk.sendMsg=packets.append
+    packets=[]
+    sdk=_legacy_wire_recording_client(packets)
     _NATIVE_LEDGER_READ_ENCODER(sdk,91,'All','$LEDGER');_NATIVE_LEDGER_CANCEL_ENCODER(sdk,91)
     response=dict(account=plan['account'],end_received=True,rows=[
         dict(tag='CashBalance',value='123.45',currency='USD'),dict(tag='AccruedCash',value='0',currency='USD')])
@@ -2636,8 +2649,8 @@ def test_pristine_paper_history_boundary_uses_owned_sdk_request_and_original_bar
             RISK_MAX_POSITION_SIZE=2,ROSS_SYNTHETIC_REQUESTED_BASE_SIZE=8))
         supplied.update(observe_pristine_paper_cycle=True,observe_pristine_paper_partial_accounting=True)
     request=resolve_intraday_timeframe_request(timeframe='10s',requested_bars=10)
-    packets=[];sdk=EClient(NS(error=lambda *args:pytest.fail('Unexpected synthetic SDK error')))
-    sdk.isConnected=lambda:True;sdk.serverVersion_=180;sdk.sendMsg=packets.append
+    packets=[]
+    sdk=_legacy_wire_recording_client(packets)
     contract=Contract();contract.symbol='JPM';contract.conId=123;contract.secType='STK'
     contract.exchange='SMART';contract.currency='USD';contract.localSymbol='JPM'
     _NATIVE_HISTORY_READ_ENCODER(sdk,1007,contract,'',str(request.duration_seconds)+' S',
