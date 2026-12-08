@@ -3695,6 +3695,7 @@ class IbkrClient(EWrapper, EClient):
         snapshot = MarketSnapshot(
             symbol=symbol,
             **fields,
+            con_id=contract.conId,
             bid_size=_clean(ticker.bidSize),
             ask_size=_clean(ticker.askSize),
             last_size=_clean(ticker.lastSize),
@@ -3721,6 +3722,7 @@ class IbkrClient(EWrapper, EClient):
         snapshot = self.get_market_snapshot(symbol)
         return MarketDataSnapshot(
             symbol=symbol,
+            con_id=snapshot.con_id,
             bid=snapshot.bid,
             ask=snapshot.ask,
             last=snapshot.last,

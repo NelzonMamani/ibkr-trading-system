@@ -60,6 +60,28 @@ def test_native_snapshot_has_coherent_ross_request_receipts(native, monkeypatch)
     assert evidence["snapshot_receipts"]["request_completed_at_utc"] == NOW.isoformat()
     assert evidence["snapshot_receipts"]["field.last"] == NOW.isoformat()
     assert freshness.evidence_rejection(evidence, now=NOW) is None
+    assert native.snapshot_stock("AEMD").con_id == contract().conId
+
+
+def test_ross_refuses_native_snapshot_from_a_different_resolved_contract(native, monkeypatch, tmp_path):
+    from src.strategies import ross_momentum_strategy_v1 as runtime
+    from test_pr1082_trigger_to_intent_terminal_semantics import _base_strategy, _watchlist_row
+
+    market_time = NOW - timedelta(microseconds=1)
+    install_ticks(native, monkeypatch, market_time)
+    snapshot = native.get_market_snapshot("AEMD")
+    row = dict(_watchlist_row(), symbol="AEMD", con_id=456,
+               quote_evidence=freshness.quote_evidence(market_time, "LAST_TRADE"))
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    monkeypatch.setattr(runtime, "build_runtime_pattern_inputs",
+                        lambda **_: pytest.fail("native quote for the other contract reached setup"))
+
+    assert strategy.process_watchlist(watchlist=[row], snapshots={"AEMD": snapshot}, session_label="RTH_OPEN",
+                                      timestamp_utc=NOW.isoformat(), mode=RunMode.READ_ONLY,
+                                      session_phase="RTH_OPEN") == []
+    assert snapshot.con_id == contract().conId
+    outcome = strategy.last_symbol_terminal_outcomes["AEMD"]
+    assert outcome["outcome"] == "DATA_BLOCKED" and outcome["reason"] == "FOREIGN_QUOTE_SECURITY"
 
 
 def test_future_cache_insertion_and_reuse_are_not_permission(monkeypatch):
