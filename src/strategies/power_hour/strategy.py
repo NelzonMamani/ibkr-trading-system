@@ -14,7 +14,7 @@ from src.core.engines.level_engine import LevelEngine
 from src.core.engines.trigger_engine import TriggerEngine
 from src.domain.market_snapshot import MarketSnapshot
 from src.market_data.session_pct_change import (
-    CoveredOpeningWindow, covered_regular_session_window, normalize_session_label,
+    CoveredOpeningWindow, normalize_session_label,
 )
 from src.models.data_models import PatternResult, TradeIntent
 from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
@@ -25,6 +25,7 @@ from src.strategies.common.candles.functional import average_range
 from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate, aware_time, confirmed_rectangle_break, contiguous_regular_bars,
+    covered_regular_session_window,
     fresh_trigger_bar_end, long_replay_exit_reason, validate_replay_evidence,
 )
 from src.strategies.power_hour.strategy_policy_v2 import POLICY_V2
