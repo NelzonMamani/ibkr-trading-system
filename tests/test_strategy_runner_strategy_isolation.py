@@ -367,3 +367,25 @@ def test_p02_runner_revalidates_matching_snapshot_quote_time(offset, admitted, r
     assert bool(intents) is admitted
     if reason:
         assert f"QUOTE_EVIDENCE_BLOCKED:{reason}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("row_type", [dict, SimpleNamespace])
+@pytest.mark.parametrize("flags", [["MD_STALE"], ["QUOTE_UNAVAILABLE"], True, ["MD_STALE", []]])
+def test_p02_runner_retains_scanner_quote_integrity_refusal(row_type, flags, capsys):
+    configure("statistical_intraday_momentum")
+    bad = row_type(**eligible_candidate(symbol="BAD", con_id=42, data_integrity_flags=flags))
+    clean = row_type(**eligible_candidate(symbol="GOOD", spread=.02, data_integrity_flags=[]))
+    snapshot = MarketSnapshot(
+        symbol="BAD", con_id=42, last=100., bid=99.99, ask=100.01,
+        asof_utc=datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc),
+    )
+
+    intents = StrategyRunner().process(
+        strategy_key="statistical_intraday_momentum", watchlist=[bad, clean],
+        snapshots={"BAD": snapshot}, session_label="RTH",
+        timestamp_utc="2026-11-13T16:30:00+00:00", mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["GOOD"]
+    expected = (f"DATA_QUALITY_BLOCKED:{flags[0]}" if isinstance(flags, list) and len(flags) == 1
+                else "INVALID_DATA_QUALITY_FLAGS")
+    assert expected in capsys.readouterr().out
