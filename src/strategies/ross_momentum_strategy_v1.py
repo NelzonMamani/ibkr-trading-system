@@ -6,7 +6,12 @@ Consumes SignalEvent(s) and emits TradeIntent(s) using teaching-safe rules.
 
 from __future__ import annotations
 
-from src.domain.quote_freshness import evidence_rejection, quote_evidence, selection_quote_evidence
+from src.domain.quote_freshness import (
+    evidence_rejection,
+    quote_evidence,
+    selection_quote_evidence,
+    snapshot_acquisition_rejection,
+)
 
 import json
 from math import isfinite
@@ -737,6 +742,8 @@ class RossMomentumStrategyV1(BaseStrategy):
                         reason = "UNVERIFIED_QUOTE_SECURITY"
                     elif row_con_id is not None and snapshot.con_id is not None and row_con_id != snapshot.con_id:
                         reason = "FOREIGN_QUOTE_SECURITY"
+                    else:
+                        reason = snapshot_acquisition_rejection(snapshot.asof_utc, snapshot.market_timestamp_utc)
                 if reason:
                     _terminal(str(symbol), "DATA_BLOCKED", reason, stage="quote")
                     classification_counts["DATA_BLOCKED"] += 1

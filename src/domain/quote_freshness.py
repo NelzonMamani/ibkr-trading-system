@@ -12,15 +12,19 @@ _TIME_REJECTION_PRIORITY = ('MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNK
 TIME_REJECTIONS = frozenset(_TIME_REJECTION_PRIORITY)
 
 
+def _aware_timestamp(value):
+    stamp = datetime.fromisoformat(value.replace('Z', '+00:00')) if isinstance(value, str) else value
+    if isinstance(stamp, _DATETIME_TYPE) and stamp.tzinfo is not None and stamp.utcoffset() is not None:
+        return stamp
+    raise ValueError('expected a timezone-aware timestamp')
+
+
 def quote_time_rejection(timestamp, source, *, now=None):
     """Return a rejection flag or None for the inclusive [0, maximum age] range."""
     if source != 'LAST_TRADE':
         return 'MD_TIMESTAMP_UNKNOWN'
     try:
-        stamp = (datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-                 if isinstance(timestamp, str) else timestamp)
-        if not isinstance(stamp, _DATETIME_TYPE) or stamp.tzinfo is None or stamp.utcoffset() is None:
-            return 'MD_TIMESTAMP_UNKNOWN'
+        stamp = _aware_timestamp(timestamp)
         age = ((now if now is not None else datetime.now(timezone.utc)) - stamp).total_seconds()
     except (ValueError, TypeError, OverflowError):
         return 'MD_TIMESTAMP_UNKNOWN'
@@ -28,6 +32,20 @@ def quote_time_rejection(timestamp, source, *, now=None):
         return 'MD_TIMESTAMP_FUTURE'
     if age > int(get_config('IBKR_SNAPSHOT_MAX_AGE_SECONDS')):
         return 'MD_STALE'
+    return None
+
+
+def snapshot_acquisition_rejection(acquired_at, market_timestamp):
+    """Require a snapshot to be acquired between its trade and its use."""
+    try:
+        acquisition = _aware_timestamp(acquired_at)
+        trade = _aware_timestamp(market_timestamp)
+        if acquisition > datetime.now(timezone.utc):
+            return 'MD_SNAPSHOT_ASOF_FUTURE'
+        if acquisition < trade:
+            return 'MD_SNAPSHOT_ASOF_BEFORE_TRADE'
+    except (ValueError, TypeError, OverflowError):
+        return 'MD_SNAPSHOT_ASOF_UNKNOWN'
     return None
 
 
