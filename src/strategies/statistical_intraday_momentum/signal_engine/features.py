@@ -136,6 +136,29 @@ def _context_identity(identity):
     return tuple(identity[key] for key in ("con_id", "symbol", "sec_type", "currency"))
 
 
+def validate_quote_acquisition_clock(quote: Mapping, *, assessed_at: datetime) -> None:
+    """Check that the market timestamp and receipts agree with the acquisition and decision clocks."""
+    quote_asof = _context_utc(quote["asof_utc"])
+    if quote_asof > assessed_at:
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    field_receipts = quote["field_received_at_utc"]
+    if not isinstance(field_receipts, Mapping):
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    request_started_at = quote["request_started_at_utc"]
+    request_completed_at = quote["request_completed_at_utc"]
+    started_at = _context_utc(request_started_at) if request_started_at is not None else None
+    completed_at = _context_utc(request_completed_at) if request_completed_at is not None else quote_asof
+    callback_receipts = [_context_utc(quote[name]) for name in (
+        "snapshot_completed_at_utc", "received_at_utc", "market_data_type_received_at_utc",
+    ) if quote[name] is not None]
+    callback_receipts.extend(_context_utc(value) for value in field_receipts.values())
+    market_time = _context_utc(quote["market_timestamp_utc"])
+    if (not market_time <= completed_at <= quote_asof or (started_at is not None and started_at > completed_at)
+            or any((started_at is not None and stamp < started_at) or stamp > completed_at
+                   for stamp in callback_receipts)):
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+
+
 def _completed_context_values(source, *, assessed_at):
     from src.market_data.session_pct_change import covered_opening_window
     from src.domain.quote_freshness import quote_evidence, evidence_rejection
@@ -196,25 +219,7 @@ def _completed_context_values(source, *, assessed_at):
     if evidence_rejection(quote_evidence(quote["market_timestamp_utc"], quote["timestamp_source"],
                                         quote["data_quality_flags"]), now=now):
         raise CompletedContextError("QUOTE_TIME_REJECTED")
-    quote_asof = _context_utc(quote["asof_utc"])
-    if quote_asof > now:
-        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
-    field_receipts = quote["field_received_at_utc"]
-    if not isinstance(field_receipts, Mapping):
-        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
-    request_started_at = quote["request_started_at_utc"]
-    request_completed_at = quote["request_completed_at_utc"]
-    started_at = _context_utc(request_started_at) if request_started_at is not None else None
-    completed_at = _context_utc(request_completed_at) if request_completed_at is not None else quote_asof
-    callback_receipts = [_context_utc(quote[name]) for name in (
-        "snapshot_completed_at_utc", "received_at_utc", "market_data_type_received_at_utc",
-    ) if quote[name] is not None]
-    callback_receipts.extend(_context_utc(value) for value in field_receipts.values())
-    market_time = _context_utc(quote["market_timestamp_utc"])
-    if (not market_time <= completed_at <= quote_asof or (started_at is not None and started_at > completed_at)
-            or any((started_at is not None and stamp < started_at) or stamp > completed_at
-                   for stamp in callback_receipts)):
-        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    validate_quote_acquisition_clock(quote, assessed_at=now)
     last, bid, ask = (_context_number(quote[key], positive=True) for key in ("last", "bid", "ask"))
     volume = _context_number(quote["volume"])
     if bid > ask:

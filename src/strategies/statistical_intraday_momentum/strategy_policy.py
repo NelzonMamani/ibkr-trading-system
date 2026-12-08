@@ -20,6 +20,7 @@ from src.strategies.ross_momentum.strategy_policy import (
     UniverseSource,
     UniverseSpec as RossUniverseSpec,
 )
+from src.strategies.statistical_intraday_momentum.signal_engine.features import validate_quote_acquisition_clock
 
 
 @dataclass(frozen=True)
@@ -214,6 +215,10 @@ def decide_trade_intent(
             )
             if rejection:
                 return None, [f"QUOTE_EVIDENCE_BLOCKED:{rejection}"]
+            try:
+                validate_quote_acquisition_clock(vars(snapshot), assessed_at=assessed_at)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None, ["QUOTE_EVIDENCE_BLOCKED:QUOTE_ACQUISITION_CLOCK_CONFLICT"]
 
     last_price = snapshot.last if snapshot is not None else candidate.last_price
     if last_price is None:
