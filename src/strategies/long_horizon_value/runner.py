@@ -10,7 +10,7 @@ from typing import Iterable
 
 from src.config.runtime_config import RunMode
 from src.models.data_models import TradeIntent
-from src.strategies.long_horizon_value.contracts.watchlist import watchlist_symbol_value
+from src.strategies.long_horizon_value.contracts.watchlist import normalize_watchlist_symbol, watchlist_symbol_value
 from src.strategies.long_horizon_value.strategy_policy_v2 import POLICY_V2
 from src.strategies.long_horizon_value.valuation_engine import ValuationSnapshot, compute_valuation_snapshot
 
@@ -222,9 +222,8 @@ class LongHorizonValueRunner:
             symbol = self._symbol_of(row)
             if not symbol:
                 continue
-            normalized = symbol.upper()
-            if normalized not in watchlist_symbols:
-                watchlist_symbols.append(normalized)
+            if symbol not in watchlist_symbols:
+                watchlist_symbols.append(symbol)
 
         snapshots_by_symbol: dict[str, ValuationSnapshot | None] = {}
         for symbol in watchlist_symbols:
@@ -252,7 +251,7 @@ class LongHorizonValueRunner:
             if action not in {"BUY", "ADD"}:
                 continue
 
-            symbol = str(getattr(intent, "symbol", "") or "").upper()
+            symbol = self._symbol_of(intent)
             if not symbol:
                 continue
 
@@ -377,7 +376,7 @@ class LongHorizonValueRunner:
     @staticmethod
     def _symbol_of(row: object) -> str | None:
         symbol = row.get("symbol") if isinstance(row, dict) else getattr(row, "symbol", None)
-        return symbol if isinstance(symbol, str) and symbol.strip() else None
+        return normalize_watchlist_symbol(symbol) or None
 
     @staticmethod
     def _resolve_intent_action(intent: TradeIntent) -> str:

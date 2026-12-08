@@ -117,10 +117,11 @@ def test_runner_preview_applies_existing_weight_regardless_of_symbol_case(symbol
     assert snapshot["proposed_tranche_weight"] == pytest.approx(.01)
 
 
-def test_runner_preview_reports_ambiguous_existing_symbol_weight_without_sizing():
+@pytest.mark.parametrize("alias", ["aapl", " aapl "])
+def test_runner_preview_reports_ambiguous_existing_symbol_weight_without_sizing(alias):
     result = LongHorizonValueRunner().run({
         "mode": "SIM", "watchlist": [{"symbol": "AAPL"}], "conviction_tier": "A",
-        "existing_position_weight": {"AAPL": .07, "aapl": 0.0},
+        "existing_position_weight": {"AAPL": .07, alias: 0.0},
     })
 
     assert result["trade_intents"] == []
@@ -152,10 +153,11 @@ def test_runner_preview_applies_conviction_tier_regardless_of_symbol_case(symbol
     assert snapshot["proposed_tranche_weight"] == pytest.approx(.015)
 
 
-def test_runner_preview_reports_ambiguous_symbol_conviction_without_sizing():
+@pytest.mark.parametrize("alias", ["aapl", " aapl "])
+def test_runner_preview_reports_ambiguous_symbol_conviction_without_sizing(alias):
     result = LongHorizonValueRunner().run({
         "mode": "SIM", "watchlist": [{"symbol": "AAPL"}],
-        "conviction_tier": {"AAPL": "A", "aapl": "C"},
+        "conviction_tier": {"AAPL": "A", alias: "C"},
     })
 
     assert result["trade_intents"] == []

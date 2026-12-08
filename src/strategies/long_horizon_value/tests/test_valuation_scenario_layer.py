@@ -201,9 +201,10 @@ def test_runner_preserves_finite_diagnostics_and_reports_unknown_unsupplied_pric
     assert result["trade_intents"] == []
 
 
-def test_valuation_maps_bind_to_the_same_canonical_watchlist_symbol():
+@pytest.mark.parametrize("symbol", ["AaPl", " AaPl "])
+def test_valuation_maps_bind_to_the_same_canonical_watchlist_symbol(symbol):
     result = LongHorizonValueRunner().run({
-        "watchlist": [{"symbol": "AaPl"}, {"symbol": "AAPL"}],
+        "watchlist": [{"symbol": symbol}, {"symbol": "AAPL"}],
         "mode": "SIM",
         "session_label": "CLOSED",
         "price_by_symbol": {"aapl": 100.},
@@ -216,11 +217,13 @@ def test_valuation_maps_bind_to_the_same_canonical_watchlist_symbol():
     assert snapshots[0]["symbol"] == "AAPL"
     assert snapshots[0]["price"] == 100.
     assert snapshots[0]["buy_gate_passed"] is True
+    assert not any(report["status"] == "VALUATION_DATA_MISSING" for report in result["reports"])
     assert result["trade_intents"] == []
 
 
 @pytest.mark.parametrize("field", ["price_by_symbol", "last_price_by_symbol", "intrinsic_value_by_symbol"])
-def test_valuation_maps_refuse_conflicting_case_aliases(field):
+@pytest.mark.parametrize("alias", ["aapl", " aapl "])
+def test_valuation_maps_refuse_conflicting_case_aliases(field, alias):
     intrinsic = {"BASE": 140., "BEAR": 100., "BULL": 180.}
     context = {
         "watchlist": [{"symbol": "AAPL"}],
@@ -230,10 +233,10 @@ def test_valuation_maps_refuse_conflicting_case_aliases(field):
         "scenario_weights": {"BASE": .5, "BEAR": .25, "BULL": .25},
     }
     if field == "intrinsic_value_by_symbol":
-        context[field]["aapl"] = {"BASE": 90., "BEAR": 80., "BULL": 100.}
+        context[field][alias] = {"BASE": 90., "BEAR": 80., "BULL": 100.}
         context["price_by_symbol"] = {"AAPL": 100.}
     else:
-        context[field] = {"AAPL": 100., "aapl": 150.}
+        context[field] = {"AAPL": 100., alias: 150.}
 
     result = LongHorizonValueRunner().run(context)
 
