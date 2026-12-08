@@ -82,6 +82,23 @@ def test_missing_intrinsic_data_emits_report_without_crash() -> None:
     assert any(r.get("status") == "VALUATION_DATA_MISSING" and r.get("symbol") == "AAPL" for r in reports)
 
 
+@pytest.mark.parametrize("mode", ["SIM", "PAPER"])
+def test_preview_reports_missing_valuation_once_per_symbol(mode):
+    result = LongHorizonValueRunner().run({
+        "watchlist": [{"symbol": "AAPL"}, {"symbol": "aapl"}, {"symbol": "MSFT"}],
+        "mode": mode,
+        "session_label": "CLOSED",
+        "intrinsic_value_by_symbol": {"MSFT": {"BASE": 120., "BEAR": 110., "BULL": 130.}},
+        "price_by_symbol": {"MSFT": 100.},
+    })
+
+    missing = [row for row in result["reports"] if row["status"] == "VALUATION_DATA_MISSING"]
+    assert [row["symbol"] for row in missing] == ["AAPL"]
+    snapshots = [row for row in result["reports"] if row["status"] == "VALUATION_SCENARIO_SNAPSHOT"]
+    assert [row["symbol"] for row in snapshots] == ["MSFT"]
+    assert result["trade_intents"] == []
+
+
 def test_buy_intent_gets_valuation_fields() -> None:
     runner = LongHorizonValueRunner()
     intents, _ = runner._apply_valuation_scenario_layer(
