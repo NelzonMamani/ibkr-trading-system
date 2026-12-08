@@ -266,15 +266,6 @@ class CoveredOpeningWindow:
 
 
 def covered_opening_window(now: datetime, *, override_phase=None) -> CoveredOpeningWindow | None:
-    return _covered_session_window(now, override_phase=override_phase, opening_only=True)
-
-
-def covered_regular_session_window(now: datetime, *, override_phase=None) -> CoveredOpeningWindow | None:
-    """Return the reviewed open and close during the current regular session."""
-    return _covered_session_window(now, override_phase=override_phase, opening_only=False)
-
-
-def _covered_session_window(now: datetime, *, override_phase, opening_only: bool) -> CoveredOpeningWindow | None:
     """Fail closed on missing coverage, conflicts, overrides or actual phase.
 
     The finite explicit date map supplies completeness; weekdays alone never do.
@@ -347,8 +338,7 @@ def _covered_session_window(now: datetime, *, override_phase, opening_only: bool
         if parsed[today].get("status") != "OPEN":
             return None
         phase = resolve_market_session_context(now).phase
-        allowed_phases = {"PRE", "RTH_OPEN"} if opening_only else {"RTH_OPEN", "RTH_MID", "RTH_LATE"}
-        if phase not in allowed_phases:
+        if phase not in {"PRE", "RTH_OPEN"}:
             return None
         def utc(day, clock):
             return datetime.combine(day, time.fromisoformat(clock), _NY_TZ).astimezone(timezone.utc)
@@ -356,9 +346,7 @@ def _covered_session_window(now: datetime, *, override_phase, opening_only: bool
         boundaries = dict(pre_start=utc(today, row["pre_start"]), current_open=utc(today, row["rth_open"]),
                           opening_end=utc(today, row["opening_end"]), current_close=utc(today, row["rth_close"]),
                           previous_close=utc(prior, parsed[prior]["rth_close"]))
-        start = boundaries["pre_start" if opening_only else "current_open"]
-        end = boundaries["opening_end" if opening_only else "current_close"]
-        if not start <= now < end:
+        if not boundaries["pre_start"] <= now < min(boundaries["opening_end"], boundaries["current_close"]):
             return None
         # Dynamic configuration must not change during this authority read.
         if (get_config("SESSION_PHASE_OVERRIDE") or any(os.getenv(key, "").strip() for key in ("FORCE_SESSION", "SESSION_OVERRIDE", "MARKET_SESSION_OVERRIDE"))
