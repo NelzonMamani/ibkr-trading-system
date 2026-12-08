@@ -3586,12 +3586,24 @@ def test_pristine_fresh_process_pmh_protective_fill_reaches_canonical_daily_loss
     import json,shutil
     from datetime import timedelta
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts["config"]["DAILY_RISK_MAX_LOSS_AMOUNT"] = .20
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path, loss_limit=.20)
     protective=facts['paper_cycle_steps'][3]['executions'][0]
-    database=tmp_path/'pristine-protective-loss.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-protective-loss-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-protective-loss-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-protective-loss.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-protective-loss-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-protective-loss-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception',
         'cycle_exception','stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -3602,7 +3614,12 @@ def test_pristine_fresh_process_pmh_protective_fill_reaches_canonical_daily_loss
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations, summary
     assert not report.get('capital_enrollment_attempts'),summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     dispatches=report['synthetic_memory_dispatches']
@@ -3621,8 +3638,10 @@ def test_pristine_fresh_process_pmh_protective_fill_reaches_canonical_daily_loss
     assert len(report['execution_results'])==1
     admitted=[row for row in report['risk_evaluations'] if row['decision']['allowed']]
     assert len(admitted)==1 and admitted[0]['decision']['max_position_size']==1
-    assert all(row['decision']['reason_code'] in {'ROSS_BLOCK_COOLDOWN_ACTIVE','ROSS_BLOCK_MAX_ATTEMPTS'}
-        for row in report['risk_evaluations'] if not row['decision']['allowed'])
+    refusal_reasons = ({"RISK_PROFILE_SCALING_DISABLED"} if official
+                       else {"ROSS_BLOCK_COOLDOWN_ACTIVE", "ROSS_BLOCK_MAX_ATTEMPTS"})
+    assert all(row["decision"]["reason_code"] in refusal_reasons
+               for row in report["risk_evaluations"] if not row["decision"]["allowed"])
     for cycle in (ack,filled,protected):
         decision=cycle['daily_risk']['decision']
         assert decision is not None and decision['status']=='ALLOW',cycle['daily_risk']
@@ -3700,18 +3719,30 @@ def test_pristine_fresh_process_pmh_positive_fees_reach_actual_core_net_veto(
     """Separate positive-fee proof; shares the actual five-cycle GROSS tape."""
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,loss_limit=.26)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts["config"]["DAILY_RISK_MAX_LOSS_AMOUNT"] = .26
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path, loss_limit=.26)
     facts['observe_pristine_paper_positive_fee_feedback']=True
-    facts['paper_currency_response']=dict(account='SYNTHETIC_TEST',end_received=True,rows=[
+    facts['paper_currency_response']=dict(account=facts['account'],end_received=True,rows=[
         dict(tag='CashBalance',value='123.45',currency='USD'),
         dict(tag='AccruedCash',value='0',currency='USD')])
     steps=facts['paper_cycle_steps']
     steps[1]['commissions']=[dict(leg='entry',execId='pristine-loss-entry',commission=.01,currency='USD')]
     steps[3]['commissions']=[dict(leg='stop',execId='pristine-loss-stop',commission=.02,currency='USD')]
-    database=tmp_path/'pristine-positive-fee-net.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-positive-fee-net-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-positive-fee-net-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-positive-fee-net.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-positive-fee-net-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-positive-fee-net-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception',
         'cycle_exception','stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -3722,7 +3753,12 @@ def test_pristine_fresh_process_pmh_positive_fees_reach_actual_core_net_veto(
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations, summary
     assert not report.get('capital_enrollment_attempts'),summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     dispatches=report['synthetic_memory_dispatches']
@@ -3773,7 +3809,7 @@ def test_pristine_fresh_process_pmh_positive_fees_reach_actual_core_net_veto(
         assert feedback['states'][root]['state']=='COMPLETE'
         assert len(feedback['evidence'])==1 and feedback['evidence'][0]['matched_current_basis'] is True
         evidence=feedback['evidence'][0]
-        assert evidence['root_order_id']==root and evidence['account']=='SYNTHETIC_TEST' and evidence['currency']=='USD'
+        assert evidence['root_order_id']==root and evidence['account']==facts['account'] and evidence['currency']=='USD'
         assert evidence['gross_realized_pnl']==pytest.approx(-.25) and evidence['total_commission']==pytest.approx(.03)
         assert set(evidence['execution_ids'])=={'pristine-loss-entry','pristine-loss-stop'}
         charges=feedback['covered_charges']
@@ -3798,7 +3834,7 @@ def test_pristine_fresh_process_pmh_positive_fees_reach_actual_core_net_veto(
         assert len(rows)==3 and len(financial)==2 and len(auxiliary)==1
         assert {row['execution_id'] for row in financial}==set(evidence['execution_ids'])
         audit=json.loads(auxiliary[0]['payload_json'])['native_roundtrip_fee']
-        assert audit['account']=='SYNTHETIC_TEST' and audit['currency']=='USD'
+        assert audit['account']==facts['account'] and audit['currency']=='USD'
         assert audit['total_commission']==pytest.approx(.03) and set(audit['basis_event_ids'])=={row['event_id'] for row in financial}
         assert audit['account_currency_observation']['source']=='IBKR_ACCOUNT_SUMMARY_LEDGER'
         assert audit['account_currency_observation']['client_id']==999 and audit['account_currency_observation']['connection_epoch']==0
