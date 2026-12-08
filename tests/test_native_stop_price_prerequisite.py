@@ -62,7 +62,12 @@ def prepare_revision(reassessment,monkeypatch,tmp_path,capsys):
     return h,request,life,rule,contract,proposal,quote,decision,guard
 
 
-@pytest.mark.skipif(version("ibapi") != "9.81.1.post1", reason="legacy synthetic multi-unit fixture")
+legacy_joined_revision = pytest.mark.skipif(
+    version("ibapi") != "9.81.1.post1", reason="legacy synthetic multi-unit fixture",
+)
+
+
+@legacy_joined_revision
 def test_joined_core_native_stop_revision_retains_original_basis(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
     engine=h.core.execution_engine;parent=h.failure_owner
@@ -100,6 +105,7 @@ def test_official_sdk_refuses_legacy_joined_stop_fixture_before_transport(
     assert no_external_activity == []
 
 
+@legacy_joined_revision
 @pytest.mark.parametrize('fault',['same','widen','cross_bid','wrong_route','conflicting_rule','stale_rule','old_price','unknown','rejected','stale_final','incomplete','epoch','fill_before_write','fill_during_write','persistence'])
 def test_revision_boundaries_quarantine_without_retry(reassessment,monkeypatch,tmp_path,capsys,no_external_activity,fault):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
@@ -162,6 +168,7 @@ def test_revision_boundaries_quarantine_without_retry(reassessment,monkeypatch,t
     assert no_external_activity==[]
 
 
+@legacy_joined_revision
 def test_flat_precedes_explicit_prerequisite(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
     fill_unit_ids(h,life,capsys,[row.orderId for row in list(h.native_open_orders)])
@@ -198,6 +205,7 @@ def bind_native_price_rule(h,monkeypatch,*,query=True,bands=((0,.01),)):
     return rule,contract
 
 
+@legacy_joined_revision
 def test_pending_revision_excludes_preapproved_profit_action(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
     engine=h.core.execution_engine;parent=h.failure_owner
@@ -222,6 +230,7 @@ def test_pending_revision_excludes_preapproved_profit_action(reassessment,monkey
     assert len(h.unit_writes)==4 and all(native.orderType=='STP' for _,native in h.unit_writes)
 
 
+@legacy_joined_revision
 @pytest.mark.parametrize('tamper',['request','ownership','role','amendment','entry_average','root_reservation','child_reservation'])
 def test_blocking_inventory_cannot_change_sealed_authority(reassessment,monkeypatch,tmp_path,capsys,no_external_activity,tamper):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
@@ -245,6 +254,7 @@ def test_blocking_inventory_cannot_change_sealed_authority(reassessment,monkeypa
     assert not h.unit_writes and not h.unit_wires and engine._native_quarantined
 
 
+@legacy_joined_revision
 def test_original_truth_clock_cannot_be_renewed(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     from datetime import timedelta
     from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
@@ -257,6 +267,7 @@ def test_original_truth_clock_cannot_be_renewed(reassessment,monkeypatch,tmp_pat
     assert not h.unit_writes
 
 
+@legacy_joined_revision
 def test_confirmed_revision_is_durable_but_fresh_process_cannot_resume(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     import os,subprocess,sys
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
@@ -317,6 +328,7 @@ def test_natural_adapter_pins_exact_id_before_any_scanner_io(monkeypatch):
     assert called==[71]
 
 
+@legacy_joined_revision
 def test_late_old_price_invalidates_current_certificate(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
     engine=h.core.execution_engine
@@ -334,6 +346,7 @@ def test_late_old_price_invalidates_current_certificate(reassessment,monkeypatch
     assert len(h.unit_writes)==4
 
 
+@legacy_joined_revision
 def test_equal_reentrant_proposal_cannot_replace_owned_reservation(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     from src.adapters.brokers.ibkr.ibkr_client import NativePriceRule
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
@@ -354,6 +367,7 @@ def test_equal_reentrant_proposal_cannot_replace_owned_reservation(reassessment,
     assert len(h.unit_writes)==len(h.unit_wires)==4
 
 
+@legacy_joined_revision
 def test_already_entered_profit_rechecks_pending_revision_at_final_write(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
     engine=h.core.execution_engine;parent=h.failure_owner
