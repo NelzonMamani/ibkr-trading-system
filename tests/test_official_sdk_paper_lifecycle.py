@@ -6,9 +6,11 @@ Only its external memory exchange is adapted to the official SDK transport
 signature and public decoder. Every network entry remains denied by the same
 fresh-process guard. These are synthetic compatibility proofs, not readiness.
 """
+from contextlib import closing
 from importlib.metadata import version
 import json
 import shutil
+import sqlite3
 
 import pytest
 
@@ -272,10 +274,7 @@ def _ordinary_facts(reassessment, monkeypatch, tmp_path, *, release=True, candid
     return facts
 
 
-def test_official_sdk_pmh_restart_keeps_owned_protection_quarantined(
-        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
-    import test_startup_recovery_and_stop_protection as joined
-
+def _seed_official_pmh_protected_restart(reassessment, monkeypatch, tmp_path, runtime_schema_template):
     facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
     # Stop the existing tape at its protected repeat, before the stop fills.
     facts.pop("observe_pristine_paper_loss_feedback")
@@ -303,13 +302,27 @@ def test_official_sdk_pmh_restart_keeps_owned_protection_quarantined(
         "orderState": open_stop["orderState"],
     }
 
+    inputs = dict(now=protected_step["now"], account=entry["account"], client_id=position_client_id,
+                  positions=[position], open_orders=[inventory], cycles=2, config=facts["config"])
+    return original, root, inputs
+
+
+def test_official_sdk_pmh_restart_keeps_owned_protection_quarantined(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, protected_inputs = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+    )
     restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
-    for name, positions, orders in (("protected", [position], [inventory]), ("flat", [], [])):
+    for name, positions, orders in (
+        ("protected", protected_inputs["positions"], protected_inputs["open_orders"]),
+        ("flat", [], []),
+    ):
         database = tmp_path / f"restart-{name}.sqlite3"
         shutil.copyfile(tmp_path / "official-ordinary.sqlite3", database)
-        inputs = dict(now=protected_step["now"], account=entry["account"], client_id=position_client_id,
-                      positions=positions, open_orders=orders, cycles=2,
-                      inspect_committed_accounting=True, config=facts["config"])
+        inputs = dict(protected_inputs, positions=positions, open_orders=orders,
+                      inspect_committed_accounting=True)
         path = tmp_path / f"restart-{name}.json"
         path.write_text(json.dumps(inputs), encoding="utf-8")
         with monkeypatch.context() as restart_patch:
@@ -343,6 +356,79 @@ def test_official_sdk_pmh_restart_keeps_owned_protection_quarantined(
         assert supervisor["returncode"] == 0 and supervisor["reaped"] and supervisor["pipes_closed"], summary
         assert not supervisor["timed_out"] and not report["cleanup"]["live_threads"], summary
     assert no_external_activity == []
+
+
+@pytest.mark.parametrize("raw", ["{not-json", "null", "[]", "42", "{}"],
+                         ids=["invalid-json", "null", "list", "scalar", "empty-object"])
+def test_official_sdk_pmh_corrupt_restart_preserves_unresolved_order_state(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity, raw):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, inputs = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+    )
+    seed = tmp_path / "official-ordinary.sqlite3"
+    seed_bytes = seed.read_bytes()
+    database = tmp_path / "corrupt-copy.sqlite3"
+    shutil.copyfile(seed, database)
+    state_id = "execution.native_orders.v1:PAPER"
+    read_state = "SELECT reason FROM position_lifecycle_transitions WHERE transition_id=?"
+    with closing(sqlite3.connect(database)) as db, db:
+        stored, = db.execute(read_state, (state_id,)).fetchone()
+        assert root in json.loads(stored)["orders"]
+        assert db.execute(
+            "UPDATE position_lifecycle_transitions SET reason=? WHERE transition_id=?", (raw, state_id),
+        ).rowcount == 1
+
+    path = tmp_path / "corrupt-facts.json"
+    path.write_text(json.dumps(inputs), encoding="utf-8")
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    with monkeypatch.context() as restart_patch:
+        restart_patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+        report = joined.run_native_core_cold_start(database, path, tmp_path / "corrupt-child")
+    summary = {key: report.get(key) for key in (
+        "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor")}
+    supervisor = report["supervisor"]
+    assert supervisor["distinct_process"] and supervisor["child_pid_matched"]
+    assert supervisor["child_parent_matched"] and supervisor["reaped"] and supervisor["pipes_closed"]
+    assert supervisor["returncode"] == 0 and not supervisor["timed_out"], summary
+    assert report["constructor_count"] == 1 and not report.get("harness_exception"), summary
+    assert not report.get("cycle_exception") and not report.get("snapshot_exception"), summary
+    assert report["initial_external_scope"]["account"] == inputs["account"]
+    assert not report["sdk_attempts"] and not report["wire_attempts"] and not report["network_attempts"]
+    assert not report["official_encoded_orders"] and not report["cached_order_status_reads"]
+    assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+    assert not report.get("registry")
+    assert not report["cleanup"]["live_threads"] and no_external_activity == []
+
+    if raw == "{}":
+        assert report["constructor_complete"] and not report.get("constructor_exception"), summary
+        assert len(report["cycles"]) == 2 and all(not cycle["result"] for cycle in report["cycles"])
+        for state in (report["after_constructor"], report["after_cycle"]):
+            assert state["startup_recovery_state"] == "RECOVERY_FAILED"
+            assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+            assert not state["native_orders"] and not state["post_fill"] and not state["registry"]
+        assert report["native_before"] == report["native_after_constructor"] == report["native_after_cycle"] == {}
+    else:
+        assert not report["constructor_complete"] and not report["cycle_attempted"], summary
+        assert report["cycles"] == [] and "after_constructor" not in report
+        error = report["constructor_exception"]
+        assert "fetch_management_state" in error["traceback"], summary
+        if raw == "{not-json":
+            assert error["type"] == "JSONDecodeError", summary
+        else:
+            assert error["type"] == "ValueError" and error["message"] == "MANAGEMENT_STATE_NOT_OBJECT", summary
+
+    records = report["database_before"]["position_lifecycle_transitions"]
+    corrupt_record, = [record for record in records if record["transition_id"] == state_id]
+    assert corrupt_record["reason"] == raw
+    assert report["database_final"]["position_lifecycle_transitions"] == records
+    for table in ("trade_lifecycle_trades", "trade_lifecycle_events"):
+        assert original["database_final"][table] == report["database_before"][table] == report["database_final"][table]
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute(read_state, (state_id,)).fetchone() == (raw,)
+    assert seed.read_bytes() == seed_bytes
+
 
 
 @pytest.mark.parametrize("stop_observation", [
