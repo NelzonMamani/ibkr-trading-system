@@ -8,7 +8,8 @@ from src.config.config_resolver import get_config
 
 _DATETIME_TYPE = datetime
 
-TIME_REJECTIONS = frozenset({'MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNKNOWN'})
+_TIME_REJECTION_PRIORITY = ('MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNKNOWN')
+TIME_REJECTIONS = frozenset(_TIME_REJECTION_PRIORITY)
 
 
 def quote_time_rejection(timestamp, source, *, now=None):
@@ -32,8 +33,26 @@ def quote_time_rejection(timestamp, source, *, now=None):
 
 def quote_evidence(timestamp, source, flags=()):
     # Historical rejection stays attached even if a later clock would admit it.
-    return {'timestamp_utc': timestamp.isoformat() if isinstance(timestamp, _DATETIME_TYPE) else timestamp, 'timestamp_source': source,
-            'rejection_flags': sorted(TIME_REJECTIONS.intersection(flags or ()))}
+    retained = ['MD_TIMESTAMP_UNKNOWN']
+    if _valid_flag_collection(flags):
+        retained = sorted(TIME_REJECTIONS.intersection(flags or ()))
+    return {
+        'timestamp_utc': timestamp.isoformat() if isinstance(timestamp, _DATETIME_TYPE) else timestamp,
+        'timestamp_source': source,
+        'rejection_flags': retained,
+    }
+
+
+def _valid_flag_collection(flags):
+    return flags is None or (
+        isinstance(flags, (list, tuple, set, frozenset)) and all(isinstance(flag, str) for flag in flags)
+    )
+
+
+def _retained_time_rejection(flags):
+    if not _valid_flag_collection(flags):
+        return 'MD_TIMESTAMP_UNKNOWN'
+    return next((flag for flag in _TIME_REJECTION_PRIORITY if flag in (flags or ())), None)
 
 
 def evidence_rejection(evidence, *, now=None):
@@ -42,8 +61,7 @@ def evidence_rejection(evidence, *, now=None):
     current = quote_time_rejection(evidence.get('timestamp_utc'), evidence.get('timestamp_source'), now=now)
     if current:
         return current
-    return next((flag for flag in ('MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNKNOWN')
-                 if flag in (evidence.get('rejection_flags') or ())), None)
+    return _retained_time_rejection(evidence.get('rejection_flags'))
 
 
 def selection_quote_evidence(row, snapshot=None):
@@ -92,8 +110,7 @@ def ross_intent_quote_rejection(intent, mode):
         return None
     if str(getattr(intent, 'strategy_name', '')).lower() not in {'rossmomentumstrategyv1', 'ross_momentum', 'rossmomentumstrategy'}:
         return None
-    flags = getattr(intent, 'data_quality_flags', ()) or ()
-    retained = next((flag for flag in ('MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNKNOWN') if flag in flags), None)
+    retained = _retained_time_rejection(getattr(intent, 'data_quality_flags', None))
     if retained:
         return retained
     evidence = getattr(intent, 'quote_evidence', None)

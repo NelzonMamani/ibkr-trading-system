@@ -423,6 +423,28 @@ def test_explicit_future_rejection_flag_cannot_be_bypassed_by_current_time():
     assert freshness.ross_intent_quote_rejection(intent, RunMode.PAPER) == 'MD_TIMESTAMP_FUTURE'
 
 
+@pytest.mark.parametrize("flags", [True, 0, "NO_REJECTION", {"NO_REJECTION": True}, [False]])
+def test_malformed_retained_flags_refuse_row_without_blocking_good_candidate(flags):
+    valid = freshness.quote_evidence(NOW.isoformat(), "LAST_TRADE")
+    malformed = NS(symbol="BAD", quote_evidence=dict(valid, rejection_flags=flags))
+    good = NS(symbol="GOOD", quote_evidence=valid)
+    reasons = {}
+
+    assert freshness.filter_quote_rows([malformed, good], stage="setup_handoff", rejection_reasons=reasons) == [good]
+    assert reasons == {"BAD": "MD_TIMESTAMP_UNKNOWN"}
+
+
+@pytest.mark.parametrize("flags", [True, 0, "NO_REJECTION", {"NO_REJECTION": True}, [False]])
+def test_ross_intent_and_snapshot_refuse_malformed_quality_flags(flags):
+    valid = freshness.quote_evidence(NOW.isoformat(), "LAST_TRADE")
+    intent = NS(symbol="BAD", strategy_name="ross_momentum", data_quality_flags=flags,
+                quote_evidence={"selection": valid, "snapshot": None})
+
+    assert freshness.ross_intent_quote_rejection(intent, RunMode.PAPER) == "MD_TIMESTAMP_UNKNOWN"
+    snapshot = freshness.quote_evidence(NOW.isoformat(), "LAST_TRADE", flags)
+    assert freshness.evidence_rejection(snapshot) == "MD_TIMESTAMP_UNKNOWN"
+
+
 def test_clock_advancement_during_native_acquisition_is_not_future(native, monkeypatch, clock):
     # Synthetic causal check: broker trade is later than request start, earlier
     # than acquisition completion. The current owner must use its later clock.
