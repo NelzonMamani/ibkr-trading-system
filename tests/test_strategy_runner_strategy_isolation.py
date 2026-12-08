@@ -231,3 +231,33 @@ def test_p02_malformed_quality_flags_refuse_without_aborting_next_symbol(owner, 
     )
     assert [intent.symbol for intent in intents] == ["GOOD"]
     assert "INVALID_DATA_QUALITY_FLAGS" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("candidate_id, snapshot_id, admitted", [
+    (42, None, False),
+    (None, 42, False),
+    (42, 42.0, False),
+    (1, True, False),
+    (0, 0, False),
+    ("42", "42", False),
+    (42, 42, True),
+    (None, None, True),
+])
+def test_p02_runner_binds_snapshot_to_candidate_contract(
+    candidate_id, snapshot_id, admitted, capsys,
+):
+    configure("statistical_intraday_momentum")
+    snapshot = MarketSnapshot(
+        symbol="TEST", con_id=snapshot_id, last=110., bid=109.99, ask=110.01,
+        asof_utc=datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc),
+    )
+    intents = StrategyRunner().process(
+        strategy_key="statistical_intraday_momentum",
+        watchlist=[eligible_candidate(con_id=candidate_id), eligible_candidate(symbol="NEXT")],
+        snapshots={"TEST": snapshot},
+        session_label="RTH", timestamp_utc="2026-11-13T16:30:00+00:00",
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == (["TEST", "NEXT"] if admitted else ["NEXT"])
+    if not admitted:
+        assert "UNVERIFIED_QUOTE_SECURITY" in capsys.readouterr().out
