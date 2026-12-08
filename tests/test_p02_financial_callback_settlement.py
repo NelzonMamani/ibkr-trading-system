@@ -1,6 +1,7 @@
 """Actual callback/retained-owner settlement; never P02 entry permission."""
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from importlib.metadata import version
 from types import SimpleNamespace as NS
 
 import pytest
@@ -8,7 +9,6 @@ from ibapi.contract import Contract
 from ibapi.execution import Execution
 from ibapi.order import Order
 from ibapi.order_state import OrderState
-from ibapi.commission_report import CommissionReport
 
 from src.brokers.base_broker import BrokerOrderRequest
 from src.core.active_trade_registry import ActiveTradeRegistry
@@ -21,6 +21,7 @@ from src.execution.trade_management_engine import TradeManagementEngine
 from src.models.execution_result import ExecutionResult
 from src.core.engines.trade_lifecycle_engine import NativeRoundtripFeeObservation
 from src.ibkr.mutation_audit import snapshot as mutations
+from src.ibkr.sdk_profile import LEGACY_SDK_VERSION
 from test_p02_observable_local_cooldown import (
     local_component, NOW, ACCOUNT, _observe, _settle,
     native_execution_client, no_external_activity, forbid_io, _reset_config,
@@ -30,6 +31,12 @@ from test_p02_local_native_guard import _source_request_encoder
 
 @pytest.fixture
 def financial_component(local_component, monkeypatch, request):
+    if version("ibapi") != LEGACY_SDK_VERSION:
+        pytest.skip("Legacy fee callback profile")
+    yield from _retained_financial_component(local_component, monkeypatch, request)
+
+
+def _retained_financial_component(local_component, monkeypatch, request, *, request_encoder=_source_request_encoder):
     """Controlled retained Ross request; no Core construction, RiskDecision or BUY."""
     from src.execution import execution_engine as execution_module
     from src.execution import post_fill_lifecycle_engine as protection_module
@@ -143,7 +150,7 @@ def financial_component(local_component, monkeypatch, request):
     def cancelled(kind, request_id):
         if h.cancel_hook is not None:
             h.cancel_hook(kind, request_id)
-    h.requests, h.cancels = _source_request_encoder(h, monkeypatch, requested, cancelled)
+    h.requests, h.cancels = request_encoder(h, monkeypatch, requested, cancelled)
     h.request = BrokerOrderRequest(client_order_id='controlled-original-decision-ross-standalone', symbol='JPM',
         direction='LONG', quantity=requested_quantity, order_type='MKT', trader_type='ROSS', strategy_name='RossMomentum',
         stop_loss_price=10.2897, take_profit_price=None, setup_family_id='PREMARKET_HIGH_BREAK',
@@ -173,15 +180,19 @@ def _execution(h, *, native_id, execution_id, side, quantity, cumulative, price,
 
 
 def _report(h, execution_id, amount):
+    from ibapi.commission_report import CommissionReport
+
     report = CommissionReport(); report.execId = execution_id; report.commission = amount; report.currency = 'USD'
     h.client.commissionReport(report)
     return report
 
 
-def _closed_roundtrip(h, *, report_first=False, status_first=False, fees=True, fee_fault=None, monkeypatch=None):
+def _closed_roundtrip(
+    h, *, report_first=False, status_first=False, fees=True, fee_fault=None, monkeypatch=None, deliver_report=_report,
+):
     h.quantity = 1
     if report_first and fees:
-        _report(h, 'controlled-entry', .01)
+        deliver_report(h, 'controlled-entry', .01)
     if status_first:
         h.client.orderStatus(71, 'Filled', 1, 0, 10.53, 0, 0, 10.53, h.client.client_id, '', 0.)
         h.collect()
@@ -205,8 +216,8 @@ def _closed_roundtrip(h, *, report_first=False, status_first=False, fees=True, f
         assert positions.status == 'COMPLETE'
         return h
     if not report_first:
-        _report(h, 'controlled-entry', .01)
-    _report(h, 'controlled-stop', .02)
+        deliver_report(h, 'controlled-entry', .01)
+    deliver_report(h, 'controlled-stop', .02)
     candidates = h.engine.native_roundtrip_fee_candidates()
     assert set(candidates) == {h.request.client_order_id}
     candidate = dict(candidates[h.request.client_order_id]); source = candidate.pop('source_client')
