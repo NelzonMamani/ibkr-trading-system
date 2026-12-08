@@ -305,3 +305,21 @@ def test_measured_opening_drive_replay_exit_uses_post_fill_completed_bar(measure
     bar = Candle(10.40, high, low, 10.40, 1200, begun)
     assert runner.strategies[0].replay_exit_reason(intent, bar=bar, assessed_at=begun + timedelta(minutes=1),
                                                    filled_at=filled_at) == expected
+
+
+@pytest.mark.parametrize("stop_event", ["trigger_touches_floor", "prior_bar_breaches_floor"])
+def test_opening_range_stop_event_invalidates_the_first_break(measured_opening, stop_event):
+    replay, quote, now = measured_opening
+    bars = list(replay.history.bars)
+    if stop_event == "trigger_touches_floor":
+        bars[-1] = replace(bars[-1], low=10.10)
+    else:
+        break_bar = bars[-1]
+        bars[-1] = Candle(10.25, 10.29, 10.09, 10.24, 1000, break_bar.timestamp)
+        bars.append(replace(break_bar, timestamp=break_bar.timestamp + timedelta(minutes=1)))
+        now += timedelta(minutes=1)
+        quote = replace(quote, asof_utc=now, market_timestamp_utc=now - timedelta(seconds=1))
+    history = replace(replay.history, bars=tuple(bars),
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=now.isoformat())
+    assert _run_replay(StrategyRunner(), replace(replay, history=history), quote, now) == []
