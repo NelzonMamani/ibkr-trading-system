@@ -4,6 +4,8 @@ import sys
 
 import pytest
 
+from src.ibkr import sdk_profile
+
 sys.path.append(str(Path(__file__).resolve().parents[1] / "src"))
 
 try:
@@ -70,9 +72,11 @@ def test_market_snapshot_dataclass():
     assert snapshot.source == "IBKR"
 
 
-def test_ibkr_client_connect_allows_non_readonly(monkeypatch):
+def test_ibkr_non_readonly_connection_respects_installed_sdk_scope(monkeypatch):
+    connects = []
+
     def _noop_connect(self, host, port, clientId):  # noqa: N802 - ibapi signature
-        return None
+        connects.append((host, port, clientId))
 
     def _noop_req_market_data_type(self, _code):
         return None
@@ -88,7 +92,7 @@ def test_ibkr_client_connect_allows_non_readonly(monkeypatch):
     monkeypatch.setattr(IbkrClient, "reqMarketDataType", _noop_req_market_data_type)
     monkeypatch.setattr(IbkrClient, "_run_loop", _fast_loop)
 
-    client = IbkrClient(
+    arguments = dict(
         host="127.0.0.1",
         port=4000,
         client_id=1,
@@ -96,5 +100,13 @@ def test_ibkr_client_connect_allows_non_readonly(monkeypatch):
         market_data_type="LIVE",
         readonly_enabled=False,
     )
+    if sdk_profile.require_supported_sdk() == sdk_profile.OFFICIAL_SDK_VERSION:
+        with pytest.raises(RuntimeError, match="^IBKR_OFFICIAL_SDK_PAPER_SCOPE_UNVERIFIED$"):
+            IbkrClient(**arguments)
+        assert connects == []
+        return
+
+    client = IbkrClient(**arguments)
     client.connect()
     client.disconnect()
+    assert connects == [("127.0.0.1", 4000, 1)]
