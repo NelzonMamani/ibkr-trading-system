@@ -431,8 +431,12 @@ def test_p03_candidate_only_quote_refuses_invalid_contract_id(contract_id, monke
 @pytest.mark.parametrize("row", [
     candidate(symbol="BAD", hod=110., lod=111.),
     long_candidate(symbol="BAD", hod=89., lod=90.),
-], ids=["short", "long"])
-def test_selected_p03_refuses_inverted_session_range(row, monkeypatch, capsys):
+    candidate(symbol="BAD", hod=110., lod=0.),
+    candidate(symbol="BAD", hod=110., lod=-1.),
+    long_candidate(symbol="BAD", hod=0., lod=None),
+    long_candidate(symbol="BAD", hod=-1., lod=None),
+], ids=["short-inverted", "long-inverted", "zero-low", "negative-low", "zero-high", "negative-high"])
+def test_selected_p03_refuses_invalid_session_range(row, monkeypatch, capsys):
     monkeypatch.setattr(
         "src.strategies.mean_reversion.strategy.build_market_regime_facts",
         lambda _: calm(),
