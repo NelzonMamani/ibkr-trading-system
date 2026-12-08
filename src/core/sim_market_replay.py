@@ -3,6 +3,7 @@
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from src.config.config_resolver import get_config
 from src.config.runtime_config import RunMode, get_run_mode
@@ -10,7 +11,7 @@ from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycl
 from src.domain.market_snapshot import MarketSnapshot
 from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
 from src.models.data_models import TradeIntent
-from src.risk.risk_engine import RiskEngine
+from src.risk.risk_engine import RiskEngine, SimulationRiskExposure
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.intraday_replay import IntradayReplayCandidate, aware_time, positive_number
@@ -209,6 +210,23 @@ def _manage_trade(trade, cycle, exit_decision, positions, post_fill):
     trade.exit_reason = reason
 
 
+def _risk_exposure(trades: Iterable[_OwnedReplay], post_fill: PostFillLifecycleEngine) -> SimulationRiskExposure:
+    occupied = 0
+    notional = Decimal(0)
+    for trade in trades:
+        position = trade.position
+        owns_entry_remainder = position.state in {PositionState.PENDING_ENTRY, PositionState.PARTIALLY_FILLED}
+        if not owns_entry_remainder and not position.current_size:
+            continue
+        occupied += 1
+        if owns_entry_remainder:
+            notional += position.remaining_size * Decimal(str(trade.intent.entry_price))
+        if position.current_size:
+            fill_price = post_fill.get_trade(trade.intent.decision_id).avg_fill_price
+            notional += position.current_size * Decimal(str(fill_price))
+    return SimulationRiskExposure(occupied, notional)
+
+
 def run_sim_market_cycles(*, strategy_key: str, cycles: Iterable[SimMarketCycle],
                           requested_quantity: int) -> tuple[SimReplayTrade, ...]:
     """Accept decision-cycle fills and one later receipt for an open pending entry."""
@@ -254,7 +272,9 @@ def run_sim_market_cycles(*, strategy_key: str, cycles: Iterable[SimMarketCycle]
                    (trade.position.current_size or trade.position.state == PositionState.PENDING_ENTRY)
                    for trade in trades.values()):
                 continue
-            decision = risk.assess_simulated_trade_intent(intent, assessed_at=cycle_time)
+            decision = risk.assess_simulated_trade_intent(
+                intent, assessed_at=cycle_time, exposure=_risk_exposure(trades.values(), post_fill),
+            )
             if not decision.qualified or requested_quantity > decision.max_simulated_quantity:
                 continue
             entered = _open_trade(intent, cycle, requested_quantity, positions, post_fill)
