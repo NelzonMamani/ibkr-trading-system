@@ -16,17 +16,45 @@ from src.news import batch_rss_adapter, news_fetcher, rss_batch_runtime, rss_lif
 def test_incomplete_primary_defers_fallback_and_keeps_qualification_separate(monkeypatch,tmp_path,title):
     calls=[];gate=threading.Event()
     blocked_started=threading.Event();blocked_finished=threading.Event()
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    for module in (batch_rss_adapter, news_fetcher, rss_batch_runtime, rss_lifecycle):
+        monkeypatch.setattr(module, 'time', clock)
+
     def feed(url,timeout):
         calls.append(url)
         if 'news.google.com' in url:
             return SimpleNamespace(version="rss20", bozo=False, feed={'title':'fixture query'},entries=[entry(title,60)])
         blocked_started.set()
-        gate.wait(2)
+        gate.wait()
         blocked_finished.set()
         return SimpleNamespace(version="rss20", bozo=False, feed={},entries=[])
+
     monkeypatch.setattr(news_fetcher,'_fetch_feed',feed)
     monkeypatch.setattr(news_fetcher,'feedparser',object())
     svc=service(tmp_path)
+    lifecycle = svc.retrieval_provider._lifecycle
+    register = lifecycle.register_future
+    query_futures = set()
+
+    def register_future(index, future):
+        register(index, future)
+        if 'news.google.com' in lifecycle.snapshot()['sources'][index]['source_id']:
+            query_futures.add(future)
+
+    def wait_for_primary(futures, *, timeout, return_when):
+        nonlocal now
+        queries = query_futures.intersection(futures)
+        if queries:
+            done, _ = wait(queries, timeout=5, return_when=return_when)
+            assert done, 'Issuer query fixture did not complete'
+            return done, set(futures) - done
+        assert blocked_started.wait(5), 'Gated primary workers did not start'
+        now += timeout
+        return wait(futures, timeout=0, return_when=return_when)
+
+    monkeypatch.setattr(lifecycle, 'register_future', register_future)
+    monkeypatch.setattr(news_fetcher, 'wait', wait_for_primary)
     request=ross._ross_news_request()
     # Scaled timing contract, preserving allocations; not a provider latency claim.
     policy=replace(ross._ross_retrieval_policy(refresh_mode='bounded_refresh',network_allowed=True),
@@ -58,7 +86,8 @@ def test_incomplete_primary_defers_fallback_and_keeps_qualification_separate(mon
         assert not svc.retrieval_provider._lifecycle.snapshot()['cleanup_complete']
     finally:
         gate.set()
-        assert svc.retrieval_provider._lifecycle.wait_for_cleanup(2)['cleanup_complete']
+        monkeypatch.setattr(rss_lifecycle, 'time', time)
+        assert lifecycle.wait_for_cleanup(5)['cleanup_complete']
     assert contexts['JPM']['ross_catalyst_valid'] == ('earnings' in title)
 
 

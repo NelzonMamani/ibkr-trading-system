@@ -35,12 +35,12 @@ def quote_time_rejection(timestamp, source, *, now=None):
     return None
 
 
-def snapshot_acquisition_rejection(acquired_at, market_timestamp):
+def snapshot_acquisition_rejection(acquired_at, market_timestamp, *, now):
     """Require a snapshot to be acquired between its trade and its use."""
     try:
         acquisition = _aware_timestamp(acquired_at)
         trade = _aware_timestamp(market_timestamp)
-        if acquisition > datetime.now(timezone.utc):
+        if acquisition > now:
             return 'MD_SNAPSHOT_ASOF_FUTURE'
         if acquisition < trade:
             return 'MD_SNAPSHOT_ASOF_BEFORE_TRADE'
@@ -61,6 +61,13 @@ def quote_evidence(timestamp, source, flags=()):
     }
 
 
+def snapshot_quote_evidence(snapshot):
+    evidence = quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source, snapshot.data_quality_flags)
+    acquired_at = snapshot.asof_utc
+    evidence['snapshot_asof_utc'] = acquired_at.isoformat() if isinstance(acquired_at, _DATETIME_TYPE) else acquired_at
+    return evidence
+
+
 def _valid_flag_collection(flags):
     return flags is None or (
         isinstance(flags, (list, tuple, set, frozenset)) and all(isinstance(flag, str) for flag in flags)
@@ -76,10 +83,13 @@ def _retained_time_rejection(flags):
 def evidence_rejection(evidence, *, now=None):
     if not isinstance(evidence, Mapping):
         return 'MD_TIMESTAMP_UNKNOWN'
-    current = quote_time_rejection(evidence.get('timestamp_utc'), evidence.get('timestamp_source'), now=now)
-    if current:
-        return current
-    return _retained_time_rejection(evidence.get('rejection_flags'))
+    assessed_at = now if now is not None else datetime.now(timezone.utc)
+    market_time = evidence.get('timestamp_utc')
+    reason = (quote_time_rejection(market_time, evidence.get('timestamp_source'), now=assessed_at)
+              or _retained_time_rejection(evidence.get('rejection_flags')))
+    if reason is None and 'snapshot_asof_utc' in evidence:
+        reason = snapshot_acquisition_rejection(evidence['snapshot_asof_utc'], market_time, now=assessed_at)
+    return reason
 
 
 def selection_quote_evidence(row, snapshot=None):
