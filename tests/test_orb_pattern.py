@@ -118,6 +118,40 @@ def test_orb_trigger_fires_correctly() -> None:
     assert trigger["trigger_state"] == "FIRED"
 
 
+@pytest.mark.parametrize(("timeframe", "bar_seconds"), [("10s", 10), ("1m", 60)])
+@pytest.mark.parametrize(("previous_close", "current_low", "gap", "forming", "expected"), [
+    (10.39, 10.30, 0, False, "XL_ORB_RETEST"),
+    (10.30, 10.30, 0, False, "XL_ORB_BREAK"),
+    (10.39, 10.31, 0, False, "XL_ORB_BREAK"),
+    (10.39, 10.30, 1, False, "XL_ORB_BREAK"),
+    (10.39, 10.30, 0, True, "XL_ORB_BREAK"),
+])
+def test_orb_retest_classification_uses_completed_break_and_test(
+        timeframe, bar_seconds, previous_close, current_low, gap, forming, expected):
+    from src.core.engines.trigger_engine import TriggerEngine
+
+    start = datetime(2026, 3, 30, 13, 35, tzinfo=timezone.utc)
+    candles = [
+        Candle(open=10.29, high=10.41, low=10.28, close=previous_close, volume=2000, timestamp=start),
+        Candle(open=10.39, high=10.45, low=current_low, close=10.42, volume=2100,
+               timestamp=start + timedelta(seconds=(1 + gap) * bar_seconds)),
+    ]
+    observed_at = candles[-1].timestamp + timedelta(seconds=bar_seconds - int(forming))
+    trigger, = TriggerEngine().evaluate_triggers(
+        symbol="ORB", candles=candles, levels={}, structure={},
+        setups=[{
+            "setup_family_id": "OPENING_RANGE_BREAKOUT", "trigger_level": 10.30,
+            "stop_level": 10.10, "invalidation_level": 10.10, "source": "canonical_pattern_result",
+            "execution_stream": {"observed_at_utc": observed_at.isoformat(),
+                                 "execution_trigger_timeframe": timeframe, "stream_provenance": "PRESENT"},
+        }],
+    )
+    assert trigger["trigger_ready_now"]
+    assert trigger["trigger_type"] == expected
+    assert trigger["trigger_price_reference"] == 10.30
+    assert trigger["stop_price_reference"] == 10.10
+
+
 def test_orb_trigger_armed_uses_pattern_trigger_level_only() -> None:
     inputs = _base_inputs()
     rows = [(c.open, c.high, c.low, c.close, c.volume) for c in inputs.candles]
