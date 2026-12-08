@@ -2819,3 +2819,33 @@ sys.stderr.write('stderr \u2192 \u2014 \u00e9')
     root = Path(__file__).resolve().parents[1]
     assert Path(result['guard_file']).resolve() == root / 'tests' / 'offline' / 'sitecustomize.py'
     assert captured['PYTHONPATH'].split(os.pathsep)[0] == str(root / 'tests' / 'offline')
+
+
+@pytest.mark.parametrize("timed_out,returncode", [(True, 1), (False, 3)])
+def test_official_tape_failure_reports_child_supervisor(monkeypatch, tmp_path, timed_out, returncode):
+    from test_official_sdk_paper_lifecycle import _run_modern_tape
+
+    # The supervisor always returns these fields, even if the killed child
+    # only managed to write its initial BOOTSTRAP packet.
+    def interrupted(*args):
+        return {
+            "constructor_complete": False,
+            "stage": "BOOTSTRAP",
+            "supervisor": {
+                "timed_out": timed_out, "returncode": returncode, "reaped": True,
+                "errors": [{"stage": "communicate", "type": "OSError", "message": "PRIVATE_CHILD_TEXT"}],
+            },
+            "stderr": "PRIVATE_CHILD_STDERR",
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "run_native_core_cold_start", interrupted)
+    template = tmp_path / "source.sqlite3"
+    template.touch()
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _run_modern_tape(monkeypatch, tmp_path, template, {})
+    message = str(failure.value)
+    assert f"'timed_out': {timed_out}" in message
+    assert f"'returncode': {returncode}" in message
+    assert "'reaped': True" in message
+    assert "communicate" in message and "OSError" in message
+    assert "PRIVATE_CHILD" not in message

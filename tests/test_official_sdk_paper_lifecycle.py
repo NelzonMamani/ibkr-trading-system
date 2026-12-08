@@ -224,6 +224,13 @@ def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, a
         report = joined.run_native_core_cold_start(database, path, evidence_dir)
     summary = {key: report.get(key) for key in (
         "constructor_exception", "harness_exception", "cycle_exception", "stage", "evidence_dir")}
+    supervisor = report.get("supervisor", {})
+    summary["supervisor"] = {
+        "returncode": supervisor.get("returncode"),
+        "timed_out": supervisor.get("timed_out"),
+        "reaped": supervisor.get("reaped"),
+        "errors": [(error["stage"], error["type"]) for error in supervisor.get("errors", ())],
+    }
     if report.get("harness_exception") or report.get("cycle_exception"):
         summary["patterns"] = [
             (result.get("setup_id"), result.get("detected"), result.get("rejection_reason"))
@@ -242,7 +249,8 @@ def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, a
                 "[DATA_CONTRACT_BLOCK]", "[ROSS][SETUP_REJECT]", "[PIPELINE][RISK_OUTPUT]",
                 "[EXECUTION][ORDER_", "[TRADE_INTENT][SKIP]"))][-36:]
         pytest.fail(repr(summary), pytrace=False)
-    assert report["constructor_complete"] and not report.get("harness_exception"), summary
+    if not report.get("constructor_complete"):
+        pytest.fail(repr(summary), pytrace=False)
     assert not report.get("cycle_exception"), summary
     assert not report["network_attempts"] and not report.get("native_curl_denials"), summary
     assert not report["capital_enrollment_attempts"], summary
