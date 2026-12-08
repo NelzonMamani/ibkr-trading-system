@@ -340,3 +340,26 @@ def test_selected_p03_rejects_malformed_exhaustion_evidence(bad_marker, monkeypa
         assert len(intents) == 1
         assert intents[0].direction == "SHORT"
         assert intents[0].stop_loss_price == 110.75
+
+
+@pytest.mark.parametrize("field", ["data_quality_flags", "data_integrity_flags"])
+@pytest.mark.parametrize("malformed", [True, 0, "MD_STALE", [[]]])
+def test_p03_rejects_malformed_scanner_quality_and_continues(field, malformed, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts",
+        lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    malformed_row = candidate(symbol="BAD", **{field: malformed})
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[malformed_row, candidate()], snapshots={},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM,
+        session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["MRV"]
+    assert "symbol=BAD decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
