@@ -10,7 +10,7 @@ from typing import Iterable
 from src.config.runtime_config import RunMode
 from src.models.data_models import TradeIntent
 from src.strategies.long_horizon_value.strategy_policy_v2 import POLICY_V2
-from src.strategies.long_horizon_value.valuation_engine import compute_valuation_snapshot
+from src.strategies.long_horizon_value.valuation_engine import ValuationSnapshot, compute_valuation_snapshot
 
 
 class LongHorizonValueRunner:
@@ -205,14 +205,14 @@ class LongHorizonValueRunner:
             if normalized not in watchlist_symbols:
                 watchlist_symbols.append(normalized)
 
-        snapshots_by_symbol: dict[str, object] = {}
+        snapshots_by_symbol: dict[str, ValuationSnapshot | None] = {}
         for symbol in watchlist_symbols:
             snapshot, missing = compute_valuation_snapshot(symbol=symbol, context=context, default_scenarios=default_scenarios)
+            snapshots_by_symbol[symbol] = snapshot
             if snapshot is None:
                 reports.append({"status": "VALUATION_DATA_MISSING", "symbol": symbol, "missing": missing})
                 continue
 
-            snapshots_by_symbol[symbol] = snapshot
             reports.append(
                 {
                     "status": "VALUATION_SCENARIO_SNAPSHOT",
@@ -237,10 +237,10 @@ class LongHorizonValueRunner:
 
             if symbol not in snapshots_by_symbol:
                 snapshot, missing = compute_valuation_snapshot(symbol=symbol, context=context, default_scenarios=default_scenarios)
+                snapshots_by_symbol[symbol] = snapshot
                 if snapshot is None:
                     reports.append({"status": "VALUATION_DATA_MISSING", "symbol": symbol, "missing": missing})
                     continue
-                snapshots_by_symbol[symbol] = snapshot
                 reports.append(
                     {
                         "status": "VALUATION_SCENARIO_SNAPSHOT",
@@ -255,6 +255,8 @@ class LongHorizonValueRunner:
                 )
 
             snapshot = snapshots_by_symbol[symbol]
+            if snapshot is None:
+                continue
             setattr(intent, "valuation_weighted_intrinsic", float(snapshot.weighted_intrinsic_value))
             setattr(intent, "valuation_mos", snapshot.implied_margin_of_safety)
             setattr(intent, "valuation_band", snapshot.action_band)
