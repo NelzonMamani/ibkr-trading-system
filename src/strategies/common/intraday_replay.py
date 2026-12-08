@@ -30,7 +30,7 @@ class IntradayReplayCandidate:
 @dataclass(frozen=True)
 class ReplayReceiptTimes:
     history_completed_at: datetime
-    quote_acquired_at: datetime
+    quote_trade_at: datetime
 
 
 def aware_time(value: datetime | str | None) -> datetime | None:
@@ -50,6 +50,22 @@ def opening_replay_window(assessed_at: datetime | None, session_label: str):
         return None
     window = covered_opening_window(assessed_at)
     return window if window is not None and window.phase == "RTH_OPEN" else None
+
+
+def contiguous_regular_bars(history: HistoricalDataResult, opened_at: datetime) -> list[Candle]:
+    """Select the continuous one-minute series from the reviewed regular open."""
+    bars = [bar for bar in history if bar.timestamp >= opened_at]
+    if any(bar.timestamp != opened_at + timedelta(minutes=index) for index, bar in enumerate(bars)):
+        return []
+    return bars
+
+
+def fresh_trigger_bar_end(bar: Candle, evidence: ReplayReceiptTimes, assessed_at: datetime) -> datetime | None:
+    minute = timedelta(minutes=1)
+    ended_at = bar.timestamp + minute
+    if not assessed_at - minute < ended_at <= min(evidence.history_completed_at, evidence.quote_trade_at):
+        return None
+    return ended_at
 
 
 def validate_replay_evidence(
@@ -78,6 +94,7 @@ def validate_replay_evidence(
         return None
 
     if (not isinstance(history, HistoricalDataResult) or history.status != "COMPLETE_BARS"
+            or history.end_received is not True
             or type(history.request_id) is not int or history.request_id <= 0):
         return None
     identity, request = history.contract_identity, history.request_spec
@@ -92,14 +109,16 @@ def validate_replay_evidence(
             or not dispatched <= completed <= assessed_at or not all(isinstance(bar, Candle) for bar in history)
             or abcd_candle_rejection(history, observed_at_utc=completed, require_clock=True)):
         return None
-    return ReplayReceiptTimes(completed, acquired_at)
+    return ReplayReceiptTimes(completed, trade_at)
 
 
 def long_replay_exit_reason(intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                             filled_at: datetime, failure_level: float,
-                            stop_reason: str, failure_reason: str) -> str | None:
+                            stop_reason: str, failure_reason: str,
+                            cutoff_key: str = "opening_cutoff_utc",
+                            cutoff_reason: str = "REPLAY_OPENING_CUTOFF") -> str | None:
     metadata = intent.setup_metadata or {}
-    cutoff = aware_time(metadata.get("opening_cutoff_utc"))
+    cutoff = aware_time(metadata.get(cutoff_key))
     assessed, filled, started = (aware_time(value) for value in (assessed_at, filled_at, bar.timestamp))
     max_hold = metadata.get("replay_maximum_hold_seconds")
     if (not intent.synthetic or intent.direction != "LONG"
@@ -116,7 +135,7 @@ def long_replay_exit_reason(intent: TradeIntent, *, bar: Candle, assessed_at: da
     if bar.close <= failure_level:
         return failure_reason
     if assessed >= cutoff:
-        return "REPLAY_OPENING_CUTOFF"
+        return cutoff_reason
     if (assessed - filled).total_seconds() >= max_hold:
         return "REPLAY_TIME_STOP"
     return None

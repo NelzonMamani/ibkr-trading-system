@@ -17,7 +17,8 @@ from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.patterns.pattern_orb import completed_opening_range_candles
 from src.strategies.common.intraday_replay import (
-    IntradayReplayCandidate, aware_time, long_replay_exit_reason, opening_replay_window, validate_replay_evidence,
+    IntradayReplayCandidate, aware_time, fresh_trigger_bar_end, long_replay_exit_reason,
+    opening_replay_window, validate_replay_evidence,
 )
 from src.strategies.opening_drive.strategy_policy_v2 import POLICY_V2
 
@@ -126,8 +127,8 @@ class OpeningDriveStrategy(BaseStrategy):
         if not subsequent or any(bar.timestamp != range_end + index * minute for index, bar in enumerate(subsequent)):
             return None
         last = subsequent[-1]
-        bar_end = last.timestamp + minute
-        if bar_end > evidence.history_completed_at or bar_end > evidence.quote_acquired_at:
+        bar_end = fresh_trigger_bar_end(last, evidence, assessed_at)
+        if bar_end is None:
             return None
         orh = max(bar.high for bar in frozen)
         orl = min(bar.low for bar in frozen)

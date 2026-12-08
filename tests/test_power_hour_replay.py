@@ -1,0 +1,141 @@
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta, timezone
+import json
+
+import pytest
+
+from src.config.runtime_config import RunMode
+from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycle, PositionLifecycleEngine, PositionState
+from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
+from src.market_data.session_pct_change import covered_opening_window, covered_regular_session_window
+from src.risk.risk_engine import RiskEngine
+from src.strategy.strategy_runner import StrategyRunner
+from src.strategies.common.candles.candle_types import Candle
+from src.strategies.power_hour.strategy import PowerHourReplayCandidate
+from test_next_session_catalyst import receipt
+from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
+
+
+def _replay(measured_opening, monkeypatch, *, early_close=False, before_final_hour=False):
+    opening, quote, _ = measured_opening
+    day = date(2026, 11, 27 if early_close else 13)
+    holidays = {date(2026, 11, 26)} if early_close else set()
+    half_days = {day} if early_close else set()
+    first_day = day - timedelta(days=2 if early_close else 1)
+    configure_measured_replay(
+        monkeypatch, "power_hour", MARKET_HOLIDAYS=holidays, MARKET_HALF_DAYS=half_days,
+        MARKET_SESSION_COVERAGE=json.dumps(receipt(first_day.isoformat(), day.isoformat(),
+                                                   holidays=holidays, halves=half_days)),
+    )
+    opened = datetime.combine(day, time(14, 30), timezone.utc)
+    close = datetime.combine(day, time(18 if early_close else 21), timezone.utc)
+    trigger_start = close - timedelta(hours=1, minutes=int(before_final_hour))
+    bars = tuple(
+        Candle(10.20, 10.30, 10.10, 10.24, 1000, opened + timedelta(minutes=index))
+        for index in range((trigger_start - opened) // timedelta(minutes=1))
+    ) + (Candle(10.25, 10.45, 10.23, 10.40, 1500, trigger_start),)
+    now = trigger_start + timedelta(minutes=1, seconds=2)
+    history = replace(opening.history, bars=bars, request_spec=replace(opening.history.request_spec, duration_str="1 D"),
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(), completed_at_utc=now.isoformat())
+    quote = replace(quote, asof_utc=now, market_timestamp_utc=now - timedelta(seconds=1))
+    return PowerHourReplayCandidate(opening.candidate, history, 2.0, timedelta(minutes=5)), quote, now, close
+
+
+def _run(runner, entry, quote, now, *, mode=RunMode.SIM):
+    return runner.process(strategy_key="power_hour", watchlist=[entry], snapshots={entry.symbol: quote},
+                          session_label="RTH", timestamp_utc=now.isoformat(), mode=mode, session_phase="RTH_MID")
+
+
+@pytest.mark.parametrize("early_close,quantity", [(False, 1), (True, 4)])
+def test_power_hour_risk_owned_fill_protection_and_exit(measured_opening, monkeypatch, early_close, quantity):
+    entry, quote, now, close = _replay(measured_opening, monkeypatch, early_close=early_close)
+    runner = StrategyRunner()
+    intent, = _run(runner, entry, quote, now)
+    assert intent.synthetic and intent.setup_family_id == "SF_HIGH_OF_DAY_BREAK"
+    assert intent.trigger_id == "XL_HOD_BREAK" and intent.stop_loss_price == 10.10
+    assert intent.setup_metadata["session_high"] == 10.30
+    assert intent.setup_metadata["session_close_utc"] == close.isoformat()
+    assert not _run(runner, entry, quote, now)
+
+    risk = RiskEngine()
+    normal = risk.evaluate_trade_intent(intent)
+    decision = risk.assess_simulated_trade_intent(intent, assessed_at=now)
+    assert not normal.allowed and normal.execution_blocked
+    assert decision.qualified and decision.max_simulated_quantity >= quantity
+    positions = PositionLifecycleEngine()
+    position = PositionLifecycle(symbol=intent.symbol, trader_type=intent.trader_type)
+    assert positions.apply_intent(
+        position, LifecycleIntent.OPEN, run_mode=RunMode.SIM, requested_quantity=quantity,
+        strategy_owner=intent.strategy_name, stop_loss_price=intent.stop_loss_price,
+        reason="Measured P07 replay", risk_approved=decision.qualified,
+    ).accepted
+    filled = position.current_size
+    assert filled == (1 if quantity == 1 else 2)
+    management = PostFillLifecycleEngine(run_mode="SIM")
+    protection = management.activate_trade_management_after_fill(
+        trade_id=intent.decision_id, symbol=intent.symbol, side=intent.direction, strategy_id=intent.strategy_name,
+        intended_qty=quantity, filled_qty=filled, avg_fill_price=quote.ask, preserve_selected_protection=True,
+        stop_loss_price=intent.stop_loss_price, take_profit_price=intent.take_profit_price,
+    )
+    assert protection["success"]
+    stop = protection["installed_stop_metadata"]
+    assert stop["quantity"] == filled and stop["trigger_price"] == 10.10
+    assert stop["broker_order_id"] is None
+
+    exit_close = 10.35 if early_close else 10.29
+    exit_started = close - timedelta(minutes=1) if early_close else now + timedelta(minutes=1)
+    bar = Candle(10.38, 10.41, 10.25, exit_close, 1300, exit_started)
+    assessed = exit_started + timedelta(minutes=1)
+    strategy = runner.strategies[0]
+    assert strategy.replay_exit_reason(intent, bar=bar, assessed_at=exit_started, filled_at=now) is None
+    reason = strategy.replay_exit_reason(intent, bar=bar, assessed_at=assessed, filled_at=now)
+    assert reason == ("REPLAY_SESSION_CLOSE" if early_close else "REPLAY_HOD_FAILURE")
+    assert management.record_exit_fill(trade_id=intent.decision_id, fill_price=bar.close,
+                                       fill_time=assessed.isoformat(), actual_qty=filled, reason=reason)["success"]
+    assert management.get_trade(intent.decision_id).filled_qty == 0
+    assert positions.apply_intent(position, LifecycleIntent.FULL_EXIT, run_mode=RunMode.SIM,
+                                  requested_quantity=filled, reason=reason).accepted
+    assert position.state == PositionState.CLOSED and position.current_size == 0
+
+
+@pytest.mark.parametrize("fault", ["before_final_hour", "at_close", "gap", "wick", "thin", "old_bar",
+                                  "old_quote", "foreign_quote", "unconfirmed_history"])
+def test_power_hour_rejects_unqualified_evidence(measured_opening, monkeypatch, fault):
+    entry, quote, now, close = _replay(measured_opening, monkeypatch, before_final_hour=fault == "before_final_hour")
+    history = entry.history
+    bars = list(history.bars)
+    if fault == "at_close":
+        now = close
+    if fault == "gap":
+        del bars[1]
+    if fault == "wick":
+        bars[-1] = replace(bars[-1], close=10.30)
+    if fault == "thin":
+        bars[-1] = replace(bars[-1], volume=999)
+    if fault == "old_bar":
+        now += timedelta(minutes=1)
+        quote = replace(quote, asof_utc=now, market_timestamp_utc=now)
+    if fault == "old_quote":
+        quote = replace(quote, market_timestamp_utc=now - timedelta(minutes=5))
+    if fault == "foreign_quote":
+        quote = replace(quote, con_id=999)
+    if fault == "unconfirmed_history":
+        history = replace(history, end_received=False)
+    entry = replace(entry, history=replace(history, bars=tuple(bars)))
+    assert not _run(StrategyRunner(), entry, quote, now)
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_power_hour_measured_evidence_stays_in_sim(measured_opening, monkeypatch, mode):
+    entry, quote, now, _ = _replay(measured_opening, monkeypatch)
+    assert not _run(StrategyRunner(), entry, quote, now, mode=mode)
+
+
+def test_early_close_window_uses_same_calendar_as_opening(measured_opening, monkeypatch):
+    _, _, now, close = _replay(measured_opening, monkeypatch, early_close=True)
+    regular = covered_regular_session_window(now)
+    assert regular is not None and regular.current_close == close
+    assert covered_opening_window(now) is None
+    assert covered_regular_session_window(close) is None
+    opening = covered_opening_window(regular.current_open)
+    assert opening is not None and opening.fingerprint == regular.fingerprint

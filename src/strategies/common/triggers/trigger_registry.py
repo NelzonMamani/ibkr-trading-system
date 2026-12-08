@@ -41,6 +41,7 @@ TRIGGER_EVALUATOR_REGISTRY: dict[str, TriggerEvaluator] = {
     "CONSOLIDATION_BREAKOUT": evaluate_consolidation_breakout_trigger,
     "KEY_LEVEL_BREAK": evaluate_key_level_break_trigger,
     "HOD_BREAK": evaluate_hod_break_trigger,
+    "SF_HIGH_OF_DAY_BREAK": evaluate_hod_break_trigger,
     "ABCD": evaluate_abcd_continuation_trigger,
     "BULL_FLAG": evaluate_bull_flag_trigger,
     "CUP_HANDLE": evaluate_cup_handle_trigger,
