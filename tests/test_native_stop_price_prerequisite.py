@@ -2917,24 +2917,36 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
     """Synthetic PAPER owns new state in one fresh process; no recovery grant."""
     import json,shutil
     from datetime import timedelta
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_native_cycle_facts(reassessment,monkeypatch,tmp_path)
-    facts.pop('observe_pristine_readonly_cycle')
-    facts['observe_pristine_paper_cycle']=True
-    facts['config'].update(RUN_MODE='PAPER',RUN_MODE_EFFECTIVE='PAPER',EXECUTION_ENABLED=True,
-        RISK_PROFILE='SMALL',IBKR_READONLY_ENABLED=False,IBKR_ORDER_SUBMISSION_ENABLED=True,
-        IBKR_ORDER_TRANSLATION_ENABLED=True,IBKR_API_WRITE_ALLOWED=True,IBKR_KILL_SWITCH=False)
-    facts['paper_memory_plan']=dict(account='SYNTHETIC_TEST',client_id=999,epoch=0,symbol='JPM',
-        con_id=123,currency='USD',exchange='SMART',entry_price=10.3,stop_price=10.2897,fill_price=10.53)
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts.pop("observe_pristine_paper_loss_feedback")
+        facts["config"].pop("DAILY_RISK_MAX_LOSS_AMOUNT")
+        facts["paper_memory_plan"].pop("stop_fill_price")
+    else:
+        facts=_pristine_native_cycle_facts(reassessment,monkeypatch,tmp_path)
+        facts.pop('observe_pristine_readonly_cycle')
+        facts['observe_pristine_paper_cycle']=True
+        facts['config'].update(RUN_MODE='PAPER',RUN_MODE_EFFECTIVE='PAPER',EXECUTION_ENABLED=True,
+            RISK_PROFILE='SMALL',IBKR_READONLY_ENABLED=False,IBKR_ORDER_SUBMISSION_ENABLED=True,
+            IBKR_ORDER_TRANSLATION_ENABLED=True,IBKR_API_WRITE_ALLOWED=True,IBKR_KILL_SWITCH=False)
+        facts['paper_memory_plan']=dict(account='SYNTHETIC_TEST',client_id=999,epoch=0,symbol='JPM',
+            con_id=123,currency='USD',exchange='SMART',entry_price=10.3,stop_price=10.2897,fill_price=10.53)
+    account = facts["account"]
     stamp=datetime.fromisoformat(facts['now'])
     contract=dict(symbol='JPM',conId=123,exchange='SMART',currency='USD',secType='STK')
-    position=dict(symbol='JPM',position=1,con_id=123,avgCost=10.53,account='SYNTHETIC_TEST')
+    position=dict(symbol='JPM',position=1,con_id=123,avgCost=10.53,account=account)
     stop=dict(leg='stop',contract=contract,
         order=dict(orderType='STP',parentId='$ENTRY_NATIVE_ID',orderRef='PROTECT|$RETAINED_ROOT',
-            action='SELL',totalQuantity=1,auxPrice=10.2897,account='SYNTHETIC_TEST',clientId=999),
+            action='SELL',totalQuantity=1,auxPrice=10.2897,account=account,clientId=999),
         orderState=dict(status='Submitted'))
     execution=dict(leg='entry',contract=contract,
-        execution=dict(execId='pristine-paper-entry',acctNumber='SYNTHETIC_TEST',clientId=999,
+        execution=dict(execId='pristine-paper-entry',acctNumber=account,clientId=999,
             side='BOT',shares=1,cumQty=1,price=10.53,avgPrice=10.53,
             time=(stamp+timedelta(seconds=1)).isoformat()),
         status=dict(status='Filled',filled=1,remaining=0,avgFillPrice=10.53))
@@ -2947,10 +2959,13 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
         dict(name='PROTECTED_REPEAT_TWO',now=(stamp+timedelta(seconds=3)).isoformat(),
             positions=[position],open_orders=[stop]),
     ]
-    database=tmp_path/'pristine-paper-first-fill.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-paper-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-paper-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-paper-first-fill.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-paper-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-paper-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception',
         'cycle_exception','stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -2961,7 +2976,12 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations
     assert not report.get('capital_enrollment_attempts'),summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     dispatches=report['synthetic_memory_dispatches']
@@ -3025,7 +3045,7 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
         assert parent['canonical_feedback'][0]['state']=='COMPLETE' and parent['canonical_feedback'][0]['accounting_complete']
         binding=parent['canonical_feedback'][0]['identity']
         assert binding['root_order_id']==root and binding['native_order_id']==str(dispatches[0]['native_id'])
-        assert binding['account']=='SYNTHETIC_TEST' and binding['client_id']==999 and binding['connection_epoch']==0
+        assert binding['account']==account and binding['client_id']==999 and binding['connection_epoch']==0
         assert binding['symbol']=='JPM' and binding['con_id']==123
         assert canonical['lifecycle_trade_id']==life['trade_id']==root
         assert canonical['quantity_open']==1 and canonical['quantity_closed']==0
