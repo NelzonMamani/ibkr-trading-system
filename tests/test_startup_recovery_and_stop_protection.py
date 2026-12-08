@@ -968,7 +968,9 @@ def bootstrap_pristine_first_sdk(client, patcher, *, account, clock=None):
         and client._position_transport_available is False
         and client.msg_queue is client._commission_constructor_queue and client.msg_queue.empty()
         and not any(name in vars(client) for name in ('isConnected','serverVersion'))
-        and not client.connectionOptions and not client.optCapab
+        and ('connectionOptions' in vars(client) or 'connectOptions' in vars(client))
+        and not getattr(client, 'connectionOptions', None)
+        and not getattr(client, 'connectOptions', None) and not client.optCapab
         and client.market_data_type == 'LIVE', 'PRISTINE')
     owner_thread = threading.get_ident()
     original_queue = client.msg_queue

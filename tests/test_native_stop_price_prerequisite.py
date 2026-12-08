@@ -1752,6 +1752,15 @@ def test_pristine_first_sdk_opt_in_requires_bounded_explicit_paper_scope(fault):
     assert facts==before
 
 
+def _pristine_first_sdk_paper_client(monkeypatch, order_id_path):
+    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
+    from src.config import runtime_config
+
+    monkeypatch.setenv("IBKR_ORDER_ID_STATE_PATH", str(order_id_path))
+    monkeypatch.setattr(runtime_config, "_resolve_runtime_authority", lambda: ("PAPER", True))
+    return IbkrClient("127.0.0.1", 7497, 999, 1, "LIVE", False)
+
+
 def _pristine_first_sdk_observed_patch(monkeypatch, installed):
     """Observe only the temporary pure-memory wrappers, preserving restoration."""
     from contextlib import contextmanager
@@ -1942,17 +1951,14 @@ def test_pristine_first_sdk_bootstrap_preserves_real_scope_and_retained_reset_cl
 
 
 @pytest.mark.parametrize('fault',['manual_connected','manual_server','manual_account','epoch','boolean_epoch',
-    'boolean_client','attempted','disabled','reader','decoder','worker','connection','queue','queued','optimized'])
+    'boolean_client','attempted','disabled','reader','decoder','worker','connection','queue','queued',
+    'connection_options','optional_capabilities','optimized'])
 def test_pristine_first_sdk_bootstrap_rejects_unproved_initial_state(
     monkeypatch, tmp_path, no_external_activity, fault,
 ):
     from queue import Queue
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
-    from src.config import runtime_config
     f=_pristine_first_sdk_functions()
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-rejected-order-ids.json'))
-    monkeypatch.setattr(runtime_config, "_resolve_runtime_authority", lambda: ("PAPER", True))
-    client=IbkrClient('127.0.0.1',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-rejected-order-ids.json")
     if fault=='manual_connected':client.isConnected=lambda:True
     elif fault=='manual_server':client.serverVersion_=151
     elif fault=='manual_account':client._managed_accounts=['SYNTHETIC_TEST']
@@ -1967,6 +1973,11 @@ def test_pristine_first_sdk_bootstrap_rejects_unproved_initial_state(
     elif fault=='connection':client.conn=NS()
     elif fault=='queue':client.msg_queue=Queue()
     elif fault=='queued':client.msg_queue.put(b'unprovided')
+    elif fault == 'connection_options':
+        options_field = 'connectOptions' if hasattr(client, 'connectOptions') else 'connectionOptions'
+        setattr(client, options_field, 'unprovided')
+    elif fault == 'optional_capabilities':
+        client.optCapab = 'unprovided'
     elif fault=='optimized':f.namespace['sys']=NS(flags=NS(optimize=1))
     previous=EClient.connect
     reason = "OPTIMIZED_FIXTURE_UNSUPPORTED" if fault == "optimized" else "PRISTINE"
@@ -2027,16 +2038,17 @@ def test_pristine_first_sdk_observed_scope_loss_cannot_rearm(monkeypatch,tmp_pat
     assert no_external_activity==[]
 
 
+def _legacy_wire_message(opcode_or_message, message=None):
+    return opcode_or_message if message is None else f"{opcode_or_message}\0{message}"
+
+
 def _legacy_wire_recording_client(packets):
     """Record actual legacy-wire requests from either SDK without a socket."""
     sdk = EClient(NS(error=lambda *args: pytest.fail("Unexpected synthetic SDK error")))
     sdk.isConnected = lambda: True
     sdk.serverVersion_ = 180
 
-    def record(opcode_or_message, message=None):
-        packets.append(opcode_or_message if message is None else f"{opcode_or_message}\0{message}")
-
-    sdk.sendMsg = record
+    sdk.sendMsg = lambda *args: packets.append(_legacy_wire_message(*args))
     return sdk
 
 
@@ -2104,13 +2116,11 @@ def test_pristine_first_sdk_151_ledger_uses_real_request_end_and_cleanup(
         monkeypatch,tmp_path,no_external_activity):
     import time
     from ibapi.message import OUT
-    from src.adapters.brokers.ibkr import ibkr_client as native_module
     h=_pristine_positive_fee_boundary_case(monkeypatch);f=_pristine_first_sdk_functions()
     class Clock(datetime):
         @classmethod
         def now(cls,tz=None):return cls.fromtimestamp(h.now.timestamp(),tz=tz)
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-ledger-order-ids.json'))
-    client=native_module.IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-ledger-order-ids.json")
     source=f.bootstrap(client,monkeypatch,account=h.plan['account'],clock=Clock)
     try:
         h.client=client;h.engine._native_scope=(h.plan['account'],client,h.now)
@@ -2131,7 +2141,7 @@ def test_pristine_first_sdk_151_ledger_uses_real_request_end_and_cleanup(
             client=client,core=h.core,owned_currency_reads=owned,observed=h.now,real_elapsed_time=time,
             validate_pristine_paper_currency_read=guarded,
             plain=lambda value:value.isoformat() if isinstance(value,datetime) else value))
-        monkeypatch.setattr(client,'sendMsg',boundary)
+        monkeypatch.setattr(client, 'sendMsg', lambda *args: boundary(_legacy_wire_message(*args)))
         monkeypatch.setattr(client,'reqAccountSummary',lambda *args:_NATIVE_LEDGER_READ_ENCODER(client,*args))
         monkeypatch.setattr(client,'cancelAccountSummary',lambda *args:_NATIVE_LEDGER_CANCEL_ENCODER(client,*args))
         result=client.account_currency_snapshot(expected_account=h.plan['account'],timeout_seconds=.5)
@@ -2154,13 +2164,11 @@ def test_pristine_first_sdk_fee_delivery_keeps_actual_raw_zero_support_boundary(
         monkeypatch,tmp_path,no_external_activity,raw_zero):
     from decimal import Decimal
     from ibapi.execution import Execution
-    from src.adapters.brokers.ibkr import ibkr_client as native_module
     h=_pristine_positive_fee_boundary_case(monkeypatch);f=_pristine_first_sdk_functions()
     class Clock(datetime):
         @classmethod
         def now(cls,tz=None):return cls.fromtimestamp(h.now.timestamp(),tz=tz)
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-fee-order-ids.json'))
-    client=native_module.IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-fee-order-ids.json")
     source=f.bootstrap(client,monkeypatch,account=h.plan['account'],clock=Clock)
     try:
         h.engine._native_scope=(h.plan['account'],client,h.now)
@@ -2202,14 +2210,13 @@ def test_pristine_first_sdk_151_history_preserves_original_packet_and_owning_sou
         monkeypatch,tmp_path,no_external_activity):
     import os
     from src.adapters.data.historical_bar_timeframes import resolve_intraday_timeframe_request
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     h=_pristine_positive_fee_boundary_case(monkeypatch);f=_pristine_first_sdk_functions()
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-history-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-history-order-ids.json")
     source=f.bootstrap(client,monkeypatch,account=h.plan['account'])
     try:
         request=resolve_intraday_timeframe_request(timeframe='10s',requested_bars=10)
-        packets=[];monkeypatch.setattr(client,'sendMsg',packets.append)
+        packets = []
+        monkeypatch.setattr(client, 'sendMsg', lambda *args: packets.append(_legacy_wire_message(*args)))
         contract=Contract();contract.symbol='JPM';contract.conId=123;contract.secType='STK'
         contract.exchange='SMART';contract.currency='USD';contract.localSymbol='JPM'
         _NATIVE_HISTORY_READ_ENCODER(client,1007,contract,'',str(request.duration_seconds)+' S',
