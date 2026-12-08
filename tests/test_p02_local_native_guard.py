@@ -26,12 +26,55 @@ from test_ibkr_cached_client_access import forbid_io, no_external_activity, _res
 def native_execution_client(monkeypatch,tmp_path,no_external_activity):
     # Same existing native component boundary, with audit assertions owned by
     # each test because some controls deliberately attempt refused entry calls.
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'p02-native-ids.json'))
-    client=IbkrClient('offline',0,999,1,'LIVE',True)
-    monkeypatch.setattr(client,'isConnected',lambda:True)
-    client.nextValidId(71);client.managedAccounts(ACCOUNT)
-    yield client
+    yield _offline_client(monkeypatch, tmp_path, 'offline', 0, ACCOUNT)
     assert no_external_activity==[]
+
+
+def _offline_client(monkeypatch, tmp_path, host, port, account):
+    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH', str(tmp_path / 'p02-native-ids.json'))
+    client = IbkrClient(host, port, 999, 1, 'LIVE', True)
+    monkeypatch.setattr(client, 'isConnected', lambda: True)
+    client.nextValidId(71)
+    client.managedAccounts(account)
+    return client
+
+
+PAPER_ACCOUNT = "DUSYNTHETICP02"
+
+
+@pytest.fixture
+def paper_component(local_component, monkeypatch, tmp_path, no_external_activity):
+    # Only the test connection facts are synthetic. SDK scope and mutation
+    # guards remain active, and the existing external-I/O veto stays installed.
+    client = _offline_client(monkeypatch, tmp_path, '127.0.0.1', 7497, PAPER_ACCOUNT)
+
+    def create(*, enrolled=True):
+        return local_component(enrolled=enrolled, client=client, account=PAPER_ACCOUNT)
+
+    yield create
+    assert no_external_activity == []
+
+
+class _OfflinePaperScope:
+    host = "127.0.0.1"
+    port = 7497
+    readonly_enabled = False
+    _position_transport_available = True
+
+    def __init__(self):
+        self._managed_accounts = (PAPER_ACCOUNT,)
+        self._managed_accounts_event = threading.Event()
+        self._managed_accounts_event.set()
+        self._stop_event = threading.Event()
+
+    def isConnected(self):
+        return True
+
+
+def _instance_readonly_refusal():
+    if version("ibapi") == OFFICIAL_SDK_VERSION:
+        return "IBKR_OFFICIAL_SDK_PAPER_SCOPE_UNVERIFIED"
+    return "IBKR instance read-only"
 
 
 def _status(client,order_id=71):
@@ -430,16 +473,16 @@ def test_native_same_numeric_rebind_cannot_restore_old_revision(local_component)
 
 
 @pytest.mark.parametrize('enrolled',[False,True])
-def test_native_refused_direct_entry_keeps_audit_and_readonly_gate(local_component,enrolled):
-    h=local_component(enrolled=enrolled)
+def test_native_refused_direct_entry_keeps_audit_and_readonly_gate(paper_component,enrolled):
+    h=paper_component(enrolled=enrolled)
     contract=Contract();order=Order()
-    with pytest.raises(RuntimeError,match='read-only|read.only|Execution disabled'):
+    with pytest.raises(RuntimeError,match=_instance_readonly_refusal()):
         h.client.placeOrder(71,contract,order)
     assert mutations()==dict(place=1,modify=0,cancel=0)
 
 
-def test_native_enrolled_unguarded_entry_refuses_before_sdk(local_component):
-    h=local_component()
+def test_native_enrolled_unguarded_entry_refuses_before_sdk(paper_component):
+    h=paper_component()
     set_config_overrides(dict(RUN_MODE='PAPER',RUN_MODE_EFFECTIVE='PAPER',EXECUTION_ENABLED=True,
         EXECUTION_ENABLED_EFFECTIVE=True,IBKR_READONLY_ENABLED=False))
     h.client.readonly_enabled=False
@@ -452,7 +495,7 @@ def _entry_arguments():
     contract=Contract();contract.symbol='JPM';contract.conId=123
     contract.secType='STK';contract.exchange='SMART';contract.currency='USD'
     order=Order();order.action='BUY';order.orderType='MKT';order.totalQuantity=1
-    order.account=ACCOUNT
+    order.account=PAPER_ACCOUNT
     return contract,order
 
 
@@ -463,15 +506,15 @@ def _allow_synthetic_refused_entry(client):
 
 
 def test_native_enrolled_preparation_does_not_erase_intervening_actual_callback(
-        local_component,monkeypatch):
+        paper_component,monkeypatch):
     from datetime import datetime,timezone
-    h=local_component();_allow_synthetic_refused_entry(h.client)
+    h=paper_component();_allow_synthetic_refused_entry(h.client)
     original=h.client.reserve_order_id;hooks=[];reserved=[]
     contract,order=_entry_arguments()
     def actual_callback_after_reservation():
         order_id=original();reserved.append(order_id)
         execution=Execution();execution.orderId=order_id;execution.execId='during-id-preparation'
-        execution.acctNumber=ACCOUNT;execution.clientId=999;execution.side='BOT'
+        execution.acctNumber=order.account;execution.clientId=999;execution.side='BOT'
         execution.shares=execution.cumQty=1;execution.price=execution.avgPrice=10.5
         execution.time=datetime.now(timezone.utc).isoformat()
         h.client.execDetails(-1,contract,execution)
@@ -489,9 +532,9 @@ def test_native_enrolled_preparation_does_not_erase_intervening_actual_callback(
 
 @pytest.mark.parametrize('case',['component_consumed','wrapper_refusal','readonly_refusal','callback_before_entry','mutated_arguments','mutated_side'])
 def test_native_component_lease_is_one_shot_and_lexically_abandoned(
-        local_component,monkeypatch,case):
+        paper_component,monkeypatch,case):
     from src.execution.execution_engine import _P02LocalEntryLease
-    h=local_component();_settle(h);_allow_synthetic_refused_entry(h.client)
+    h=paper_component();_settle(h);_allow_synthetic_refused_entry(h.client)
     contract,order=_entry_arguments();leases=[];fences=[]
     def component_hook(order_id,native_contract,native_order):
         # Real owner gate and SAME real storage fence. There is no prepared risk
@@ -518,7 +561,7 @@ def test_native_component_lease_is_one_shot_and_lexically_abandoned(
             if fences:fences[-1].close()
             gate.release()
             raise
-    with pytest.raises(RuntimeError,match='BRIDGE_NOT_ADOPTED|wrapper refusal|read-only|UNSETTLED_INGRESS|LEASE_STALE'):
+    with pytest.raises(RuntimeError,match='BRIDGE_NOT_ADOPTED|wrapper refusal|UNSETTLED_INGRESS|LEASE_STALE|' + _instance_readonly_refusal()):
         h.client.submit_order(contract,order,before_submit=component_hook)
     assert len(leases)==len(fences)==1
     lease=leases[0]
@@ -562,9 +605,9 @@ def test_native_public_snapshot_cannot_finish_live_callback(local_component,monk
     assert h.client.cached_order_status(71)['filled']==1
 
 
-def test_native_consumed_component_lease_cannot_be_reused_in_new_submission(local_component):
+def test_native_consumed_component_lease_cannot_be_reused_in_new_submission(paper_component):
     from src.execution.execution_engine import _P02LocalEntryLease
-    h=local_component();_settle(h);_allow_synthetic_refused_entry(h.client)
+    h=paper_component();_settle(h);_allow_synthetic_refused_entry(h.client)
     contract,order=_entry_arguments();leases=[]
     def first_hook(order_id,native_contract,native_order):
         assert h.engine._p02_local['gate'].acquire(blocking=False)
@@ -589,8 +632,7 @@ def test_mutation_audit_counts_distinct_reentrant_native_commands():
     set_config_overrides(dict(RUN_MODE='PAPER',RUN_MODE_EFFECTIVE='PAPER',EXECUTION_ENABLED=True,
         EXECUTION_ENABLED_EFFECTIVE=True,IBKR_READONLY_ENABLED=False))
     calls=[]
-    class SDK:
-        readonly_enabled=False
+    class SDK(_OfflinePaperScope):
         def placeOrder(self,orderId,contract,order):
             calls.append(orderId)
             if orderId==71:self.placeOrder(72,contract,order)
@@ -598,13 +640,13 @@ def test_mutation_audit_counts_distinct_reentrant_native_commands():
         def placeOrder(self,orderId,contract,order):
             return super().placeOrder(orderId,contract,order)
     instrument_mutation(SDK,'placeOrder');instrument_mutation(Native,'placeOrder')
-    Native().placeOrder(71,None,None)
+    Native().placeOrder(71,Contract(),Order())
     assert calls==[71,72]
     assert mutations()==dict(place=2,modify=0,cancel=0)
 
 
-def test_native_local_entry_guard_preserves_existing_sell_sdk_boundary(local_component):
-    h=local_component();_allow_synthetic_refused_entry(h.client)
+def test_native_local_entry_guard_preserves_existing_sell_sdk_boundary(paper_component):
+    h=paper_component();_allow_synthetic_refused_entry(h.client)
     contract,order=_entry_arguments();order.action='SELL'
     # Retain the existing hard SDK refusal. Reaching it proves this ENTRY-only
     # seam did not replace the protection path; no SDK body/send is permitted.
@@ -618,8 +660,7 @@ def test_mutation_audit_keeps_distinct_client_commands_separate():
     set_config_overrides(dict(RUN_MODE='PAPER',RUN_MODE_EFFECTIVE='PAPER',EXECUTION_ENABLED=True,
         EXECUTION_ENABLED_EFFECTIVE=True,IBKR_READONLY_ENABLED=False))
     calls=[];second=[]
-    class SDK:
-        readonly_enabled=False
+    class SDK(_OfflinePaperScope):
         def placeOrder(self,orderId,contract,order):
             calls.append((self,orderId))
             if orderId==71:second[0].placeOrder(72,contract,order)
@@ -628,7 +669,7 @@ def test_mutation_audit_keeps_distinct_client_commands_separate():
             return super().placeOrder(orderId,contract,order)
     instrument_mutation(SDK,'placeOrder');instrument_mutation(Native,'placeOrder')
     first=Native();second.append(Native())
-    first.placeOrder(71,None,None)
+    first.placeOrder(71,Contract(),Order())
     assert calls==[(first,71),(second[0],72)]
     assert mutations()==dict(place=2,modify=0,cancel=0)
 
@@ -653,8 +694,7 @@ def test_mutation_audit_callback_cannot_borrow_submit_delegation():
     set_config_overrides(dict(RUN_MODE='PAPER',RUN_MODE_EFFECTIVE='PAPER',EXECUTION_ENABLED=True,
         EXECUTION_ENABLED_EFFECTIVE=True,IBKR_READONLY_ENABLED=False))
     calls=[]
-    class SDK:
-        readonly_enabled=False
+    class SDK(_OfflinePaperScope):
         def placeOrder(self,orderId,contract,order):calls.append(orderId)
     class Native(SDK):
         def placeOrder(self,orderId,contract,order):
@@ -669,13 +709,13 @@ def test_mutation_audit_callback_cannot_borrow_submit_delegation():
         client.placeOrder(72,contract,order)
         raise RuntimeError('Synthetic callback raised before original SDK entry')
     with pytest.raises(RuntimeError,match='callback raised'):
-        client.submit_order(None,None,before_submit=callback)
+        client.submit_order(Contract(),Order(),before_submit=callback)
     assert calls==[72]
     assert mutations()==dict(place=2,modify=0,cancel=0)
 
 
-def test_native_unenrolled_buy_keeps_existing_forbidden_sdk_boundary(local_component):
-    h=local_component(enrolled=False);_allow_synthetic_refused_entry(h.client)
+def test_native_unenrolled_buy_keeps_existing_forbidden_sdk_boundary(paper_component):
+    h=paper_component(enrolled=False);_allow_synthetic_refused_entry(h.client)
     contract,order=_entry_arguments()
     assert getattr(h.client,'_p02_local_ingress',None) is None
     with pytest.raises(pytest.fail.Exception,match='network/broker/mutation forbidden'):
@@ -881,8 +921,7 @@ def test_native_sdk_receipt_counts_only_exact_selected_delegation(
     set_config_overrides(dict(RUN_MODE='PAPER',RUN_MODE_EFFECTIVE='PAPER',EXECUTION_ENABLED=True,
         EXECUTION_ENABLED_EFFECTIVE=True,IBKR_READONLY_ENABLED=False))
     calls=[]
-    class SDK:
-        readonly_enabled=False
+    class SDK(_OfflinePaperScope):
         def placeOrder(self,orderId,contract,order):
             calls.append((self,orderId,contract,order))
     class Native(SDK):
@@ -893,7 +932,7 @@ def test_native_sdk_receipt_counts_only_exact_selected_delegation(
     saved_sdk=SDK.placeOrder
     instrument_mutation(Native,'placeOrder')
     client,other=Native(),SDK()
-    contract,order=object(),object()
+    contract,order=Contract(),Order()
     def shim(self,orderId,contract,order):
         if case in {'callback_same','callback_other','callback_raises'}:
             def callback():
@@ -907,14 +946,14 @@ def test_native_sdk_receipt_counts_only_exact_selected_delegation(
             saved_sdk(other,orderId,contract,order)
         if case=='guard_changed':
             self.readonly_enabled=True
-        result=saved_sdk(self,orderId,contract,object() if case=='changed_order' else order)
+        result=saved_sdk(self,orderId,contract,Order() if case=='changed_order' else order)
         if case=='twice':
             saved_sdk(self,orderId,contract,order)
         return result
     if case!='direct':
         monkeypatch.setattr(SDK,'placeOrder',shim)
     if case in {'callback_raises','guard_changed'}:
-        with pytest.raises(RuntimeError,match='synthetic shim abort|read-only'):
+        with pytest.raises(RuntimeError,match='synthetic shim abort|' + _instance_readonly_refusal()):
             client.placeOrder(71,contract,order)
     else:
         client.placeOrder(71,contract,order)
