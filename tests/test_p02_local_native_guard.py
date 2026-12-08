@@ -110,8 +110,10 @@ def test_native_financial_occurrence_retains_original_semantics_and_publication(
 def _source_request_encoder(h,monkeypatch,on_request,on_cancel):
     client=h.client;requests=[];cancels=[]
     monkeypatch.setattr(client,'serverVersion',lambda:180)
-    def send(message):
-        fields=message.split('\0');kind=int(fields[0]);request_id=int(fields[2])
+    def send(message, payload=None):
+        fields = message.split('\0') if payload is None else [str(message), *payload.split('\0')]
+        kind = int(fields[0])
+        request_id = int(fields[2])
         if kind in {74,62}:
             requests.append((kind,request_id))
             assert client.local_intake_snapshot().inflight
