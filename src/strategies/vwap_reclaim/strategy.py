@@ -18,14 +18,20 @@ from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate, aware_time, contiguous_regular_bars, fresh_trigger_bar_end, long_replay_exit_reason,
-    opening_replay_window, validate_replay_evidence,
+    opening_replay_window, positive_number, validate_replay_evidence,
 )
+from src.strategies.common.patterns.pattern_orb import completed_opening_range_candles
 from src.strategies.vwap_reclaim.strategy_policy_v2 import POLICY_V2
 
 
 @dataclass(frozen=True)
 class VwapReclaimReplayCandidate(IntradayReplayCandidate):
     """An explicit SIM input for a standalone regular-session VWAP reclaim."""
+
+
+@dataclass(frozen=True)
+class VwapKeyLevelReplayCandidate(VwapReclaimReplayCandidate):
+    """Replay a sweep below the previously accepted, completed opening high."""
 
 
 class VwapReclaimStrategy(BaseStrategy):
@@ -35,6 +41,7 @@ class VwapReclaimStrategy(BaseStrategy):
     def __init__(self) -> None:
         self._replay_session: str | None = None
         self._replay_entries: set[int] = set()
+        self._replay_opening_highs: dict[int, float] = {}
 
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
         return []
@@ -94,6 +101,7 @@ class VwapReclaimStrategy(BaseStrategy):
         if self._replay_session != window.target_session:
             self._replay_session = window.target_session
             self._replay_entries.clear()
+            self._replay_opening_highs.clear()
         intents = []
         for replay in candidates:
             intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
@@ -122,11 +130,24 @@ class VwapReclaimStrategy(BaseStrategy):
             return None
         # Freeze the session VWAP before the trigger bar can change the threshold.
         levels = LevelEngine().compute_levels(row.symbol, prior_bars, {"session": "RTH"}, {})
-        anchor = levels["vwap"]
-        if anchor is None or snapshot.bid <= anchor:
+        vwap = levels["vwap"]
+        if vwap is None or snapshot.bid <= vwap:
             return None
+        key_reclaim = isinstance(replay, VwapKeyLevelReplayCandidate)
+        anchor = vwap
+        if key_reclaim:
+            opening = completed_opening_range_candles(bars[:-3], evidence.history_completed_at)
+            if not opening:
+                return None
+            opening_high = max(bar.high for bar in opening)
+            anchor = self._replay_opening_highs.setdefault(row.con_id, opening_high)
+            if (anchor != opening_high or bars[-3].close <= anchor or previous.close >= vwap
+                    or min(current.close, snapshot.bid) <= max(vwap, anchor)):
+                return None
+        family = "SF_KEY_LEVEL_RECLAIM" if key_reclaim else "SF_VWAP_RECLAIM"
+        expected_trigger = "XL_LIQUIDITY_SWEEP_RECLAIM" if key_reclaim else "XL_VWAP_RECLAIM"
         setup = {
-            "setup_family_id": "SF_VWAP_RECLAIM", "trigger_level": anchor,
+            "setup_family_id": family, "trigger_level": anchor,
             "stop_level": previous.low, "invalidation_level": previous.low,
             "source": "canonical_pattern_result",
             "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
@@ -135,21 +156,23 @@ class VwapReclaimStrategy(BaseStrategy):
         trigger, = TriggerEngine().evaluate_triggers(
             symbol=row.symbol, candles=bars, levels=levels, structure={}, setups=[setup],
         )
-        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "XL_VWAP_RECLAIM":
+        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != expected_trigger:
             return None
         stop = previous.low
         target = snapshot.ask + replay.target_r * (snapshot.ask - stop)
         if not isfinite(target) or target <= snapshot.ask:
             return None
         self._replay_entries.add(row.con_id)
+        pattern_name = "VWAP Key-Level Reclaim" if key_reclaim else "VWAP Reclaim"
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.70,
-            rationale="Measured SIM VWAP reclaim. Target and holding time are replay hypotheses.",
-            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="VWAP Reclaim",
+            rationale=f"Measured SIM {pattern_name}. Target and holding time are replay hypotheses.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=pattern_name,
             setup_family_id=setup["setup_family_id"], trigger_id=trigger["trigger_type"],
             decision_id=f"P06:{row.con_id}:{trigger_completed.isoformat()}",
             stop_loss_price=stop, take_profit_price=target, invalidation_level=stop,
-            setup_metadata={"con_id": row.con_id, "vwap": anchor, "vwap_anchor_at_utc": window.current_open.isoformat(),
+            setup_metadata={"con_id": row.con_id, "vwap": vwap, **({"key_level": anchor} if key_reclaim else {}),
+                            "vwap_anchor_at_utc": window.current_open.isoformat(),
                             "vwap_completed_at_utc": current.timestamp.isoformat(),
                             "trigger_completed_at_utc": trigger_completed.isoformat(),
                             "opening_cutoff_utc": window.opening_end.isoformat(),
@@ -161,12 +184,23 @@ class VwapReclaimStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if intent.strategy_name != self.name or intent.trigger_id != "XL_VWAP_RECLAIM":
+        if intent.strategy_name != self.name:
+            return None
+        levels = intent.setup_metadata or {}
+        vwap = levels.get("vwap")
+        failure_level, failure_reason = vwap, "REPLAY_VWAP_LOSS"
+        if intent.trigger_id == "XL_LIQUIDITY_SWEEP_RECLAIM" and intent.setup_family_id == "SF_KEY_LEVEL_RECLAIM":
+            anchor = levels.get("key_level")
+            if not positive_number(anchor) or not positive_number(vwap):
+                return None
+            if anchor >= vwap:
+                failure_level, failure_reason = anchor, "REPLAY_KEY_LEVEL_LOSS"
+        elif intent.trigger_id != "XL_VWAP_RECLAIM":
             return None
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
-            failure_level=(intent.setup_metadata or {}).get("vwap"),
-            stop_reason="REPLAY_SWEEP_LOW_STOP", failure_reason="REPLAY_VWAP_LOSS",
+            failure_level=failure_level,
+            stop_reason="REPLAY_SWEEP_LOW_STOP", failure_reason=failure_reason,
         )
 
     def _qualifies(self, *, symbol: str, timestamp_utc: str, session_phase: str) -> bool:

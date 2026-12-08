@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from math import isfinite
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 
@@ -28,9 +29,13 @@ def evaluate_momentum_reclaim_trigger(pattern_result, inputs):
     trigger_level = _safe_float(payload.get("trigger_level"))
     invalidation_level = _safe_float(payload.get("invalidation_level")) or _safe_float(payload.get("stop_level"))
 
-    standalone_vwap = payload.get("setup_family_id") == "SF_VWAP_RECLAIM"
+    family = str(payload.get("setup_family_id") or "").upper()
+    reclaim_types = {
+        "SF_VWAP_RECLAIM": "XL_VWAP_RECLAIM",
+        "SF_KEY_LEVEL_RECLAIM": "XL_LIQUIDITY_SWEEP_RECLAIM",
+    }
     base = {
-        "trigger_type": "XL_VWAP_RECLAIM" if standalone_vwap else "XL_MOMENTUM_RECLAIM",
+        "trigger_type": reclaim_types.get(family, "XL_MOMENTUM_RECLAIM"),
         "trigger_price_reference": trigger_level,
         "invalidation_price_reference": invalidation_level,
     }
@@ -52,8 +57,14 @@ def evaluate_momentum_reclaim_trigger(pattern_result, inputs):
         }
 
     stream = payload.get("execution_stream")
+    sweep_reclaim = family == "SF_KEY_LEVEL_RECLAIM"
+    if sweep_reclaim and (not isinstance(stream, dict) or stream.get("stream_provenance") != "PRESENT"
+                          or stream.get("execution_trigger_timeframe") != "1m"):
+        return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
+                "trigger_reason": "sweep_measured_minute_stream_required"}
+    observation = stream.get("observed_at_utc") if isinstance(stream, dict) else None
     rejection = abcd_candle_rejection(candles,
-        observed_at_utc=stream.get("observed_at_utc") if isinstance(stream, dict) else None,
+        observed_at_utc=observation,
         require_clock=isinstance(stream, dict))
     if rejection:
         return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
@@ -79,7 +90,19 @@ def evaluate_momentum_reclaim_trigger(pattern_result, inputs):
             "trigger_reason": "missing_price_fields",
         }
 
-    previous_below = prev_close < trigger_level if standalone_vwap else prev_close <= trigger_level
+    if sweep_reclaim:
+        observed_at = datetime.fromisoformat(observation) if isinstance(observation, str) else observation
+        minute = timedelta(minutes=1)
+        reclaim_start = _read(last, "timestamp")
+        if (reclaim_start != _read(prev, "timestamp") + minute
+                or not reclaim_start + minute <= observed_at < reclaim_start + minute * 2):
+            return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
+                    "trigger_reason": "sweep_latest_completed_minute_required"}
+        sweep_low = _safe_float(_read(prev, "low"))
+        if sweep_low is None or sweep_low != invalidation_level or sweep_low != _safe_float(payload.get("stop_level")):
+            return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
+                    "trigger_reason": "sweep_low_anchor_mismatch"}
+    previous_below = prev_close < trigger_level if family in reclaim_types else prev_close <= trigger_level
     crossed_reclaim = previous_below and last_close > trigger_level
     continuation_confirmed = last_close >= last_open or last_high >= trigger_level
     fired = crossed_reclaim and continuation_confirmed
