@@ -79,11 +79,12 @@ class StatisticalIntradayMomentum(BaseStrategy):
             f"timestamp={timestamp_utc} mode={mode.value} session={canonical_session} "
             f"session_phase={session_phase} ny_time={ny_time.isoformat()}"
         )
-        watchlist_symbols = []
+        symbol_rows = []
         for entry in watchlist:
             symbol = entry.get("symbol") if isinstance(entry, dict) else getattr(entry, "symbol", None)
-            if symbol:
-                watchlist_symbols.append(symbol)
+            if isinstance(symbol, str) and symbol.strip():
+                symbol_rows.append((symbol, entry))
+        watchlist_symbols = [symbol for symbol, _ in symbol_rows]
         print(
             "[SIMOM][INPUT] "
             f"watchlist_k={watchlist_symbols} focus_m={watchlist_symbols[:5]}"
@@ -132,10 +133,7 @@ class StatisticalIntradayMomentum(BaseStrategy):
         intents: List[TradeIntent] = []
         considered = 0
         skipped = 0
-        for entry in watchlist:
-            symbol = entry.get("symbol") if isinstance(entry, dict) else getattr(entry, "symbol", None)
-            if not symbol:
-                continue
+        for symbol, entry in symbol_rows:
             considered += 1
             snapshot = snapshots.get(symbol)
             candidate = self._candidate_to_object(entry)
