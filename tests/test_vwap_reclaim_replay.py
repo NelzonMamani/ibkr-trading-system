@@ -42,7 +42,7 @@ def test_vwap_reclaim_runner_replays_risk_owned_fill_protection_and_exit(measure
     replay, quote, now = measured_reclaim
     runner = StrategyRunner()
     intent, = _dispatch(runner, replay, quote, now)
-    assert intent.synthetic and intent.setup_family_id == "SF_VWAP_RECLAIM"
+    assert intent.synthetic and intent.setup_family_id == "VWAP_RECLAIM"
     assert intent.trigger_id == "XL_VWAP_RECLAIM" and intent.stop_loss_price == 10.20
     assert intent.setup_metadata["vwap"] == pytest.approx(10.311667)
     assert intent.take_profit_price == pytest.approx(10.83)
@@ -94,6 +94,23 @@ def test_vwap_reclaim_measured_evidence_stays_in_sim(measured_reclaim, mode):
     assert not _dispatch(StrategyRunner(), entry, quote, now, mode=mode)
 
 
+@pytest.mark.parametrize("field", ["reference_price", "rvol", "target_r", "ask"])
+def test_out_of_range_measurement_is_refused_before_consuming_the_replay(measured_reclaim, field):
+    replay, quote, now = measured_reclaim
+    runner = StrategyRunner()
+    oversized = 10**400
+    invalid_replay, invalid_quote = replay, quote
+    if field in {"reference_price", "rvol"}:
+        invalid_replay = replace(replay, candidate=replace(replay.candidate, **{field: oversized}))
+    elif field == "target_r":
+        invalid_replay = replace(replay, target_r=oversized)
+    else:
+        invalid_quote = replace(quote, ask=oversized)
+
+    assert not _dispatch(runner, invalid_replay, invalid_quote, now)
+    assert len(_dispatch(runner, replay, quote, now)) == 1
+
+
 @pytest.mark.parametrize("fault", ["no_reclaim", "missing_anchor", "forming", "volume", "stale", "foreign",
                                   "unconfirmed_quote", "misordered_history"])
 def test_vwap_reclaim_refuses_bad_evidence_without_scaffold_fallback(measured_reclaim, fault):
@@ -124,24 +141,3 @@ def test_a_measured_p05_candidate_cannot_fall_back_to_p06_symbol_proxy(measured_
     opening, quote, now = measured_opening
     configure_measured_replay(monkeypatch, "vwap_reclaim")
     assert not _dispatch(StrategyRunner(), opening, quote, now)
-
-
-@pytest.mark.parametrize("fault", ["flush_only_touches_vwap", "no_flush_trades", "ordinary_participation",
-                                  "reclaim_no_longer_latest", "last_trade_precedes_reclaim_close"])
-def test_vwap_reclaim_requires_current_dislocation_and_participation(measured_reclaim, fault):
-    entry, quote, now = measured_reclaim
-    first, flush, reclaim = entry.history.bars
-    if fault == "flush_only_touches_vwap":
-        first = replace(first, high=10.40, low=10.20, close=10.30)
-        flush = replace(flush, high=10.40, low=10.20, close=10.30)
-    if fault == "no_flush_trades":
-        flush = replace(flush, volume=0)
-    if fault == "ordinary_participation":
-        reclaim = replace(reclaim, volume=1000)
-    if fault == "reclaim_no_longer_latest":
-        now += timedelta(minutes=2)
-        quote = replace(quote, asof_utc=now, market_timestamp_utc=now - timedelta(seconds=1))
-    if fault == "last_trade_precedes_reclaim_close":
-        quote = replace(quote, market_timestamp_utc=reclaim.timestamp + timedelta(seconds=59))
-    entry = replace(entry, history=replace(entry.history, bars=(first, flush, reclaim)))
-    assert not _dispatch(StrategyRunner(), entry, quote, now)

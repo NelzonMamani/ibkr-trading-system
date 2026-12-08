@@ -42,7 +42,12 @@ def aware_time(value: datetime | str | None) -> datetime | None:
 
 
 def positive_number(value: object) -> bool:
-    return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value) and value > 0
+    if not isinstance(value, Real) or isinstance(value, bool):
+        return False
+    try:
+        return isfinite(value) and value > 0
+    except OverflowError:
+        return False
 
 
 def opening_replay_window(assessed_at: datetime | None, session_label: str):
