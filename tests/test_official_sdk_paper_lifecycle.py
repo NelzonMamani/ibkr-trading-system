@@ -359,6 +359,82 @@ def test_official_sdk_pmh_restart_keeps_owned_protection_quarantined(
     assert no_external_activity == []
 
 
+def test_official_sdk_pmh_restart_refuses_filled_stop_status_without_execution(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, inputs = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+    )
+    stop, = inputs["open_orders"]
+    stop_id = stop["orderId"]
+    stop_key = f"{root}:stop:{stop_id}"
+    protected_namespace = original["cycles"][-1]["native"]
+    retained_stop = protected_namespace["orders"][stop_key]
+    assert retained_stop["status"] == "SUBMITTED" and retained_stop["filled"] == 0
+    stop_order = stop["order"]
+    status = dict(
+        status="Filled", filled=1, remaining=0, avgFillPrice=stop_order["auxPrice"],
+        lastFillPrice=stop_order["auxPrice"], permId=retained_stop.get("broker_perm_id", 0),
+        parentId=stop_order["parentId"],
+        clientId=stop_order["clientId"],
+    )
+    inputs.update(positions=[], open_orders=[], callbacks={str(stop_id): status},
+                  paper_order_status_protobuf=True, inspect_committed_accounting=True)
+    seed = tmp_path / "official-ordinary.sqlite3"
+    seed_bytes = seed.read_bytes()
+    database = tmp_path / "status-only.sqlite3"
+    shutil.copyfile(seed, database)
+    path = tmp_path / "status-only.json"
+    path.write_text(json.dumps(inputs), encoding="utf-8")
+
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    with monkeypatch.context() as patch:
+        patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+        report = joined.run_native_core_cold_start(database, path, tmp_path / "status-only-child")
+    summary = {key: report.get(key) for key in (
+        "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor")}
+    assert report["constructor_complete"] and report["constructor_count"] == 1, summary
+    assert not report.get("harness_exception") and not report.get("cycle_exception"), summary
+    assert report["official_decoder_callbacks"] == [
+        dict(kind="status", order_id=stop_id, format="protobuf", has_perm_id=True),
+    ]
+    assert f"event=orderStatus order_id={stop_id} status=Filled" in report["stdout"]
+    assert not report["cached_order_status_reads"]
+    assert not report["official_encoded_orders"]
+    assert not report["sdk_attempts"] and not report["wire_attempts"] and not report["network_attempts"]
+    assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+
+    cycles = report["cycles"]
+    assert len(cycles) == 2 and all(not cycle["result"] for cycle in cycles)
+    for state in (report["after_constructor"], *(cycle["engine"] for cycle in cycles)):
+        assert state["startup_recovery_state"] == "RECOVERY_FAILED"
+        assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+        assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+        assert not state["native_orders"] and not state["post_fill"] and not state["registry"]
+    assert report["native_before"] == protected_namespace == report["native_after_constructor"]
+    assert all(cycle["native"] == protected_namespace for cycle in cycles)
+    accounting = report["committed_accounting"]
+    assert accounting["available"] and accounting["verified_historical_roots"] == [root]
+    trade, = accounting["trades"]
+    assert trade["quantity_open"] == 1 and trade["quantity_closed"] == 0
+    assert trade["gross_realized_pnl"] == 0
+    assert report["daily_risk_after_constructor"]["realized_pnl"] == 0
+    assert all(cycle["daily_risk"]["state"]["realized_pnl"] == 0 for cycle in cycles)
+
+    events = report["database_final"]["trade_lifecycle_events"]
+    assert [row["event_type"] for row in events] == ["ENTRY_FILL"]
+    journals = ("position_lifecycle_transitions", "trade_lifecycle_trades", "trade_lifecycle_events")
+    for snapshot in (report["database_before"], report["database_after_constructor"],
+                     *(cycle["database"] for cycle in cycles), report["database_final"]):
+        assert all(snapshot[table] == original["database_final"][table] for table in journals)
+    supervisor = report["supervisor"]
+    assert supervisor["distinct_process"] and supervisor["child_pid_matched"] and supervisor["child_parent_matched"]
+    assert supervisor["returncode"] == 0 and supervisor["reaped"] and supervisor["pipes_closed"], summary
+    assert not supervisor["timed_out"] and not report["cleanup"]["live_threads"], summary
+    assert seed.read_bytes() == seed_bytes and no_external_activity == []
+
+
 def test_official_sdk_pmh_restart_quarantines_conflicting_broker_facts(
         reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
     import test_startup_recovery_and_stop_protection as joined
