@@ -141,8 +141,16 @@ def build_scanner_facts(
             evidence = None
     assessed = _parse_timestamp(timestamp_utc)
     quote_time_valid = _valid_quote_time(evidence, assessed)
-    if snapshot is not None and retained_evidence is not None:
-        quote_time_valid = quote_time_valid and _valid_quote_time(retained_evidence, assessed)
+    if snapshot is not None and quote_time_valid:
+        acquired = snapshot.asof_utc
+        market_time = _parse_timestamp(evidence["timestamp_utc"])
+        quote_time_valid = (
+            isinstance(acquired, datetime) and acquired.utcoffset() is not None
+            and market_time is not None and assessed is not None
+            and market_time <= acquired <= assessed
+        )
+        if retained_evidence is not None:
+            quote_time_valid = quote_time_valid and _valid_quote_time(retained_evidence, assessed)
     if snapshot is None:
         supplied_spread = getattr(candidate, "spread", None)
         if supplied_spread is not None:
