@@ -88,6 +88,47 @@ for i in range(8):
     assert len(json.loads(store.cache_path.read_text())['news_intelligence']['symbols'])==24
 
 
+def test_cache_owner_releases_both_locks_if_native_unlock_fails(store, monkeypatch):
+    import os
+    from src.news import store_owner
+
+    owner = store_owner.owner_for(store.cache_path)
+    handles = []
+
+    def record_open(*args, **kwargs):
+        handle = open(*args, **kwargs)
+        handles.append(handle)
+        return handle
+
+    if os.name == "nt":
+        import msvcrt as backend
+        lock_name, unlock_mode = "locking", backend.LK_UNLCK
+    else:
+        import fcntl as backend
+        lock_name, unlock_mode = "flock", backend.LOCK_UN
+    native_lock = getattr(backend, lock_name)
+
+    def fail_unlock(descriptor, operation, *args):
+        if operation == unlock_mode:
+            raise OSError("fixture native unlock failure")
+        return native_lock(descriptor, operation, *args)
+
+    def next_transaction():
+        with owner.transaction(timeout=0.2):
+            return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_owner, "open", record_open, raising=False)
+        patch.setattr(backend, lock_name, fail_unlock)
+        with pytest.raises(OSError, match="fixture native unlock failure"):
+            with owner.transaction():
+                pass
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(next_transaction).result(timeout=2)
+    assert len(handles) == 1 and handles[0].closed
+
+
 @pytest.mark.parametrize('corrupt',['{corrupt','[]','null','{"news_intelligence":[]}'])
 def test_corrupt_or_failed_publication_preserves_previous_bytes(store,monkeypatch,corrupt):
     import src.news.store_owner as module
