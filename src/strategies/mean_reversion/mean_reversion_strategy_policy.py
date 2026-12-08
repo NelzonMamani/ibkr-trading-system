@@ -356,6 +356,12 @@ class MeanReversionStrategyPolicy:
             if value is not None and not _finite_number(value):
                 return self._deny(facts, "INVALID_SOURCE_FACTS")
 
+        if (
+            any(value is not None and value <= 0 for value in (facts.hod, facts.lod))
+            or (facts.hod is not None and facts.lod is not None and facts.lod > facts.hod)
+        ):
+            return self._deny(facts, "INVALID_SESSION_RANGE")
+
         for value in (facts.volume_deceleration_flag, facts.failed_breakout_up_flag,
                       facts.failed_breakout_down_flag, facts.rejection_wick_up_flag,
                       facts.rejection_wick_down_flag, facts.ssr_flag):
