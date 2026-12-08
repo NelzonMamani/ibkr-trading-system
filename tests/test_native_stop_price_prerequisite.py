@@ -42,8 +42,8 @@ def test_standalone_bull_flag_uses_the_scoped_initial_stop_verifier():
     assert not ExecutionEngine._qualified_initial_stop(NS(paper_entry_capital_required=False), NS(**request))
 
 
-def prepare_revision(reassessment,monkeypatch,tmp_path,capsys):
-    h,request,life=small_central_owned(reassessment,monkeypatch,tmp_path,capsys,'BULL_FLAG',requested_base=8,risk_cap=4,synthetic_capital=800,unit_stops=True)
+def prepare_revision(reassessment,monkeypatch,tmp_path,capsys,*,legacy_unit_scope=False):
+    h,request,life=small_central_owned(reassessment,monkeypatch,tmp_path,capsys,'BULL_FLAG',requested_base=8,risk_cap=4,synthetic_capital=800,unit_stops=True,legacy_unit_scope=legacy_unit_scope)
     # Existing adopted management stays opt-in, and unconfirmed external quote
     # prevents its profit rule while preparing a fresh completed bar below.
     h,request,life=one_share_profit_case(reassessment,monkeypatch,tmp_path,capsys,prepared=(h,request,life),fault='quote_unconfirmed')
@@ -62,12 +62,6 @@ def prepare_revision(reassessment,monkeypatch,tmp_path,capsys):
     return h,request,life,rule,contract,proposal,quote,decision,guard
 
 
-legacy_joined_revision = pytest.mark.skipif(
-    version("ibapi") != "9.81.1.post1", reason="legacy synthetic multi-unit fixture",
-)
-
-
-@legacy_joined_revision
 def test_joined_core_native_stop_revision_retains_original_basis(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
     engine=h.core.execution_engine;parent=h.failure_owner
@@ -101,11 +95,10 @@ def test_official_sdk_refuses_legacy_joined_stop_fixture_before_transport(
     # The supported official tape proves ordinary one-share Paper separately.
     # This synthetic multi-unit fixture creates a writable offline:0 client.
     with pytest.raises(RuntimeError, match="^IBKR_OFFICIAL_SDK_PAPER_SCOPE_UNVERIFIED$"):
-        prepare_revision(reassessment, monkeypatch, tmp_path, capsys)
+        prepare_revision(reassessment, monkeypatch, tmp_path, capsys, legacy_unit_scope=True)
     assert no_external_activity == []
 
 
-@legacy_joined_revision
 @pytest.mark.parametrize('fault',['same','widen','cross_bid','wrong_route','conflicting_rule','stale_rule','old_price','unknown','rejected','stale_final','incomplete','epoch','fill_before_write','fill_during_write','persistence'])
 def test_revision_boundaries_quarantine_without_retry(reassessment,monkeypatch,tmp_path,capsys,no_external_activity,fault):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
@@ -168,7 +161,6 @@ def test_revision_boundaries_quarantine_without_retry(reassessment,monkeypatch,t
     assert no_external_activity==[]
 
 
-@legacy_joined_revision
 def test_flat_precedes_explicit_prerequisite(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
     fill_unit_ids(h,life,capsys,[row.orderId for row in list(h.native_open_orders)])
@@ -191,12 +183,13 @@ def bind_native_price_rule(h,monkeypatch,*,query=True,bands=((0,.01),)):
     monkeypatch.setattr(client,'reqContractDetails',qualify)
     client.qualifyContracts(contract)
     old_send=client.sendMsg
-    def rule_wire(message):
+    def rule_wire(*wire_args):
         from ibapi.message import OUT
+        message = _legacy_wire_message(*wire_args)
         if message.split('\0')[0] == str(OUT.REQ_MARKET_RULE):
             h.price_rule_dispatches=getattr(h,'price_rule_dispatches',[])+[message]
             client.marketRule(26,[NS(lowEdge=edge,increment=tick) for edge,tick in bands])
-        else:old_send(message)
+        else:old_send(*wire_args)
     monkeypatch.setattr(client,'sendMsg',rule_wire)
     rule=client.price_rule_snapshot(contract,route='SMART') if query else None
     if query:
@@ -205,7 +198,6 @@ def bind_native_price_rule(h,monkeypatch,*,query=True,bands=((0,.01),)):
     return rule,contract
 
 
-@legacy_joined_revision
 def test_pending_revision_excludes_preapproved_profit_action(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
     engine=h.core.execution_engine;parent=h.failure_owner
@@ -230,7 +222,6 @@ def test_pending_revision_excludes_preapproved_profit_action(reassessment,monkey
     assert len(h.unit_writes)==4 and all(native.orderType=='STP' for _,native in h.unit_writes)
 
 
-@legacy_joined_revision
 @pytest.mark.parametrize('tamper',['request','ownership','role','amendment','entry_average','root_reservation','child_reservation'])
 def test_blocking_inventory_cannot_change_sealed_authority(reassessment,monkeypatch,tmp_path,capsys,no_external_activity,tamper):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
@@ -254,7 +245,6 @@ def test_blocking_inventory_cannot_change_sealed_authority(reassessment,monkeypa
     assert not h.unit_writes and not h.unit_wires and engine._native_quarantined
 
 
-@legacy_joined_revision
 def test_original_truth_clock_cannot_be_renewed(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     from datetime import timedelta
     from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
@@ -267,7 +257,6 @@ def test_original_truth_clock_cannot_be_renewed(reassessment,monkeypatch,tmp_pat
     assert not h.unit_writes
 
 
-@legacy_joined_revision
 def test_confirmed_revision_is_durable_but_fresh_process_cannot_resume(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     import os,subprocess,sys
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
@@ -328,7 +317,6 @@ def test_natural_adapter_pins_exact_id_before_any_scanner_io(monkeypatch):
     assert called==[71]
 
 
-@legacy_joined_revision
 def test_late_old_price_invalidates_current_certificate(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
     engine=h.core.execution_engine
@@ -346,7 +334,6 @@ def test_late_old_price_invalidates_current_certificate(reassessment,monkeypatch
     assert len(h.unit_writes)==4
 
 
-@legacy_joined_revision
 def test_equal_reentrant_proposal_cannot_replace_owned_reservation(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     from src.adapters.brokers.ibkr.ibkr_client import NativePriceRule
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
@@ -367,7 +354,6 @@ def test_equal_reentrant_proposal_cannot_replace_owned_reservation(reassessment,
     assert len(h.unit_writes)==len(h.unit_wires)==4
 
 
-@legacy_joined_revision
 def test_already_entered_profit_rechecks_pending_revision_at_final_write(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
     engine=h.core.execution_engine;parent=h.failure_owner
@@ -553,9 +539,10 @@ def test_micro_tightening_qualified_grid_and_executable_boundary(reassessment,mo
     h,request,life,bar,contract=prepare_micro_tightening(reassessment,monkeypatch,tmp_path,capsys)
     from ibapi.message import OUT
     old_send=h.native_client.sendMsg
-    def wire(message):
+    def wire(*wire_args):
+        message = _legacy_wire_message(*wire_args)
         if message.split('\0')[0]==str(OUT.REQ_MARKET_RULE):h.native_client.marketRule(26,[NS(lowEdge=0,increment=tick)])
-        else:old_send(message)
+        else:old_send(*wire_args)
     monkeypatch.setattr(h.native_client,'sendMsg',wire)
     h.core.run_once();capsys.readouterr()
     assert bool(h.failure_owner.get('stop_price_revision')) is admitted
@@ -609,9 +596,10 @@ def test_micro_missing_native_price_authority_has_no_fallback(reassessment,monke
     else:
         from ibapi.message import OUT
         old_send=h.native_client.sendMsg
-        def wire(message):
+        def wire(*wire_args):
+            message = _legacy_wire_message(*wire_args)
             if message.split('\0')[0]==str(OUT.REQ_MARKET_RULE):h.native_client.marketRule(26,[NS(lowEdge=0,increment=0)])
-            else:old_send(message)
+            else:old_send(*wire_args)
         monkeypatch.setattr(h.native_client,'sendMsg',wire)
     h.core.run_once();capsys.readouterr()
     assert not h.failure_owner.get('stop_price_revision') and len(h.unit_writes)==1
@@ -891,9 +879,10 @@ def test_bull_cost_tightening_qualified_grid_market_boundary(reassessment,monkey
     from ibapi.message import OUT
     h,request,life,bar,contract=prepare_bull_tightening(reassessment,monkeypatch,tmp_path,capsys)
     send=h.native_client.sendMsg
-    def wire(message):
+    def wire(*wire_args):
+        message = _legacy_wire_message(*wire_args)
         if message.split('\0')[0]==str(OUT.REQ_MARKET_RULE):h.native_client.marketRule(26,[NS(lowEdge=0,increment=tick)])
-        else:send(message)
+        else:send(*wire_args)
     monkeypatch.setattr(h.native_client,'sendMsg',wire)
     h.core.run_once();capsys.readouterr()
     assert bool(h.failure_owner.get('stop_price_revision')) is admitted
@@ -1137,15 +1126,17 @@ def retained_native_cold_start_case(reassessment,monkeypatch,tmp_path,capsys,*,f
     assert len(h.registry_batches[0][1])==33 and not request.relationship_context
     database=tmp_path/'cold-retained.sqlite3'
     with sqlite3.connect(database) as target:engine._storage_engine._store.connection.backup(target)
+    account = h.native_account
+    client_id = h.native_client.client_id if version("ibapi") == "10.50.2" else 71
     rows=[]
     for row in h.native_open_orders:
         rows.append(dict(orderId=row.orderId,
             contract=dict(symbol=row.contract.symbol,conId=row.contract.conId,exchange='SMART',currency='USD',secType='STK'),
-            order={key:getattr(row.order,key,default) for key,default in dict(orderType='',parentId=71,orderRef='',action='SELL',totalQuantity=1,auxPrice=0.,tif='GTC',account='SYNTHETIC_TEST',clientId=71).items()},
+            order={key:getattr(row.order,key,default) for key,default in dict(orderType='',parentId=71,orderRef='',action='SELL',totalQuantity=1,auxPrice=0.,tif='GTC',account=account,clientId=client_id).items()},
             orderState=dict(status=row.orderState.status)))
-    facts=dict(now=h.life.clock.current.isoformat(),account='SYNTHETIC_TEST',client_id=71,
+    facts=dict(now=h.life.clock.current.isoformat(),account=account,client_id=client_id,
         epoch=h.failure_owner['unit_connection_epoch'],root_id=request.client_order_id,
-        positions=[dict(symbol='JPM',position=h.native_quantity[0],con_id=123,avgCost=life.avg_fill_price,account='SYNTHETIC_TEST')],
+        positions=[dict(symbol='JPM',position=h.native_quantity[0],con_id=123,avgCost=life.avg_fill_price,account=account)],
         open_orders=rows,callbacks=h.facts,cycles=2,
         candidate_observations=h.rows,source_timeframe_bars={key:[vars(bar) for bar in value] for key,value in h.streams.items()})
     path=tmp_path/'cold-external-facts.json';path.write_text(json.dumps(facts,default=str))
@@ -1288,6 +1279,7 @@ def test_native_canonical_commit_progress_interruption_retains_cold_quarantine(
 
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 def test_real_core_cold_start_cannot_rewrite_retained_bull_protection(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
     h,request,life,database,facts=retained_native_cold_start_case(reassessment,monkeypatch,tmp_path,capsys)
@@ -1299,6 +1291,7 @@ def test_real_core_cold_start_cannot_rewrite_retained_bull_protection(reassessme
     assert report['supervisor']['reaped'] and not report['supervisor']['timed_out'],report
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 def test_real_core_cold_start_conflicting_flat_facts_cannot_clear_uncertainty(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     import json
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
@@ -1311,6 +1304,7 @@ def test_real_core_cold_start_conflicting_flat_facts_cannot_clear_uncertainty(re
     assert not report['sdk_attempts'] and not report['wire_attempts']
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 @pytest.mark.parametrize('family,state',[
     ('BULL_FLAG','confirmed'),('MICRO_PULLBACK','confirmed'),
     ('BULL_FLAG','mixed'),('BULL_FLAG','rejected'),('MICRO_PULLBACK','mixed'),
@@ -1328,6 +1322,7 @@ def test_full_core_cold_start_retained_transition_matrix(reassessment,monkeypatc
 
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 def test_real_core_corrupt_null_native_state_is_not_absent(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     import json,sqlite3
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
@@ -1342,6 +1337,7 @@ def test_real_core_corrupt_null_native_state_is_not_absent(reassessment,monkeypa
     assert report['supervisor']['reaped'] and not report['supervisor']['timed_out']
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 def test_full_core_cold_start_external_disagreements_and_repeated_startup(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     import json
     from datetime import timedelta
@@ -1360,8 +1356,8 @@ def test_full_core_cold_start_external_disagreements_and_repeated_startup(reasse
         if fault=='stale':facts['now']=(datetime.fromisoformat(facts['now'])+timedelta(days=1)).isoformat()
         if fault=='callbacks':
             identity=str(facts['open_orders'][0]['orderId'])
-            filled={identity:dict(status='Filled',filled=1,remaining=0,avgFillPrice=10.88,parentId=71,clientId=71)}
-            older={identity:dict(status='Submitted',filled=0,remaining=1,avgFillPrice=0,parentId=71,clientId=71)}
+            filled={identity:dict(status='Filled',filled=1,remaining=0,avgFillPrice=10.88,parentId=71,clientId=baseline['client_id'])}
+            older={identity:dict(status='Submitted',filled=0,remaining=1,avgFillPrice=0,parentId=71,clientId=baseline['client_id'])}
             facts['callback_frames']=[filled,older,filled]
         if fault=='reenrollment':facts['config']=dict(ROSS_SYNTHETIC_REQUESTED_BASE_SIZE=8,ROSS_SYNTHETIC_UNIT_STOPS=True,
             ROSS_SYNTHETIC_UNIT_MANAGEMENT=True,ROSS_SYNTHETIC_BULL_COST_TIGHTENING=True,
@@ -1416,6 +1412,7 @@ def cold_corrupt_seed_paths(tmp_path_factory):
     return root/'genuine.sqlite3',root/'external-facts.json'
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 @pytest.mark.parametrize('raw',['{not-json','null','[]','42','{}'])
 def test_full_core_cold_start_corrupt_records_remain_unresolved(reassessment,monkeypatch,tmp_path,capsys,no_external_activity,cold_corrupt_seed_paths,raw):
     import shutil,sqlite3

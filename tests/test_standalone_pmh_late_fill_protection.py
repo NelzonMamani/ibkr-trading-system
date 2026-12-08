@@ -2,6 +2,7 @@
 from copy import deepcopy
 from contextlib import contextmanager
 from datetime import time, timedelta, timezone
+from importlib.metadata import version
 from types import SimpleNamespace as NS
 
 import pytest
@@ -19,6 +20,7 @@ from src.execution.execution_engine import ExecutionEngine
 from src.execution.execution_providers import IbkrExecutionProvider
 from src.ibkr.position_snapshot import BrokerPositionResult
 from src.ibkr.mutation_audit import snapshot as mutations
+from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
 from src.models.execution_result import ExecutionResult
 from test_joined_core_pmh_paper_assessment import (
     paper_pmh, reassessment, lifecycle, _reset_config, forbid_io, no_external_activity,
@@ -28,13 +30,16 @@ from test_ibkr_cached_client_access import native_commission_decoder_source
 
 def late_pmh(reassessment,monkeypatch,tmp_path,*,paper_factory=paper_pmh,position_case='complete_empty',
              fill_price=10.31,stop_price=10.3-max(.01,10.3*.001),expected_stop_quantity=1,unit_stops=False,unit_fault=None,
-             native_client_initializer=None):
+             native_client_initializer=None, legacy_unit_scope=False):
     facts={};reads=[];sent=[];stops=[];open_orders=[];quantity=[0]
+    scoped_units = unit_stops and not legacy_unit_scope and version("ibapi") == OFFICIAL_SDK_VERSION
+    host, port = ("127.0.0.1", 7497) if scoped_units else ("offline", 0)
+    account = "DU10001" if scoped_units else "SYNTHETIC_TEST"
     def cached(order_id):
         reads.append(order_id)
         return deepcopy(facts.get(order_id,{}))
     def positions():
-        return [NS(symbol='JPM',position=quantity[0],con_id=123,avgCost=fill_price,account='SYNTHETIC_TEST')] if quantity[0] else []
+        return [NS(symbol='JPM',position=quantity[0],con_id=123,avgCost=fill_price,account=account)] if quantity[0] else []
     def place_stop(**kw):
         broker_id=72+len(stops) if unit_stops else 72
         if unit_stops and 'before_submit' in kw:
@@ -49,20 +54,32 @@ def late_pmh(reassessment,monkeypatch,tmp_path,*,paper_factory=paper_pmh,positio
         return dict(broker_order_id=str(broker_id),status='Submitted',order_type='STP')
     from src.adapters.brokers.ibkr.ibkr_connection_manager import IbkrConnectionManager, IbkrConnectionConfig
     from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
-    native_client=IbkrClient('offline',0,999,5,'LIVE',not unit_stops)
-    # Optional SDK decoder source owns a real synthetic connection/worker.
-    # Preserve its connection state so production shutdown can stop that worker.
-    if native_client_initializer is not None:native_client_initializer(native_client)
-    else:monkeypatch.setattr(native_client,'isConnected',lambda:True)
-    # External callback facts only; manager/provider/internal decisions stay real.
-    monkeypatch.setattr(native_client,'cached_order_status',cached)
-    connection=IbkrConnectionManager(IbkrConnectionConfig('offline',0,999,5,'LIVE',True,'PAPER'))
-    connection._client=native_client
-    for method in ('connect','ensure_connected','get_client','_connect_locked'):
-        monkeypatch.setattr(connection,method,lambda *a,**k:pytest.fail('Implicit provider connection forbidden'))
+    def native_boundary():
+        client = IbkrClient(host, port, 999, 5, 'LIVE', not unit_stops)
+        # The optional decoder source owns its worker and shutdown state.
+        if native_client_initializer is not None:
+            native_client_initializer(client)
+        else:
+            monkeypatch.setattr(client, 'isConnected', lambda: True)
+        if scoped_units:
+            client.managedAccounts(account)
+            client.error(-1, 1102, "Synthetic position transport restored")
+        monkeypatch.setattr(client, 'cached_order_status', cached)
+        manager = IbkrConnectionManager(IbkrConnectionConfig(host, port, 999, 5, 'LIVE', True, 'PAPER'))
+        manager._client = client
+        for method in ('connect','ensure_connected','get_client','_connect_locked'):
+            monkeypatch.setattr(manager, method, lambda *a, **k: pytest.fail('Implicit provider connection forbidden'))
+        return client, manager
+
+    native_client, connection = (None, None) if scoped_units else native_boundary()
     broker=NS(positions=positions,open_orders=lambda **kw:list(open_orders),
         connection_manager=connection,place_stop_order=place_stop)
     def provider_factory(**kw):
+        nonlocal native_client, connection
+        if native_client is None:
+            # The real Core owns the PAPER configuration before construction.
+            native_client, connection = native_boundary()
+            broker.connection_manager = connection
         return IbkrExecutionProvider(broker=broker,trade_registry=kw['trade_registry'],run_mode=kw['run_mode'])
     h=paper_factory(reassessment,monkeypatch,tmp_path,position_case,provider_factory=provider_factory)
     engine=h.core.execution_engine
@@ -80,10 +97,10 @@ def late_pmh(reassessment,monkeypatch,tmp_path,*,paper_factory=paper_pmh,positio
             client_order_id=request.client_order_id,ibkr_order_id=71,acknowledged_at=h.life.clock.current.isoformat())
     broker.place_order=transport
     def snapshot():
-        return BrokerPositionResult(tuple(positions()),'COMPLETE','SYNTHETIC_TEST',h.life.clock.now(timezone.utc))
+        return BrokerPositionResult(tuple(positions()),'COMPLETE',account,h.life.clock.now(timezone.utc))
     native_client.position_snapshot=snapshot
     h.core.connection_manager._ibkr_connection_manager.existing_client=native_client
-    h.native_manager=connection;h.native_client=native_client
+    h.native_manager=connection;h.native_client=native_client;h.native_account=account
     h.facts=facts;h.reads_native=reads;h.sent_native=sent;h.stop_requests=stops
     h.native_open_orders=open_orders;h.native_quantity=quantity
     h.collect_calls=[];collect=engine.collect_relationship_updates
@@ -2559,7 +2576,7 @@ def test_central_failure_later_bar_and_missing_timestamp_or_relationship_hold(re
         assert evaluate(row) is None,change
 
 
-def small_central_owned(reassessment,monkeypatch,tmp_path,capsys,family,*,partial=False,requested_base=8,risk_cap=2,synthetic_capital=400,fill=True,expected_admitted=None,quantity_fault=None,unit_stops=False,unit_fault=None,micro_fault=None,micro_clock=None,bull_clock=None,fill_price_override=None):
+def small_central_owned(reassessment,monkeypatch,tmp_path,capsys,family,*,partial=False,requested_base=8,risk_cap=2,synthetic_capital=400,fill=True,expected_admitted=None,quantity_fault=None,unit_stops=False,unit_fault=None,micro_fault=None,micro_clock=None,bull_clock=None,fill_price_override=None,legacy_unit_scope=False):
     from test_joined_core_pmh_readonly import pmh_joined,standalone_bull_joined,micro_joined,key_joined,consolidation_joined,flat_top_joined,orb_joined,hod_joined,momentum_joined,cup_joined,opening_drive_joined,indicator_pullback_joined,vwap_pullback_joined,stair_step_joined
     from test_abcd_production_handoff import abcd_joined
     from test_joined_core_first_pullback import first_joined
@@ -2582,7 +2599,7 @@ def small_central_owned(reassessment,monkeypatch,tmp_path,capsys,family,*,partia
             gap=(row['last_price']/row['prev_close']-1)*100;row.update(gap_pct=gap,pct_change=gap)
         return h
     def paper_small(*args,**kwargs):return paper_pmh(*args,joined_factory=small_joined,**kwargs)
-    h=late_pmh(reassessment,monkeypatch,tmp_path,paper_factory=paper_small,fill_price=price,stop_price=stop,expected_stop_quantity=None,unit_stops=unit_stops,unit_fault=unit_fault)
+    h=late_pmh(reassessment,monkeypatch,tmp_path,paper_factory=paper_small,fill_price=price,stop_price=stop,expected_stop_quantity=None,unit_stops=unit_stops,unit_fault=unit_fault,legacy_unit_scope=legacy_unit_scope)
     if quantity_fault is not None:
         evaluate=h.core.risk_engine.evaluate_trade_intent
         def malformed(intent,**kwargs):
@@ -3601,7 +3618,8 @@ def test_native_unit_stop_prewrite_truth_or_overlap_veto_sends_no_stop(reassessm
     assert not h.stop_requests
 
 
-def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, price_revision=False):
+def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, price_revision=False,
+                           account=None):
     """Real adapter + audited SDK encoder; synthetic external inventory/wire only."""
     from src.config import config_resolver
     from src.brokers import ibkr_live_broker as bm
@@ -3614,12 +3632,13 @@ def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, 
     monkeypatch.setattr(bm, 'datetime', h.life.clock)
     broker=object.__new__(bm.IbkrLiveBroker);broker.run_mode=RunMode.PAPER;broker.connection_manager=h.native_manager
     client=h.native_client;engine=h.core.execution_engine
+    account = getattr(h, 'native_account', 'SYNTHETIC_TEST') if account is None else account
     monkeypatch.setattr(client,'serverVersion_',180)
     h.unit_wires=getattr(h,'unit_wires',[]);h.unit_writes=getattr(h,'unit_writes',[])
     for row in h.native_open_orders:
         native=Order()
         for key,value in vars(row.order).items():setattr(native,key,value)
-        native.account='SYNTHETIC_TEST';native.clientId=999
+        native.account=account;native.clientId=999
         row.order=native
         contract=Contract();contract.symbol='JPM';contract.conId=123
         contract.secType='STK';contract.currency='USD';contract.exchange='SMART'
@@ -3638,7 +3657,9 @@ def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, 
             for row in result:row.order.account='UNRELATED_ACCOUNT'
         return result
     monkeypatch.setattr(client,'openOrders',inventory)
-    monkeypatch.setattr(client,'sendMsg',h.unit_wires.append)
+    def record_wire(opcode_or_message, message=None):
+        h.unit_wires.append(opcode_or_message if message is None else f"{opcode_or_message}\0{message}")
+    monkeypatch.setattr(client,'sendMsg',record_wire)
     def sdk(self,broker_id,contract,native):
         plan=engine._selected_order_plan(h.failure_owner['request']['client_order_id']) if relationship else None
         if plan is not None:
