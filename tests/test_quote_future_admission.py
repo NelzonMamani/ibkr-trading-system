@@ -398,6 +398,46 @@ def test_real_ross_valid_flow_reages_during_pattern_and_decision_work(monkeypatc
     assert row['quote_evidence']['timestamp_utc'] == original_time
 
 
+@pytest.mark.parametrize("boundary", ["decision_quote", "intent_quote", "risk_handoff"])
+def test_ross_rechecks_snapshot_acquisition_after_the_clock_moves_back(monkeypatch, tmp_path, clock, boundary):
+    import test_pr1082_trigger_to_intent_terminal_semantics as fixture
+    from src.strategies.ross_momentum.patterns import pattern_trace
+
+    monkeypatch.setattr(fixture, "datetime", clock)
+    monkeypatch.setattr(pattern_trace, "datetime", clock)
+    strategy = fixture._base_strategy(monkeypatch, tmp_path, state="ready")
+    strategy._pattern_registry = fixture.FakeRegistry([fixture._detected_three("ready")])
+    market_time = NOW - timedelta(seconds=1)
+    row = dict(fixture._watchlist_row(), quote_evidence=freshness.quote_evidence(market_time, "LAST_TRADE"))
+    snapshot = replace(fixture._snapshot(), market_timestamp_utc=market_time, asof_utc=NOW)
+
+    def rewind_after(call):
+        def run(*args, **kwargs):
+            result = call(*args, **kwargs)
+            clock.value = NOW - timedelta(microseconds=1)
+            return result
+        return run
+
+    if boundary == "decision_quote":
+        registry = strategy._pattern_registry
+        monkeypatch.setattr(registry, "run", rewind_after(registry.run))
+    elif boundary == "intent_quote":
+        decision = strategy._decision_engine
+        monkeypatch.setattr(decision, "compute_decision", rewind_after(decision.compute_decision))
+
+    intents = strategy.process_watchlist(watchlist=[row], snapshots={"UPC": snapshot}, session_label="RTH_OPEN",
+                                        timestamp_utc=NOW.isoformat(), mode=RunMode.READ_ONLY, session_phase="RTH_OPEN")
+    if boundary == "risk_handoff":
+        assert len(intents) == 1
+        assert intents[0].quote_evidence["snapshot"]["snapshot_asof_utc"] == NOW.isoformat()
+        clock.value = NOW - timedelta(microseconds=1)
+        assert freshness.ross_intent_quote_rejection(intents[0], RunMode.READ_ONLY) == "MD_SNAPSHOT_ASOF_FUTURE"
+    else:
+        assert not intents
+        outcome = strategy.last_symbol_terminal_outcomes["UPC"]
+        assert outcome["terminal_stage"] == boundary and outcome["reason"] == "MD_SNAPSHOT_ASOF_FUTURE"
+
+
 def test_actual_orchestrator_cannot_force_approve_future_intent(monkeypatch, clock, capsys):
     from test_pr1082_rth_watchlist_continuity import _row, _payload, _install_runtime_harness, _trade_intent
     row = _row('FIXTURE', catalyst=True)

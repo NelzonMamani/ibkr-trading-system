@@ -8,9 +8,8 @@ from __future__ import annotations
 
 from src.domain.quote_freshness import (
     evidence_rejection,
-    quote_evidence,
     selection_quote_evidence,
-    snapshot_acquisition_rejection,
+    snapshot_quote_evidence,
 )
 
 import json
@@ -729,8 +728,7 @@ class RossMomentumStrategyV1(BaseStrategy):
             row_con_id = camel_con_id if camel_con_id is not None else snake_con_id
             production_mode = str(getattr(mode, "value", mode)).upper() in {"READ_ONLY", "PAPER", "LIVE"}
             row_quote = selection_quote_evidence(row, snapshot)
-            snapshot_quote = (quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source, snapshot.data_quality_flags)
-                              if isinstance(snapshot, MarketSnapshot) else None)
+            snapshot_quote = snapshot_quote_evidence(snapshot) if isinstance(snapshot, MarketSnapshot) else None
             if production_mode:
                 # A new snapshot is independently required to be usable if supplied;
                 # it cannot legitimize an invalid retained selection timestamp.
@@ -748,8 +746,6 @@ class RossMomentumStrategyV1(BaseStrategy):
                         reason = "CONFLICTING_QUOTE_SECURITY"
                     elif row_con_id is not None and snapshot_con_id is not None and row_con_id != snapshot_con_id:
                         reason = "FOREIGN_QUOTE_SECURITY"
-                    elif isinstance(snapshot, MarketSnapshot):
-                        reason = snapshot_acquisition_rejection(snapshot.asof_utc, snapshot.market_timestamp_utc)
                 if reason:
                     _terminal(str(symbol), "DATA_BLOCKED", reason, stage="quote")
                     classification_counts["DATA_BLOCKED"] += 1
