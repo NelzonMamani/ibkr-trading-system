@@ -305,3 +305,38 @@ def test_direct_policy_decimal_spread_is_not_rejected_for_binary_subtraction_err
     assert measured.spread != measured.ask - measured.bid
     assert decision(measured).allowed
     assert not decision(replace(measured, spread=0.01)).allowed
+
+
+@pytest.mark.parametrize("bad_marker", [
+    {},
+    {"volume_deceleration_flag": "false"},
+    {"failed_breakout_up_flag": 1},
+    {"failed_breakout_down_flag": []},
+    {"rejection_wick_up_flag": 0},
+    {"rejection_wick_down_flag": "true"},
+], ids=["qualified-fixture", "volume", "breakout-up", "breakout-down", "wick-up", "wick-down"])
+def test_selected_p03_rejects_malformed_exhaustion_evidence(bad_marker, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts",
+        lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    row = candidate(**{"volume_deceleration_flag": True, **bad_marker})
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[row], snapshots={},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM,
+        session_phase="RTH_MID",
+    )
+
+    if bad_marker:
+        assert intents == []
+        assert "reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
+    else:
+        assert len(intents) == 1
+        assert intents[0].direction == "SHORT"
+        assert intents[0].stop_loss_price == 110.75
