@@ -1,6 +1,7 @@
 """Explicit mechanism proof; no automatic BE/trailing policy is enrolled."""
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from importlib.metadata import version
 from types import SimpleNamespace as NS
 from dataclasses import replace
 import pytest
@@ -61,6 +62,7 @@ def prepare_revision(reassessment,monkeypatch,tmp_path,capsys):
     return h,request,life,rule,contract,proposal,quote,decision,guard
 
 
+@pytest.mark.skipif(version("ibapi") != "9.81.1.post1", reason="legacy synthetic multi-unit fixture")
 def test_joined_core_native_stop_revision_retains_original_basis(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     h,request,life,rule,contract,proposal,quote,decision,guard=prepare_revision(reassessment,monkeypatch,tmp_path,capsys)
     engine=h.core.execution_engine;parent=h.failure_owner
@@ -85,6 +87,17 @@ def test_joined_core_native_stop_revision_retains_original_basis(reassessment,mo
     fill_unit_ids(h,life,capsys,[row.orderId for row in list(h.native_open_orders)],price=10.70)
     assert life.filled_qty==0 and not h.manager.snapshot_positions() and not h.core.trade_registry.snapshot()
     assert no_external_activity==[]
+
+
+@pytest.mark.skipif(version("ibapi") != "10.50.2", reason="official SDK Paper scope")
+def test_official_sdk_refuses_legacy_joined_stop_fixture_before_transport(
+    reassessment, monkeypatch, tmp_path, capsys, no_external_activity,
+):
+    # The supported official tape proves ordinary one-share Paper separately.
+    # This synthetic multi-unit fixture creates a writable offline:0 client.
+    with pytest.raises(RuntimeError, match="^IBKR_OFFICIAL_SDK_PAPER_SCOPE_UNVERIFIED$"):
+        prepare_revision(reassessment, monkeypatch, tmp_path, capsys)
+    assert no_external_activity == []
 
 
 @pytest.mark.parametrize('fault',['same','widen','cross_bid','wrong_route','conflicting_rule','stale_rule','old_price','unknown','rejected','stale_final','incomplete','epoch','fill_before_write','fill_during_write','persistence'])
