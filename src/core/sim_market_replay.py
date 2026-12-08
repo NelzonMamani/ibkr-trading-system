@@ -23,6 +23,13 @@ class SimReplayExitBar:
 
 
 @dataclass(frozen=True)
+class SimReplayEntryFill:
+    contract_id: int
+    quantity: int
+    price: float
+
+
+@dataclass(frozen=True)
 class SimMarketCycle:
     assessed_at: datetime
     session_label: str
@@ -31,6 +38,7 @@ class SimMarketCycle:
     snapshots: dict[str, MarketSnapshot] = field(default_factory=dict)
     entry_fills: dict[str, int] = field(default_factory=dict)
     exit_bars: dict[str, SimReplayExitBar] = field(default_factory=dict)
+    later_entry_fills: dict[str, SimReplayEntryFill] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -96,29 +104,57 @@ def _open_trade(intent: TradeIntent, cycle: SimMarketCycle, requested_quantity: 
     if not applied.accepted:
         raise RuntimeError("SIM position owner refused a qualified replay entry")
 
-    protection = 0
-    if filled:
-        protected = post_fill.activate_trade_management_after_fill(
-            trade_id=intent.decision_id, symbol=intent.symbol, side=intent.direction,
-            strategy_id=intent.strategy_name, intended_qty=requested_quantity, filled_qty=filled,
-            avg_fill_price=intent.entry_price, preserve_selected_protection=True,
-            stop_loss_price=intent.stop_loss_price, take_profit_price=intent.take_profit_price,
-        )
-        stop = protected.get("installed_stop_metadata") or {}
-        protection = stop.get("quantity")
-        if (not protected.get("success") or protection != position.current_size
-                or stop.get("broker_order_id") is not None or stop.get("trigger_price") != intent.stop_loss_price):
-            raise RuntimeError("SIM protection did not match the owned replay fill")
+    protection = _install_protection(intent, position, intent.entry_price, post_fill) if filled else 0
     return _OwnedReplay(intent, position, contract_id, cycle.assessed_at, expires_at, filled, protection)
+
+
+def _install_protection(intent, position, fill_price, post_fill):
+    protected = post_fill.activate_trade_management_after_fill(
+        trade_id=intent.decision_id, symbol=intent.symbol, side=intent.direction,
+        strategy_id=intent.strategy_name, intended_qty=position.entry_requested_quantity,
+        filled_qty=position.current_size, avg_fill_price=fill_price, preserve_selected_protection=True,
+        stop_loss_price=intent.stop_loss_price, take_profit_price=intent.take_profit_price,
+    )
+    stop = protected.get("installed_stop_metadata") or {}
+    protection = stop.get("quantity")
+    if (not protected.get("success") or protection != position.current_size
+            or stop.get("broker_order_id") is not None or stop.get("trigger_price") != intent.stop_loss_price):
+        raise RuntimeError("SIM protection did not match the owned replay fill")
+    return protection
+
+
+def _settle_pending_trade(trade, cycle, positions, post_fill):
+    position = trade.position
+    if cycle.assessed_at >= trade.expires_at:
+        expired = positions.expire_simulated_entry(position, run_mode=RunMode.SIM, expires_at=trade.expires_at)
+        if not expired.accepted:
+            raise RuntimeError("SIM lifecycle could not expire an unfilled entry")
+        trade.exit_reason = "SIM_ENTRY_EXPIRED_UNFILLED"
+        return
+
+    intent = trade.intent
+    fill = cycle.later_entry_fills.get(intent.decision_id)
+    if (not isinstance(fill, SimReplayEntryFill) or type(fill.contract_id) is not int
+            or fill.contract_id != trade.contract_id
+            or type(fill.quantity) is not int or not 0 < fill.quantity <= position.entry_requested_quantity
+            or not positive_number(fill.price) or not intent.stop_loss_price < fill.price <= intent.entry_price):
+        return
+    settled = positions.apply_pending_simulated_fill(
+        position, run_mode=RunMode.SIM, entry_intent_id=intent.decision_id,
+        filled_quantity=fill.quantity, expires_at=trade.expires_at,
+    )
+    if not settled.accepted:
+        raise RuntimeError("SIM lifecycle refused the owned pending fill")
+    trade.entered_at = cycle.assessed_at
+    trade.entry_filled = fill.quantity
+    trade.initial_protection = _install_protection(intent, position, fill.price, post_fill)
 
 
 def _manage_trade(trade, cycle, exit_decision, positions, post_fill):
     position = trade.position
-    if position.state == PositionState.PENDING_ENTRY and cycle.assessed_at >= trade.expires_at:
-        settled = positions.expire_simulated_entry(position, run_mode=RunMode.SIM, expires_at=trade.expires_at)
-        if not settled.accepted:
-            raise RuntimeError("SIM lifecycle could not expire an unfilled entry")
-        trade.exit_reason = "SIM_ENTRY_EXPIRED_UNFILLED"
+    if position.state == PositionState.PENDING_ENTRY:
+        _settle_pending_trade(trade, cycle, positions, post_fill)
+        return
     if not position.current_size:
         return
 
@@ -160,7 +196,7 @@ def _manage_trade(trade, cycle, exit_decision, positions, post_fill):
 
 def run_sim_market_cycles(*, strategy_key: str, cycles: Iterable[SimMarketCycle],
                           requested_quantity: int) -> tuple[SimReplayTrade, ...]:
-    """Use only entry fills supplied for the decision ID on its own market cycle."""
+    """Accept decision-cycle fills and one later receipt for an open pending entry."""
     _require_sim()
     if get_config("SELECTED_STRATEGY") != strategy_key:
         raise ValueError("Market replay requires the selected strategy")

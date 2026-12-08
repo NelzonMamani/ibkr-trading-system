@@ -6,7 +6,7 @@ from ibapi.client import EClient
 
 from src.core.position_lifecycle_engine import PositionState
 from src.core.replay_engine import ReplayEngine
-from src.core.sim_market_replay import SimMarketCycle, SimReplayExitBar
+from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimReplayExitBar
 from src.strategies.common.candles.candle_types import Candle
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 from test_power_hour_replay import _replay
@@ -123,3 +123,51 @@ def test_expired_replay_bar_cannot_flatten_owned_partial_at_cutoff(measured_open
     trade, = _run([entry, end])
     assert trade.state == PositionState.PARTIALLY_FILLED
     assert trade.remaining == trade.initial_protection == 2 and trade.exit_reason is None
+
+
+@pytest.mark.parametrize("quantity", [2, 4])
+def test_later_pending_fill_is_decision_bound_and_protected_once(measured_opening, quantity):
+    decision_id, entry = _opening_order(measured_opening)
+    candidate, _, now = measured_opening
+    contract_id = candidate.candidate.con_id
+    fill = SimReplayEntryFill(contract_id, quantity, 10.40)
+    at_fill = now + timedelta(minutes=1)
+    foreign = SimMarketCycle(at_fill - timedelta(seconds=10), "RTH", "RTH_OPEN",
+                            later_entry_fills={decision_id: replace(fill, contract_id=contract_id + 1)})
+    other_decision = replace(foreign, assessed_at=at_fill - timedelta(seconds=5),
+                             later_entry_fills={decision_id + "-foreign": fill})
+    pending, = _run([entry, foreign, other_decision])
+    assert pending.state == PositionState.PENDING_ENTRY
+    assert pending.remaining == pending.initial_protection == 0
+
+    valid = replace(other_decision, assessed_at=at_fill, later_entry_fills={decision_id: fill})
+    duplicate = replace(valid, assessed_at=at_fill + timedelta(seconds=5),
+                        later_entry_fills={decision_id: replace(fill, quantity=4)})
+    before_fill = Candle(10.40, 10.41, 10.25, 10.28, 1200, at_fill - timedelta(seconds=30))
+    prefill_bar = SimMarketCycle(before_fill.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+                                exit_bars={decision_id: SimReplayExitBar(contract_id, before_fill)})
+    held, = _run([entry, foreign, other_decision, valid, duplicate, prefill_bar])
+    assert held.remaining == held.entry_filled == held.initial_protection == quantity
+    assert held.state == (PositionState.PARTIALLY_FILLED if quantity == 2 else PositionState.OPEN)
+
+    postfill_bar = replace(before_fill, timestamp=at_fill + timedelta(minutes=1))
+    end = replace(prefill_bar, assessed_at=postfill_bar.timestamp + timedelta(minutes=1),
+                  exit_bars={decision_id: SimReplayExitBar(contract_id, postfill_bar)})
+    closed, = _run([entry, foreign, other_decision, valid, duplicate, prefill_bar, end])
+    assert closed.state == PositionState.CLOSED and closed.remaining == 0
+    assert closed.entry_filled == closed.initial_protection == quantity
+
+
+@pytest.mark.parametrize("fault", ["at_cutoff", "above_entry_limit", "at_stop", "excess_quantity"])
+def test_later_receipt_cannot_revive_or_overfill_an_entry(measured_opening, fault):
+    decision_id, entry = _opening_order(measured_opening)
+    candidate, _, now = measured_opening
+    cutoff = datetime.fromisoformat("2026-11-13T15:30:00+00:00")
+    receipt_at = cutoff if fault == "at_cutoff" else now + timedelta(minutes=1)
+    price = {"above_entry_limit": 10.42, "at_stop": 10.10}.get(fault, 10.40)
+    fill = SimReplayEntryFill(candidate.candidate.con_id, 5 if fault == "excess_quantity" else 2, price)
+    cycle = SimMarketCycle(receipt_at, "RTH", "RTH_OPEN", later_entry_fills={decision_id: fill})
+    trade, = _run([entry, cycle])
+    assert trade.initial_protection == trade.entry_filled == trade.remaining == 0
+    expected = PositionState.REJECTED if fault == "at_cutoff" else PositionState.PENDING_ENTRY
+    assert trade.state == expected
