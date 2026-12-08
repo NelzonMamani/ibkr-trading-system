@@ -98,9 +98,9 @@ def fresh_trigger_bar_end(bar: Candle, evidence: ReplayReceiptTimes, assessed_at
 def validate_replay_evidence(
         replay: IntradayReplayCandidate, snapshot: MarketSnapshot | None, *,
         assessed_at: datetime, spread_max_pct: float) -> ReplayReceiptTimes | None:
-    if not replay.symbol:
-        return None
     row, history = replay.candidate, replay.history
+    if not isinstance(row, CandidateMetrics) or not replay.symbol:
+        return None
     con_id = row.con_id
     if (type(con_id) is not int or con_id <= 0 or row.data_quality_ok is not True
             or row.data_quality_flags or row.data_integrity_flags
