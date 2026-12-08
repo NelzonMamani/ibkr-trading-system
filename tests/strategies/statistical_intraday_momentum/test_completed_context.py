@@ -132,6 +132,7 @@ def test_actual_wire_end_provider_context_and_native_component(facts):
     "field_receipt_before_start",
     "snapshot_end_after_return",
     "field_receipt_after_return",
+    "market_trade_after_return",
 ])
 def test_completed_quote_requires_a_coherent_request_interval(facts, fault):
     before = END - timedelta(seconds=2)
@@ -141,7 +142,7 @@ def test_completed_quote_requires_a_coherent_request_interval(facts, fault):
     quote = replace(facts.quote, request_started_at_utc=started.isoformat(),
                     request_completed_at_utc=returned.isoformat(),
                     snapshot_completed_at_utc=returned.isoformat(), received_at_utc=returned,
-                    market_timestamp_utc=returned - timedelta(milliseconds=10),
+                    market_timestamp_utc=returned,
                     market_data_type_received_at_utc=started,
                     field_received_at_utc={"last": returned.isoformat()})
     assert build(facts, quote=quote)
@@ -153,6 +154,7 @@ def test_completed_quote_requires_a_coherent_request_interval(facts, fault):
         "field_receipt_before_start": {"field_received_at_utc": {"last": before.isoformat()}},
         "snapshot_end_after_return": {"snapshot_completed_at_utc": late.isoformat()},
         "field_receipt_after_return": {"field_received_at_utc": {"last": late.isoformat()}},
+        "market_trade_after_return": {"market_timestamp_utc": late},
     }
     with pytest.raises(CompletedContextError, match="QUOTE_ACQUISITION_CLOCK_CONFLICT"):
         build(facts, quote=replace(quote, **changes[fault]))
@@ -256,7 +258,10 @@ def test_open_aligned_incomplete_five_minute_block_is_not_aggregated(facts):
     # New external request through the same real owner; no manually completed result.
     facts.chain.owner.client._synthetic_history_end = now
     h = provider_module.get_intraday_bars(symbol='SYNTH', timeframe='1m', limit=40)
-    context = build(facts, history=h, quote=replace(facts.quote, market_timestamp_utc=now, asof_utc=now), assessed_at=now)
+    quote = replace(facts.quote, market_timestamp_utc=now, asof_utc=now, received_at_utc=now,
+                    request_completed_at_utc=now.isoformat(), snapshot_completed_at_utc=now.isoformat(),
+                    field_received_at_utc={"last": now.isoformat()})
+    context = build(facts, history=h, quote=quote, assessed_at=now)
     assert len(context['bars_1m']) == 36 and len(context['bars_5m']) == 7
 
 
