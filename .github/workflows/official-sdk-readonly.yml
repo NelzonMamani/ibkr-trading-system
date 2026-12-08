@@ -91,6 +91,7 @@ jobs:
               tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fill `
               tests\test_native_stop_price_prerequisite.py::test_ordinary_paper_micro_abcd_native_lifecycle `
               tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_first_cycle_reaches_actual_readonly_risk `
+              tests\test_native_stop_price_prerequisite.py::test_full_core_no_retained_native_state_preserves_real_startup_control `
               tests\test_native_stop_price_prerequisite.py::test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_evidence `
               tests\test_official_sdk_local_fee_settlement.py `
               tests\test_completed_daily_volume.py `

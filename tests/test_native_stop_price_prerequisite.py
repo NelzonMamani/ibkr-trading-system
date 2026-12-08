@@ -1441,16 +1441,25 @@ def test_full_core_cold_start_corrupt_records_remain_unresolved(reassessment,mon
     assert report['supervisor']['reaped'] and not report['supervisor']['timed_out']
 
 
-def test_full_core_no_retained_native_state_preserves_real_startup_control(runtime_schema_template,tmp_path):
+def test_full_core_no_retained_native_state_preserves_real_startup_control(runtime_schema_template,tmp_path,monkeypatch):
     import json,shutil
-    from test_startup_recovery_and_stop_protection import run_native_core_cold_start
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+    import test_startup_recovery_and_stop_protection as joined
+
+    if require_supported_sdk() == OFFICIAL_SDK_VERSION:
+        from test_official_sdk_paper_lifecycle import _official_child_source
+
+        monkeypatch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD",
+                            _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD))
     database=tmp_path/'empty-core.sqlite3';shutil.copyfile(runtime_schema_template,database)
     path=tmp_path/'empty-facts.json';path.write_text(json.dumps(dict(positions=[],open_orders=[],cycles=0)))
-    report=run_native_core_cold_start(database,path,tmp_path/'empty-child')
+    report=joined.run_native_core_cold_start(database,path,tmp_path/'empty-child')
     assert report['constructor_complete'],report.get('constructor_exception') or report.get('harness_exception')
     state=report['after_constructor']
     assert state['startup_recovery_state']=='RECOVERY_COMPLETE' and not state['native_quarantined']
     assert state['native_state'] is None and not report['sdk_attempts'] and not report['network_attempts']
+    assert not report['wire_attempts']
+    assert report['supervisor']['returncode'] == 0 and not report['supervisor']['timed_out']
     assert not report['cycle_attempted']  # Constructor control, NOT a new admission proof.
     assert report['supervisor']['reaped'] and report['cleanup']['live_threads']==[]
 
