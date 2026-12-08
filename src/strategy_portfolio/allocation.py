@@ -54,6 +54,16 @@ def allocate(
 ) -> list[AllocationResult]:
     _finite_budget(global_budget_usd, "Global allocation budget")
     results: list[AllocationResult] = []
+    strategy_ids: set[str] = set()
+    for config in configs:
+        strategy_id = config.strategy_id
+        if not isinstance(strategy_id, str) or not strategy_id or strategy_id.strip() != strategy_id:
+            raise ValueError("Strategy ID must be a nonempty, unpadded string")
+        if strategy_id in strategy_ids:
+            raise ValueError(f"Duplicate strategy ID: {strategy_id}")
+        if type(config.enabled) is not bool:
+            raise ValueError(f"Allocation for {strategy_id} enabled must be a boolean")
+        strategy_ids.add(strategy_id)
     ordered_configs = sorted(configs, key=lambda entry: entry.strategy_id)
     if global_budget_usd <= 0.0:
         for config in ordered_configs:

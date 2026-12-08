@@ -99,3 +99,26 @@ def test_fixed_and_candidate_allocations_share_both_caps_and_keep_the_rest_unall
     assert [allocation.budget_usd for allocation in fixed] == [50.0, 50.0]
     assert [allocation.budget_usd for allocation in candidate] == [55.0, 35.0]
     assert budget - sum(allocation.budget_usd for allocation in candidate) == 10.0
+
+
+@pytest.mark.parametrize("budget", [0.0, 100.0])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_duplicate_strategy_rows_cannot_apply_the_same_cap_twice(budget, enabled):
+    configs = [
+        AllocationConfig("alpha", .6, max_allocation_usd=40.0),
+        AllocationConfig("alpha", .6, max_allocation_usd=40.0, enabled=enabled),
+    ]
+    with pytest.raises(ValueError, match="Duplicate strategy ID"):
+        allocate(budget, configs)
+
+
+@pytest.mark.parametrize("strategy_id", ["", "  ", " alpha ", 123])
+def test_allocation_rejects_invalid_strategy_identity(strategy_id):
+    with pytest.raises(ValueError, match="Strategy ID"):
+        allocate(100.0, [AllocationConfig(strategy_id, .5)])
+
+
+@pytest.mark.parametrize("enabled", ["false", 1, None])
+def test_allocation_requires_explicit_boolean_enablement(enabled):
+    with pytest.raises(ValueError, match="enabled"):
+        allocate(100.0, [AllocationConfig("alpha", .5, enabled=enabled)])
