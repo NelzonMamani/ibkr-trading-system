@@ -4200,7 +4200,15 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     """An empty filled registry does not erase an acknowledged native liability."""
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path)
     facts.pop('observe_pristine_paper_loss_feedback')
     facts['config'].pop('DAILY_RISK_MAX_LOSS_AMOUNT')
     facts['paper_memory_plan'].pop('stop_fill_price')
@@ -4209,10 +4217,13 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     assert [row['name'] for row in facts['paper_cycle_steps']]==['ACK_ONLY']
     assert facts['paper_cycle_steps'][0]['executions']==[]
     assert facts['paper_cycle_steps'][0]['positions']==facts['paper_cycle_steps'][0]['open_orders']==[]
-    database=tmp_path/'native-ack-graceful-shutdown.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'native-ack-graceful-shutdown-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'native-ack-graceful-shutdown-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'native-ack-graceful-shutdown.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'native-ack-graceful-shutdown-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'native-ack-graceful-shutdown-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception','cycle_exception',
         'stage','supervisor','evidence_dir','native_graceful_shutdown')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -4222,7 +4233,12 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     assert report['paper_execution_callbacks']==[],summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     assert report['native_before'] is report['native_after_constructor'] is None
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts'])
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 1
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations
     assert not report['network_attempts'] and not report.get('native_curl_denials')
     assert not report.get('capital_enrollment_attempts') and no_external_activity==[]
     assert report['supervisor']['returncode']==0 and report['supervisor']['reaped'] and not report['supervisor']['timed_out']
@@ -4247,7 +4263,7 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     assert working['order']['action']=='BUY' and working['order']['orderType']=='MKT'
     assert working['order']['totalQuantity']==1 and working['order']['parentId']==0
     assert working['order']['orderRef']==root
-    assert working['order']['account']=='SYNTHETIC_TEST' and working['order']['clientId']==999
+    assert working['order']['account']==facts['account'] and working['order']['clientId']==999
     assert working['orderState']['status']=='Submitted'
     assert request['quantity']==1 and request['setup_family_id']=='PREMARKET_HIGH_BREAK'
     assert request['invalidation_level']==10.3 and request['stop_loss_price']==10.2897

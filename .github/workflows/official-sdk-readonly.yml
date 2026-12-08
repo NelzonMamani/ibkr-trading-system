@@ -86,6 +86,7 @@ jobs:
               tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_pmh_protective_fill_reaches_canonical_daily_loss_veto `
               tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_pmh_positive_fees_reach_actual_core_net_veto `
               tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_gate `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reservations `
               tests\test_official_sdk_local_fee_settlement.py `
               tests\test_completed_daily_volume.py `
               tests\test_benchmark_capture_profile.py tests\test_benchmark_completed_opening_history.py `
