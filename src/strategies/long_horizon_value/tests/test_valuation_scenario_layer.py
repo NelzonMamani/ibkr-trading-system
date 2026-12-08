@@ -173,3 +173,38 @@ def test_runner_preserves_finite_diagnostics_and_reports_unknown_unsupplied_pric
     assert snapshots["MSFT"]["mos"] is None and snapshots["MSFT"]["band"] == "UNKNOWN_PRICE"
     assert snapshots["MSFT"]["buy_gate_passed"] is False
     assert result["trade_intents"] == []
+
+
+@pytest.mark.parametrize("intrinsic,weights,missing", [
+    ({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 0., "BEAR": 0.}, "scenario_weights"),
+    ({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 1., "OUTSIDE": 1.}, "scenario_weights"),
+    ({"BASE": 130., "BEAR": 90., "BULL": 170.}, {"BASE": 1., "base": 2.}, "scenario_weights"),
+    ({"BASE": 130., "BULL": 170.}, {"BASE": 1., "BEAR": 1.}, "intrinsic_value_by_symbol"),
+    ({"BASE": 130., "BULL": 170.}, None, "intrinsic_value_by_symbol"),
+    ({"BASE": 130., "BULL": 170.}, {"BASE": 1e308, "BEAR": 5e-324}, "intrinsic_value_by_symbol"),
+    ({"BASE": 130., "base": 140., "BEAR": 90., "BULL": 170.}, None, "intrinsic_value_by_symbol"),
+])
+def test_p04_runner_refuses_unpriced_or_invalid_scenario_weights(intrinsic, weights, missing):
+    result = LongHorizonValueRunner().run({
+        "watchlist": [{"symbol": "AAPL"}], "mode": "SIM", "session_label": "CLOSED",
+        "price_by_symbol": {"AAPL": 100.},
+        "intrinsic_value_by_symbol": {"AAPL": intrinsic},
+        "scenario_weights": weights,
+    })
+    assert result["trade_intents"] == []
+    assert any(r["status"] == "VALUATION_DATA_MISSING" and missing in r["missing"]
+               for r in result["reports"])
+    assert not any(r["status"] == "VALUATION_SCENARIO_SNAPSHOT" for r in result["reports"])
+
+
+def test_p04_runner_allows_zero_weight_for_an_unpriced_scenario():
+    result = LongHorizonValueRunner().run({
+        "watchlist": [{"symbol": "AAPL"}], "mode": "SIM", "session_label": "CLOSED",
+        "price_by_symbol": {"AAPL": 100.},
+        "intrinsic_value_by_symbol": {"AAPL": {"BASE": 130., "BULL": 170.}},
+        "scenario_weights": {"BASE": 2., "BULL": 2., "BEAR": 0.},
+    })
+    snapshots = [r for r in result["reports"] if r["status"] == "VALUATION_SCENARIO_SNAPSHOT"]
+    assert len(snapshots) == 1
+    assert snapshots[0]["weighted_intrinsic"] == 150.
+    assert result["trade_intents"] == []
