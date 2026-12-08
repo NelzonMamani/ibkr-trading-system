@@ -261,3 +261,19 @@ def test_p02_runner_binds_snapshot_to_candidate_contract(
     assert [intent.symbol for intent in intents] == (["TEST", "NEXT"] if admitted else ["NEXT"])
     if not admitted:
         assert "UNVERIFIED_QUOTE_SECURITY" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("quote", [
+    {"bid": None}, {"ask": None}, {"bid": None, "ask": None, "spread": .02},
+    {"bid": None, "ask": None, "spread": None},
+])
+def test_p02_legacy_runner_requires_both_candidate_quote_sides(quote, capsys):
+    configure("statistical_intraday_momentum")
+    intents = StrategyRunner().process(
+        strategy_key="statistical_intraday_momentum",
+        watchlist=[eligible_candidate(symbol="BAD", **quote), eligible_candidate(symbol="GOOD")],
+        snapshots={}, session_label="RTH", timestamp_utc="2026-11-13T16:30:00+00:00",
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["GOOD"]
+    assert "INCOMPLETE_CANDIDATE_QUOTE" in capsys.readouterr().out
