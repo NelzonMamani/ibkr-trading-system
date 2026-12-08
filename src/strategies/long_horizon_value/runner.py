@@ -356,10 +356,14 @@ class LongHorizonValueRunner:
             payload = getattr(context, "existing_position_weight", 0.0)
 
         if isinstance(payload, dict):
-            if symbol and symbol in payload:
-                payload = payload[symbol]
-            else:
-                payload = payload.get("default", 0.0)
+            normalized_symbol = str(symbol or "").upper()
+            symbol_weights = [
+                weight for key, weight in payload.items()
+                if key != "default" and isinstance(key, str) and key.upper() == normalized_symbol
+            ]
+            if len(symbol_weights) > 1:
+                return None
+            payload = symbol_weights[0] if symbol_weights else payload.get("default", 0.0)
 
         if isinstance(payload, bool):
             return None

@@ -103,3 +103,26 @@ def test_runner_preview_reports_invalid_existing_weight_without_sizing(existing_
     assert result["trade_intents"] == []
     assert any(report["status"] == "INVALID_EXISTING_POSITION_WEIGHT" for report in result["reports"])
     assert all(report["status"] != "CAPITAL_ALLOCATION_SNAPSHOT" for report in result["reports"])
+
+
+@pytest.mark.parametrize(("symbol", "weight_key"), [("AAPL", "aapl"), ("aapl", "AAPL")])
+def test_runner_preview_applies_existing_weight_regardless_of_symbol_case(symbol, weight_key):
+    result = LongHorizonValueRunner().run({
+        "mode": "SIM", "watchlist": [{"symbol": symbol}], "conviction_tier": "A",
+        "existing_position_weight": {weight_key: .07, "default": 0.0},
+    })
+
+    assert result["trade_intents"] == []
+    snapshot, = [report for report in result["reports"] if report["status"] == "CAPITAL_ALLOCATION_SNAPSHOT"]
+    assert snapshot["proposed_tranche_weight"] == pytest.approx(.01)
+
+
+def test_runner_preview_reports_ambiguous_existing_symbol_weight_without_sizing():
+    result = LongHorizonValueRunner().run({
+        "mode": "SIM", "watchlist": [{"symbol": "AAPL"}], "conviction_tier": "A",
+        "existing_position_weight": {"AAPL": .07, "aapl": 0.0},
+    })
+
+    assert result["trade_intents"] == []
+    assert any(report["status"] == "INVALID_EXISTING_POSITION_WEIGHT" for report in result["reports"])
+    assert all(report["status"] != "CAPITAL_ALLOCATION_SNAPSHOT" for report in result["reports"])
