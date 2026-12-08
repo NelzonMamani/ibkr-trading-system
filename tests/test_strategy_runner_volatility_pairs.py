@@ -77,8 +77,39 @@ def test_selected_strategy_refuses_missing_and_unqualified_signal(strategy_key, 
     pytest.param(PAIRS, {"zscore": float("-inf")}, id="infinite-zscore"),
     pytest.param(PAIRS, {"zscore": 10**1000}, id="unrepresentable-zscore"),
 ])
-def test_malformed_candidate_neither_emits_nor_aborts_next_candidate(strategy_key, malformed):
+def test_malformed_candidate_neither_emits_nor_aborts_next_candidate(strategy_key, malformed, capsys):
     invalid = {"symbol": "BAD", **USABLE[strategy_key], **malformed}
     valid = {"symbol": "NEXT", **USABLE[strategy_key]}
     intents = _run_selected_strategy(strategy_key, RunMode.PAPER, [invalid, valid])
-    assert [intent.symbol for intent in intents] == ["NEXT"]
+    if strategy_key == CONTRACTION:
+        assert [intent.symbol for intent in intents] == ["NEXT"]
+    else:
+        assert intents == []
+        out = capsys.readouterr().out
+        assert "[BLOCK] symbol=NEXT reason=" in out
+        assert "[BLOCK] symbol=BAD reason=" not in out
+
+
+@pytest.mark.parametrize("strategy_key,reason", [
+    (CARRY, "VOLATILITY_INSTRUMENT_UNQUALIFIED"),
+    (PAIRS, "COORDINATED_PAIR_LIFECYCLE_UNAVAILABLE"),
+])
+@pytest.mark.parametrize("mode", list(RunMode), ids=lambda mode: mode.value)
+def test_qualified_measurements_do_not_create_an_unsupported_single_leg(
+    strategy_key, reason, mode, capsys,
+):
+    candidates = [{"symbol": "QUALIFIED", **USABLE[strategy_key]}]
+    assert _run_selected_strategy(strategy_key, mode, candidates) == []
+    assert f"symbol=QUALIFIED reason={reason}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad_symbol", [True, 123, ["QUALIFIED"], "   "])
+@pytest.mark.parametrize("mode", list(RunMode), ids=lambda mode: mode.value)
+def test_carry_invalid_symbol_does_not_hide_the_next_qualified_diagnostic(bad_symbol, mode, capsys):
+    rows = [
+        {"symbol": bad_symbol, **USABLE[CARRY]},
+        {"symbol": "QUALIFIED", **USABLE[CARRY]},
+    ]
+    assert _run_selected_strategy(CARRY, mode, rows) == []
+    blocks = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[VOLATILITY_CARRY][BLOCK]")]
+    assert blocks == ["[VOLATILITY_CARRY][BLOCK] symbol=QUALIFIED reason=VOLATILITY_INSTRUMENT_UNQUALIFIED"]

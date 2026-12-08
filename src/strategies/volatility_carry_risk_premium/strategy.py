@@ -34,11 +34,10 @@ class VolatilityCarryRiskPremiumStrategy(BaseStrategy):
         return entry
 
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
-        intents: List[TradeIntent] = []
         for entry in watchlist:
             candidate = self._candidate(entry)
             symbol = getattr(candidate, "symbol", None)
-            if not symbol:
+            if not isinstance(symbol, str) or not symbol.strip():
                 continue
             iv_rank = finite_measurement(getattr(candidate, "iv_rank", None))
             realized_vol = finite_measurement(getattr(candidate, "realized_vol", None))
@@ -46,16 +45,7 @@ class VolatilityCarryRiskPremiumStrategy(BaseStrategy):
             if (iv_rank is not None and iv_rank >= 0.7
                     and realized_vol is not None and realized_vol > 0
                     and implied_vol is not None and implied_vol >= 1.2 * realized_vol):
-                intents.append(
-                    TradeIntent(
-                        symbol=symbol,
-                        direction="SHORT",
-                        strategy_name=self.name,
-                        confidence=0.7,
-                        rationale="Implied volatility rich versus realized volatility for carry premium capture.",
-                        trader_type=self.trader_type,
-                    )
-                )
+                print(f"[VOLATILITY_CARRY][BLOCK] symbol={symbol} reason=VOLATILITY_INSTRUMENT_UNQUALIFIED")
                 break
 
-        return intents
+        return []
