@@ -47,6 +47,7 @@ def test_zero_fill_waits_for_cutoff_and_retires_without_protection(measured_open
     assert rejected.state == PositionState.REJECTED
     assert rejected.entry_filled == rejected.initial_protection == rejected.remaining == 0
     assert rejected.exit_reason == "SIM_ENTRY_EXPIRED_UNFILLED"
+    assert rejected.expired_entry_quantity == 4 and rejected.working_protection == 0
 
 
 @pytest.mark.parametrize("filled", [1, 2, 4])
@@ -121,8 +122,23 @@ def test_expired_replay_bar_cannot_flatten_owned_partial_at_cutoff(measured_open
     end = SimMarketCycle(cutoff, "RTH", "RTH_MID",
                          exit_bars={decision_id: SimReplayExitBar(blotter.candidate.con_id, previous)})
     trade, = _run([entry, end])
-    assert trade.state == PositionState.PARTIALLY_FILLED
-    assert trade.remaining == trade.initial_protection == 2 and trade.exit_reason is None
+    assert trade.state == PositionState.OPEN
+    assert trade.remaining == trade.initial_protection == trade.working_protection == 2
+    assert trade.expired_entry_quantity == 2 and trade.exit_reason is None
+
+    # A same-decision receipt delivered at or after the deadline cannot add exposure.
+    later = replace(end, assessed_at=cutoff + timedelta(seconds=10), exit_bars={},
+                    later_entry_fills={decision_id: SimReplayEntryFill(blotter.candidate.con_id, 4, 10.40)})
+    still_held, = _run([entry, end, later])
+    assert still_held == trade
+
+    current_bar = replace(previous, timestamp=cutoff + timedelta(minutes=1))
+    exit_cycle = replace(later, assessed_at=current_bar.timestamp + timedelta(minutes=1),
+                         later_entry_fills={}, exit_bars={decision_id: SimReplayExitBar(blotter.candidate.con_id,
+                                                                                     current_bar)})
+    closed, = _run([entry, end, later, exit_cycle])
+    assert closed.state == PositionState.CLOSED and closed.remaining == closed.working_protection == 0
+    assert closed.entry_filled == closed.initial_protection == closed.expired_entry_quantity == 2
 
 
 @pytest.mark.parametrize("quantity", [2, 4])

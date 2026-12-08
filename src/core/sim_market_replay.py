@@ -50,6 +50,8 @@ class SimReplayTrade:
     contract_id: int
     entry_filled: int
     initial_protection: int
+    working_protection: int
+    expired_entry_quantity: int
     remaining: int
     state: PositionState
     exit_reason: str | None
@@ -64,13 +66,17 @@ class _OwnedReplay:
     expires_at: datetime
     entry_filled: int
     initial_protection: int
+    expired_entry_quantity: int = 0
     exit_reason: str | None = None
 
-    def receipt(self) -> SimReplayTrade:
+    def receipt(self, post_fill: PostFillLifecycleEngine) -> SimReplayTrade:
+        managed = post_fill.get_trade(self.intent.decision_id)
+        working_protection = managed.stop.quantity if self.position.current_size and managed and managed.stop else 0
         return SimReplayTrade(
             self.intent.decision_id, self.intent.setup_family_id, self.intent.trigger_id,
             self.position.strategy_owner, self.contract_id, self.entry_filled,
-            self.initial_protection, self.position.current_size, self.position.state, self.exit_reason,
+            self.initial_protection, working_protection, self.expired_entry_quantity,
+            self.position.current_size, self.position.state, self.exit_reason,
         )
 
 
@@ -129,6 +135,7 @@ def _settle_pending_trade(trade, cycle, positions, post_fill):
         expired = positions.expire_simulated_entry(position, run_mode=RunMode.SIM, expires_at=trade.expires_at)
         if not expired.accepted:
             raise RuntimeError("SIM lifecycle could not expire an unfilled entry")
+        trade.expired_entry_quantity = position.entry_requested_quantity
         trade.exit_reason = "SIM_ENTRY_EXPIRED_UNFILLED"
         return
 
@@ -159,6 +166,14 @@ def _manage_trade(trade, cycle, exit_decision, positions, post_fill):
         return
 
     intent = trade.intent
+    if position.state == PositionState.PARTIALLY_FILLED and cycle.assessed_at >= trade.expires_at:
+        remainder = position.remaining_size
+        expired = positions.expire_simulated_entry_remainder(
+            position, run_mode=RunMode.SIM, entry_intent_id=intent.decision_id, expires_at=trade.expires_at,
+        )
+        if not expired.accepted:
+            raise RuntimeError("SIM lifecycle could not retire the unfilled entry remainder")
+        trade.expired_entry_quantity = remainder
     source = cycle.exit_bars.get(intent.decision_id)
     if (not isinstance(source, SimReplayExitBar) or type(source.contract_id) is not int
             or source.contract_id != trade.contract_id or not isinstance(source.bar, Candle)):
@@ -245,4 +260,4 @@ def run_sim_market_cycles(*, strategy_key: str, cycles: Iterable[SimMarketCycle]
             entered = _open_trade(intent, cycle, requested_quantity, positions, post_fill)
             if entered is not None:
                 trades[intent.decision_id] = entered
-    return tuple(trade.receipt() for trade in trades.values())
+    return tuple(trade.receipt(post_fill) for trade in trades.values())

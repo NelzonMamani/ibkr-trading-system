@@ -328,6 +328,29 @@ class PositionLifecycleEngine:
         self._persist_transitions([transition])
         return LifecycleResult(accepted=True, transitions=[transition])
 
+    def expire_simulated_entry_remainder(
+        self, position: PositionLifecycle, *, run_mode: RunMode, entry_intent_id: str,
+        expires_at: datetime,
+    ) -> LifecycleResult:
+        """Retire the unfilled portion of an owned partial SIM entry."""
+        observed_at = self._now()
+        if (run_mode != RunMode.SIM or position.state != PositionState.PARTIALLY_FILLED
+                or not entry_intent_id or position.entry_intent_id != entry_intent_id
+                or not 0 < position.quantity < position.entry_requested_quantity
+                or not isinstance(expires_at, datetime) or expires_at.utcoffset() is None
+                or observed_at.utcoffset() is None or observed_at < expires_at):
+            return self._reject(position=position, intent=LifecycleIntent.OPEN, run_mode=run_mode,
+                                reason_code="SIM_ENTRY_REMAINDER_NOT_DUE",
+                                reason="Expiring an entry remainder requires the exact owned partial fill and deadline.")
+        transition = self._apply_transition(
+            position=position, to_state=PositionState.OPEN, intent=LifecycleIntent.OPEN, run_mode=run_mode,
+            requested_quantity=position.remaining_size, filled_quantity=0, fill_status="EXPIRED",
+            execution_blocked=True, fill_latency_ms=None, reason_code="SIM_ENTRY_REMAINDER_EXPIRED",
+            reason="The unfilled portion expired while the owned position remained open.",
+        )
+        self._persist_transitions([transition])
+        return LifecycleResult(accepted=True, transitions=[transition])
+
     def _simulate_fill(self, requested_quantity: int, run_mode: RunMode) -> tuple[int, str, int | None]:
         if requested_quantity <= 0:
             return 0, "NONE", None
