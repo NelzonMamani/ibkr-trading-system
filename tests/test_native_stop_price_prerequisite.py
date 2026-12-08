@@ -4319,7 +4319,16 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
     """A real source LAST marks owned exposure before a later factual stop fill."""
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,loss_limit=loss_limit)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts["config"]["DAILY_RISK_MAX_LOSS_AMOUNT"] = loss_limit
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path, loss_limit=loss_limit)
     facts['config']['DAILY_RISK_INCLUDE_UNREALIZED']=include_unrealized
     quote=facts['paper_cycle_steps'][2]['market_quote']
     quote.update(bid=10.31,ask=10.33,last_price=10.32)
@@ -4327,10 +4336,13 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
     assert facts['paper_cycle_steps'][2]['executions']==[]
     assert datetime.fromisoformat(quote['quote_timestamp_utc'])>datetime.fromisoformat(
         facts['paper_cycle_steps'][1]['executions'][0]['execution']['time'])
-    database=tmp_path/'pristine-open-valuation.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-open-valuation-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-open-valuation-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-open-valuation.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-open-valuation-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-open-valuation-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception','cycle_exception',
         'stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -4341,7 +4353,12 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations, summary
     assert not report.get('capital_enrollment_attempts'),summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     dispatches=report['synthetic_memory_dispatches']
@@ -4389,7 +4406,7 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
             assert row['quantity']==0 and row['execution_id'] is None and row['event_type']=='NATIVE_MARK'
             witness=json.loads(row['payload_json'])['native_valuation']
             assert witness['root_order_id']==root and witness['basis_event_ids']==[entry['event_id']]
-            assert witness['account']=='SYNTHETIC_TEST' and witness['con_id']==123 and witness['client_id']==999
+            assert witness['account']==facts['account'] and witness['con_id']==123 and witness['client_id']==999
             assert witness['connection_epoch']==0 and witness['symbol']=='JPM'
             assert witness['quantity']==1 and witness['entry_avg_price']==10.53
             assert witness['market_timestamp']==quote['quote_timestamp_utc']
