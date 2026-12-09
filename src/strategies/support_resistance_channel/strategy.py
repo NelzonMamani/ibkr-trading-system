@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from typing import List
 
 from src.config.runtime_config import RunMode
-from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
 from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategy.base_strategy import BaseStrategy
@@ -19,15 +18,14 @@ from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate,
     aware_time,
+    confirmed_rectangle_break,
     contiguous_regular_bars,
     fresh_trigger_bar_end,
     long_replay_exit_reason,
     opening_replay_window,
     validate_replay_evidence,
 )
-from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
 from src.strategies.ross_momentum.strategy_policy import RangeMeasurementSpec
-from src.strategies.strategy_contracts import SessionContext
 from src.strategies.support_resistance_channel.strategy_policy_v2 import POLICY_V2
 
 
@@ -124,18 +122,16 @@ class SupportResistanceChannelStrategy(BaseStrategy):
         bars = contiguous_regular_bars(replay.history, window.current_open)
         if len(bars) < _REPLAY_CHANNEL.formation_bars + 2:
             return None
-        breakout, retest = bars[-2:]
+        retest = bars[-1]
         retest_end = fresh_trigger_bar_end(retest, evidence, assessed_at)
         if retest_end is None or retest.volume <= 0:
             return None
 
-        pattern = self._range_pattern.evaluate(PatternInputs(
-            symbol=row.symbol, timeframe="1m", candles=bars[:-2], observed_at_utc=breakout.timestamp,
-            session_context=SessionContext.REGULAR, levels=LevelSet(), indicators=IndicatorSet(),
-            liquidity_context=LiquidityContext(spread=quote.ask - quote.bid),
-            primary_timeframe="1m", execution_refinement_timeframe="1m", timeframe_provenance={"1m": "PRESENT"},
-        ))
-        if not pattern.detected:
+        pattern = confirmed_rectangle_break(
+            self._range_pattern, bars=bars[:-1], symbol=row.symbol,
+            spread=quote.ask - quote.bid, assessed_at=retest.timestamp,
+        )
+        if pattern is None:
             return None
 
         details = pattern.setup_metadata
@@ -147,25 +143,6 @@ class SupportResistanceChannelStrategy(BaseStrategy):
         target = resistance + details["range_height"]
         if not isfinite(target) or (target - quote.ask) / (quote.ask - stop) < replay.target_r:
             return None
-        setup = {
-            "setup_family_id": pattern.setup_family_id,
-            "trigger_level": resistance,
-            "stop_level": pattern.stop_level,
-            "invalidation_level": pattern.invalidation_level,
-            "source": "canonical_pattern_result",
-            "setup_metadata": details,
-            "execution_stream": {
-                "observed_at_utc": retest.timestamp.isoformat(),
-                "execution_trigger_timeframe": "1m",
-                "stream_provenance": "PRESENT",
-            },
-        }
-        trigger, = TriggerEngine().evaluate_triggers(
-            symbol=row.symbol, candles=bars[:-1], levels={}, structure={}, setups=[setup],
-        )
-        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "BREAKOUT_HIGH":
-            return None
-
         self._replay_entries.add(row.con_id)
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=pattern.confidence,

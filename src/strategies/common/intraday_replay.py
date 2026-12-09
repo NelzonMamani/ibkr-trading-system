@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from math import isfinite
 from numbers import Real
 
+from src.core.engines.trigger_engine import TriggerEngine
 from src.domain.market_snapshot import MarketSnapshot
 from src.domain.quote_freshness import evidence_rejection, snapshot_quote_evidence
 from src.ibkr.market_data_client import HistoricalDataResult, HistoricalRequestSpec
@@ -15,8 +16,12 @@ from src.market_data.session_pct_change import (
 )
 from src.models.data_models import TradeIntent
 from src.scanner.result_models import CandidateMetrics
+from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
+from src.strategies.ross_momentum.patterns.pattern_types import PatternResult
+from src.strategies.strategy_contracts import SessionContext
 from src.utils.time_utils import to_ny_time
 
 
@@ -144,6 +149,39 @@ def validate_replay_evidence(
             or abcd_candle_rejection(history, observed_at_utc=completed, require_clock=True)):
         return None
     return ReplayReceiptTimes(completed, trade_at)
+
+
+def confirmed_rectangle_break(
+        pattern: RangeBreakoutPattern, *, bars: list[Candle], symbol: str, spread: float,
+        assessed_at: datetime) -> PatternResult | None:
+    """Freeze the rectangle before the final bar and confirm through its native trigger."""
+    if len(bars) < 2:
+        return None
+    result = pattern.evaluate(PatternInputs(
+        symbol=symbol, timeframe="1m", candles=bars[:-1], observed_at_utc=bars[-1].timestamp,
+        session_context=SessionContext.REGULAR, levels=LevelSet(), indicators=IndicatorSet(),
+        liquidity_context=LiquidityContext(spread=spread),
+        primary_timeframe="1m", execution_refinement_timeframe="1m", timeframe_provenance={"1m": "PRESENT"},
+    ))
+    if not result.detected:
+        return None
+    setup = {
+        "setup_family_id": result.setup_family_id,
+        "trigger_level": result.trigger_level,
+        "stop_level": result.stop_level,
+        "invalidation_level": result.invalidation_level,
+        "source": "canonical_pattern_result",
+        "setup_metadata": result.setup_metadata,
+        "execution_stream": {
+            "observed_at_utc": assessed_at.isoformat(),
+            "execution_trigger_timeframe": "1m",
+            "stream_provenance": "PRESENT",
+        },
+    }
+    trigger, = TriggerEngine().evaluate_triggers(
+        symbol=symbol, candles=bars, levels={}, structure={}, setups=[setup],
+    )
+    return result if trigger["trigger_ready_now"] and trigger["trigger_type"] == "BREAKOUT_HIGH" else None
 
 
 def long_replay_exit_reason(intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
