@@ -86,6 +86,7 @@ def test_local_range_expansion_is_sim_only(local_rectangle_expansion, mode):
 
 @pytest.mark.parametrize("fault", [
     "oversized_quote", "untyped_request", "untyped_contract", "noninteger_format", "request_before_trade",
+    "noninteger_dispatched_contract", "history_request_error", "history_partial_count",
 ])
 def test_local_range_drops_malformed_evidence_without_disabling_valid_replay(local_rectangle_expansion, fault):
     replay, _, quote, now = local_rectangle_expansion
@@ -102,8 +103,15 @@ def test_local_range_drops_malformed_evidence_without_disabling_valid_replay(loc
     elif fault == "noninteger_format":
         request = replace(replay.history.request_spec, format_date=2.0)
         candidate = replace(replay, history=replace(replay.history, request_spec=request))
-    else:
+    elif fault == "request_before_trade":
         snapshot = replace(quote, request_completed_at_utc=quote.market_timestamp_utc - timedelta(microseconds=1))
+    elif fault == "noninteger_dispatched_contract":
+        dispatched = replace(replay.history.dispatched_contract_identity, con_id=float(replay.candidate.con_id))
+        candidate = replace(replay, history=replace(replay.history, dispatched_contract_identity=dispatched))
+    elif fault == "history_request_error":
+        candidate = replace(replay, history=replace(replay.history, error_code=162))
+    elif fault == "history_partial_count":
+        candidate = replace(replay, history=replace(replay.history, partial_count=2))
 
     runner = StrategyRunner()
     assert not _dispatch(runner, candidate, snapshot, now)
