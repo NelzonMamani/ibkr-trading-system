@@ -1,4 +1,5 @@
 """Controlled latency and outcome fixtures; not live trading/news acceptance."""
+from concurrent.futures import wait
 from dataclasses import replace
 from datetime import timezone
 from types import SimpleNamespace
@@ -8,24 +9,52 @@ import time
 
 from test_ross_operational_issuer_news import offline, CANDIDATE, service, fixture_transport, entry
 from src.scanner import scanner_runner as ross
-from src.news import news_fetcher
+from src.news import batch_rss_adapter, news_fetcher, rss_batch_runtime, rss_lifecycle
 
 
 @pytest.mark.parametrize('title',['JPM generic report','JPM reports earnings beat'])
 def test_incomplete_primary_defers_fallback_and_keeps_qualification_separate(monkeypatch,tmp_path,title):
     calls=[];gate=threading.Event()
     blocked_started=threading.Event();blocked_finished=threading.Event()
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    for module in (batch_rss_adapter, news_fetcher, rss_batch_runtime, rss_lifecycle):
+        monkeypatch.setattr(module, 'time', clock)
+
     def feed(url,timeout):
         calls.append(url)
         if 'news.google.com' in url:
             return SimpleNamespace(version="rss20", bozo=False, feed={'title':'fixture query'},entries=[entry(title,60)])
         blocked_started.set()
-        gate.wait(2)
+        gate.wait()
         blocked_finished.set()
         return SimpleNamespace(version="rss20", bozo=False, feed={},entries=[])
+
     monkeypatch.setattr(news_fetcher,'_fetch_feed',feed)
     monkeypatch.setattr(news_fetcher,'feedparser',object())
     svc=service(tmp_path)
+    lifecycle = svc.retrieval_provider._lifecycle
+    register = lifecycle.register_future
+    query_futures = set()
+
+    def register_future(index, future):
+        register(index, future)
+        if 'news.google.com' in lifecycle.snapshot()['sources'][index]['source_id']:
+            query_futures.add(future)
+
+    def wait_for_primary(futures, *, timeout, return_when):
+        nonlocal now
+        queries = query_futures.intersection(futures)
+        if queries:
+            done, _ = wait(queries, timeout=5, return_when=return_when)
+            assert done, 'Issuer query fixture did not complete'
+            return done, set(futures) - done
+        assert blocked_started.wait(5), 'Gated primary workers did not start'
+        now += timeout
+        return wait(futures, timeout=0, return_when=return_when)
+
+    monkeypatch.setattr(lifecycle, 'register_future', register_future)
+    monkeypatch.setattr(news_fetcher, 'wait', wait_for_primary)
     request=ross._ross_news_request()
     # Scaled timing contract, preserving allocations; not a provider latency claim.
     policy=replace(ross._ross_retrieval_policy(refresh_mode='bounded_refresh',network_allowed=True),
@@ -57,7 +86,8 @@ def test_incomplete_primary_defers_fallback_and_keeps_qualification_separate(mon
         assert not svc.retrieval_provider._lifecycle.snapshot()['cleanup_complete']
     finally:
         gate.set()
-        assert svc.retrieval_provider._lifecycle.wait_for_cleanup(2)['cleanup_complete']
+        monkeypatch.setattr(rss_lifecycle, 'time', time)
+        assert lifecycle.wait_for_cleanup(5)['cleanup_complete']
     assert contexts['JPM']['ross_catalyst_valid'] == ('earnings' in title)
 
 
@@ -108,17 +138,51 @@ def test_actual_consumer_reuses_negative_canonical_acquisition_without_second_re
 def test_successful_primary_peer_does_not_inherit_unresolved_peer_fallback_deadline(monkeypatch,tmp_path):
     from src.news.news_intelligence_contract import NewsCandidate
     from src.news.source_groups import get_source_group_urls
-    secondary=set(get_source_group_urls('PREP_EXTENDED'));gate=threading.Event();calls=[]
-    def feed(url,timeout):
-        calls.append(url)
-        if url in secondary:gate.wait(2)
-        return SimpleNamespace(version="rss20", bozo=False, feed={'title':'fixture'},entries=[entry('JPM reports earnings beat',60)] if 'news.google.com' in url else [])
+    secondary = set(get_source_group_urls('PREP_EXTENDED'))
+    gate = threading.Event()
+    extended_started = threading.Event()
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    for module in (batch_rss_adapter, news_fetcher, rss_batch_runtime, rss_lifecycle):
+        monkeypatch.setattr(module, 'time', clock)
+
+    def feed(url, timeout):
+        if url in secondary:
+            extended_started.set()
+            gate.wait()
+        return SimpleNamespace(version="rss20", bozo=False, feed={'title': 'fixture'},
+                               entries=[entry('JPM reports earnings beat', 60)] if 'news.google.com' in url else [])
+
+    def wait_for_workers(futures, *, timeout, return_when):
+        nonlocal now
+        if not any(future in extended_futures for future in futures):
+            done, pending = wait(futures, timeout=5, return_when=return_when)
+            assert done, 'Primary fixture workers did not finish'
+            return done, pending
+        assert extended_started.wait(5), 'Extended fixture workers did not start'
+        # Expire the tier while only the unresolved issuer's workers are blocked.
+        now += timeout
+        return wait(futures, timeout=0, return_when=return_when)
+
+    svc = service(tmp_path)
+    lifecycle = svc.retrieval_provider._lifecycle
+    register = lifecycle.register_future
+    extended_futures = set()
+
+    def register_future(index, future):
+        register(index, future)
+        if lifecycle.snapshot()['sources'][index]['source_id'] in secondary:
+            extended_futures.add(future)
+
+    monkeypatch.setattr(lifecycle, 'register_future', register_future)
+    monkeypatch.setattr(news_fetcher, 'wait', wait_for_workers)
     monkeypatch.setattr(news_fetcher,'_fetch_feed',feed);monkeypatch.setattr(news_fetcher,'feedparser',object())
-    svc=service(tmp_path);request=ross._ross_news_request()
+    request=ross._ross_news_request()
     policy=replace(ross._ross_retrieval_policy(refresh_mode='bounded_refresh',network_allowed=True),
         total_budget_seconds=0.2,tier_budgets={'fast':0.13,'extended':0.07})
     try:
         result=svc.get_news((CANDIDATE,NewsCandidate('IRON',company_name='Disc Medicine, Inc.')),request,policy)
+        assert extended_started.is_set() and extended_futures
         contexts=ross._ross_news_contexts_from_news_intelligence_result(result)
         assert contexts['JPM']['ross_catalyst_valid']
         assert not contexts['IRON']['news_available']
@@ -128,7 +192,9 @@ def test_successful_primary_peer_does_not_inherit_unresolved_peer_fallback_deadl
         timings=result.diagnostics.diagnostics['phase_timings']
         assert timings['service_total_seconds']>=timings['provider_seconds']
     finally:
-        gate.set();assert svc.retrieval_provider._lifecycle.wait_for_cleanup(2)['cleanup_complete']
+        gate.set()
+        monkeypatch.setattr(rss_lifecycle, 'time', time)
+        assert lifecycle.wait_for_cleanup(5)['cleanup_complete']
 
 
 @pytest.mark.parametrize('positive',[False,True])

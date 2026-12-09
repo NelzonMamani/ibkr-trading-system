@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time, timezone
+from collections.abc import Sequence
+from datetime import datetime, time, timedelta, timezone
 from math import isfinite
 
+from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs
 from src.strategies.ross_momentum.patterns.pattern_types import Direction, PatternFamily, PatternResult
 from src.strategies.strategy_contracts import SessionContext
 from src.strategies.ross_momentum.strategy_policy import ORB_DESCRIPTIVE_OBJECTIVE
+from src.utils.time_utils import to_ny_time
 
 _ORB_RANGE_LOCK: dict[tuple[str, str], tuple[float, float]] = {}
 
@@ -18,6 +22,26 @@ def _safe_float(value: object) -> float | None:
         return None if value is None else float(value)
     except (TypeError, ValueError):
         return None
+
+
+def completed_opening_range_candles(candles: Sequence[Candle], observed_at_utc: datetime | None) -> list[Candle]:
+    """Return the five completed 1m bars of the observed New York opening range."""
+    if not isinstance(observed_at_utc, datetime) or observed_at_utc.utcoffset() is None:
+        return []
+    local = to_ny_time(observed_at_utc)
+    start = local.replace(hour=9, minute=30, second=0, microsecond=0).astimezone(timezone.utc)
+    end = start + timedelta(minutes=5)
+    if observed_at_utc < end:
+        return []
+    opening = [bar for bar in candles
+        if isinstance(bar.timestamp, datetime) and bar.timestamp.utcoffset() is not None
+        and start <= bar.timestamp < end]
+    expected = [start + timedelta(minutes=index) for index in range(5)]
+    if [bar.timestamp for bar in opening] != expected:
+        return []
+    if abcd_candle_rejection(opening, observed_at_utc=observed_at_utc, require_clock=True):
+        return []
+    return opening
 
 
 def _session_key(symbol: str, candles: list) -> tuple[str, str] | None:
