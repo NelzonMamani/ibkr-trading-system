@@ -20,6 +20,7 @@ from src.strategies.common.candles.functional import average_range
 from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate,
+    SIM_RECTANGLE_MEASUREMENT,
     aware_time,
     confirmed_flag_break,
     confirmed_rectangle_break,
@@ -29,12 +30,8 @@ from src.strategies.common.intraday_replay import (
     opening_replay_window,
     validate_replay_evidence,
 )
-from src.strategies.ross_momentum.strategy_policy import RangeMeasurementSpec
 from src.strategies.common.synthetic_watchlist import first_synthetic_watchlist_symbol
 from src.strategies.volatility_expansion.strategy_policy_v2 import POLICY_V2
-
-
-_REPLAY_RECTANGLE = RangeMeasurementSpec(confirmation_window_bars=2)
 
 
 @dataclass(frozen=True)
@@ -71,7 +68,7 @@ class VolatilityExpansionStrategy(BaseStrategy):
     def __init__(self) -> None:
         self._replay_session: str | None = None
         self._replay_entries: set[int] = set()
-        self._rectangle_pattern = RangeBreakoutPattern(measurement_policy=_REPLAY_RECTANGLE)
+        self._rectangle_pattern = RangeBreakoutPattern(measurement_policy=SIM_RECTANGLE_MEASUREMENT)
         self._flag_pattern = BullFlagPattern()
 
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
@@ -189,7 +186,7 @@ class VolatilityExpansionStrategy(BaseStrategy):
             trigger_id = "XL_FLAG_BREAK"
             structural_levels = {"flag_resistance": anchor}
         elif coil or local_range:
-            if length != _REPLAY_RECTANGLE.formation_bars or current.close <= current.open:
+            if length != SIM_RECTANGLE_MEASUREMENT.formation_bars or current.close <= current.open:
                 return None
             if coil:
                 family = "SF_COMPRESSION_COIL"
