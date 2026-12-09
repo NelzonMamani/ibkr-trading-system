@@ -114,3 +114,15 @@ def test_contraction_scalar_measurements_only_support_a_simulation_fixture(mode,
     else:
         assert intents == []
         assert "reason=BREAKOUT_EVIDENCE_UNVERIFIED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad_symbol", [True, 123, ["QUALIFIED"], "   "])
+@pytest.mark.parametrize("mode", list(RunMode), ids=lambda mode: mode.value)
+def test_carry_invalid_symbol_does_not_hide_the_next_qualified_diagnostic(bad_symbol, mode, capsys):
+    rows = [
+        {"symbol": bad_symbol, **USABLE[CARRY]},
+        {"symbol": "QUALIFIED", **USABLE[CARRY]},
+    ]
+    assert _run_selected_strategy(CARRY, mode, rows) == []
+    blocks = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[VOLATILITY_CARRY][BLOCK]")]
+    assert blocks == ["[VOLATILITY_CARRY][BLOCK] symbol=QUALIFIED reason=VOLATILITY_INSTRUMENT_UNQUALIFIED"]

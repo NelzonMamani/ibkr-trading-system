@@ -37,7 +37,7 @@ class VolatilityCarryRiskPremiumStrategy(BaseStrategy):
         for entry in watchlist:
             candidate = self._candidate(entry)
             symbol = getattr(candidate, "symbol", None)
-            if not symbol:
+            if not isinstance(symbol, str) or not symbol.strip():
                 continue
             iv_rank = finite_measurement(getattr(candidate, "iv_rank", None))
             realized_vol = finite_measurement(getattr(candidate, "realized_vol", None))
