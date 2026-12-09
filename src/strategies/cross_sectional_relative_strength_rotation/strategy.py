@@ -1,4 +1,4 @@
-"""Cross-sectional Relative Strength Rotation strategy adapter."""
+"""Cross-sectional relative strength rotation simulation scaffold."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from src.config.runtime_config import RunMode
 from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
+from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbols
 
 
 class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
@@ -24,15 +25,6 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
         return []
 
     @staticmethod
-    def _extract_symbols(watchlist: List[object]) -> List[str]:
-        symbols: List[str] = []
-        for entry in watchlist:
-            symbol = entry.get("symbol") if isinstance(entry, dict) else getattr(entry, "symbol", None)
-            if symbol:
-                symbols.append(str(symbol).upper())
-        return sorted(set(symbols))
-
-    @staticmethod
     def _stable_seed(text: str) -> int:
         return int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], 16)
 
@@ -44,11 +36,11 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
         return mean_return / stdev
 
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
-        symbols = self._extract_symbols(watchlist)
+        symbols = synthetic_watchlist_symbols(watchlist)
         if not symbols:
             return []
 
-        if mode in {RunMode.READ_ONLY, RunMode.LIVE}:
+        if mode != RunMode.SIM:
             return []
 
         scored = sorted(
@@ -66,10 +58,11 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
                     strategy_name=self.name,
                     confidence=min(0.95, 0.50 + max(0.0, score) / 6.0),
                     rationale=(
-                        "reason_code=RS_ROTATION_LONG; deterministic relative-strength "
+                        "reason_code=RS_ROTATION_LONG; synthetic relative-strength "
                         f"score={score:.3f}; mode={mode.value}"
                     ),
                     trader_type=self.trader_type,
+                    synthetic=True,
                 )
             )
         return intents[:2]

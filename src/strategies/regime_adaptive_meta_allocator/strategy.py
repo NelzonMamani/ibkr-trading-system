@@ -1,4 +1,4 @@
-"""Regime Adaptive Meta Allocator strategy adapter."""
+"""Regime Adaptive Meta Allocator simulation scaffold."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ class RegimeAdaptiveMetaAllocatorStrategy(BaseStrategy):
         symbols = self._extract_symbols(watchlist)
         if not symbols:
             return []
-        if mode in {RunMode.READ_ONLY, RunMode.LIVE}:
+        if mode != RunMode.SIM:
             return []
 
         regime = self._regime(f"{session_label}|{timestamp_utc}|{session_phase}")
@@ -74,7 +74,8 @@ class RegimeAdaptiveMetaAllocatorStrategy(BaseStrategy):
                 direction="LONG",
                 strategy_name=self.name,
                 confidence=0.57,
-                rationale=f"{reason}; regime={regime}; mode={mode.value}",
+                rationale=f"{reason}; synthetic regime={regime}; mode={mode.value}",
                 trader_type=self.trader_type,
+                synthetic=True,
             )
         ]
