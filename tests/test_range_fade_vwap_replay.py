@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,6 +66,26 @@ def test_range_fade_vwap_refuses_missing_setup_evidence(measured_vwap_fade, faul
         quote = replace(quote, market_timestamp_utc=bars[-1].timestamp + timedelta(seconds=59))
     replay = replace(replay, history=replace(replay.history, bars=tuple(bars)))
     assert not _dispatch(StrategyRunner(), replay, quote, now)
+
+
+@pytest.mark.parametrize("fault", ["duck_row", "oversized_reference", "duck_history_identity", "partial_history"])
+def test_range_fade_vwap_refuses_bad_receipts_without_losing_the_next_row(measured_vwap_fade, fault):
+    replay, quote, now = measured_vwap_fade
+    if fault == "duck_row":
+        invalid = replace(replay, candidate=SimpleNamespace(symbol=replay.symbol))
+    elif fault == "oversized_reference":
+        invalid = replace(replay, candidate=replace(replay.candidate, reference_price=10**400))
+    elif fault == "duck_history_identity":
+        identity = SimpleNamespace(**vars(replay.history.contract_identity))
+        invalid = replace(replay, history=replace(replay.history, contract_identity=identity,
+                                                  dispatched_contract_identity=identity))
+    else:
+        invalid = replace(replay, history=replace(replay.history, partial_count=2))
+    runner = StrategyRunner()
+
+    assert _dispatch(runner, invalid, quote, now) == []
+    intent, = _dispatch(runner, replay, quote, now)
+    assert intent.trigger_id == "XL_VWAP_RECLAIM" and intent.take_profit_price == pytest.approx(10.40)
 
 
 @pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
