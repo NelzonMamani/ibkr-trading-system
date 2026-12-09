@@ -74,6 +74,30 @@ def test_buy_gate_passed_threshold(intrinsic, expected, watchlist) -> None:
     assert preview["trade_intents"] == []
 
 
+@pytest.mark.parametrize(("price", "scenarios", "weights", "band", "expected"), [
+    pytest.param(23.0, {"BASE": 29.9, "BEAR": 25.9, "BULL": 33.9},
+                 {"BASE": .5, "BEAR": .25, "BULL": .25}, "STRONG_BUY_MOS", True,
+                 id="weighted-exact-boundary"),
+    pytest.param(10.11, {"BASE": 13.142999999999999}, {"BASE": 1.0}, "BUY_MOS", False,
+                 id="just-below-boundary"),
+    pytest.param(10.11, {"BASE": 13.143000000000002}, {"BASE": 1.0}, "STRONG_BUY_MOS", True,
+                 id="just-above-boundary"),
+])
+def test_valuation_preview_compares_the_exact_margin_boundary(price, scenarios, weights, band, expected):
+    result = LongHorizonValueRunner().run({
+        "watchlist": [{"symbol": "AAPL"}],
+        "mode": "SIM",
+        "session_label": "CLOSED",
+        "price_by_symbol": {"AAPL": price},
+        "intrinsic_value_by_symbol": {"AAPL": scenarios},
+        "scenario_weights": weights,
+    })
+    snapshot = next(report for report in result["reports"] if report["status"] == "VALUATION_SCENARIO_SNAPSHOT")
+    assert snapshot["band"] == band
+    assert snapshot["buy_gate_passed"] is expected
+    assert result["trade_intents"] == []
+
+
 def test_missing_intrinsic_data_emits_report_without_crash() -> None:
     runner = LongHorizonValueRunner()
     intents, reports = runner._apply_valuation_scenario_layer(
