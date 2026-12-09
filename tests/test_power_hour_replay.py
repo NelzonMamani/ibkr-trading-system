@@ -49,6 +49,27 @@ def _run(runner, entry, quote, now, *, mode=RunMode.SIM):
                           session_label="RTH", timestamp_utc=now.isoformat(), mode=mode, session_phase="RTH_MID")
 
 
+def _run_proxy(now):
+    return StrategyRunner().process(
+        strategy_key="power_hour", watchlist=[{"symbol": "TEST"}], snapshots={},
+        session_label="RTH", timestamp_utc=now, mode=RunMode.SIM, session_phase="LATE",
+    )
+
+
+def test_power_hour_proxy_normalizes_equivalent_aware_timestamps(measured_opening, monkeypatch):
+    configure_measured_replay(monkeypatch, "power_hour")
+    canonical, = _run_proxy("2026-11-13T19:38:00+00:00")
+    for alias in ("2026-11-13T19:38:00Z", "2026-11-13T14:38:00-05:00"):
+        same, = _run_proxy(alias)
+        assert same.synthetic and same.confidence == canonical.confidence
+
+
+@pytest.mark.parametrize("invalid", [None, True, [], "", "2026-11-13T19:38:00"])
+def test_power_hour_proxy_refuses_invalid_or_naive_clock(measured_opening, monkeypatch, invalid):
+    configure_measured_replay(monkeypatch, "power_hour")
+    assert not _run_proxy(invalid)
+
+
 @pytest.mark.parametrize("early_close,quantity", [(False, 1), (True, 4)])
 def test_power_hour_risk_owned_fill_protection_and_exit(measured_opening, monkeypatch, early_close, quantity):
     entry, quote, now, close = _replay(measured_opening, monkeypatch, early_close=early_close)
@@ -132,6 +153,17 @@ def test_power_hour_rejects_unqualified_evidence(measured_opening, monkeypatch, 
 def test_power_hour_measured_evidence_stays_in_sim(measured_opening, monkeypatch, mode):
     entry, quote, now, _ = _replay(measured_opening, monkeypatch)
     assert not _run(StrategyRunner(), entry, quote, now, mode=mode)
+
+
+@pytest.mark.parametrize("contradiction", [{"error_code": 162}, {"partial_count": 2}])
+def test_power_hour_requires_a_successful_completed_history_receipt(measured_opening, monkeypatch, contradiction):
+    entry, quote, now, _ = _replay(measured_opening, monkeypatch)
+    invalid = replace(entry, history=replace(entry.history, **contradiction))
+    runner = StrategyRunner()
+
+    assert _run(runner, invalid, quote, now) == []
+    intent, = _run(runner, entry, quote, now)
+    assert intent.trigger_id == "XL_HOD_BREAK" and intent.synthetic
 
 
 def test_early_close_window_uses_same_calendar_as_opening(measured_opening, monkeypatch):
@@ -226,3 +258,14 @@ def test_power_hour_regular_window_refuses_unreviewed_context(measured_opening, 
     else:
         now = now.replace(hour=13)
     assert covered_regular_session_window(now) is None
+
+
+@pytest.mark.parametrize("low", [10.10, 10.08])
+def test_power_hour_hod_break_refuses_a_trigger_that_has_lost_its_stop(measured_opening, monkeypatch, low):
+    entry, quote, now, _ = _replay(measured_opening, monkeypatch)
+    bar = replace(entry.history.bars[-1], low=low)
+    invalidated = replace(entry, history=replace(entry.history, bars=(*entry.history.bars[:-1], bar)))
+    runner = StrategyRunner()
+    assert not _run(runner, invalidated, quote, now)
+    intent, = _run(runner, entry, quote, now)
+    assert intent.trigger_id == "XL_HOD_BREAK" and intent.stop_loss_price == 10.10
