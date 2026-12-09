@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 import math
 import os
@@ -14,7 +15,7 @@ from src.regime.contracts import RegimeSnapshot
 from src.scanner.result_models import CandidateMetrics
 from src.market_data.session_pct_change import normalize_session_label, resolve_market_session_context
 from src.config.config_resolver import get_config
-from src.domain.quote_freshness import evidence_rejection, quote_evidence
+from src.domain.quote_freshness import evidence_rejection, snapshot_quote_evidence
 from src.strategies.mean_reversion.mean_reversion_strategy_policy import (
     MarketRegimeFacts,
     PolicyDecision,
@@ -79,6 +80,22 @@ def _minutes_since_open(timestamp_utc: str | None) -> Optional[int]:
     return int(delta.total_seconds() // 60)
 
 
+def _valid_quality_flags(flags: object) -> bool:
+    return flags is None or (
+        isinstance(flags, (list, tuple, set, frozenset))
+        and all(isinstance(flag, str) for flag in flags)
+    )
+
+
+def _valid_quote_time(evidence: object, assessed: datetime | None) -> bool:
+    return (
+        assessed is not None
+        and isinstance(evidence, Mapping)
+        and _valid_quality_flags(evidence.get("rejection_flags"))
+        and evidence_rejection(evidence, now=assessed) is None
+    )
+
+
 def build_scanner_facts(
     candidate: CandidateMetrics,
     snapshot: MarketSnapshot | None,
@@ -87,38 +104,60 @@ def build_scanner_facts(
     session_label: str | None = None,
 ) -> ScannerFacts:
     errors: list[str] = []
+    quality_flags = getattr(candidate, "data_quality_flags", None)
+    integrity_flags = getattr(candidate, "data_integrity_flags", None)
+    if not _valid_quality_flags(quality_flags):
+        errors.append("INVALID_CANDIDATE_QUALITY_FLAGS")
+    if not _valid_quality_flags(integrity_flags):
+        errors.append("INVALID_CANDIDATE_INTEGRITY_FLAGS")
     # A supplied snapshot owns its entire quote. Never hide a bad/missing field
     # by falling through to a different acquisition's candidate price.
-    quote = snapshot if snapshot is not None else candidate
+    invalid_snapshot = snapshot is not None and not isinstance(snapshot, MarketSnapshot)
+    quote = None if invalid_snapshot else snapshot if snapshot is not None else candidate
     last = _safe_float(getattr(quote, "last" if snapshot is not None else "last_price", None))
     bid = _safe_float(getattr(quote, "bid", None))
     ask = _safe_float(getattr(quote, "ask", None))
     spread = ask - bid if bid is not None and ask is not None else None
-    if snapshot is not None:
+    retained_evidence = getattr(candidate, "quote_evidence", None)
+    evidence = retained_evidence
+    candidate_id = getattr(candidate, "con_id", None)
+    if snapshot is None:
+        if candidate_id is not None and (type(candidate_id) is not int or candidate_id <= 0):
+            errors.append("UNVERIFIED_QUOTE_SECURITY")
+    elif invalid_snapshot:
+        errors.append("INVALID_SNAPSHOT")
+        evidence = None
+    else:
         if snapshot.symbol != getattr(candidate, "symbol", None):
             errors.append("FOREIGN_QUOTE_SYMBOL")
-        if (getattr(candidate, "con_id", None) is not None and snapshot.con_id is not None
-                and candidate.con_id != snapshot.con_id):
-            errors.append("FOREIGN_QUOTE_SECURITY")
-        evidence = quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source,
-                                  snapshot.data_quality_flags)
-    else:
-        evidence = getattr(candidate, "quote_evidence", None)
+        snapshot_id = snapshot.con_id
+        if candidate_id is not None or snapshot_id is not None:
+            if (type(candidate_id) is not int or candidate_id <= 0
+                    or type(snapshot_id) is not int or snapshot_id <= 0):
+                errors.append("UNVERIFIED_QUOTE_SECURITY")
+            elif candidate_id != snapshot_id:
+                errors.append("FOREIGN_QUOTE_SECURITY")
+        if _valid_quality_flags(snapshot.data_quality_flags):
+            evidence = snapshot_quote_evidence(snapshot)
+        else:
+            errors.append("INVALID_SNAPSHOT_QUALITY_FLAGS")
+            evidence = None
     assessed = _parse_timestamp(timestamp_utc)
-    quote_time_valid = assessed is not None and evidence_rejection(evidence, now=assessed) is None
-    retained_evidence = getattr(candidate, "quote_evidence", None)
+    quote_time_valid = _valid_quote_time(evidence, assessed)
     if snapshot is not None and retained_evidence is not None:
-        quote_time_valid = quote_time_valid and evidence_rejection(retained_evidence, now=assessed) is None
+        quote_time_valid = quote_time_valid and _valid_quote_time(retained_evidence, assessed)
     if snapshot is None:
         supplied_spread = getattr(candidate, "spread", None)
-        if supplied_spread is not None and (
-                _safe_float(supplied_spread) is None or supplied_spread <= 0 or
-                (spread is not None and not quote_spread_consistent(bid, ask, supplied_spread))):
-            errors.append("INVALID_OR_CONFLICTING_SPREAD")
-    # Missing optional markers are absence of support, never positive evidence.
-    def marker(name):
-        return getattr(candidate, name, None) is True
-
+        if supplied_spread is not None:
+            published_spread = _safe_float(supplied_spread)
+            if published_spread is None or published_spread <= 0:
+                errors.append("INVALID_OR_CONFLICTING_SPREAD")
+            elif spread is not None and not (
+                # Scanner rows publish ask minus bid rounded to four decimals.
+                published_spread == round(spread, 4)
+                or quote_spread_consistent(bid, ask, published_spread)
+            ):
+                errors.append("INVALID_OR_CONFLICTING_SPREAD")
     def status(name):
         value = getattr(candidate, name, None)
         if value is not None and type(value) is not bool:
@@ -172,19 +211,18 @@ def build_scanner_facts(
         dist_from_ema20=dist_from_ema20,
         rvol=rvol,
         impulse_strength=_safe_float(getattr(candidate, "impulse_strength", None)),
-        volume_deceleration_flag=marker("volume_deceleration_flag"),
-        failed_breakout_up_flag=marker("failed_breakout_up_flag"),
-        failed_breakout_down_flag=marker("failed_breakout_down_flag"),
-        rejection_wick_up_flag=marker("rejection_wick_up_flag"),
-        rejection_wick_down_flag=marker("rejection_wick_down_flag"),
+        volume_deceleration_flag=status("volume_deceleration_flag") is True,
+        failed_breakout_up_flag=status("failed_breakout_up_flag") is True,
+        failed_breakout_down_flag=status("failed_breakout_down_flag") is True,
+        rejection_wick_up_flag=status("rejection_wick_up_flag") is True,
+        rejection_wick_down_flag=status("rejection_wick_down_flag") is True,
         has_fresh_news=status("catalyst_present"),
         halt_flag=status("halted"),
         ssr_flag=status("ssr"),
         bid=bid,
         ask=ask,
-        data_quality_ok=(getattr(candidate, "data_quality_ok", None) is True and
-                         not getattr(candidate, "data_quality_flags", ()) and
-                         not getattr(candidate, "data_integrity_flags", ()) and
+        data_quality_ok=(not invalid_snapshot and getattr(candidate, "data_quality_ok", None) is True and
+                         not quality_flags and not integrity_flags and
                          not getattr(snapshot, "data_quality_flags", ())),
         quote_time_valid=quote_time_valid,
         source_fact_errors=tuple(errors),

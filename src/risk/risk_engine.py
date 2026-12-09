@@ -6,6 +6,8 @@ Phase 4: Minimal live-capable scaffolding with highly constrained, conservative 
 
 import os
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from typing import Optional, List, Tuple
 
 from src.core.engines.trade_lifecycle_engine import TradeLifecycleEngine
@@ -95,6 +97,23 @@ def validate_order(order, portfolio) -> ValidationResult:
         return Reject("DAILY_LOSS_LIMIT")
 
     return Accept()
+
+
+@dataclass(frozen=True)
+class SimulationRiskAssessment:
+    qualified: bool
+    max_simulated_quantity: int
+    reason_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SimulationRiskExposure:
+    """Owned portfolio and current-session closes for a single measured SIM replay."""
+
+    occupied_slots: int
+    committed_notional: Decimal
+    closed_today: int = 0
+    realised_today: Decimal = Decimal(0)
 
 
 class RiskEngine:
@@ -341,22 +360,28 @@ class RiskEngine:
             return RISK_PROFILES["NORMAL"]
         return profile
 
-    def _profile_risk_reasons(self, profile: RiskProfile) -> List[str]:
+    def _profile_risk_reasons(
+        self, profile: RiskProfile, *, simulation_exposure: SimulationRiskExposure | None = None,
+    ) -> List[str]:
         reasons: List[str] = []
         daily_loss_limit = self._resolve_daily_loss_limit(profile)
         if daily_loss_limit is not None:
-            daily_pnl = self.event_collector.daily_realised_pnl()
-            if daily_pnl <= -daily_loss_limit:
+            if simulation_exposure is None:
+                loss_reached = self.event_collector.daily_realised_pnl() <= -daily_loss_limit
+            else:
+                loss_reached = simulation_exposure.realised_today <= -Decimal(str(daily_loss_limit))
+            if loss_reached:
                 reasons.append("RISK_PROFILE_DAILY_MAX_LOSS")
         daily_trade_limit = profile.daily_max_trades
         if daily_trade_limit is not None:
-            daily_trades = self.event_collector.daily_trade_count()
+            daily_trades = (self.event_collector.daily_trade_count() if simulation_exposure is None
+                            else simulation_exposure.closed_today)
             if daily_trades >= int(daily_trade_limit):
                 reasons.append("RISK_PROFILE_DAILY_MAX_TRADES")
         return reasons
 
-    def _session_gate(self, run_mode: RunMode) -> Tuple[str, List[str], bool]:
-        session = get_current_market_session()
+    def _session_gate(self, run_mode: RunMode, *, assessed_at: datetime | None = None) -> Tuple[str, List[str], bool]:
+        session = get_current_market_session() if assessed_at is None else get_current_market_session(assessed_at)
         active_sessions = [str(value).upper() for value in get_config("ACTIVE_SESSIONS")]
         # THA is authoritative for time eligibility; risk no longer blocks by session.
         should_gate = False
@@ -619,6 +644,38 @@ class RiskEngine:
         risk_multiplier: float | None = None,
         paper_capital: PaperEntryCapital | None | object = _PAPER_CAPITAL_NOT_REQUESTED,
     ) -> RiskDecision:
+        return self._evaluate_trade_intent(trade_intent, risk_multiplier=risk_multiplier, paper_capital=paper_capital)
+
+    def assess_simulated_trade_intent(
+        self, trade_intent: TradeIntent, *, assessed_at: datetime,
+        exposure: SimulationRiskExposure | None = None,
+    ) -> SimulationRiskAssessment:
+        """Run normal sizing and vetoes for a synthetic replay with execution blocked."""
+        if not isinstance(assessed_at, datetime) or assessed_at.utcoffset() is None:
+            raise ValueError("Simulation risk assessment requires a timezone-aware replay time")
+        if exposure is not None and (
+            not isinstance(exposure, SimulationRiskExposure)
+            or type(exposure.occupied_slots) is not int or exposure.occupied_slots < 0
+            or not isinstance(exposure.committed_notional, Decimal)
+            or not exposure.committed_notional.is_finite() or exposure.committed_notional < 0
+            or type(exposure.closed_today) is not int or exposure.closed_today < 0
+            or not isinstance(exposure.realised_today, Decimal) or not exposure.realised_today.is_finite()
+        ):
+            raise ValueError("Simulation risk exposure requires valid portfolio and daily close measurements")
+        assessed = self._evaluate_trade_intent(
+            trade_intent, simulation_time=assessed_at, simulation_exposure=exposure,
+        )
+        return SimulationRiskAssessment(assessed.allowed, assessed.max_position_size, tuple(assessed.risk_reasons))
+
+    def _evaluate_trade_intent(
+        self,
+        trade_intent: TradeIntent,
+        *,
+        risk_multiplier: float | None = None,
+        paper_capital: PaperEntryCapital | None | object = _PAPER_CAPITAL_NOT_REQUESTED,
+        simulation_time: datetime | None = None,
+        simulation_exposure: SimulationRiskExposure | None = None,
+    ) -> RiskDecision:
         """
         Evaluate a TradeIntent using deterministic, conservative rules.
 
@@ -628,7 +685,11 @@ class RiskEngine:
 
         print(f"[RISK] Evaluating TradeIntent for symbol={trade_intent.symbol}")
         run_mode = RunMode(get_config("RUN_MODE_EFFECTIVE"))
-        now = utc_now()
+        simulation_assessment = simulation_time is not None
+        if simulation_assessment and (run_mode != RunMode.SIM or trade_intent.synthetic is not True
+                                     or getattr(trade_intent, "force_execute", False)):
+            raise ValueError("Simulation risk assessment requires an unforced synthetic SIM intent")
+        now = simulation_time if simulation_assessment else utc_now()
         timestamp = now.isoformat()
         execution_enabled = bool(get_config("EXECUTION_ENABLED_EFFECTIVE"))
         decision_id = getattr(trade_intent, "decision_id", None)
@@ -638,10 +699,15 @@ class RiskEngine:
         relationship_scaling = bool(relationship_manager and relationship_manager.is_relationship_add(trade_intent)
             and existing_relationship_trade and existing_relationship_trade.strategy_name == trade_intent.strategy_name
             and existing_relationship_trade.quantity == relationship_manager.snapshot_positions()[trade_intent.symbol].quantity)
-        session_label, active_sessions, session_blocked = self._session_gate(run_mode)
-        open_positions = self.trade_registry.count_active()
+        session_label, active_sessions, session_blocked = (self._session_gate(run_mode, assessed_at=simulation_time)
+                                                           if simulation_assessment else self._session_gate(run_mode))
+        if simulation_exposure is None:
+            open_positions = self.trade_registry.count_active()
+            total_exposure = self._total_exposure()
+        else:
+            open_positions = simulation_exposure.occupied_slots
+            total_exposure = float(simulation_exposure.committed_notional)
         max_open_positions = int(get_config("RISK_MAX_OPEN_POSITIONS"))
-        total_exposure = self._total_exposure()
         total_exposure_limit = self._total_exposure_limit()
         account_bound = (run_mode == RunMode.PAPER and paper_capital is not _PAPER_CAPITAL_NOT_REQUESTED
                          and str(trade_intent.direction).upper() in {"LONG", "BUY", "SHORT"})
@@ -680,6 +746,8 @@ class RiskEngine:
             "execution_enabled": execution_enabled,
             "run_mode": run_mode.value,
         }
+        if simulation_assessment:
+            evaluated_limits["simulation_assessment"] = True
         if capital_rejection or (account_bound and available_capital == 0):
             reason = capital_rejection or "INSUFFICIENT_CAPITAL"
             decision = RiskDecision(
@@ -913,7 +981,7 @@ class RiskEngine:
         data_quality_causes = data_quality_blocking_causes(data_quality_flags)
         no_trade_contexts = evaluate_no_trade_contexts(
             run_mode=run_mode,
-            execution_enabled=execution_enabled,
+            execution_enabled=execution_enabled or simulation_assessment,
             session_blocked=session_blocked,
             broker_readonly=get_ibkr_readonly_enabled(),
             circuit_breaker_tripped=self.stop_controller.is_breaker_tripped(),
@@ -1019,7 +1087,7 @@ class RiskEngine:
                 timestamp=timestamp,
             )
             return self._finalize_decision(decision, decision_id)
-        profile_reasons = self._profile_risk_reasons(risk_profile)
+        profile_reasons = self._profile_risk_reasons(risk_profile, simulation_exposure=simulation_exposure)
         if profile_reasons:
             rationale = "Risk profile blocked intent: " + ", ".join(profile_reasons)
             decision = RiskDecision(
@@ -1232,10 +1300,12 @@ class RiskEngine:
                 return self._finalize_decision(overlay_decision, decision_id)
 
         trader_type = getattr(trade_intent, "trader_type", "MANUAL").upper()
-        current_active = self.trade_registry.count_active_by_trader(trader_type)
+        current_active = (simulation_exposure.occupied_slots if simulation_exposure is not None
+                          else self.trade_registry.count_active_by_trader(trader_type))
+        exposure_source = "SIM lifecycle" if simulation_exposure is not None else "registry"
         print(
             f"[RISK:REGISTRY] Active trades for {trader_type} currently {current_active} "
-            "(registry single source of truth)"
+            f"(source={exposure_source})"
         )
         strategy_limit = self.strategy_limits.get(trader_type)
         if strategy_limit:
@@ -1355,6 +1425,13 @@ class RiskEngine:
         )
         if entry_price is not None and float(entry_price) > 0:
             max_capital_constrained_shares = int(max_position_value // float(entry_price))
+            sizing_reason = "INSUFFICIENT_CAPITAL"
+            if simulation_exposure is not None:
+                headroom = Decimal(str(total_exposure_limit)) - simulation_exposure.committed_notional
+                exposure_shares = int(headroom // Decimal(str(entry_price)))
+                if exposure_shares < max_capital_constrained_shares:
+                    max_capital_constrained_shares = exposure_shares
+                    sizing_reason = RISK_MAX_TOTAL_EXPOSURE
             if max_capital_constrained_shares < max_position_size:
                 print(
                     "[RISK][CAPITAL_CLAMP] "
@@ -1364,7 +1441,9 @@ class RiskEngine:
                 )
             max_position_size = min(max_position_size, max_capital_constrained_shares)
             if max_position_size <= 0:
-                rationale = "Insufficient capital under max position policy."
+                rationale = ("Insufficient notional under max total exposure policy."
+                             if sizing_reason == RISK_MAX_TOTAL_EXPOSURE
+                             else "Insufficient capital under max position policy.")
                 decision = RiskDecision(
                     symbol=trade_intent.symbol,
                     allowed=False,
@@ -1374,10 +1453,10 @@ class RiskEngine:
                     trader_type=trader_type,
                     strategy_name=trade_intent.strategy_name,
                     direction=trade_intent.direction,
-                    reason_code="INSUFFICIENT_CAPITAL",
+                    reason_code=sizing_reason,
                     overall_action="BLOCK",
                     decision_code="REJECT",
-                    risk_reasons=["INSUFFICIENT_CAPITAL"],
+                    risk_reasons=[sizing_reason],
                     execution_blocked=True,
                     run_mode=run_mode.value,
                     evaluated_limits=evaluated_limits,
@@ -1432,7 +1511,7 @@ class RiskEngine:
             overall_action="ALLOW" if allowed else "BLOCK",
             decision_code="APPROVE" if allowed else "REJECT",
             risk_reasons=[],
-            execution_blocked=not allowed,
+            execution_blocked=simulation_assessment or not allowed,
             run_mode=run_mode.value,
             evaluated_limits=evaluated_limits,
             timestamp=timestamp,

@@ -9,7 +9,7 @@ def _entry(**overrides):
     return base
 
 
-def test_strategy_generates_intent_in_sim() -> None:
+def test_strategy_blocks_single_leg_in_sim() -> None:
     strategy = PairsDivergenceReversionStrategy()
     intents = strategy.process_watchlist(
         watchlist=[_entry()],
@@ -19,10 +19,10 @@ def test_strategy_generates_intent_in_sim() -> None:
         mode=RunMode.SIM,
         session_phase="MORNING",
     )
-    assert len(intents) == 1
+    assert intents == []
 
 
-def test_strategy_generates_intent_in_paper() -> None:
+def test_strategy_blocks_single_leg_in_paper() -> None:
     strategy = PairsDivergenceReversionStrategy()
     intents = strategy.process_watchlist(
         watchlist=[_entry()],
@@ -32,7 +32,7 @@ def test_strategy_generates_intent_in_paper() -> None:
         mode=RunMode.PAPER,
         session_phase="MORNING",
     )
-    assert len(intents) == 1
+    assert intents == []
 
 
 def test_strategy_returns_empty_in_live() -> None:
@@ -48,7 +48,7 @@ def test_strategy_returns_empty_in_live() -> None:
     assert intents == []
 
 
-def test_strategy_handles_dict_watchlist_rows() -> None:
+def test_strategy_diagnoses_qualified_dict_watchlist_rows(capsys) -> None:
     strategy = PairsDivergenceReversionStrategy()
     intents = strategy.process_watchlist(
         watchlist=[_entry()],
@@ -58,4 +58,5 @@ def test_strategy_handles_dict_watchlist_rows() -> None:
         mode=RunMode.SIM,
         session_phase="MORNING",
     )
-    assert intents and intents[0].symbol == "AAPL"
+    assert intents == []
+    assert "symbol=AAPL reason=COORDINATED_PAIR_LIFECYCLE_UNAVAILABLE" in capsys.readouterr().out
