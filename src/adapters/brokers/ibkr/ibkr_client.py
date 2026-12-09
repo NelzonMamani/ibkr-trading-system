@@ -67,6 +67,7 @@ from src.ibkr.market_data_client import (
 from src.ibkr.read_only_guard import assert_read_only_allows
 from src.ibkr.evidence_safety import register_account, sanitize
 from src.ibkr.volume_calibration import HISTORICAL_BASIS, load_paper_volume_calibration
+from src.utils.time_utils import to_ny_time
 
 
 
@@ -2632,7 +2633,7 @@ class IbkrClient(EWrapper, EClient):
                 "tags": set(), "completed_at": None}
             if settled_usd:
                 query["settled_usd"] = True
-                query["cash_as_of_date"] = started_at.astimezone(ZoneInfo("America/New_York")).date()
+                query["cash_as_of_date"] = to_ny_time(started_at).date()
             if capital_currency is not None:
                 query["capital_currency"] = capital_currency
                 query["capital_facts"] = {}
@@ -2746,8 +2747,11 @@ class IbkrClient(EWrapper, EClient):
         elif status == "COMPLETE":
             from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
             stamp = query["completed_at"]
-            age = (datetime.now(timezone.utc) - stamp).total_seconds()
-            if not 0 <= age <= get_ibkr_snapshot_max_age_seconds():
+            now = datetime.now(timezone.utc)
+            age = (now - stamp).total_seconds()
+            if query.get("settled_usd") and to_ny_time(now).date() != query["cash_as_of_date"]:
+                status = "SETTLED_CASH_DATE_CHANGED"
+            elif not 0 <= age <= get_ibkr_snapshot_max_age_seconds():
                 status = "STALE"
             else:
                 return False
@@ -2761,8 +2765,10 @@ class IbkrClient(EWrapper, EClient):
     def _capital_currency_fresh(currency):
         from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
 
-        age = (datetime.now(timezone.utc) - currency.completed_at).total_seconds()
-        return 0 <= age <= get_ibkr_snapshot_max_age_seconds()
+        now = datetime.now(timezone.utc)
+        age = (now - currency.completed_at).total_seconds()
+        return (0 <= age <= get_ibkr_snapshot_max_age_seconds()
+                and (currency.settled_cash is None or to_ny_time(now).date() == to_ny_time(currency.completed_at).date()))
 
     @staticmethod
     def _account_capital_amount(value):
@@ -4070,7 +4076,7 @@ class IbkrClient(EWrapper, EClient):
             now = datetime.now(timezone.utc)
             if query.get("settled_cash") is None:
                 query["status"] = "SETTLED_CASH_UNAVAILABLE"
-            elif now.astimezone(ZoneInfo("America/New_York")).date() != query["cash_as_of_date"]:
+            elif to_ny_time(now).date() != query["cash_as_of_date"]:
                 query["status"] = "SETTLED_CASH_DATE_CHANGED"
             else:
                 query["status"] = "COMPLETE"

@@ -593,8 +593,8 @@ def account_currency_client(strict_execution_client, monkeypatch):
             return clock.now if tz is None else clock.now.astimezone(tz)
     monkeypatch.setattr(native_module, 'datetime', CallbackClock)
     facts = NS(client=client, clock=clock, requests=[], cancels=[], on_request=None, on_cancel=None)
-    def send(message):
-        fields = message.split('\0')
+    def send(message, payload=None):
+        fields = message.split('\0') if payload is None else [str(message), *payload.split('\0')]
         if fields[0] == '62':
             req_id = int(fields[2])
             facts.requests.append((req_id, fields[3], fields[4]))
@@ -1252,23 +1252,36 @@ def test_abcd_stop_rechecks_local_scope_under_dispatch_lock(
     ("unready", "SETTLED_CASH_ACCOUNT_NOT_READY"),
     ("wrong_end", "TIMEOUT"),
     ("epoch_during_cleanup", "DISCONNECTED"),
+    ("ny_date_during_cleanup", "SETTLED_CASH_DATE_CHANGED"),
+    ("ny_date_during_capital", "STALE_CURRENCY"),
+    ("ny_date_before_inspect", "COMPLETE"),
+    ("utc_date_before_inspect", "COMPLETE"),
 ])
 def test_usd_settled_securities_cash_requires_scoped_callback_end(account_currency_client, monkeypatch, fault, status):
+    from datetime import timedelta
+
+    clock = account_currency_client.clock
+    if fault.startswith("ny_date"):
+        clock.now = clock.now.replace(day=12, hour=4, minute=59, second=59)
+    elif fault == "utc_date_before_inspect":
+        clock.now = clock.now.replace(hour=23, minute=59, second=59)
     client = account_currency_client.client
     account = "SYNTHETIC_TEST"
     owner = client.sendMsg
     cash_calls = []
 
-    def send(message):
-        fields = message.split("\0")
+    def send(message, payload=None):
+        fields = message.split("\0") if payload is None else [str(message), *payload.split("\0")]
         if fields[0] not in {"76", "77"}:
-            return owner(message)
+            return owner(message) if payload is None else owner(message, payload)
         req_id = int(fields[2])
         cash_calls.append((fields[0], req_id))
         if fields[0] == "77":
             assert "account_currency_query" not in client._request_context_by_req_id[req_id]
             if fault == "epoch_during_cleanup":
                 client._position_connection_epoch += 1
+            if fault == "ny_date_during_cleanup":
+                clock.now += timedelta(seconds=2)
             return
         assert fields[3:6] == [account, "", "0"]
         client.accountSummary(req_id, account, "SettledCash", "999999", "USD")
@@ -1290,10 +1303,14 @@ def test_usd_settled_securities_cash_requires_scoped_callback_end(account_curren
     monkeypatch.setattr(client, "sendMsg", send)
     monkeypatch.setattr(client, "reqAccountUpdatesMulti", lambda *args: _NATIVE_REQ_ACCOUNT_UPDATES_MULTI(client, *args))
     monkeypatch.setattr(client, "cancelAccountUpdatesMulti", lambda *args: _NATIVE_CANCEL_ACCOUNT_UPDATES_MULTI(client, *args))
-    account_currency_client.on_request = lambda req_id: [
-        client.accountSummary(req_id, account, tag, "999999", "USD")
-        for tag in ("NetLiquidation", "AvailableFunds", "BuyingPower")
-    ] and client.accountSummaryEnd(req_id)
+    def capital_rows(req_id):
+        if fault == "ny_date_during_capital":
+            clock.now += timedelta(seconds=2)
+        for tag in ("NetLiquidation", "AvailableFunds", "BuyingPower"):
+            client.accountSummary(req_id, account, tag, "999999", "USD")
+        client.accountSummaryEnd(req_id)
+
+    account_currency_client.on_request = capital_rows
     result = client.account_capital_snapshot(expected_account=account, timeout_seconds=.05, require_settled_usd=True)
     assert result.status == status
     assert [code for code, _ in cash_calls] == ["76", "77"]
@@ -1301,11 +1318,22 @@ def test_usd_settled_securities_cash_requires_scoped_callback_end(account_curren
     if status == "COMPLETE":
         assert result.currency_evidence.settled_cash == Decimal({"zero": "0", "negative": "-42.125"}.get(fault, "15"))
         assert result.currency_evidence.source == "IBKR_ACCOUNT_UPDATES_MULTI_USD_SECURITIES"
+        if fault in {"ny_date_before_inspect", "utc_date_before_inspect"}:
+            from src.core.capital_management_authority import PaperEntryCapital
+
+            capital = PaperEntryCapital(client, account, result, require_settled_usd=True)
+            reason, values = capital.inspect(clock.now + timedelta(seconds=2))
+            if fault == "ny_date_before_inspect":
+                assert (reason, values) == ("PAPER_CAPITAL_STALE", {})
+            else:
+                assert reason is None and values["settled_cash"] == 15
         if fault in {"zero", "negative"}:
             from src.core.capital_management_authority import PaperEntryCapital
 
             capital = PaperEntryCapital(client, account, result, require_settled_usd=True)
             assert capital.bounded_entry_spend(Decimal("1"), 1, "BUY", now=result.completed_at) == (
                 "PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT", None)
+    elif fault == "ny_date_during_capital":
+        assert len(account_currency_client.requests) == 1 and not result.facts
     else:
         assert not account_currency_client.requests and result.currency_evidence.settled_cash is None
