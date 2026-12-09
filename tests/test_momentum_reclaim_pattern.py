@@ -97,6 +97,19 @@ def test_reclaim_alias_resolves_same_owner():
     assert resolve_trigger_evaluator('VWAP_RECLAIM_CONTINUATION') is resolve_trigger_evaluator('MOMENTUM_RECLAIM')
 
 
+def test_vwap_reclaim_routes_keep_their_previous_close_threshold():
+    candles = _candles([(10.10, 10.25, 10.05, 10.25, 900), (10.25, 10.40, 10.20, 10.35, 1200)])
+    evaluator = resolve_trigger_evaluator("MOMENTUM_RECLAIM")
+    for family, expected_state in (("VWAP_RECLAIM", "FIRED"), ("SF_VWAP_RECLAIM", "ARMED")):
+        assert resolve_trigger_evaluator(family) is evaluator
+        outcome = evaluator(
+            {"setup_family_id": family, "trigger_level": 10.25, "invalidation_level": 10.0},
+            {"candles": candles},
+        )
+        assert outcome["trigger_type"] == "XL_VWAP_RECLAIM"
+        assert outcome["trigger_state"] == expected_state
+
+
 def test_reclaim_rejects_nonfinite_reference_and_malformed_structure():
     from dataclasses import replace
     inputs=_base_inputs()
