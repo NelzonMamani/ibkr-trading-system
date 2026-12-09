@@ -759,6 +759,87 @@ def test_runtime_rejects_unscoped_fee_terms_before_applying_paper_profile(tmp_pa
     assert dict(os.environ) == previous_environment
 
 
+@pytest.mark.parametrize(("case", "expected"), [
+    ("no_trade", ("PAPER_RELEASE_NO_TRADE", 0)),
+    ("attempted", ("PAPER_RELEASE_ENTRY_ATTEMPT_REQUIRES_LOCAL_REVIEW", 0)),
+    ("cash_blocker", ("PAPER_RELEASE_NO_TRADE__PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT", 2)),
+    ("first_flush", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
+    ("missing", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
+    ("malformed", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
+    ("foreign_pid", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
+    ("missing_owner", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
+    ("panic", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
+    ("completion_alias", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
+    ("hook_alias", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
+    ("duplicate_completion", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
+    ("quarantined", ("PAPER_RELEASE_NATIVE_STATE_REQUIRES_LOCAL_REVIEW", 2)),
+])
+def test_paper_launcher_reports_only_current_durable_shutdown(tmp_path, monkeypatch, case, expected):
+    from hashlib import sha256
+    import socket
+
+    from src.ibkr.shutdown_evidence import ShutdownEvidence
+
+    now = datetime.fromisoformat("2026-11-25T11:00:00+00:00")
+    monkeypatch.setattr(release_operator, "datetime", SimpleNamespace(now=lambda _: now))
+    monkeypatch.setattr(release_operator, "_verified_sdk", lambda: "10.50.2")
+    monkeypatch.setattr(release_operator, "runtime_inventory", lambda **_: {"completed": True, "runtimes": []})
+    monkeypatch.setattr(release_operator, "_opening_envelope",
+                        lambda *_: SimpleNamespace(current_close=now + timedelta(hours=8)))
+    monkeypatch.setattr(release_operator.os, "environ", release_operator.os.environ.copy())
+    monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", "DU123")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Paper launcher report attempted to connect")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    state = tmp_path / "private-state"
+    _create_private_state(state)
+    (state / "volume-witness.json").write_text(json.dumps(_volume_witness_record()), encoding="utf-8")
+    (state / "entry-fee-ceiling.json").write_text(json.dumps(_fee_ceiling_record("DU123")), encoding="utf-8")
+    calendar = tmp_path / "calendar.json"
+    calendar.write_text('{"coverage":{},"holidays":"","half_days":"","early_close":"13:00"}', encoding="utf-8")
+    shutdown_path = tmp_path / "shutdown_evidence.json"
+
+    def core_main():
+        proof = ShutdownEvidence()
+        proof.record("SHUTDOWN_STARTED", completed=True, **({"mode": "PANIC"} if case == "panic" else {}))
+        proof.attempt("storage_engine.shutdown", lambda: True)
+        proof.record("SHUTDOWN_COMPLETE", completed=True)
+        if case == "first_flush":
+            proof.flush(tmp_path)
+        if case == "duplicate_completion":
+            proof.record("SHUTDOWN_COMPLETE", completed=False)
+        proof.record("TERMINAL_FLUSHED", completed=True)
+        if case not in {"first_flush", "missing", "quarantined"}:
+            proof.flush(tmp_path)
+        if case == "malformed":
+            shutdown_path.write_text('{"events":[null]}', encoding="utf-8")
+        elif case in {"foreign_pid", "completion_alias", "hook_alias"}:
+            copied = json.loads(shutdown_path.read_text(encoding="utf-8"))
+            if case == "foreign_pid":
+                copied["pid"] += 1
+            elif case == "completion_alias":
+                copied["events"][-1]["completed"] = 1
+            else:
+                copied["hooks"][0]["attempted"] = 1
+            shutdown_path.write_text(json.dumps(copied), encoding="utf-8")
+        release = SimpleNamespace(attempted=case == "attempted", last_gate=(
+            "PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT" if case == "cash_blocker" else None))
+        engine = SimpleNamespace(_native_quarantined=case == "quarantined", _native_orders={})
+        return SimpleNamespace(_paper_release=release, execution_engine=engine,
+                               shutdown_evidence=None if case == "missing_owner" else proof)
+
+    monkeypatch.setitem(sys.modules, "src.main", SimpleNamespace(main=core_main))
+    monkeypatch.setattr(sys, "argv", ["operator", str(state), str(tmp_path), str(calendar),
+                                     sha256(calendar.read_bytes()).hexdigest()])
+
+    reason, code = expected
+    assert release_operator.cli() == code
+    receipt = json.loads((tmp_path / "sanitized-result.json").read_text(encoding="utf-8"))
+    assert receipt == {"status": reason, "paper_ready": False}
+
+
 @pytest.mark.parametrize(("fault", "gate"), [
     ("boolean_epoch", "HISTORICAL_PROBE_UNVERIFIED"),
     ("float_contract", "HISTORICAL_PROBE_UNVERIFIED"),

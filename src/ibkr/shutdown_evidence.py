@@ -8,6 +8,8 @@ from pathlib import Path
 from src.ibkr.evidence_safety import finish_console_protection, sanitize, scan_artifacts, write_json, write_text
 from src.ibkr.mutation_audit import require_zero_attempts, snapshot
 
+SHUTDOWN_SCHEMA = "PR1090.shutdown.v1"
+
 REQUIRED_HOOKS = (
     "ops_summary", "learning_scheduler", "execution_engine.shutdown",
     "trade_exit_engine.shutdown", "storage_engine.shutdown",
@@ -49,7 +51,7 @@ class ShutdownEvidence:
     def payload(self):
         from src.runtime.process_identity import runtime_identity_for_evidence
         return {**({"runtime_profile": self.runtime_profile} if self.runtime_profile is not None else {}),
-                "schema": "PR1090.shutdown.v1", "pid": os.getpid(),
+                "schema": SHUTDOWN_SCHEMA, "pid": os.getpid(),
                 "process_identity": runtime_identity_for_evidence(),
                 "events": self.events, "hooks": self.hooks, "mutation_attempts": snapshot()}
 

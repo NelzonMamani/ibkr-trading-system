@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.certification.pr1090_terminal_observation_supervisor import runtime_inventory
 from src.config.config_registry import CONFIG_REGISTRY
-from src.ibkr.evidence_safety import write_json
+from src.ibkr.evidence_safety import sanitize, write_json
 from src.runtime.process_identity import WindowsProcessHandle, read_process_identity
 
 _DURATION_SECONDS = 900
@@ -125,7 +125,7 @@ def _require_state_files(state):
         raise _ReleaseInputError(database_error)
 
     order_id_error = "PAPER_RELEASE_ORDER_ID_STATE_INVALID"
-    reserved_id = _read_state_json(order_id, order_id_error).get("last_reserved_order_id")
+    reserved_id = _read_json_object(order_id, order_id_error).get("last_reserved_order_id")
     try:
         # A later reservation advances this value and must fit the native signed 32-bit ID.
         if type(reserved_id) not in {int, str} or not 0 < int(reserved_id) < 2**31 - 1:
@@ -134,7 +134,7 @@ def _require_state_files(state):
         raise _ReleaseInputError(order_id_error) from None
 
     guard_error = "PAPER_RELEASE_SUBMISSION_GUARD_STATE_INVALID"
-    guard = _read_state_json(submission_guard, guard_error)
+    guard = _read_json_object(submission_guard, guard_error)
     count_key, ids_key = "submitted_count", "client_order_ids"
     count = guard.get(count_key, 0)
     ids = guard.get(ids_key, [])
@@ -143,7 +143,7 @@ def _require_state_files(state):
         raise _ReleaseInputError(guard_error)
 
 
-def _read_state_json(path, reason):
+def _read_json_object(path, reason):
     def unique_keys(pairs):
         payload = dict(pairs)
         if len(payload) != len(pairs):
@@ -157,6 +157,30 @@ def _read_state_json(path, reason):
     if not isinstance(payload, dict):
         raise _ReleaseInputError(reason)
     return payload
+
+
+def _shutdown_committed(core, evidence):
+    from src.ibkr.shutdown_evidence import SHUTDOWN_SCHEMA, ShutdownEvidence
+
+    proof = getattr(core, "shutdown_evidence", None)
+    if not isinstance(proof, ShutdownEvidence) or any(row.get("mode") == "PANIC" for row in proof.events):
+        return False
+    terminal = ("SHUTDOWN_COMPLETE", "TERMINAL_FLUSHED")
+    markers = [row for row in proof.events if row.get("event") in terminal]
+    if (tuple(row["event"] for row in markers) != terminal
+            or any(row.get("completed") is not True for row in markers)):
+        return False
+    try:
+        committed = _read_json_object(evidence / "shutdown_evidence.json", "PAPER_RELEASE_SHUTDOWN_INCOMPLETE")
+    except _ReleaseInputError:
+        return False
+    if (committed.get("schema") != SHUTDOWN_SCHEMA
+            or type(committed.get("pid")) is not int or committed["pid"] != os.getpid()):
+        return False
+    # Keep JSON's distinction between boolean markers and numeric values.
+    published = [committed.get("events"), committed.get("hooks")]
+    expected = sanitize([proof.events, proof.hooks])
+    return json.dumps(published, sort_keys=True) == json.dumps(expected, sort_keys=True, default=str)
 
 
 def _opening_envelope(start_time, read_window):
@@ -379,16 +403,13 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
     finally:
         stop.cancel()
         stop.join()
-    shutdown = json.loads((evidence / "shutdown_evidence.json").read_text(encoding="utf-8"))
-    complete = any(row.get("event") == "SHUTDOWN_COMPLETE" and row.get("completed") is True
-                   for row in shutdown["events"])
     release = getattr(core, "_paper_release", None)
     if release is None:
         return "PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2
     if core.execution_engine._native_quarantined or (
             core.execution_engine._native_orders and not release.attempted):
         return "PAPER_RELEASE_NATIVE_STATE_REQUIRES_LOCAL_REVIEW", 2
-    if not complete:
+    if not _shutdown_committed(core, evidence):
         return "PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2
     if release.attempted:
         return "PAPER_RELEASE_ENTRY_ATTEMPT_REQUIRES_LOCAL_REVIEW", 0
