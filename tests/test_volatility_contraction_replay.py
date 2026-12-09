@@ -54,6 +54,23 @@ def test_foreign_replay_cannot_fall_back_to_coil_proxy(measured_coil):
     assert _dispatch(StrategyRunner(), opening, quote, now) == []
 
 
+@pytest.mark.parametrize("invalid_pct", [-0.01, "-200", 0, 2.01])
+def test_contraction_proxy_refuses_values_outside_positive_magnitude_range(measured_coil, invalid_pct):
+    _, _, _, now = measured_coil
+    signal = {"breakout_triggered": True, "breakout_volume_ratio": 1.5}
+    intents = StrategyRunner().process(
+        strategy_key="volatility_contraction_breakout",
+        watchlist=[
+            {"symbol": "BAD", "contraction_pct": invalid_pct, **signal},
+            {"symbol": "QUALIFIED", "contraction_pct": 2.0, **signal},
+        ],
+        snapshots={}, session_label="RTH", timestamp_utc=now.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    intent, = intents
+    assert intent.symbol == "QUALIFIED" and intent.synthetic
+
+
 @pytest.mark.parametrize("fault", ["no_compression", "wrong_units", "expanding_coil", "wick_only", "weak_break",
                                   "invalidated", "old_trade", "replayed_old_break", "wrong_history", "gap"])
 def test_coil_refuses_contaminated_or_unconfirmed_breaks(measured_coil, fault):
@@ -283,3 +300,21 @@ def test_bull_flag_refuses_unqualified_formation_or_breakout(measured_bull_flag,
 def test_bull_flag_is_sim_only(measured_bull_flag, mode):
     bull, _, quote, now = measured_bull_flag
     assert not _dispatch(StrategyRunner(), bull, quote, now, mode=mode)
+
+
+@pytest.mark.parametrize("fault", ["history_error", "noninteger_dispatched_contract", "noninteger_format"])
+def test_bull_flag_requires_typed_successful_history(measured_bull_flag, fault):
+    bull, _, quote, now = measured_bull_flag
+    history = bull.history
+    if fault == "history_error":
+        malformed = replace(history, error_code=162)
+    elif fault == "noninteger_dispatched_contract":
+        dispatched = replace(history.dispatched_contract_identity, con_id=float(bull.candidate.con_id))
+        malformed = replace(history, dispatched_contract_identity=dispatched)
+    else:
+        malformed = replace(history, request_spec=replace(history.request_spec, format_date=2.0))
+
+    runner = StrategyRunner()
+    assert not _dispatch(runner, replace(bull, history=malformed), quote, now)
+    intent, = _dispatch(runner, bull, quote, now)
+    assert intent.trigger_id == "XL_FLAG_BREAK" and intent.stop_loss_price == 10.47

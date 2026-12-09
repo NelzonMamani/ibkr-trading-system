@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import List
 
@@ -65,14 +65,6 @@ class PowerHourStrategy(BaseStrategy):
         digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
         return (int(digest[:8], 16) % scale) / scale
 
-    @staticmethod
-    def _parse_hour(timestamp_utc: str) -> int:
-        normalized = timestamp_utc.replace("Z", "+00:00")
-        try:
-            return datetime.fromisoformat(normalized).hour
-        except ValueError:
-            return -1
-
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
         if mode != RunMode.SIM:
             return []
@@ -82,11 +74,13 @@ class PowerHourStrategy(BaseStrategy):
 
         # Ordinary SIM callers retain the explicitly synthetic timestamp scaffold.
         symbol = first_synthetic_watchlist_symbol(watchlist)
-        if not symbol:
+        assessed_at = aware_time(timestamp_utc)
+        if not symbol or assessed_at is None:
             return []
-        if not self._qualifies(symbol=symbol, timestamp_utc=timestamp_utc, session_phase=session_phase):
+        utc_time = assessed_at.astimezone(timezone.utc)
+        if not self._qualifies(utc_time):
             return []
-        confidence = 0.55 + self._score(f"{self.name}:{symbol}:{timestamp_utc}", scale=1000) * 0.2
+        confidence = 0.55 + self._score(f"{self.name}:{symbol}:{utc_time.isoformat()}", scale=1000) * 0.2
         return [
             TradeIntent(
                 symbol=symbol,
@@ -154,7 +148,7 @@ class PowerHourStrategy(BaseStrategy):
                 self._range_pattern, bars=bars, symbol=row.symbol, spread=snapshot.ask - snapshot.bid,
                 assessed_at=assessed_at,
             )
-            if pattern is None or current.low <= pattern.stop_level:
+            if pattern is None:
                 return None
             high, stop = pattern.trigger_level, pattern.stop_level
             trigger_id, name, confidence = "XL_RANGE_BREAK", "Range Expansion", measured.confidence
@@ -185,7 +179,7 @@ class PowerHourStrategy(BaseStrategy):
             if not trigger["trigger_ready_now"] or trigger["trigger_type"] != trigger_id:
                 return None
             setup_metadata = {"session_high": high}
-        if not stop < high < snapshot.bid:
+        if not stop < high < snapshot.bid or current.low <= stop:
             return None
         target = snapshot.ask + replay.target_r * (snapshot.ask - stop)
         if not isfinite(target) or target <= snapshot.ask:
@@ -225,10 +219,8 @@ class PowerHourStrategy(BaseStrategy):
             cutoff_key="session_close_utc", cutoff_reason="REPLAY_SESSION_CLOSE",
         )
 
-    def _qualifies(self, *, symbol: str, timestamp_utc: str, session_phase: str) -> bool:
-        del symbol, session_phase
-        hour = self._parse_hour(timestamp_utc)
-        if 19 <= hour <= 20:
+    def _qualifies(self, utc_time: datetime) -> bool:
+        if 19 <= utc_time.hour <= 20:
             return True
-        bucket = self._score(f"power-hour:{timestamp_utc}", scale=100)
+        bucket = self._score(f"power-hour:{utc_time.isoformat()}", scale=100)
         return bucket >= 0.85

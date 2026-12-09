@@ -108,10 +108,12 @@ class SimulationRiskAssessment:
 
 @dataclass(frozen=True)
 class SimulationRiskExposure:
-    """Occupied slots and committed notional for a single-strategy SIM replay."""
+    """Owned portfolio and current-session closes for a single measured SIM replay."""
 
     occupied_slots: int
     committed_notional: Decimal
+    closed_today: int = 0
+    realised_today: Decimal = Decimal(0)
 
 
 class RiskEngine:
@@ -358,16 +360,22 @@ class RiskEngine:
             return RISK_PROFILES["NORMAL"]
         return profile
 
-    def _profile_risk_reasons(self, profile: RiskProfile) -> List[str]:
+    def _profile_risk_reasons(
+        self, profile: RiskProfile, *, simulation_exposure: SimulationRiskExposure | None = None,
+    ) -> List[str]:
         reasons: List[str] = []
         daily_loss_limit = self._resolve_daily_loss_limit(profile)
         if daily_loss_limit is not None:
-            daily_pnl = self.event_collector.daily_realised_pnl()
-            if daily_pnl <= -daily_loss_limit:
+            if simulation_exposure is None:
+                loss_reached = self.event_collector.daily_realised_pnl() <= -daily_loss_limit
+            else:
+                loss_reached = simulation_exposure.realised_today <= -Decimal(str(daily_loss_limit))
+            if loss_reached:
                 reasons.append("RISK_PROFILE_DAILY_MAX_LOSS")
         daily_trade_limit = profile.daily_max_trades
         if daily_trade_limit is not None:
-            daily_trades = self.event_collector.daily_trade_count()
+            daily_trades = (self.event_collector.daily_trade_count() if simulation_exposure is None
+                            else simulation_exposure.closed_today)
             if daily_trades >= int(daily_trade_limit):
                 reasons.append("RISK_PROFILE_DAILY_MAX_TRADES")
         return reasons
@@ -650,8 +658,10 @@ class RiskEngine:
             or type(exposure.occupied_slots) is not int or exposure.occupied_slots < 0
             or not isinstance(exposure.committed_notional, Decimal)
             or not exposure.committed_notional.is_finite() or exposure.committed_notional < 0
+            or type(exposure.closed_today) is not int or exposure.closed_today < 0
+            or not isinstance(exposure.realised_today, Decimal) or not exposure.realised_today.is_finite()
         ):
-            raise ValueError("Simulation risk exposure requires valid slots and committed notional")
+            raise ValueError("Simulation risk exposure requires valid portfolio and daily close measurements")
         assessed = self._evaluate_trade_intent(
             trade_intent, simulation_time=assessed_at, simulation_exposure=exposure,
         )
@@ -1077,7 +1087,7 @@ class RiskEngine:
                 timestamp=timestamp,
             )
             return self._finalize_decision(decision, decision_id)
-        profile_reasons = self._profile_risk_reasons(risk_profile)
+        profile_reasons = self._profile_risk_reasons(risk_profile, simulation_exposure=simulation_exposure)
         if profile_reasons:
             rationale = "Risk profile blocked intent: " + ", ".join(profile_reasons)
             decision = RiskDecision(

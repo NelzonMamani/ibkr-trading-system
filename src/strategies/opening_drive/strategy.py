@@ -100,13 +100,15 @@ class OpeningDriveStrategy(BaseStrategy):
         return intents
 
     def _replay_entry(self, replay, snapshot, assessed_at, window):
-        row, history = replay.candidate, replay.history
-        con_id = row.con_id
         evidence = validate_replay_evidence(
             replay, snapshot, assessed_at=assessed_at,
             spread_max_pct=POLICY_V2.liquidity_sanity_model.spread_max_pct,
         )
-        if evidence is None or con_id in self._replay_entries:
+        if evidence is None:
+            return None
+        row, history = replay.candidate, replay.history
+        con_id = row.con_id
+        if con_id in self._replay_entries:
             return None
 
         opening = completed_opening_range_candles(history, evidence.history_completed_at)
