@@ -11,6 +11,27 @@ _DATETIME_TYPE = datetime
 TIME_REJECTIONS = frozenset({'MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNKNOWN'})
 
 
+def _aware_timestamp(value):
+    stamp = datetime.fromisoformat(value.replace('Z', '+00:00')) if isinstance(value, str) else value
+    if isinstance(stamp, _DATETIME_TYPE) and stamp.tzinfo is not None and stamp.utcoffset() is not None:
+        return stamp
+    raise ValueError('expected a timezone-aware timestamp')
+
+
+def snapshot_acquisition_rejection(acquired_at, market_timestamp, *, now):
+    """Require a snapshot to be acquired between its trade and its use."""
+    try:
+        acquisition = _aware_timestamp(acquired_at)
+        trade = _aware_timestamp(market_timestamp)
+        if acquisition > now:
+            return 'MD_SNAPSHOT_ASOF_FUTURE'
+        if acquisition < trade:
+            return 'MD_SNAPSHOT_ASOF_BEFORE_TRADE'
+    except (ValueError, TypeError, OverflowError):
+        return 'MD_SNAPSHOT_ASOF_UNKNOWN'
+    return None
+
+
 def quote_time_rejection(timestamp, source, *, now=None):
     """Return a rejection flag or None for the inclusive [0, maximum age] range."""
     if source != 'LAST_TRADE':
@@ -36,14 +57,61 @@ def quote_evidence(timestamp, source, flags=()):
             'rejection_flags': sorted(TIME_REJECTIONS.intersection(flags or ()))}
 
 
+def snapshot_quote_evidence(snapshot):
+    evidence = quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source, snapshot.data_quality_flags)
+    acquired_at = snapshot.asof_utc
+    evidence['snapshot_asof_utc'] = acquired_at.isoformat() if isinstance(acquired_at, _DATETIME_TYPE) else acquired_at
+    receipts = {}
+    for name in ('request_started_at_utc', 'request_completed_at_utc', 'snapshot_completed_at_utc',
+                 'received_at_utc', 'market_data_type_received_at_utc'):
+        stamp = getattr(snapshot, name)
+        if stamp is not None:
+            receipts[name] = stamp.isoformat() if isinstance(stamp, _DATETIME_TYPE) else stamp
+    field_receipts = snapshot.field_received_at_utc
+    if isinstance(field_receipts, Mapping):
+        for name in ('bid', 'ask', 'last'):
+            if name in field_receipts:
+                receipts[f'field.{name}'] = field_receipts[name]
+    elif field_receipts is not None:
+        receipts['price_fields'] = None
+    if receipts:
+        evidence['snapshot_receipts'] = receipts
+    return evidence
+
+
+def _snapshot_receipt_rejection(receipts, acquired_at, market_time):
+    """Validate supplied local receipt clocks against their request interval."""
+    invalid = 'MD_SNAPSHOT_RECEIPT_CHRONOLOGY'
+    if not isinstance(receipts, Mapping):
+        return invalid
+    try:
+        acquired = _aware_timestamp(acquired_at)
+        stamps = {name: _aware_timestamp(stamp) for name, stamp in receipts.items()}
+        started = stamps.pop('request_started_at_utc', None)
+        completed = stamps.pop('request_completed_at_utc', acquired)
+        if not _aware_timestamp(market_time) <= completed <= acquired or (started is not None and started > completed):
+            return invalid
+        if any(stamp > completed or (started is not None and stamp < started) for stamp in stamps.values()):
+            return invalid
+    except (ValueError, TypeError, OverflowError):
+        return invalid
+    return None
+
+
 def evidence_rejection(evidence, *, now=None):
     if not isinstance(evidence, Mapping):
         return 'MD_TIMESTAMP_UNKNOWN'
-    current = quote_time_rejection(evidence.get('timestamp_utc'), evidence.get('timestamp_source'), now=now)
-    if current:
-        return current
-    return next((flag for flag in ('MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNKNOWN')
-                 if flag in (evidence.get('rejection_flags') or ())), None)
+    assessed_at = now if now is not None else datetime.now(timezone.utc)
+    market_time = evidence.get('timestamp_utc')
+    reason = quote_time_rejection(market_time, evidence.get('timestamp_source'), now=assessed_at)
+    if reason is None:
+        reason = next((flag for flag in ('MD_TIMESTAMP_FUTURE', 'MD_STALE', 'MD_TIMESTAMP_UNKNOWN')
+                       if flag in (evidence.get('rejection_flags') or ())), None)
+    if reason is None and 'snapshot_asof_utc' in evidence:
+        reason = snapshot_acquisition_rejection(evidence['snapshot_asof_utc'], market_time, now=assessed_at)
+    if reason is None and 'snapshot_receipts' in evidence:
+        reason = _snapshot_receipt_rejection(evidence['snapshot_receipts'], evidence.get('snapshot_asof_utc'), market_time)
+    return reason
 
 
 def selection_quote_evidence(row, snapshot=None):
