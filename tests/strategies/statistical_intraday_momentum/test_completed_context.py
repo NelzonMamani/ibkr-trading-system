@@ -124,6 +124,18 @@ def test_actual_wire_end_provider_context_and_native_component(facts):
     assert 'setup_family_id' not in context and 'atr' not in context
 
 
+@pytest.mark.parametrize("contradiction", [
+    pytest.param({"error_code": 162}, id="historical-request-error"),
+    pytest.param({"partial_count": 2}, id="partial-bars"),
+    pytest.param({"partial_count": False}, id="noninteger-partial-count"),
+])
+def test_completed_context_refuses_conflicting_history_receipts(facts, contradiction):
+    assert build(facts)["symbol"] == "SYNTH"
+    invalid = replace(facts.history, **contradiction)
+    with pytest.raises(CompletedContextError, match="HISTORY_REQUEST_UNVERIFIED"):
+        build(facts, history=invalid)
+
+
 @pytest.mark.parametrize("fault", [
     "request_completion_before_start",
     "snapshot_end_before_start",

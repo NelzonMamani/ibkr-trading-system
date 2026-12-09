@@ -116,6 +116,19 @@ def test_companion_rejects_snapshot_receipt_before_request(benchmark_facts):
         build_benchmark_completed_context(**parts)
 
 
+@pytest.mark.parametrize("contradiction", [{"error_code": 162}, {"partial_count": 2}])
+def test_companion_rejects_a_rehashed_contradictory_history_receipt(benchmark_facts, contradiction):
+    context = build_benchmark_completed_context(**benchmark_facts())
+    bundle = bundle_for(context)
+    bundle["schema"] = BENCHMARK_COMPANION_INPUT_SCHEMA
+    row, = bundle["sessions"]
+    row["source_facts"]["history"].update(contradiction)
+    row["expected_source_sha256"] = _context_fingerprint(row["source_facts"])
+
+    with pytest.raises(CompletedContextError, match="HISTORY_REQUEST_UNVERIFIED"):
+        report(bundle)
+
+
 @pytest.mark.parametrize(("field", "value", "code"), [
     ("native_volume.symbol", "SPY", "SCOPE_CONFLICT"),
     ("native_volume.con_id", 987, "SCOPE_CONFLICT"),
