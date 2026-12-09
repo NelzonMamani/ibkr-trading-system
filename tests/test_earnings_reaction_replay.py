@@ -1,0 +1,128 @@
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from src.config.runtime_config import RunMode
+from src.core.position_lifecycle_engine import PositionState
+from src.core.replay_engine import ReplayEngine
+from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimReplayExitBar
+from src.strategy.strategy_runner import StrategyRunner
+from src.strategies.common.candles.candle_types import Candle
+from src.strategies.event_earnings_reaction.strategy import (
+    EarningsReactionReplayCandidate, EarningsReplayRelease,
+)
+from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
+from test_sim_market_replay import forbid_broker
+
+
+STRATEGY_KEY = "event_earnings_reaction"
+
+
+@pytest.fixture
+def earnings_opening(measured_opening, monkeypatch):
+    opening, quote, assessed_at = measured_opening
+    configure_measured_replay(monkeypatch, STRATEGY_KEY)
+    row = replace(opening.candidate, prev_close=10.00)
+    market_open = opening.history.bars[0].timestamp
+    release = EarningsReplayRelease(
+        symbol=row.symbol, con_id=row.con_id, event_id="earnings-1", source_id="fixture-release",
+        released_at=market_open - timedelta(minutes=45), observed_at=market_open - timedelta(minutes=44),
+        consensus_observed_at=market_open - timedelta(hours=3), actual_eps=1.05, consensus_eps=1.00,
+    )
+    return EarningsReactionReplayCandidate(row, opening.history, opening.target_r,
+                                          opening.maximum_hold, release), quote, assessed_at
+
+
+def _process(runner, replay, quote, now, *, mode=RunMode.SIM, watchlist=None):
+    return runner.process(
+        strategy_key=STRATEGY_KEY, watchlist=watchlist if watchlist is not None else [replay],
+        snapshots={replay.symbol: quote}, mode=mode, session_label="RTH", session_phase="RTH_OPEN",
+        timestamp_utc=now.isoformat(),
+    )
+
+
+@pytest.mark.parametrize("event_change", [
+    {"symbol": "FOREIGN"}, {"con_id": 43}, {"source_id": ""}, {"event_id": " "},
+    {"actual_eps": 1.049}, {"consensus_eps": 0.0}, {"actual_eps": True},
+])
+def test_measured_earnings_requires_exact_qualified_event(earnings_opening, event_change):
+    replay, quote, now = earnings_opening
+    bad = replace(replay, release=replace(replay.release, **event_change))
+    legacy = {"symbol": "DECOY", "earnings_surprise": 0.25, "gap_pct": 5, "rvol": 3}
+    assert _process(StrategyRunner(), bad, quote, now, watchlist=[bad, legacy]) == []
+
+
+@pytest.mark.parametrize("fault", ["late_receipt", "pre_release_clock", "revised_consensus", "old_release", "naive"])
+def test_event_times_must_be_point_in_time(earnings_opening, fault):
+    replay, quote, now = earnings_opening
+    market_open = replay.history.bars[0].timestamp
+    event = replay.release
+    updates = {
+        "late_receipt": {"observed_at": market_open + timedelta(seconds=1)},
+        "pre_release_clock": {"observed_at": event.released_at - timedelta(seconds=1)},
+        "revised_consensus": {"consensus_observed_at": event.released_at + timedelta(seconds=1)},
+        "old_release": {"released_at": now - timedelta(hours=4),
+                        "consensus_observed_at": now - timedelta(hours=5)},
+        "naive": {"observed_at": event.observed_at.replace(tzinfo=None)},
+    }
+    bad = replace(replay, release=replace(event, **updates[fault]))
+    assert _process(StrategyRunner(), bad, quote, now) == []
+
+
+@pytest.mark.parametrize("fault", ["weak_gap", "weak_participation", "foreign_quote", "no_breakout", "range_low_lost"])
+def test_qualified_event_still_requires_measured_opening_break(earnings_opening, fault):
+    replay, quote, now = earnings_opening
+    if fault == "weak_gap":
+        replay = replace(replay, candidate=replace(replay.candidate, prev_close=10.01))
+    elif fault == "weak_participation":
+        replay = replace(replay, candidate=replace(replay.candidate, rvol=1.49))
+    elif fault == "foreign_quote":
+        quote = replace(quote, con_id=43)
+    else:
+        last = replay.history.bars[-1]
+        changed = replace(last, close=10.30) if fault == "no_breakout" else replace(last, low=10.10)
+        replay = replace(replay, history=replace(replay.history, bars=(*replay.history.bars[:-1], changed)))
+    assert _process(StrategyRunner(), replay, quote, now) == []
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_earnings_replay_stays_in_sim(earnings_opening, mode):
+    replay, quote, now = earnings_opening
+    assert _process(StrategyRunner(), replay, quote, now, mode=mode) == []
+
+
+def test_earnings_break_runs_through_later_fill_protection_and_exit(earnings_opening):
+    replay, quote, now = earnings_opening
+    runner = StrategyRunner()
+    intent, = _process(runner, replay, quote, now)
+    assert intent.synthetic and intent.setup_family_id == "SF_EARNINGS_REACTION"
+    assert intent.trigger_id == "XL_ORB_BREAK" and intent.decision_id.startswith("P11:42:")
+    assert intent.setup_metadata["earnings_event_id"] == replay.release.event_id
+    assert intent.setup_metadata["opening_gap_pct"] == 2.0
+    assert intent.stop_loss_price == intent.invalidation_level == 10.10
+    assert _process(runner, replay, quote, now) == []
+    entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (replay,), {quote.symbol: quote})
+    filled_at = now + timedelta(minutes=1)
+    filled = SimMarketCycle(filled_at, "RTH", "RTH_OPEN", later_entry_fills={
+        intent.decision_id: SimReplayEntryFill(replay.candidate.con_id, 2, quote.ask),
+    })
+    bar = Candle(10.40, 10.43, 10.25, 10.28, 1400, filled_at + timedelta(minutes=1))
+    exit_cycle = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN", exit_bars={
+        intent.decision_id: SimReplayExitBar(replay.candidate.con_id, bar),
+    })
+
+    def run(*cycles):
+        trade, = ReplayEngine().replay_market_cycles(
+            strategy_key=STRATEGY_KEY, cycles=cycles, requested_quantity=4,
+        )
+        return trade
+
+    pending = run(entry)
+    assert pending.state == PositionState.PENDING_ENTRY and pending.working_protection == 0
+    protected = run(entry, filled)
+    assert protected.state == PositionState.PARTIALLY_FILLED
+    assert protected.entry_filled == protected.working_protection == 2
+    closed = run(entry, filled, exit_cycle)
+    assert closed.state == PositionState.CLOSED and closed.working_protection == closed.remaining == 0
+    assert closed.exit_reason == "REPLAY_RANGE_FAILURE"

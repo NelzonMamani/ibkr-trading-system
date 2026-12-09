@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from math import isfinite
 from typing import List
 
 from src.config.runtime_config import RunMode
-from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
@@ -18,7 +17,7 @@ from src.strategies.common.candles.functional import average_range
 from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
 from src.strategies.common.patterns.pattern_orb import completed_opening_range_candles
 from src.strategies.common.intraday_replay import (
-    IntradayReplayCandidate, aware_time, fresh_trigger_bar_end, long_replay_exit_reason,
+    IntradayReplayCandidate, aware_time, confirmed_opening_replay_break, long_replay_exit_reason,
     opening_replay_window, positive_number, validate_replay_evidence,
 )
 from src.strategies.common.synthetic_watchlist import first_synthetic_watchlist_symbol
@@ -122,43 +121,20 @@ class OpeningDriveStrategy(BaseStrategy):
         frozen = self._replay_ranges.setdefault(con_id, opening)
         if opening != frozen:
             return None
-        minute = timedelta(minutes=1)
-        range_end = frozen[-1].timestamp + minute
-        subsequent = [bar for bar in history if bar.timestamp >= range_end]
-        if not subsequent or any(bar.timestamp != range_end + index * minute for index, bar in enumerate(subsequent)):
-            return None
-        last = subsequent[-1]
-        bar_end = fresh_trigger_bar_end(last, evidence, assessed_at)
-        if bar_end is None:
-            return None
-        orh = max(bar.high for bar in frozen)
-        orl = min(bar.low for bar in frozen)
         retest = isinstance(replay, OpeningDriveRetestReplayCandidate)
-        if retest and len(subsequent) < 2:
-            return None
-        breakout_index = -2 if retest else -1
-        breakout = subsequent[breakout_index]
-        baseline_volume = sum(bar.volume / len(frozen) for bar in frozen)
-        if (snapshot.bid <= orh or any(bar.low <= orl for bar in subsequent)
-                or any(bar.close > orh for bar in subsequent[:breakout_index])
-                or breakout.close <= orh or breakout.volume <= baseline_volume or last.volume <= baseline_volume):
-            return None
-        setup = {
-            "setup_family_id": "OPENING_RANGE_BREAKOUT", "trigger_level": orh,
-            "stop_level": orl, "invalidation_level": orl, "source": "canonical_pattern_result",
-            "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
-                                 "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
-        }
-        trigger, = TriggerEngine().evaluate_triggers(
-            symbol=row.symbol, candles=list(history), levels={}, structure={}, setups=[setup])
-        expected_trigger = "XL_ORB_RETEST" if retest else "XL_ORB_BREAK"
-        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != expected_trigger:
+        opening_break = confirmed_opening_replay_break(
+            opening=frozen, history=history, snapshot=snapshot, evidence=evidence,
+            assessed_at=assessed_at, retest=retest,
+        )
+        if opening_break is None:
             return None
 
+        orh, orl = opening_break.high, opening_break.low
+        last, bar_end = opening_break.trigger_bar, opening_break.trigger_end
         is_drive = isinstance(replay, OpeningDriveExpansionReplayCandidate)
         baseline_range = None
         pattern_name = "Opening Range Retest" if retest else "Opening Range Breakout"
-        family = setup["setup_family_id"]
+        family = "OPENING_RANGE_BREAKOUT"
         if is_drive:
             baseline_range = average_range(frozen)
             if not positive_number(baseline_range) or last.close <= last.open:
@@ -177,15 +153,15 @@ class OpeningDriveStrategy(BaseStrategy):
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.70,
             rationale=f"Measured SIM {pattern_name}. Target and holding time are replay hypotheses.",
             trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=pattern_name,
-            setup_family_id=family, trigger_id=trigger["trigger_type"],
+            setup_family_id=family, trigger_id=opening_break.trigger_id,
             decision_id=f"P05:{con_id}:{bar_end.isoformat()}", stop_loss_price=orl,
             take_profit_price=target, invalidation_level=orl,
             setup_metadata={"range_high": orh, "range_low": orl, "con_id": con_id,
                             **({"opening_baseline_range": baseline_range} if is_drive else {}),
                             "range_started_at_utc": frozen[0].timestamp.isoformat(),
-                            "range_completed_at_utc": range_end.isoformat(),
+                            "range_completed_at_utc": opening_break.range_end.isoformat(),
                             "trigger_completed_at_utc": bar_end.isoformat(),
-                            "breakout_completed_at_utc": (breakout.timestamp + minute).isoformat(),
+                            "breakout_completed_at_utc": opening_break.breakout_end.isoformat(),
                             "opening_cutoff_utc": window.opening_end.isoformat(),
                             "replay_target_r": replay.target_r,
                             "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds()},
