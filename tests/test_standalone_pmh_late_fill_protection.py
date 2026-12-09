@@ -3447,7 +3447,9 @@ def test_native_unit_stop_real_adapter_client_binds_before_sdk_write(reassessmen
     assert getattr(actual_sdk,'_mutation_audited',False)
     wire=[]
     monkeypatch.setattr(client,'serverVersion_',180)
-    monkeypatch.setattr(client,'sendMsg',lambda message:wire.append(message))
+    def capture_wire(message_or_id, payload=None):
+        wire.append((message_or_id, payload))
+    monkeypatch.setattr(client,'sendMsg',capture_wire)
     def sdk_boundary(self,broker_id,contract,native):
         actual_sdk(self,broker_id,contract,native)
         sdk_write(broker_id,contract,native)
@@ -3474,7 +3476,12 @@ def test_native_unit_stop_real_adapter_client_binds_before_sdk_write(reassessmen
         assert delayed[0]
         if commit_change=='time':assert 'NATIVE_ORDER_SCOPE_STALE_OR_CHANGED' in observed
         elif commit_change=='execution':assert 'IBKR read-only enabled' in observed
-        elif commit_change=='instance_readonly':assert 'IBKR instance read-only' in observed
+        elif commit_change=='instance_readonly':
+            # The official Paper profile rejects a read-only connection before
+            # reaching the shared mutation guard. Both must leave transport idle.
+            expected = ('IBKR_OFFICIAL_SDK_PAPER_SCOPE_UNVERIFIED' if version("ibapi") == OFFICIAL_SDK_VERSION
+                        else 'IBKR instance read-only')
+            assert expected in observed
         else:assert 'IBKR read-only enabled' in observed
         assert not h.core.run_once();capsys.readouterr()
         assert not writes
