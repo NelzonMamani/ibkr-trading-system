@@ -2469,7 +2469,7 @@ try:
                     or not native_namespace(database_snapshot())['orders'][root]['shutdown_cancel_sent']):
                 raise ForbiddenExternalIO('UNOWNED_OR_REPEATED_SYNTHETIC_SHUTDOWN_CANCEL')
             shutdown['cancel_calls'].append(order_id)
-            if case in {'fill_during_cancel', 'amended_stop_at_disconnect'}:
+            if case in {'fill_during_cancel', 'amended_stop_at_disconnect', 'stop_remaining_conflict'}:
                 deliver_fill(fill_status=True)
             elif case == 'wrong_client_cancel':
                 cancelled(callback_client_id=client_id + 1)
@@ -2481,6 +2481,26 @@ try:
                     pending_shutdown_history.append((fill_contract,execution))
 
         client.cancelOrder = memory_cancel
+        if case == 'stop_remaining_conflict':
+            actual_inventory = core.execution_engine._pmh_complete_inventory
+            shutdown['stop_remaining_callbacks'] = []
+
+            def working_stop_status(remaining):
+                working_stop, = orders
+                assert working_stop.order.parentId == entry_id and working_stop.order.orderType == 'STP'
+                shutdown['stop_remaining_callbacks'].append(remaining)
+                client.orderStatus(working_stop.orderId, 'Submitted', 0, remaining, 0.,
+                    working_stop.order.permId, entry_id, 0., client_id, '', 0.)
+
+            def observe_stop_remaining():
+                inventory = actual_inventory()
+                retained = core.execution_engine._native_orders[root]
+                if (len(inventory) == 1 and inventory[0].order_type == 'STP'
+                        and retained.get('protection_confirmed') and not shutdown['stop_remaining_callbacks']):
+                    working_stop_status(0)
+                return inventory
+
+            core.execution_engine._pmh_complete_inventory = observe_stop_remaining
         if case == 'amended_entry_before_cancel':
             actual_inventory = core.execution_engine._pmh_complete_inventory
             entry_amended = []
@@ -2558,6 +2578,8 @@ try:
                 cancelled()
             if case == 'wrong_client_cancel' and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_CALLBACK_SCOPE_CONFLICT':
                 cancelled()
+            if case == 'stop_remaining_conflict' and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_PROTECTION_UNCONFIRMED':
+                working_stop_status(1)
             if case == 'inactive_before_cancel' and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_CANCELLATION_STATUS_CONFLICT':
                 if shutdown['cancel_calls']:
                     raise ForbiddenExternalIO('SYNTHETIC_CONTRADICTORY_ENTRY_CANCELLED')
