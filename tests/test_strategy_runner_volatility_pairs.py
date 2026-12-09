@@ -80,7 +80,8 @@ def test_selected_strategy_refuses_missing_and_unqualified_signal(strategy_key, 
 def test_malformed_candidate_neither_emits_nor_aborts_next_candidate(strategy_key, malformed, capsys):
     invalid = {"symbol": "BAD", **USABLE[strategy_key], **malformed}
     valid = {"symbol": "NEXT", **USABLE[strategy_key]}
-    intents = _run_selected_strategy(strategy_key, RunMode.PAPER, [invalid, valid])
+    mode = RunMode.SIM if strategy_key == CONTRACTION else RunMode.PAPER
+    intents = _run_selected_strategy(strategy_key, mode, [invalid, valid])
     if strategy_key == CONTRACTION:
         assert [intent.symbol for intent in intents] == ["NEXT"]
     else:
@@ -101,6 +102,18 @@ def test_qualified_measurements_do_not_create_an_unsupported_single_leg(
     candidates = [{"symbol": "QUALIFIED", **USABLE[strategy_key]}]
     assert _run_selected_strategy(strategy_key, mode, candidates) == []
     assert f"symbol=QUALIFIED reason={reason}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", list(RunMode), ids=lambda mode: mode.value)
+def test_contraction_scalar_measurements_only_support_a_simulation_fixture(mode, capsys):
+    candidates = [{"symbol": "TEST", **USABLE[CONTRACTION]}]
+    intents = _run_selected_strategy(CONTRACTION, mode, candidates)
+    if mode == RunMode.SIM:
+        assert [intent.symbol for intent in intents] == ["TEST"]
+        assert intents[0].synthetic
+    else:
+        assert intents == []
+        assert "reason=BREAKOUT_EVIDENCE_UNVERIFIED" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("bad_symbol", [True, 123, ["QUALIFIED"], "   "])

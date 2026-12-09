@@ -34,6 +34,10 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         return entry
 
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
+        if mode != RunMode.SIM:
+            print("[VOLATILITY_CONTRACTION][BLOCK] reason=BREAKOUT_EVIDENCE_UNVERIFIED")
+            return []
+
         intents: List[TradeIntent] = []
         for entry in watchlist:
             candidate = self._candidate(entry)
@@ -52,8 +56,9 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                         direction="LONG",
                         strategy_name=self.name,
                         confidence=0.72,
-                        rationale="Volatility contraction resolved upward with breakout volume confirmation.",
+                        rationale="Synthetic fixture: Volatility contraction resolved upward with breakout volume confirmation.",
                         trader_type=self.trader_type,
+                        synthetic=True,
                     )
                 )
                 break
