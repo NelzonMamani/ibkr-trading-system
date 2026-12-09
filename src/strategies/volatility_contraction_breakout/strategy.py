@@ -5,11 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from math import isfinite
+from statistics import mean
 from types import SimpleNamespace
 from typing import List
 
 from src.config.runtime_config import RunMode
+from src.core.engines.level_engine import LevelEngine
+from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
+from src.setup_engine.setup_families.bull_flag import BullFlagPattern
 from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
@@ -28,7 +32,9 @@ from src.strategies.common.intraday_replay import (
     validate_replay_evidence,
 )
 from src.strategies.common.watchlist_measurement import finite_measurement
+from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
 from src.strategies.ross_momentum.strategy_policy import RangeMeasurementSpec
+from src.strategies.strategy_contracts import SessionContext
 from src.strategies.volatility_contraction_breakout.strategy_policy_v2 import POLICY_V2
 
 
@@ -48,6 +54,11 @@ class VolatilityCoilExpansionReplayCandidate(VolatilityContractionReplayCandidat
     """Require a directional range expansion on the measured coil's breakout."""
 
 
+@dataclass(frozen=True)
+class VolatilityTightFlagReplayCandidate(VolatilityContractionReplayCandidate):
+    """Measure a narrow completed flag before a separately confirmed flag break."""
+
+
 class VolatilityContractionBreakoutStrategy(BaseStrategy):
     name = "VolatilityContractionBreakoutStrategy"
     trader_type = "VOLATILITY"
@@ -56,6 +67,7 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         self._replay_session: str | None = None
         self._replay_entries: set[int] = set()
         self._range_pattern = RangeBreakoutPattern(measurement_policy=_REPLAY_COIL)
+        self._flag_pattern = BullFlagPattern()
 
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
         return []
@@ -136,24 +148,26 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                 or not positive_number(ratio_limit) or ratio_limit >= 1):
             return None
         bars = contiguous_regular_bars(replay.history, window.current_open)
-        coil_length = _REPLAY_COIL.formation_bars
-        if len(bars) < length + coil_length + 1:
+        tight_flag = isinstance(replay, VolatilityTightFlagReplayCandidate)
+        formation_length = 5 if tight_flag else _REPLAY_COIL.formation_bars
+        if len(bars) < length + formation_length + 1:
             return None
         breakout_end = fresh_trigger_bar_end(bars[-1], evidence, assessed_at)
         if breakout_end is None:
             return None
 
-        coil = bars[-(coil_length + 1):-1]
-        reference = bars[-(length + coil_length + 1):-(coil_length + 1)]
+        formation = bars[-(formation_length + 1):-1]
+        reference = bars[-(length + formation_length + 1):-(formation_length + 1)]
         reference_range = average_range(reference)
-        coil_range = average_range(coil)
-        if (not positive_number(reference_range) or not positive_number(coil_range)
-                or any(bar.volume <= 0 for bar in reference) or any(bar.volume <= 0 for bar in coil)):
+        formation_range = average_range(formation)
+        if (not positive_number(reference_range) or not positive_number(formation_range)
+                or any(bar.volume <= 0 for bar in reference) or any(bar.volume <= 0 for bar in formation)):
             return None
-        contraction_ratio = coil_range / reference_range
-        family = "SF_VOLATILITY_CONTRACTION"
+        contraction_ratio = formation_range / reference_range
+        family = "SF_TIGHT_FLAG" if tight_flag else "SF_VOLATILITY_CONTRACTION"
+        indicators = {"avg_range": reference_range} if tight_flag else {}
         if (contraction_ratio > ratio_limit
-                or not detect_setup_family(family, SetupContext(candles=coil)).detected):
+                or not detect_setup_family(family, SetupContext(candles=formation, indicators=indicators)).detected):
             return None
 
         current = bars[-1]
@@ -161,15 +175,22 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         if expansion:
             family = "SF_RANGE_EXPANSION"
             measured = detect_setup_family(
-                family, SetupContext(candles=[current], indicators={"avg_range": coil_range}),
+                family, SetupContext(candles=[current], indicators={"avg_range": formation_range}),
             )
             if not measured.detected or current.close <= current.open:
                 return None
 
-        pattern = confirmed_rectangle_break(
-            self._range_pattern, bars=bars, symbol=row.symbol, spread=quote.ask - quote.bid,
-            assessed_at=assessed_at,
-        )
+        if tight_flag:
+            pattern = self._confirmed_tight_flag(row.symbol, bars, formation, quote.ask - quote.bid, assessed_at)
+            trigger_id, name, structure_key = "XL_FLAG_BREAK", "Tight Flag Breakout", "flag"
+        else:
+            pattern = confirmed_rectangle_break(
+                self._range_pattern, bars=bars, symbol=row.symbol, spread=quote.ask - quote.bid,
+                assessed_at=assessed_at,
+            )
+            trigger_id = "XL_RANGE_BREAK"
+            name = "Coil Range Expansion" if expansion else "Volatility Contraction Breakout"
+            structure_key = "coil"
         if pattern is None or quote.bid <= pattern.trigger_level:
             return None
         resistance, stop = pattern.trigger_level, pattern.stop_level
@@ -180,23 +201,23 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         self._replay_entries.add(row.con_id)
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=pattern.confidence,
-            rationale="Measured SIM break above a completed coil that contracted against earlier bars.",
+            rationale=f"Measured SIM break above a completed {structure_key} that contracted against earlier bars.",
             trader_type=self.trader_type, synthetic=True, rvol=row.rvol,
-            pattern_name="Coil Range Expansion" if expansion else "Volatility Contraction Breakout",
-            setup_family_id=family, trigger_id="XL_RANGE_BREAK",
+            pattern_name=name,
+            setup_family_id=family, trigger_id=trigger_id,
             decision_id=f"P13:{row.con_id}:{breakout_end.isoformat()}",
             stop_loss_price=stop, take_profit_price=target, invalidation_level=stop,
             setup_metadata={
                 "con_id": row.con_id,
-                "coil_start_utc": coil[0].timestamp.isoformat(),
+                f"{structure_key}_start_utc": formation[0].timestamp.isoformat(),
                 "trigger_completed_at_utc": breakout_end.isoformat(),
                 "reference_start_utc": reference[0].timestamp.isoformat(),
                 "reference_mean_range": reference_range,
-                "coil_mean_range": coil_range,
+                f"{structure_key}_mean_range": formation_range,
                 **({"breakout_range": current.range} if expansion else {}),
                 "compression_ratio": contraction_ratio,
                 "maximum_compression_ratio": ratio_limit,
-                "coil_resistance": resistance,
+                f"{structure_key}_resistance": resistance,
                 "opening_cutoff_utc": window.opening_end.isoformat(),
                 "replay_target_r": replay.target_r,
                 "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds(),
@@ -205,13 +226,52 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         intent.entry_price = quote.ask
         return intent
 
+    def _confirmed_tight_flag(self, symbol, bars, formation, spread, assessed_at):
+        current = bars[-1]
+        if current.close <= current.open:
+            return None
+        levels = LevelEngine().compute_levels(symbol, bars[:-1], {"session": "RTH"}, {})
+        pattern = self._flag_pattern.evaluate(PatternInputs(
+            symbol=symbol, timeframe="1m", candles=bars, observed_at_utc=assessed_at,
+            session_context=SessionContext.REGULAR, levels=LevelSet(),
+            indicators=IndicatorSet(ema9=levels["ema9"], ema20=levels["ema20"], vwap=levels["vwap"]),
+            liquidity_context=LiquidityContext(spread=spread),
+            primary_timeframe="1m", execution_refinement_timeframe="1m", timeframe_provenance={"1m": "PRESENT"},
+        ))
+        if not pattern.detected or current.low <= pattern.stop_level:
+            return None
+        setup = {
+            "setup_family_id": pattern.setup_family_id,
+            "trigger_level": pattern.trigger_level,
+            "stop_level": pattern.stop_level,
+            "invalidation_level": pattern.invalidation_level,
+            "source": "canonical_pattern_result",
+            "execution_stream": {
+                "observed_at_utc": assessed_at.isoformat(),
+                "execution_trigger_timeframe": "1m",
+                "stream_provenance": "PRESENT",
+            },
+        }
+        trigger, = TriggerEngine().evaluate_triggers(
+            symbol=symbol, candles=bars, levels={"spread": spread, "avg_volume": mean(bar.volume for bar in formation)},
+            structure={}, setups=[setup],
+        )
+        return pattern if trigger["trigger_ready_now"] and trigger["trigger_type"] == "BULL_FLAG_BREAKOUT" else None
+
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if (intent.strategy_name != self.name or intent.setup_family_id not in {"SF_VOLATILITY_CONTRACTION", "SF_RANGE_EXPANSION"}
-                or intent.trigger_id != "XL_RANGE_BREAK"):
+        if intent.strategy_name != self.name:
+            return None
+        if intent.setup_family_id == "SF_TIGHT_FLAG" and intent.trigger_id == "XL_FLAG_BREAK":
+            resistance_key = "flag_resistance"
+            stop_reason, failure_reason = "REPLAY_TIGHT_FLAG_LOW_STOP", "REPLAY_TIGHT_FLAG_FAILED"
+        elif (intent.setup_family_id in {"SF_VOLATILITY_CONTRACTION", "SF_RANGE_EXPANSION"}
+              and intent.trigger_id == "XL_RANGE_BREAK"):
+            resistance_key, stop_reason, failure_reason = "coil_resistance", "REPLAY_COIL_LOW_STOP", "REPLAY_COIL_BREAK_FAILED"
+        else:
             return None
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
-            failure_level=(intent.setup_metadata or {}).get("coil_resistance"),
-            stop_reason="REPLAY_COIL_LOW_STOP", failure_reason="REPLAY_COIL_BREAK_FAILED",
+            failure_level=(intent.setup_metadata or {}).get(resistance_key),
+            stop_reason=stop_reason, failure_reason=failure_reason,
         )
