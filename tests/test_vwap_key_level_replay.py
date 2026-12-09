@@ -124,3 +124,19 @@ def test_first_qualified_opening_high_cannot_move_retroactively(measured_key_rec
     stronger = replace(quote, ask=10.44, bid=10.42)
     assert not _dispatch(runner, replace(replay, history=changed), stronger, now)
     assert _dispatch(runner, replay, quote, now)
+
+
+@pytest.mark.parametrize("bad_receipt", [
+    pytest.param({"error_code": 162}, id="request-error"),
+    pytest.param({"partial_count": 2}, id="partial-count"),
+])
+def test_bad_history_cannot_freeze_the_opening_high(measured_key_reclaim, bad_receipt):
+    replay, quote, now = measured_key_reclaim
+    first, *rest = replay.history.bars
+    history = replace(replay.history, bars=(replace(first, high=10.41), *rest), **bad_receipt)
+    stronger = replace(quote, ask=10.44, bid=10.42)
+    runner = StrategyRunner()
+
+    assert _dispatch(runner, replace(replay, history=history), stronger, now) == []
+    intent, = _dispatch(runner, replay, quote, now)
+    assert intent.setup_family_id == "SF_KEY_LEVEL_RECLAIM" and intent.setup_metadata["key_level"] == 10.40
