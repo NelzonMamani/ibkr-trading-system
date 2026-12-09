@@ -588,9 +588,7 @@ def _detect_volatility_squeeze(context: SetupContext) -> DetectionResult:
 
 
 def _detect_compression_coil(context: SetupContext) -> DetectionResult:
-    detected = detect_compression_structure(context.candles) and detect_range_structure(
-        context.candles, 1.0
-    )
+    detected = detect_compression_structure(context.candles) and detect_range_structure(context.candles)
     detected = detected or context.flags.get("compression_coil", False)
     return DetectionResult("SF_COMPRESSION_COIL", detected, 0.5 if detected else 0.0)
 
