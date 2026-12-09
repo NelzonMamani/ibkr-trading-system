@@ -155,6 +155,17 @@ def test_power_hour_measured_evidence_stays_in_sim(measured_opening, monkeypatch
     assert not _run(StrategyRunner(), entry, quote, now, mode=mode)
 
 
+@pytest.mark.parametrize("contradiction", [{"error_code": 162}, {"partial_count": 2}])
+def test_power_hour_requires_a_successful_completed_history_receipt(measured_opening, monkeypatch, contradiction):
+    entry, quote, now, _ = _replay(measured_opening, monkeypatch)
+    invalid = replace(entry, history=replace(entry.history, **contradiction))
+    runner = StrategyRunner()
+
+    assert _run(runner, invalid, quote, now) == []
+    intent, = _run(runner, entry, quote, now)
+    assert intent.trigger_id == "XL_HOD_BREAK" and intent.synthetic
+
+
 def test_early_close_window_uses_same_calendar_as_opening(measured_opening, monkeypatch):
     _, _, now, close = _replay(measured_opening, monkeypatch, early_close=True)
     regular = covered_regular_session_window(now)
