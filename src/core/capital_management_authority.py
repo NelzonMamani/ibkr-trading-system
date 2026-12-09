@@ -53,11 +53,14 @@ class PaperEntryFeeCeiling:
             if len(raw) > 16_384:
                 raise ValueError
             fields = json.loads(raw, object_pairs_hook=unique_object)
-            if set(fields) != {"schema", "account", "currency", "security_type", "exchange", "side", "quantity",
-                               "max_limit_price", "max_fee", "valid_until_utc", "broker_reference"}:
+            if type(fields) is not dict or set(fields) != {
+                "schema", "account", "currency", "security_type", "exchange", "side", "quantity",
+                "max_limit_price", "max_fee", "valid_until_utc", "broker_reference",
+            }:
                 raise ValueError
             if ((fields["schema"], fields["currency"], fields["security_type"], fields["exchange"], fields["side"])
                     != ("IBKR_CONFIRMED_USD_ENTRY_FEE_CEILING_V1", "USD", "STK", "SMART", "BUY")
+                    or not isinstance(fields["account"], str) or not re.fullmatch(r"DUK?[0-9]+", fields["account"])
                     or type(fields["quantity"]) is not int or fields["quantity"] != 1
                     or not isinstance(fields["broker_reference"], str) or not fields["broker_reference"].strip()):
                 raise ValueError
