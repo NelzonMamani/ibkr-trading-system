@@ -47,6 +47,17 @@ class ReplayReceiptTimes:
     quote_trade_at: datetime
 
 
+@dataclass(frozen=True)
+class OpeningReplayBreak:
+    high: float
+    low: float
+    range_end: datetime
+    trigger_end: datetime
+    breakout_end: datetime
+    trigger_bar: Candle
+    trigger_id: str
+
+
 def aware_time(value: datetime | str | None) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
@@ -102,6 +113,46 @@ def fresh_trigger_bar_end(bar: Candle, evidence: ReplayReceiptTimes, assessed_at
     if not assessed_at - minute < ended_at <= min(evidence.history_completed_at, evidence.quote_trade_at):
         return None
     return ended_at
+
+
+def confirmed_opening_replay_break(
+        *, opening: list[Candle], history: HistoricalDataResult, snapshot: MarketSnapshot,
+        evidence: ReplayReceiptTimes, assessed_at: datetime, retest: bool = False,
+) -> OpeningReplayBreak | None:
+    """Use one measured opening-range trigger for the standalone SIM adapters."""
+    minute = timedelta(minutes=1)
+    range_end = opening[-1].timestamp + minute
+    subsequent = [bar for bar in history if bar.timestamp >= range_end]
+    if len(subsequent) < (2 if retest else 1) or any(
+        bar.timestamp != range_end + index * minute for index, bar in enumerate(subsequent)
+    ):
+        return None
+    last = subsequent[-1]
+    bar_end = fresh_trigger_bar_end(last, evidence, assessed_at)
+    if bar_end is None:
+        return None
+    high = max(bar.high for bar in opening)
+    low = min(bar.low for bar in opening)
+    breakout_index = -2 if retest else -1
+    breakout = subsequent[breakout_index]
+    baseline_volume = sum(bar.volume / len(opening) for bar in opening)
+    if (snapshot.bid <= high or any(bar.low <= low for bar in subsequent)
+            or any(bar.close > high for bar in subsequent[:breakout_index])
+            or breakout.close <= high or breakout.volume <= baseline_volume or last.volume <= baseline_volume):
+        return None
+    setup = {
+        "setup_family_id": "OPENING_RANGE_BREAKOUT", "trigger_level": high,
+        "stop_level": low, "invalidation_level": low, "source": "canonical_pattern_result",
+        "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
+                             "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
+    }
+    trigger, = TriggerEngine().evaluate_triggers(
+        symbol=snapshot.symbol, candles=list(history), levels={}, structure={}, setups=[setup],
+    )
+    expected_trigger = "XL_ORB_RETEST" if retest else "XL_ORB_BREAK"
+    if not trigger["trigger_ready_now"] or trigger["trigger_type"] != expected_trigger:
+        return None
+    return OpeningReplayBreak(high, low, range_end, bar_end, breakout.timestamp + minute, last, expected_trigger)
 
 
 def validate_replay_evidence(
