@@ -4,7 +4,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from math import isfinite
 from numbers import Real
+from statistics import mean
 
+from src.core.engines.level_engine import LevelEngine
 from src.core.engines.trigger_engine import TriggerEngine
 from src.domain.market_snapshot import MarketSnapshot
 from src.domain.quote_freshness import evidence_rejection, quote_evidence
@@ -16,6 +18,7 @@ from src.market_data.session_pct_change import (
 )
 from src.models.data_models import TradeIntent
 from src.scanner.result_models import CandidateMetrics
+from src.setup_engine.setup_families.bull_flag import BullFlagPattern
 from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
@@ -194,6 +197,41 @@ def confirmed_rectangle_break(
     )
     return result if trigger["trigger_ready_now"] and trigger["trigger_type"] == "BREAKOUT_HIGH" else None
 
+
+def confirmed_flag_break(
+        pattern_owner: BullFlagPattern, *, symbol: str, bars: list[Candle], formation: list[Candle],
+        spread: float, assessed_at: datetime) -> PatternResult | None:
+    """Confirm a measured bull flag using shared levels and the native trigger."""
+    current = bars[-1]
+    if current.close <= current.open:
+        return None
+    levels = LevelEngine().compute_levels(symbol, bars[:-1], {"session": "RTH"}, {})
+    pattern = pattern_owner.evaluate(PatternInputs(
+        symbol=symbol, timeframe="1m", candles=bars, observed_at_utc=assessed_at,
+        session_context=SessionContext.REGULAR, levels=LevelSet(),
+        indicators=IndicatorSet(ema9=levels["ema9"], ema20=levels["ema20"], vwap=levels["vwap"]),
+        liquidity_context=LiquidityContext(spread=spread),
+        primary_timeframe="1m", execution_refinement_timeframe="1m", timeframe_provenance={"1m": "PRESENT"},
+    ))
+    if not pattern.detected or current.low <= pattern.stop_level:
+        return None
+    setup = {
+        "setup_family_id": pattern.setup_family_id,
+        "trigger_level": pattern.trigger_level,
+        "stop_level": pattern.stop_level,
+        "invalidation_level": pattern.invalidation_level,
+        "source": "canonical_pattern_result",
+        "execution_stream": {
+            "observed_at_utc": assessed_at.isoformat(),
+            "execution_trigger_timeframe": "1m",
+            "stream_provenance": "PRESENT",
+        },
+    }
+    trigger, = TriggerEngine().evaluate_triggers(
+        symbol=symbol, candles=bars, levels={"spread": spread, "avg_volume": mean(bar.volume for bar in formation)},
+        structure={}, setups=[setup],
+    )
+    return pattern if trigger["trigger_ready_now"] and trigger["trigger_type"] == "BULL_FLAG_BREAKOUT" else None
 
 def long_replay_exit_reason(intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                             filled_at: datetime, failure_level: float,

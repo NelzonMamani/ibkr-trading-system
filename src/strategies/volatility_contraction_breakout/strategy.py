@@ -5,13 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from math import isfinite
-from statistics import mean
 from types import SimpleNamespace
 from typing import List
 
 from src.config.runtime_config import RunMode
-from src.core.engines.level_engine import LevelEngine
-from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
 from src.setup_engine.setup_families.bull_flag import BullFlagPattern
 from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
@@ -23,6 +20,7 @@ from src.strategies.common.foundation_detectors import SetupContext, detect_setu
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate,
     aware_time,
+    confirmed_flag_break,
     confirmed_rectangle_break,
     contiguous_regular_bars,
     fresh_trigger_bar_end,
@@ -32,9 +30,7 @@ from src.strategies.common.intraday_replay import (
     validate_replay_evidence,
 )
 from src.strategies.common.watchlist_measurement import finite_measurement
-from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
 from src.strategies.ross_momentum.strategy_policy import RangeMeasurementSpec
-from src.strategies.strategy_contracts import SessionContext
 from src.strategies.volatility_contraction_breakout.strategy_policy_v2 import POLICY_V2
 
 
@@ -195,7 +191,10 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                 return None
 
         if flag:
-            pattern = self._confirmed_flag_break(row.symbol, bars, formation, quote.ask - quote.bid, assessed_at)
+            pattern = confirmed_flag_break(
+                self._flag_pattern, symbol=row.symbol, bars=bars, formation=formation,
+                spread=quote.ask - quote.bid, assessed_at=assessed_at,
+            )
             trigger_id, structure_key = "XL_FLAG_BREAK", "flag"
             name = "Tight Flag Breakout" if tight_flag else "Bull Flag Breakout"
         else:
@@ -240,38 +239,6 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         )
         intent.entry_price = quote.ask
         return intent
-
-    def _confirmed_flag_break(self, symbol, bars, formation, spread, assessed_at):
-        current = bars[-1]
-        if current.close <= current.open:
-            return None
-        levels = LevelEngine().compute_levels(symbol, bars[:-1], {"session": "RTH"}, {})
-        pattern = self._flag_pattern.evaluate(PatternInputs(
-            symbol=symbol, timeframe="1m", candles=bars, observed_at_utc=assessed_at,
-            session_context=SessionContext.REGULAR, levels=LevelSet(),
-            indicators=IndicatorSet(ema9=levels["ema9"], ema20=levels["ema20"], vwap=levels["vwap"]),
-            liquidity_context=LiquidityContext(spread=spread),
-            primary_timeframe="1m", execution_refinement_timeframe="1m", timeframe_provenance={"1m": "PRESENT"},
-        ))
-        if not pattern.detected or current.low <= pattern.stop_level:
-            return None
-        setup = {
-            "setup_family_id": pattern.setup_family_id,
-            "trigger_level": pattern.trigger_level,
-            "stop_level": pattern.stop_level,
-            "invalidation_level": pattern.invalidation_level,
-            "source": "canonical_pattern_result",
-            "execution_stream": {
-                "observed_at_utc": assessed_at.isoformat(),
-                "execution_trigger_timeframe": "1m",
-                "stream_provenance": "PRESENT",
-            },
-        }
-        trigger, = TriggerEngine().evaluate_triggers(
-            symbol=symbol, candles=bars, levels={"spread": spread, "avg_volume": mean(bar.volume for bar in formation)},
-            structure={}, setups=[setup],
-        )
-        return pattern if trigger["trigger_ready_now"] and trigger["trigger_type"] == "BULL_FLAG_BREAKOUT" else None
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
