@@ -180,6 +180,8 @@ def test_sell_and_trim_do_not_get_valuation_fields() -> None:
     pytest.param({"price_by_symbol": {"AAPL": 10 ** 400}}, "price_by_symbol", id="unrepresentable-price"),
     pytest.param({"scenario_weights": {"BASE": .5, "BEAR": float("nan"), "BULL": .5}},
                  "scenario_weights", id="invalid-weight"),
+    pytest.param({"scenario_weights": {"BASE": "1", "BEAR": "1e-400"}},
+                 "scenario_weights", id="weight-underflow"),
     pytest.param({"scenario_weights": {"BASE": 1e308, "BEAR": 1e308}},
                  "scenario_weights", id="weight-total-overflow"),
     pytest.param(
@@ -222,6 +224,23 @@ def test_runner_preserves_finite_diagnostics_and_reports_unknown_unsupplied_pric
     assert snapshots["AAPL"]["mos"] == .3 and snapshots["AAPL"]["buy_gate_passed"] is True
     assert snapshots["MSFT"]["mos"] is None and snapshots["MSFT"]["band"] == "UNKNOWN_PRICE"
     assert snapshots["MSFT"]["buy_gate_passed"] is False
+    assert result["trade_intents"] == []
+
+
+@pytest.mark.parametrize("price, intrinsic", [
+    ("100.000000000000001", "130.00"),
+    ("100.00", "129.999999999999999"),
+], ids=["price-just-above-cutoff", "intrinsic-just-below-cutoff"])
+def test_p04_diagnostic_buy_band_uses_original_decimal_inputs(price, intrinsic):
+    result = LongHorizonValueRunner().run({
+        "watchlist": [{"symbol": "AAPL"}], "mode": "SIM", "session_label": "CLOSED",
+        "price_by_symbol": {"AAPL": price},
+        "intrinsic_value_by_symbol": {"AAPL": {"BASE": intrinsic}},
+        "scenario_weights": {"BASE": "1.0"},
+    })
+
+    snapshot, = [report for report in result["reports"] if report["status"] == "VALUATION_SCENARIO_SNAPSHOT"]
+    assert snapshot["band"] == "BUY_MOS" and snapshot["buy_gate_passed"] is False
     assert result["trade_intents"] == []
 
 
