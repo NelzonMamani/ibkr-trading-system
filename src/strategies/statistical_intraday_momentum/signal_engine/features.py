@@ -308,6 +308,8 @@ def _completed_context_values(source, *, assessed_at, benchmark_companion=False)
             raise CompletedContextError("SECURITY_ROUTING_CONFLICT")
     spec = history["request_spec"]
     if (history["status"] != "COMPLETE_BARS" or history["end_received"] is not True
+            or history.get("error_code") is not None
+            or type(history.get("partial_count")) is not int or history["partial_count"] != 0
             or type(history["request_id"]) is not int or history["request_id"] <= 0
             or not isinstance(spec, dict) or spec.get("bar_size_setting") != "1 min"
             or spec.get("what_to_show") != "TRADES" or type(spec.get("format_date")) is not int
