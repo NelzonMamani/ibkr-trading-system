@@ -34,8 +34,11 @@ def evaluate_momentum_reclaim_trigger(pattern_result, inputs):
         "SF_VWAP_RECLAIM": "XL_VWAP_RECLAIM",
         "SF_KEY_LEVEL_RECLAIM": "XL_LIQUIDITY_SWEEP_RECLAIM",
     }
+    trigger_type = "XL_VWAP_RECLAIM" if family == "VWAP_RECLAIM" else reclaim_types.get(
+        family, "XL_MOMENTUM_RECLAIM",
+    )
     base = {
-        "trigger_type": reclaim_types.get(family, "XL_MOMENTUM_RECLAIM"),
+        "trigger_type": trigger_type,
         "trigger_price_reference": trigger_level,
         "invalidation_price_reference": invalidation_level,
     }

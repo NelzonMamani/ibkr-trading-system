@@ -6,7 +6,7 @@ from math import isfinite
 from numbers import Real
 
 from src.domain.market_snapshot import MarketSnapshot
-from src.domain.quote_freshness import evidence_rejection, quote_evidence
+from src.domain.quote_freshness import evidence_rejection, snapshot_quote_evidence
 from src.ibkr.market_data_client import HistoricalDataResult, HistoricalRequestSpec
 from src.market_data.candidate_identity import CandidateIdentity
 from src.market_data.session_pct_change import (
@@ -118,9 +118,7 @@ def validate_replay_evidence(
             or (snapshot.ask - snapshot.bid) / snapshot.last * 100 > spread_max_pct):
         return None
     trade_at = aware_time(snapshot.market_timestamp_utc)
-    acquired_at = aware_time(snapshot.asof_utc)
-    if (trade_at is None or acquired_at is None or not trade_at <= acquired_at <= assessed_at
-            or evidence_rejection(quote_evidence(trade_at, snapshot.timestamp_source), now=assessed_at) is not None):
+    if trade_at is None or evidence_rejection(snapshot_quote_evidence(snapshot), now=assessed_at) is not None:
         return None
 
     if (not isinstance(history, HistoricalDataResult) or history.status != "COMPLETE_BARS"
