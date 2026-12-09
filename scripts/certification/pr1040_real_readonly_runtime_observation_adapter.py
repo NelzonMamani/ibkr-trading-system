@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass, is_dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -2181,6 +2181,8 @@ def _benchmark_reason(exc):
     # retained privately, never smuggled through public exception summaries.
     from src.strategies.statistical_intraday_momentum.signal_engine.features import CompletedContextError
     allowed = frozenset({'NORMALIZATION_UNVERIFIED_OR_REJECTED', 'SECURITY_CONFLICT', 'REFERENCE_IDENTITY_CHANGED', 'CAPTURE_CONFIGURATION_MISMATCH', 'INVALID_NUMBER', 'REFERENCE_UNVERIFIED', 'BAR_RAW_TIMESTAMP_CONFLICT', 'NORMALIZATION_RAW_CONFLICT', 'SECURITY_UNKNOWN', 'SOURCE_MALFORMED', 'OFFLINE_BYTES_INVALID', 'CAPTURE_CALENDAR_UNKNOWN', 'CAPTURE_MARKET_OWNER_UNBOUND', 'QUOTE_ACQUISITION_CLOCK_CONFLICT', 'NONFINITE_OR_MISSING_NUMBER', 'REFERENCE_FALLBACK_NOT_DISPATCHED', 'CONTEXT_MUTATED', 'PRIVATE_WRITE_INVALID', 'TIME_UNKNOWN', 'QUOTE_CROSSED', 'SOURCE_TYPE_UNKNOWN', 'SECURITY_ROUTING_CONFLICT', 'CAPTURE_CALENDAR_CHANGED', 'QUOTE_UNVERIFIED', 'ATR_ARITHMETIC_INVALID', 'HISTORY_STALE_OR_FUTURE', 'QUOTE_TIME_REJECTED', 'CALENDAR_CHANGED', 'HISTORY_REQUEST_UNVERIFIED', 'BAR_COVERAGE_OR_COMPLETION_CONFLICT', 'BAR_GEOMETRY_INVALID', 'ATR_WARMUP_INCOMPLETE', 'COVERED_RTH_OPEN_UNKNOWN', 'PRIVATE_SIZE_LIMIT', 'CONFIGURATION_CHANGED', 'CAPTURE_SOURCE_SCOPE_CHANGED', 'CAPTURE_PAPER_ACCOUNT_SCOPE_UNVERIFIED', 'BAR_START_UNKNOWN', 'HISTORY_CLOCK_CONFLICT', 'HISTORY_OWNERSHIP_UNKNOWN', 'REFERENCE_SOURCE_TYPE_UNKNOWN', 'HISTORY_LOOKBACK_INCOMPLETE', 'OFFLINE_INPUT_MALFORMED', 'QUALIFICATION_UNVERIFIED', 'QUALIFICATION_METADATA_LIMIT', 'DAILY_DATE_INVALID', 'QUOTE_QUALITY_UNVERIFIED', 'CONTEXT_TYPE_UNKNOWN', 'SUPERVISED_CAPTURE_ADMISSION_REQUIRED'})
+    allowed |= {"BENCHMARK_VOLUME_COMPANION_UNVERIFIED", "BENCHMARK_VOLUME_COMPANION_SCOPE_CONFLICT",
+                "BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED", "BENCHMARK_VOLUME_COMPANION_VALUE_UNUSABLE"}
     if isinstance(exc, (CompletedContextError, BenchmarkCaptureRefused)) and str(exc) in allowed:
         return str(exc)
     return "SOURCE_REFUSED"
@@ -2224,6 +2226,172 @@ def _benchmark_scope(manager, client, epoch, generation, *, window_fingerprint=N
     if window_fingerprint is not None and window.fingerprint != window_fingerprint:
         raise BenchmarkCaptureRefused("CAPTURE_CALENDAR_CHANGED")
     return window
+
+
+def _benchmark_aware_time(value):
+    from datetime import datetime as DateTimeType
+
+    try:
+        stamp = DateTimeType.fromisoformat(value) if isinstance(value, str) else value
+        if isinstance(stamp, DateTimeType) and stamp.tzinfo is not None and stamp.utcoffset() is not None:
+            return stamp
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _benchmark_snapshot_volume_gap(quote, quality, identity, client, epoch, assessed):
+    from math import isfinite
+    from src.domain.quote_freshness import quote_time_rejection
+
+    if (quote.symbol not in {"SPY", "QQQ"} or quote.symbol != identity.symbol or quality.symbol != quote.symbol
+            or quote.con_id != identity.con_id or quote.client_id != client.client_id
+            or quote.connection_epoch != epoch or type(quote.request_id) is not int or quote.request_id <= 0
+            or quote.snapshot_complete is not True or quote.completion_reason != "snapshot_end"
+            or quote.market_data_type_confirmed is not True or quote.market_data_type != "LIVE"
+            or quote.requested_market_data_type != "LIVE" or quote.returned_market_data_type != "LIVE"
+            or quote.market_data_type_confirmation_source != "IBKR_MARKET_DATA_TYPE_CALLBACK"
+            or quote.broker_errors or quote.volume is not None or quote.volume_evidence is not None
+            or tuple(quality.missing_fields) != ("volume",)
+            or tuple(quality.data_quality_flags) != ("MD_MISSING_VOLUME",)
+            or tuple(quote.data_quality_flags) != ("MD_MISSING_VOLUME",)
+            or quote.field_availability.get("volume") is not False
+            or quote_time_rejection(quote.market_timestamp_utc, quote.timestamp_source, now=assessed)):
+        return False
+    prices = ("bid", "ask", "last", "close")
+    if any(quote.field_availability.get(name) is not True
+           or type(getattr(quote, name)) not in (int, float)
+           or not isfinite(getattr(quote, name)) or getattr(quote, name) <= 0 for name in prices):
+        return False
+    started = _benchmark_aware_time(quote.request_started_at_utc)
+    ended = _benchmark_aware_time(quote.snapshot_completed_at_utc)
+    completed = _benchmark_aware_time(quote.request_completed_at_utc)
+    type_received = _benchmark_aware_time(quote.market_data_type_received_at_utc)
+    stamps = [_benchmark_aware_time(quote.field_received_at_utc.get(name))
+              for name in (*prices, "market_timestamp")]
+    omitted_at = _benchmark_aware_time(quote.missing_fields_observed_at_utc.get("volume"))
+    return (quote.bid <= quote.ask and all(stamp is not None for stamp in (started, ended, completed, type_received, *stamps))
+            and started <= ended <= completed <= quote.asof_utc <= assessed
+            and started <= type_received <= ended and all(started <= stamp <= ended for stamp in stamps)
+            and "volume" not in quote.field_received_at_utc and omitted_at == completed)
+
+
+def _benchmark_native_volume_usable(raw):
+    return type(raw) in (int, float) and 0 <= raw < 2**127 - 1
+
+
+def _benchmark_companion_scope_facts(client, generation, window):
+    from hashlib import sha256
+
+    with client._lock:
+        original_account_record = benchmark_json_bytes({
+            "accounts": tuple(client._managed_accounts), "client_id": client.client_id,
+            "SDK_client_id": client.clientId, "connection_epoch": client._position_connection_epoch,
+            "scope": "ORIGINAL_NATIVE_MANAGED_ACCOUNTS",
+        })
+        return {
+            "calendar_fingerprint": window.fingerprint,
+            "account_scope_sha256": sha256(original_account_record).hexdigest(),
+            "account_generation": getattr(client, "_managed_accounts_generation", 0),
+            "connection_generation": generation,
+        }
+
+
+def acquire_benchmark_volume_companion(client, contract, quote, assessed, snapshot_scope, read_scope,
+                                       *, history_expires_at):
+    """Keep the original quote intact while observing one same-owner native volume stream."""
+    from src.config.config_resolver import get_config
+    from src.core.acquisition import bounded_timeout, checkpoint
+    from src.domain.quote_freshness import quote_time_rejection
+    from src.ibkr.market_data_client import _returned_market_data_type
+    from src.strategies.statistical_intraday_momentum.signal_engine.features import BENCHMARK_COMPANION_MAX_SECONDS
+
+    def require_scope():
+        if read_scope() != snapshot_scope:
+            raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_SCOPE_CONFLICT")
+
+    require_scope()
+    checkpoint()
+    began = datetime.now(timezone.utc)
+    quote_stamp = _benchmark_aware_time(quote.market_timestamp_utc)
+    if quote_time_rejection(quote_stamp, quote.timestamp_source, now=began):
+        raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED")
+    remaining_freshness = int(get_config("IBKR_SNAPSHOT_MAX_AGE_SECONDS")) - (began - quote_stamp).total_seconds()
+    observation_budget = min(BENCHMARK_COMPANION_MAX_SECONDS, remaining_freshness,
+                             (history_expires_at - began).total_seconds())
+    if observation_budget <= 0:
+        raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED")
+    if getattr(client, "_requested_market_data_type_code", None) != 1:
+        raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_SCOPE_CONFLICT")
+    limit = time.monotonic() + observation_budget
+    ticker = client.reqMktData(contract, genericTickList="", snapshot=False, regulatorySnapshot=False)
+    req = ticker.reqId
+    completion = "interrupted"
+    failure = "BENCHMARK_VOLUME_COMPANION_UNVERIFIED"
+    try:
+        while True:
+            checkpoint()
+            with client._lock, client._quote_trace._lock:
+                if (not client.isConnected() or client._stop_event.is_set()
+                        or client._position_connection_epoch != quote.connection_epoch
+                        or getattr(client, "_managed_accounts_generation", 0) != snapshot_scope["account_generation"]
+                        or client._request_id_conflicted(quote.request_id)
+                        or client._request_id_conflicted(req) or ticker.contract is not contract
+                        or client._ticker_by_req_id.get(req) is not ticker or req not in client._active_market_req_ids):
+                    raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_SCOPE_CONFLICT")
+                remaining = limit - time.monotonic()
+                copied_at = datetime.now(timezone.utc)
+                if (copied_at >= history_expires_at
+                        or quote_time_rejection(quote_stamp, quote.timestamp_source, now=copied_at)):
+                    raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED")
+                if (ticker.snapshotEnd or ticker.brokerErrors or ticker.mixedVolumeTickTypes
+                        or getattr(ticker, "volumeNonLiveTypeObserved", False) or ticker.volumeTickType == 74):
+                    raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_UNVERIFIED")
+                trace = client._quote_trace.requests.get(req, {})
+                if (type(req) is not int or req <= quote.request_id or trace.get("snapshot") is not False
+                        or trace.get("regulatory_snapshot") is not False or trace.get("generic_ticks") != ""
+                        or trace.get("requested_type") != 1 or trace.get("con_id") != quote.con_id
+                        or trace.get("connection_epoch") != quote.connection_epoch
+                        or trace.get("send_outcome") != "SDK_RETURNED_NOT_BROKER_ACK"):
+                    raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_SCOPE_CONFLICT")
+                if remaining <= 0:
+                    raise BenchmarkCaptureRefused(failure)
+                if (ticker.volumeTickType == 8 and _returned_market_data_type(ticker) == "LIVE"
+                        and trace.get("tick_counts", {}).get("8:accepted", 0) > 0):
+                    if _benchmark_native_volume_usable(ticker.volumeRawValue):
+                        started_at = _benchmark_aware_time(ticker.requestStartedAt)
+                        received_at = _benchmark_aware_time(ticker.fieldReceivedAt.get("volume"))
+                        if (started_at is None or received_at is None
+                                or not assessed <= started_at <= received_at <= copied_at):
+                            raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED")
+                        evidence = client.snapshot_volume_evidence(ticker, retain_for_calibration=False)
+                        completion = "live_tick8_observed"
+                        break
+                    failure = "BENCHMARK_VOLUME_COMPANION_VALUE_UNUSABLE"
+            client.waitOnUpdate(timeout=bounded_timeout(min(0.2, remaining)))
+    finally:
+        try:
+            client.record_quote_completion(req, completion)
+        finally:
+            client.cancelMktData(req)
+    with client._lock, client._quote_trace._lock:
+        cleanup = client._quote_trace.requests.get(req, {}).get("cleanup") or {}
+        if (cleanup.get("cancel_outcome") != "SDK_CANCEL_RETURNED_NOT_BROKER_ACK"
+                or any(req in state for state in (client._active_market_req_ids, client._market_events,
+                    client._market_data, client._ticker_by_req_id, client._request_type_by_req_id))
+                or req in client._req_id_by_contract_key.values() or client._request_id_conflicted(req)):
+            raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_UNVERIFIED")
+    stream_scope = read_scope()
+    if stream_scope != snapshot_scope:
+        raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_SCOPE_CONFLICT")
+    return {
+        "snapshot_request_id": quote.request_id, "snapshot_assessed_at_utc": assessed.isoformat(),
+        "snapshot_scope": snapshot_scope, "stream_scope": stream_scope, "request_mode": "STREAMING",
+        "requested_market_data_type": "LIVE", "returned_market_data_type": "LIVE",
+        "market_data_type_confirmed": True, "request_started_at_utc": started_at.isoformat(),
+        "request_completed_at_utc": copied_at.isoformat(), "native_volume": evidence,
+        "local_cancel_and_retirement_verified": True,
+    }
 
 
 class _RetainedDailyReference:
@@ -2285,6 +2453,7 @@ def collect_benchmark_capture(*, manager, private_directory, shared_directory, _
             generation = manager.connection_metadata()["connection_generation"]
             with client._lock:
                 original_accounts = tuple(client._managed_accounts)
+                original_account_generation = getattr(client, "_managed_accounts_generation", 0)
             original_window = _benchmark_scope(manager, client, epoch, generation, expected_accounts=original_accounts)
             summary["account_scope"] = benchmark_private_write(private_directory,"original-account-scope.json",benchmark_json_bytes(
                 {"accounts":original_accounts,"client_id":client.client_id,"SDK_client_id":client.clientId,
@@ -2364,7 +2533,9 @@ def collect_benchmark_capture(*, manager, private_directory, shared_directory, _
                         facts["opening_history"] = asdict(history)
                         benchmark_private_write(private_directory, symbol+"-opening.json",
                             benchmark_json_bytes(history, retain_sdk_decimals=True))
-                        _benchmark_scope(manager, client, epoch, generation, window_fingerprint=window.fingerprint, expected_accounts=original_accounts)
+                        quote_window = _benchmark_scope(manager, client, epoch, generation,
+                            window_fingerprint=window.fingerprint, expected_accounts=original_accounts)
+                        snapshot_scope = _benchmark_companion_scope_facts(client, generation, quote_window)
                         quote, quality = MarketDataSnapshotManager(market).get_snapshot(contract,
                             expected_client=client, expected_connection_epoch=epoch, single_attempt=True,
                             require_complete=True)
@@ -2383,14 +2554,54 @@ def collect_benchmark_capture(*, manager, private_directory, shared_directory, _
                             type(request_id) is not int or client._request_id_conflicted(request_id)
                             for request_id in (daily.request_id, history.request_id)):
                             raise BenchmarkCaptureRefused("HISTORY_OWNERSHIP_UNKNOWN")
-                        if MarketDataSnapshotManager.clean_snapshot({symbol:quote},{symbol:quality},symbol) is None:
-                            raise BenchmarkCaptureRefused("QUOTE_QUALITY_UNVERIFIED")
-                        context = build_completed_context(history=history, identity=identity,
-                            quote=quote, reference=reference, assessed_at=assessed)
-                        measure_completed_atr(context, assessed_at=assessed)
-                        source = {"schema": "P02_ATR_OFFLINE_V1", "dataset_id": symbol+"-"+window.target_session,
+                        assessment = assessed
+                        schema = "P02_ATR_OFFLINE_V1"
+                        if MarketDataSnapshotManager.clean_snapshot({symbol:quote},{symbol:quality},symbol) is not None:
+                            context = build_completed_context(history=history, identity=identity,
+                                quote=quote, reference=reference, assessed_at=assessment)
+                        else:
+                            if not _benchmark_snapshot_volume_gap(quote, quality, identity, client, epoch, assessed):
+                                raise BenchmarkCaptureRefused("QUOTE_QUALITY_UNVERIFIED")
+                            if history.status != "COMPLETE_BARS" or history.end_received is not True:
+                                raise BenchmarkCaptureRefused("HISTORY_REQUEST_UNVERIFIED")
+                            history_end = _benchmark_aware_time(history.completed_at_utc)
+                            if history_end is None or history_end > _benchmark_aware_time(quote.request_started_at_utc):
+                                raise BenchmarkCaptureRefused("HISTORY_CLOCK_CONFLICT")
+                            last_bar = _benchmark_aware_time(history[-1].timestamp) if history else None
+                            if last_bar is None:
+                                raise BenchmarkCaptureRefused("HISTORY_STALE_OR_FUTURE")
+                            last_bar_end = last_bar + timedelta(minutes=1)
+                            history_expires_at = min(last_bar_end + timedelta(seconds=60), window.opening_end)
+                            if not last_bar_end <= assessed < history_expires_at:
+                                raise BenchmarkCaptureRefused("HISTORY_STALE_OR_FUTURE")
+                            if (snapshot_scope["account_scope_sha256"] != summary["account_scope"]["sha256"]
+                                    or snapshot_scope["account_generation"] != original_account_generation):
+                                raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_SCOPE_CONFLICT")
+                            from src.strategies.statistical_intraday_momentum.signal_engine.features import (
+                                BENCHMARK_COMPANION_INPUT_SCHEMA, build_benchmark_completed_context)
+
+                            def read_companion_scope():
+                                current = _benchmark_scope(manager, client, epoch, generation,
+                                    window_fingerprint=window.fingerprint, expected_accounts=original_accounts)
+                                return _benchmark_companion_scope_facts(client, generation, current)
+
+                            companion = acquire_benchmark_volume_companion(
+                                client, contract, quote, assessed, snapshot_scope, read_companion_scope,
+                                history_expires_at=history_expires_at)
+                            assessment = datetime.now(timezone.utc)
+                            facts["volume_companion"] = companion
+                            row["volume_companion"] = benchmark_private_write(private_directory,
+                                symbol+"-volume-companion.json", benchmark_json_bytes(companion))
+                            if not guard() or any(client._request_id_conflicted(request_id)
+                                for request_id in (daily.request_id, history.request_id, quote.request_id)):
+                                raise BenchmarkCaptureRefused("HISTORY_OWNERSHIP_UNKNOWN")
+                            context = build_benchmark_completed_context(history=history, identity=identity,
+                                quote=quote, reference=reference, volume_companion=companion, assessed_at=assessment)
+                            schema = BENCHMARK_COMPANION_INPUT_SCHEMA
+                        measure_completed_atr(context, assessed_at=assessment)
+                        source = {"schema": schema, "dataset_id": symbol+"-"+window.target_session,
                             "classification": "MARKET_UNVERIFIED", "sessions": [{
-                                "source_facts": context.source_facts, "assessed_at": assessed.isoformat(),
+                                "source_facts": context.source_facts, "assessed_at": assessment.isoformat(),
                                 "expected_source_sha256": context.source_fingerprint,
                                 "expected_derived_sha256": context.derived_fingerprint}]}
                         canonical = benchmark_json_bytes(source)
@@ -2405,6 +2616,8 @@ def collect_benchmark_capture(*, manager, private_directory, shared_directory, _
                         row.update(status="MEASUREMENT_RECORDED", reason=None,
                             input=input_commitment, report=report_commitment,
                             completed_1m=len(history), quote_available=True, costs_available=False)
+                        if schema != "P02_ATR_OFFLINE_V1":
+                            row["quote_volume_source"] = "LIVE_STREAM_COMPANION"
                 except Exception as exc:
                     # Only bounded reason enums are public. Preserve complete
                     # original exception/source details under PRIVATE below.
