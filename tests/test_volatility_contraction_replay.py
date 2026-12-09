@@ -12,7 +12,7 @@ from src.risk.risk_engine import RiskEngine
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.volatility_contraction_breakout.strategy import (
-    VolatilityContractionReplayCandidate, VolatilityTightFlagReplayCandidate,
+    VolatilityBullFlagReplayCandidate, VolatilityContractionReplayCandidate, VolatilityTightFlagReplayCandidate,
 )
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 
@@ -52,6 +52,23 @@ def test_measured_coil_is_sim_only(measured_coil, mode):
 def test_foreign_replay_cannot_fall_back_to_coil_proxy(measured_coil):
     _, opening, quote, now = measured_coil
     assert _dispatch(StrategyRunner(), opening, quote, now) == []
+
+
+@pytest.mark.parametrize("invalid_pct", [-0.01, "-200", 0, 2.01])
+def test_contraction_proxy_refuses_values_outside_positive_magnitude_range(measured_coil, invalid_pct):
+    _, _, _, now = measured_coil
+    signal = {"breakout_triggered": True, "breakout_volume_ratio": 1.5}
+    intents = StrategyRunner().process(
+        strategy_key="volatility_contraction_breakout",
+        watchlist=[
+            {"symbol": "BAD", "contraction_pct": invalid_pct, **signal},
+            {"symbol": "QUALIFIED", "contraction_pct": 2.0, **signal},
+        ],
+        snapshots={}, session_label="RTH", timestamp_utc=now.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    intent, = intents
+    assert intent.symbol == "QUALIFIED" and intent.synthetic
 
 
 @pytest.mark.parametrize("fault", ["no_compression", "wrong_units", "expanding_coil", "wick_only", "weak_break",
@@ -218,3 +235,86 @@ def test_tight_flag_refuses_unqualified_breakout_evidence(measured_tight_flag, f
 def test_tight_flag_is_sim_only(measured_tight_flag, mode):
     entry, quote, now = measured_tight_flag
     assert not _dispatch(StrategyRunner(), entry, quote, now, mode=mode)
+
+
+@pytest.fixture
+def measured_bull_flag(measured_tight_flag):
+    tight, quote, now = measured_tight_flag
+    bars = list(tight.history.bars)
+    bars[5] = replace(bars[5], low=10.47)
+    bars[6] = replace(bars[6], low=10.54)
+    history = replace(tight.history, bars=tuple(bars))
+    bull = VolatilityBullFlagReplayCandidate(
+        tight.candidate, history, tight.target_r, tight.maximum_hold, tight.reference_bars,
+        tight.maximum_compression_ratio,
+    )
+    return bull, replace(tight, history=history), quote, now
+
+
+def test_bull_flag_can_break_a_valid_flag_that_exceeds_the_tight_width(measured_bull_flag):
+    bull, tight, quote, now = measured_bull_flag
+    assert not _dispatch(StrategyRunner(), tight, quote, now)
+    intent, = _dispatch(StrategyRunner(), bull, quote, now)
+    assert (intent.setup_family_id, intent.trigger_id) == ("SF_BULL_FLAG", "XL_FLAG_BREAK")
+    assert intent.stop_loss_price == intent.invalidation_level == 10.47
+    assert intent.setup_metadata["flag_resistance"] == 10.79
+
+    key = intent.decision_id
+    entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (bull,), {bull.symbol: quote}, {key: 2})
+    bar = Candle(10.85, 10.88, 10.71, 10.75, 900, now + timedelta(minutes=1))
+    closing = SimMarketCycle(
+        bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+        exit_bars={key: SimReplayExitBar(bull.candidate.con_id, bar)},
+    )
+    owned, = ReplayEngine().replay_market_cycles(
+        strategy_key="volatility_contraction_breakout", cycles=(entry,), requested_quantity=4,
+    )
+    assert owned.state == PositionState.PARTIALLY_FILLED
+    assert owned.entry_filled == owned.initial_protection == owned.working_protection == 2
+    closed, = ReplayEngine().replay_market_cycles(
+        strategy_key="volatility_contraction_breakout", cycles=(entry, closing), requested_quantity=4,
+    )
+    assert closed.state == PositionState.CLOSED and closed.remaining == closed.working_protection == 0
+    assert closed.exit_reason == "REPLAY_BULL_FLAG_FAILED"
+
+
+@pytest.mark.parametrize("fault", ["weak_impulse", "widening_flag", "low_volume", "foreign_quote", "at_resistance"])
+def test_bull_flag_refuses_unqualified_formation_or_breakout(measured_bull_flag, fault):
+    bull, _, quote, now = measured_bull_flag
+    bars = list(bull.history.bars)
+    if fault == "weak_impulse":
+        bars[1] = replace(bars[1], open=10.44)
+    elif fault == "widening_flag":
+        bars[7] = replace(bars[7], low=10.53)
+    elif fault == "low_volume":
+        bars[-1] = replace(bars[-1], volume=200)
+    elif fault == "foreign_quote":
+        quote = replace(quote, con_id=bull.candidate.con_id + 1)
+    else:
+        quote = replace(quote, last=10.80, bid=10.79, ask=10.81)
+    bull = replace(bull, history=replace(bull.history, bars=tuple(bars)))
+    assert not _dispatch(StrategyRunner(), bull, quote, now)
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_bull_flag_is_sim_only(measured_bull_flag, mode):
+    bull, _, quote, now = measured_bull_flag
+    assert not _dispatch(StrategyRunner(), bull, quote, now, mode=mode)
+
+
+@pytest.mark.parametrize("fault", ["history_error", "noninteger_dispatched_contract", "noninteger_format"])
+def test_bull_flag_requires_typed_successful_history(measured_bull_flag, fault):
+    bull, _, quote, now = measured_bull_flag
+    history = bull.history
+    if fault == "history_error":
+        malformed = replace(history, error_code=162)
+    elif fault == "noninteger_dispatched_contract":
+        dispatched = replace(history.dispatched_contract_identity, con_id=float(bull.candidate.con_id))
+        malformed = replace(history, dispatched_contract_identity=dispatched)
+    else:
+        malformed = replace(history, request_spec=replace(history.request_spec, format_date=2.0))
+
+    runner = StrategyRunner()
+    assert not _dispatch(runner, replace(bull, history=malformed), quote, now)
+    intent, = _dispatch(runner, bull, quote, now)
+    assert intent.trigger_id == "XL_FLAG_BREAK" and intent.stop_loss_price == 10.47

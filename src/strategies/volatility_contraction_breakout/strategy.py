@@ -55,7 +55,12 @@ class VolatilityCoilExpansionReplayCandidate(VolatilityContractionReplayCandidat
 
 
 @dataclass(frozen=True)
-class VolatilityTightFlagReplayCandidate(VolatilityContractionReplayCandidate):
+class VolatilityBullFlagReplayCandidate(VolatilityContractionReplayCandidate):
+    """Require a completed bull-flag formation and an owned breakout."""
+
+
+@dataclass(frozen=True)
+class VolatilityTightFlagReplayCandidate(VolatilityBullFlagReplayCandidate):
     """Measure a narrow completed flag before a separately confirmed flag break."""
 
 
@@ -104,7 +109,7 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
             contraction_pct = finite_measurement(getattr(candidate, "contraction_pct", None))
             breakout_volume_ratio = finite_measurement(getattr(candidate, "breakout_volume_ratio", None))
             breakout_triggered = getattr(candidate, "breakout_triggered", None)
-            if (contraction_pct is not None and contraction_pct != 0 and contraction_pct <= 2.0
+            if (contraction_pct is not None and 0 < contraction_pct <= 2.0
                     and breakout_triggered is True
                     and breakout_volume_ratio is not None and breakout_volume_ratio >= 1.5):
                 intents.append(
@@ -148,8 +153,9 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                 or not positive_number(ratio_limit) or ratio_limit >= 1):
             return None
         bars = contiguous_regular_bars(replay.history, window.current_open)
+        flag = isinstance(replay, VolatilityBullFlagReplayCandidate)
         tight_flag = isinstance(replay, VolatilityTightFlagReplayCandidate)
-        formation_length = 5 if tight_flag else _REPLAY_COIL.formation_bars
+        formation_length = 5 if flag else _REPLAY_COIL.formation_bars
         if len(bars) < length + formation_length + 1:
             return None
         breakout_end = fresh_trigger_bar_end(bars[-1], evidence, assessed_at)
@@ -164,10 +170,18 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                 or any(bar.volume <= 0 for bar in reference) or any(bar.volume <= 0 for bar in formation)):
             return None
         contraction_ratio = formation_range / reference_range
-        family = "SF_TIGHT_FLAG" if tight_flag else "SF_VOLATILITY_CONTRACTION"
-        indicators = {"avg_range": reference_range} if tight_flag else {}
-        if (contraction_ratio > ratio_limit
-                or not detect_setup_family(family, SetupContext(candles=formation, indicators=indicators)).detected):
+        if contraction_ratio > ratio_limit:
+            return None
+        if tight_flag:
+            family = "SF_TIGHT_FLAG"
+            setup_context = SetupContext(candles=formation, indicators={"avg_range": reference_range})
+        elif flag:
+            family = "SF_BULL_FLAG"
+            setup_context = SetupContext(candles=bars[-9:-1])
+        else:
+            family = "SF_VOLATILITY_CONTRACTION"
+            setup_context = SetupContext(candles=formation)
+        if not detect_setup_family(family, setup_context).detected:
             return None
 
         current = bars[-1]
@@ -180,9 +194,10 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
             if not measured.detected or current.close <= current.open:
                 return None
 
-        if tight_flag:
-            pattern = self._confirmed_tight_flag(row.symbol, bars, formation, quote.ask - quote.bid, assessed_at)
-            trigger_id, name, structure_key = "XL_FLAG_BREAK", "Tight Flag Breakout", "flag"
+        if flag:
+            pattern = self._confirmed_flag_break(row.symbol, bars, formation, quote.ask - quote.bid, assessed_at)
+            trigger_id, structure_key = "XL_FLAG_BREAK", "flag"
+            name = "Tight Flag Breakout" if tight_flag else "Bull Flag Breakout"
         else:
             pattern = confirmed_rectangle_break(
                 self._range_pattern, bars=bars, symbol=row.symbol, spread=quote.ask - quote.bid,
@@ -226,7 +241,7 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         intent.entry_price = quote.ask
         return intent
 
-    def _confirmed_tight_flag(self, symbol, bars, formation, spread, assessed_at):
+    def _confirmed_flag_break(self, symbol, bars, formation, spread, assessed_at):
         current = bars[-1]
         if current.close <= current.open:
             return None
@@ -265,6 +280,9 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         if intent.setup_family_id == "SF_TIGHT_FLAG" and intent.trigger_id == "XL_FLAG_BREAK":
             resistance_key = "flag_resistance"
             stop_reason, failure_reason = "REPLAY_TIGHT_FLAG_LOW_STOP", "REPLAY_TIGHT_FLAG_FAILED"
+        elif intent.setup_family_id == "SF_BULL_FLAG" and intent.trigger_id == "XL_FLAG_BREAK":
+            resistance_key = "flag_resistance"
+            stop_reason, failure_reason = "REPLAY_BULL_FLAG_LOW_STOP", "REPLAY_BULL_FLAG_FAILED"
         elif (intent.setup_family_id in {"SF_VOLATILITY_CONTRACTION", "SF_RANGE_EXPANSION"}
               and intent.trigger_id == "XL_RANGE_BREAK"):
             resistance_key, stop_reason, failure_reason = "coil_resistance", "REPLAY_COIL_LOW_STOP", "REPLAY_COIL_BREAK_FAILED"
