@@ -22,6 +22,7 @@ from src.config.runtime_config import (
     get_ibkr_snapshot_max_age_seconds,
     get_risk_account_equity,
 )
+from src.utils.time_utils import to_ny_time
 
 if TYPE_CHECKING:
     from src.adapters.brokers.ibkr.ibkr_client import AccountCapitalResult, IbkrClient
@@ -134,7 +135,8 @@ class PaperEntryCapital:
         if (any(not isinstance(stamp, datetime) or stamp.utcoffset() is None for stamp in stamps)
                 or not stamps[0] <= stamps[1] <= stamps[2] <= now):
             return "PAPER_CAPITAL_INVALID_TIMING", {}
-        if (now - stamps[0]).total_seconds() > max_age:
+        if ((now - stamps[0]).total_seconds() > max_age
+                or (self.require_settled_usd and to_ny_time(now).date() != to_ny_time(currency.completed_at).date())):
             return "PAPER_CAPITAL_STALE", {}
 
         fields = {"NetLiquidation": "account_equity", "AvailableFunds": "available_capital",

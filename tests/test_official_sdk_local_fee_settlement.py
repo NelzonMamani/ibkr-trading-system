@@ -42,16 +42,6 @@ def modern_local_financial(local_component, monkeypatch, request):
         importing.setitem(sys.modules, "ibapi.commission_report", legacy_name)
         exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), harness)
 
-    original_request_encoder = harness["_source_request_encoder"]
-    def request_encoder(h, patch, requested, cancelled):
-        requests, cancels = original_request_encoder(h, patch, requested, cancelled)
-        legacy_send = h.client.sendMsg
-        # Official legacy-wire encoder supplies opcode separately. Keep its
-        # actual encoder and the same no-network external request/cancel ACKs.
-        patch.setattr(h.client, "sendMsg", lambda opcode, message:
-            legacy_send(str(opcode) + "\0" + message))
-        return requests, cancels
-    harness["_source_request_encoder"] = request_encoder
     fixture = harness["financial_component"].__wrapped__(local_component, monkeypatch, request)
     h = next(fixture)
     client = h.client
