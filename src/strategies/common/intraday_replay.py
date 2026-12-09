@@ -120,7 +120,8 @@ def validate_replay_evidence(
         return None
 
     if (not isinstance(history, HistoricalDataResult) or history.status != "COMPLETE_BARS"
-            or history.end_received is not True
+            or history.end_received is not True or history.error_code is not None
+            or type(history.partial_count) is not int or history.partial_count != 0
             or type(history.request_id) is not int or history.request_id <= 0):
         return None
     identity, request = history.contract_identity, history.request_spec
