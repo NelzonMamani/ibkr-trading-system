@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from src.models.data_models import TradeIntent
@@ -70,6 +72,30 @@ def test_buy_gate_passed_threshold(intrinsic, expected, watchlist) -> None:
     snapshot = next(report for report in preview["reports"] if report["status"] == "VALUATION_SCENARIO_SNAPSHOT")
     assert snapshot["buy_gate_passed"] is expected
     assert preview["trade_intents"] == []
+
+
+@pytest.mark.parametrize(("price", "scenarios", "weights", "band", "expected"), [
+    pytest.param(23.0, {"BASE": 29.9, "BEAR": 25.9, "BULL": 33.9},
+                 {"BASE": .5, "BEAR": .25, "BULL": .25}, "STRONG_BUY_MOS", True,
+                 id="weighted-exact-boundary"),
+    pytest.param(10.11, {"BASE": 13.142999999999999}, {"BASE": 1.0}, "BUY_MOS", False,
+                 id="just-below-boundary"),
+    pytest.param(10.11, {"BASE": 13.143000000000002}, {"BASE": 1.0}, "STRONG_BUY_MOS", True,
+                 id="just-above-boundary"),
+])
+def test_valuation_preview_compares_the_exact_margin_boundary(price, scenarios, weights, band, expected):
+    result = LongHorizonValueRunner().run({
+        "watchlist": [{"symbol": "AAPL"}],
+        "mode": "SIM",
+        "session_label": "CLOSED",
+        "price_by_symbol": {"AAPL": price},
+        "intrinsic_value_by_symbol": {"AAPL": scenarios},
+        "scenario_weights": weights,
+    })
+    snapshot = next(report for report in result["reports"] if report["status"] == "VALUATION_SCENARIO_SNAPSHOT")
+    assert snapshot["band"] == band
+    assert snapshot["buy_gate_passed"] is expected
+    assert result["trade_intents"] == []
 
 
 def test_missing_intrinsic_data_emits_report_without_crash() -> None:
@@ -154,6 +180,8 @@ def test_sell_and_trim_do_not_get_valuation_fields() -> None:
     pytest.param({"price_by_symbol": {"AAPL": 10 ** 400}}, "price_by_symbol", id="unrepresentable-price"),
     pytest.param({"scenario_weights": {"BASE": .5, "BEAR": float("nan"), "BULL": .5}},
                  "scenario_weights", id="invalid-weight"),
+    pytest.param({"scenario_weights": {"BASE": "1", "BEAR": "1e-400"}},
+                 "scenario_weights", id="weight-underflow"),
     pytest.param({"scenario_weights": {"BASE": 1e308, "BEAR": 1e308}},
                  "scenario_weights", id="weight-total-overflow"),
     pytest.param(
@@ -199,9 +227,27 @@ def test_runner_preserves_finite_diagnostics_and_reports_unknown_unsupplied_pric
     assert result["trade_intents"] == []
 
 
-def test_valuation_maps_bind_to_the_same_canonical_watchlist_symbol():
+@pytest.mark.parametrize("price, intrinsic", [
+    ("100.000000000000001", "130.00"),
+    ("100.00", "129.999999999999999"),
+], ids=["price-just-above-cutoff", "intrinsic-just-below-cutoff"])
+def test_p04_diagnostic_buy_band_uses_original_decimal_inputs(price, intrinsic):
     result = LongHorizonValueRunner().run({
-        "watchlist": [{"symbol": "AaPl"}, {"symbol": "AAPL"}],
+        "watchlist": [{"symbol": "AAPL"}], "mode": "SIM", "session_label": "CLOSED",
+        "price_by_symbol": {"AAPL": price},
+        "intrinsic_value_by_symbol": {"AAPL": {"BASE": intrinsic}},
+        "scenario_weights": {"BASE": "1.0"},
+    })
+
+    snapshot, = [report for report in result["reports"] if report["status"] == "VALUATION_SCENARIO_SNAPSHOT"]
+    assert snapshot["band"] == "BUY_MOS" and snapshot["buy_gate_passed"] is False
+    assert result["trade_intents"] == []
+
+
+@pytest.mark.parametrize("symbol", ["AaPl", " AaPl "])
+def test_valuation_maps_bind_to_the_same_canonical_watchlist_symbol(symbol):
+    result = LongHorizonValueRunner().run({
+        "watchlist": [{"symbol": symbol}, {"symbol": "AAPL"}],
         "mode": "SIM",
         "session_label": "CLOSED",
         "price_by_symbol": {"aapl": 100.},
@@ -214,11 +260,13 @@ def test_valuation_maps_bind_to_the_same_canonical_watchlist_symbol():
     assert snapshots[0]["symbol"] == "AAPL"
     assert snapshots[0]["price"] == 100.
     assert snapshots[0]["buy_gate_passed"] is True
+    assert not any(report["status"] == "VALUATION_DATA_MISSING" for report in result["reports"])
     assert result["trade_intents"] == []
 
 
 @pytest.mark.parametrize("field", ["price_by_symbol", "last_price_by_symbol", "intrinsic_value_by_symbol"])
-def test_valuation_maps_refuse_conflicting_case_aliases(field):
+@pytest.mark.parametrize("alias", ["aapl", " aapl "])
+def test_valuation_maps_refuse_conflicting_case_aliases(field, alias):
     intrinsic = {"BASE": 140., "BEAR": 100., "BULL": 180.}
     context = {
         "watchlist": [{"symbol": "AAPL"}],
@@ -228,10 +276,10 @@ def test_valuation_maps_refuse_conflicting_case_aliases(field):
         "scenario_weights": {"BASE": .5, "BEAR": .25, "BULL": .25},
     }
     if field == "intrinsic_value_by_symbol":
-        context[field]["aapl"] = {"BASE": 90., "BEAR": 80., "BULL": 100.}
+        context[field][alias] = {"BASE": 90., "BEAR": 80., "BULL": 100.}
         context["price_by_symbol"] = {"AAPL": 100.}
     else:
-        context[field] = {"AAPL": 100., "aapl": 150.}
+        context[field] = {"AAPL": 100., alias: 150.}
 
     result = LongHorizonValueRunner().run(context)
 
@@ -279,3 +327,39 @@ def test_p04_runner_allows_zero_weight_for_an_unpriced_scenario():
     assert len(snapshots) == 1
     assert snapshots[0]["weighted_intrinsic"] == 150.
     assert result["trade_intents"] == []
+
+
+@pytest.mark.parametrize("bad_symbol", [123, True, ["AAPL"], "  "], ids=["integer", "bool", "list", "blank"])
+def test_valuation_preview_skips_a_malformed_symbol_before_selecting_the_first_diagnostic(bad_symbol):
+    runner = LongHorizonValueRunner()
+    context = {
+        "mode": "SIM", "session_label": "CLOSED",
+        "price_by_symbol": {"AAPL": 100.},
+        "intrinsic_value_by_symbol": {"AAPL": {"BASE": 140., "BEAR": 100., "BULL": 180.}},
+        "scenario_weights": {"BASE": .5, "BEAR": .25, "BULL": .25},
+    }
+    invalid = {"symbol": bad_symbol}
+    empty = runner.run({**context, "watchlist": [invalid]})
+    assert empty["trade_intents"] == []
+    assert not any(row["status"] in {
+        "FALLBACK_DIAGNOSTIC", "VALUATION_SCENARIO_SNAPSHOT", "VALUATION_DATA_MISSING",
+    } for row in empty["reports"])
+    assert any(row["status"] == "NO_SYMBOLS" for row in empty["reports"])
+
+    result = runner.run({**context, "watchlist": [invalid, {"symbol": "AAPL"}]})
+    assert result["trade_intents"] == []
+    assert [row["symbol"] for row in result["reports"] if row["status"] == "FALLBACK_DIAGNOSTIC"] == ["AAPL"]
+    assert [row["symbol"] for row in result["reports"] if row["status"] == "VALUATION_SCENARIO_SNAPSHOT"] == ["AAPL"]
+
+
+@pytest.mark.parametrize("bad_flags", [True, "STALE", [[]], {"STALE": True}],
+                         ids=["bool", "text", "nested", "mapping"])
+@pytest.mark.parametrize("row_type", [dict, SimpleNamespace], ids=["mapping", "scanner-object"])
+def test_invalid_quality_flags_do_not_abort_or_occupy_the_p04_preview(bad_flags, row_type):
+    result = LongHorizonValueRunner().run({
+        "mode": "SIM", "session_label": "CLOSED",
+        "watchlist": [row_type(symbol="BAD", data_quality_flags=bad_flags), row_type(symbol="AAPL")],
+    })
+    assert result["trade_intents"] == []
+    assert [row["symbol"] for row in result["reports"] if row["status"] == "INVALID_WATCHLIST_QUALITY_FLAGS"] == ["BAD"]
+    assert [row["symbol"] for row in result["reports"] if row["status"] == "FALLBACK_DIAGNOSTIC"] == ["AAPL"]

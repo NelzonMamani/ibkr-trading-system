@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from math import isfinite
 
 from src.strategies.long_horizon_value.contracts.watchlist import watchlist_symbol_value
@@ -23,8 +25,7 @@ class ValuationSnapshot:
 
     @property
     def buy_gate_passed(self) -> bool:
-        mos = self.implied_margin_of_safety
-        return mos is not None and mos >= STRONG_BUY_MOS_THRESHOLD
+        return self.action_band == "STRONG_BUY_MOS"
 
 
 def compute_valuation_snapshot(
@@ -53,7 +54,7 @@ def compute_valuation_snapshot(
         missing.append("intrinsic_value_by_symbol")
         return None, missing
 
-    normalized_intrinsic = _normalize_float_map(symbol_intrinsic)
+    normalized_intrinsic = _normalize_number_map(symbol_intrinsic)
     if not normalized_intrinsic:
         missing.append("intrinsic_value_by_symbol")
         return None, missing
@@ -70,70 +71,79 @@ def compute_valuation_snapshot(
         return None, ["scenario_weights"]
     if not weights.keys() <= filtered_intrinsic.keys():
         return None, ["intrinsic_value_by_symbol"]
-    weighted_intrinsic = sum(filtered_intrinsic[scenario] * weight for scenario, weight in weights.items())
-    if not isfinite(weighted_intrinsic):
-        return None, ["weighted_intrinsic_value"]
+    # Preserve the decimal values of the accepted inputs through the policy
+    # comparison. Convert to floats only for the diagnostic report.
+    weighted_intrinsic = sum(
+        (filtered_intrinsic[scenario] * weight for scenario, weight in weights.items()),
+        Fraction(0),
+    )
 
     raw_price = (watchlist_symbol_value(price_payload, symbol, ambiguous=_AMBIGUOUS_PRICE)
                  if price_payload is not None else None)
     if raw_price is _AMBIGUOUS_PRICE:
         return None, [price_field]
-    price = _safe_float(raw_price)
-    mos = None
+    price = _exact_number(raw_price)
+    exact_margin = None
+    reported_margin = None
     if raw_price is not None:
         if price is None or price <= 0:
             return None, [price_field]
-        mos = (weighted_intrinsic - price) / price
-        if not isfinite(mos):
+        exact_margin = (weighted_intrinsic - price) / price
+        try:
+            reported_margin = float(exact_margin)
+        except OverflowError:
             return None, ["implied_margin_of_safety"]
 
     return (
         ValuationSnapshot(
             scenario_set=scenario_set,
-            intrinsic_value_by_scenario=filtered_intrinsic,
+            intrinsic_value_by_scenario={scenario: float(value) for scenario, value in filtered_intrinsic.items()},
             weighted_intrinsic_value=float(weighted_intrinsic),
-            price=price,
-            implied_margin_of_safety=mos,
-            action_band=classify_action_band(mos),
+            price=float(price) if price is not None else None,
+            implied_margin_of_safety=reported_margin,
+            action_band=classify_action_band(exact_margin),
         ),
         missing,
     )
 
 
-def classify_action_band(margin_of_safety: float | None) -> str:
+def classify_action_band(margin_of_safety: float | Fraction | None) -> str:
     if margin_of_safety is None:
         return "UNKNOWN_PRICE"
-    if margin_of_safety >= STRONG_BUY_MOS_THRESHOLD:
+    if isinstance(margin_of_safety, float) and isfinite(margin_of_safety):
+        margin_of_safety = Fraction(str(margin_of_safety))
+    if margin_of_safety >= Fraction(str(STRONG_BUY_MOS_THRESHOLD)):
         return "STRONG_BUY_MOS"
-    if margin_of_safety >= BUY_MOS_THRESHOLD:
+    if margin_of_safety >= Fraction(str(BUY_MOS_THRESHOLD)):
         return "BUY_MOS"
-    if margin_of_safety >= HOLD_MOS_THRESHOLD:
+    if margin_of_safety >= Fraction(str(HOLD_MOS_THRESHOLD)):
         return "HOLD_MOS"
     return "AVOID_MOS"
 
 
-def _resolve_weights(*, weights_payload, scenario_set: tuple[str, ...]) -> dict[str, float] | None:
+def _resolve_weights(*, weights_payload, scenario_set: tuple[str, ...]) -> dict[str, Fraction] | None:
     if weights_payload is None:
-        equal_weight = 1.0 / float(len(scenario_set))
+        equal_weight = Fraction(1, len(scenario_set))
         return {scenario: equal_weight for scenario in scenario_set}
     if not isinstance(weights_payload, dict):
         return None
-    normalized_weights = _normalize_float_map(weights_payload)
+    normalized_weights = _normalize_number_map(weights_payload)
     if normalized_weights is None or any(weight < 0 for weight in normalized_weights.values()):
         return None
 
     if not normalized_weights.keys() <= set(scenario_set):
         return None
-    total = sum(normalized_weights.values())
+    total = sum(map(float, normalized_weights.values()))
     if not isfinite(total) or total <= 0.0:
         return None
-    return {scenario: weight / total for scenario, weight in normalized_weights.items() if weight > 0.0}
+    exact_total = sum(normalized_weights.values())
+    return {scenario: weight / exact_total for scenario, weight in normalized_weights.items() if weight > 0}
 
 
-def _normalize_float_map(payload: dict) -> dict[str, float] | None:
-    normalized: dict[str, float] = {}
+def _normalize_number_map(payload: dict) -> dict[str, Fraction] | None:
+    normalized: dict[str, Fraction] = {}
     for key, value in payload.items():
-        numeric = _safe_float(value)
+        numeric = _exact_number(value)
         scenario = str(key).upper()
         if numeric is None or scenario in normalized:
             return None
@@ -147,11 +157,18 @@ def _context_value(context, key: str):
     return getattr(context, key, None)
 
 
-def _safe_float(value) -> float | None:
+def _exact_number(value) -> Fraction | None:
     if isinstance(value, bool):
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError, OverflowError):
+        if not isfinite(number):
+            return None
+        exact = Decimal(value) if isinstance(value, (str, int, Decimal)) else Decimal(str(number))
+    except (TypeError, ValueError, OverflowError, InvalidOperation):
         return None
-    return number if isfinite(number) else None
+    # Keep the existing finite reporting range. An underflowed nonzero input
+    # must not silently become zero and drop a required scenario or price.
+    if number == 0.0 and exact:
+        return None
+    return Fraction(exact)

@@ -9,11 +9,17 @@ class WatchlistEntry:
     notes: Optional[str] = None
 
 
+def normalize_watchlist_symbol(symbol: object) -> str:
+    return symbol.strip().upper() if isinstance(symbol, str) else ""
+
+
 def watchlist_symbol_value(values: dict, symbol: str | None, *, missing=None, ambiguous=None):
-    normalized = str(symbol or "").upper()
+    normalized = normalize_watchlist_symbol(symbol)
+    if not normalized:
+        return missing
     matches = [
         value for key, value in values.items()
-        if isinstance(key, str) and key != "default" and key.upper() == normalized
+        if key != "default" and normalize_watchlist_symbol(key) == normalized
     ]
     if len(matches) > 1:
         return ambiguous
