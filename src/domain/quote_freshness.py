@@ -93,12 +93,19 @@ def _snapshot_receipt_rejection(receipts, acquired_at, market_time):
         return invalid
     try:
         acquired = _aware_timestamp(acquired_at)
+        trade = _aware_timestamp(market_time)
         stamps = {name: _aware_timestamp(stamp) for name, stamp in receipts.items()}
         started = stamps.pop('request_started_at_utc', None)
         completed = stamps.pop('request_completed_at_utc', acquired)
-        if not _aware_timestamp(market_time) <= completed <= acquired or (started is not None and started > completed):
+        if not trade <= completed <= acquired or (started is not None and started > completed):
             return invalid
         if any(stamp > completed or (started is not None and stamp < started) for stamp in stamps.values()):
+            return invalid
+        snapshot_end = stamps.get('snapshot_completed_at_utc')
+        if snapshot_end is not None and (
+            trade > snapshot_end
+            or any(stamps.get(field, snapshot_end) > snapshot_end for field in ('field.bid', 'field.ask', 'field.last'))
+        ):
             return invalid
     except (ValueError, TypeError, OverflowError):
         return invalid

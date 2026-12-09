@@ -22,7 +22,7 @@ def test_strategy_generates_intent_in_sim() -> None:
     assert len(intents) == 1
 
 
-def test_strategy_generates_intent_in_paper() -> None:
+def test_strategy_refuses_unverified_event_in_paper() -> None:
     strategy = EventEarningsReactionStrategy()
     intents = strategy.process_watchlist(
         watchlist=[_entry()],
@@ -32,7 +32,7 @@ def test_strategy_generates_intent_in_paper() -> None:
         mode=RunMode.PAPER,
         session_phase="MORNING",
     )
-    assert len(intents) == 1
+    assert intents == []
 
 
 def test_strategy_returns_empty_in_live() -> None:

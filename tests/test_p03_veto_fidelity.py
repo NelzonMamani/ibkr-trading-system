@@ -77,6 +77,67 @@ def test_genuine_complete_policy_approval_and_mapping_retains_own_contract():
     assert not intent.synthetic
 
 
+@pytest.mark.parametrize("value", [True, [], {}, "duck"])
+def test_runner_rejects_non_snapshot_without_consuming_valid_row(value, capsys):
+    set_config_overrides({"SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "LIVE_EXECUTION_PROBE_MODE": False})
+    if value == "duck":
+        value = SimpleNamespace(**vars(MarketSnapshot(symbol="BAD", bid=109.99, ask=110.01, last=110.,
+            asof_utc=NOW, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE")))
+    invalid = facts(candidate(symbol="BAD"), snapshot=value)
+    assert invalid.source_fact_errors == ("INVALID_SNAPSHOT",)
+    assert invalid.last == 0.0 and not invalid.quote_time_valid
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[candidate(symbol="BAD"), candidate(symbol="GOOD")],
+        snapshots={"BAD": value}, session_label="RTH", timestamp_utc=NOW.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert intents == []
+    output = capsys.readouterr().out
+    assert "symbol=BAD decision=SKIP reason=INVALID_PRICE_OR_SYMBOL" in output
+    assert "symbol=GOOD decision=SKIP reason=MACRO_EVENT_STATE_UNKNOWN" in output
+
+
+def long_candidate(**changes):
+    values = dict(last_price=90., bid=89.99, ask=90.01, rejection_wick_up_flag=False,
+                  failed_breakout_up_flag=False, rejection_wick_down_flag=True)
+    values.update(changes)
+    return candidate(**values)
+
+
+def test_complete_long_limit_policy_preserves_trade_geometry():
+    measured = facts(long_candidate())
+    approved = decision(measured)
+    assert approved.allowed and approved.intent is not None
+    assert approved.intent.entry_type.value == "LIMIT"
+    assert approved.intent.entry_price == pytest.approx(89.75)
+    assert approved.intent.stop_price == pytest.approx(89.25)
+    assert approved.intent.target_price == pytest.approx(99.5)
+    assert approved.diagnostics["rr"] == pytest.approx(19.5)
+
+
+@pytest.mark.parametrize("row", [candidate(hod=109.), candidate(hod=109.25),
+    long_candidate(lod=90.6), long_candidate(lod=90.5)],
+    ids=["short-beyond-stop", "short-at-stop", "long-beyond-stop", "long-at-stop"])
+def test_reversion_rejects_candidate_whose_protective_stop_is_at_or_across_entry(row):
+    measured = facts(row)
+    refused = decision(measured)
+    assert refused.reason == "INVALID_STOP_PRICE"
+    assert not refused.allowed and refused.intent is None
+    assert policy_decision_to_model_intent(refused, facts=measured,
+        strategy_name="MeanReversionStrategy", trader_type="QUANT") is None
+
+
+@pytest.mark.parametrize("row", [candidate(), long_candidate()], ids=["short-market", "long-limit"])
+def test_reversion_rejects_target_pushed_past_entry_by_configured_cushion(row):
+    measured = facts(row)
+    cfg = MeanReversionPolicyConfig(target_cushion_atr=3.0)
+    refused = MeanReversionStrategyPolicy(cfg).evaluate_symbol(measured, calm())
+    assert refused.reason == "INVALID_TARGET_PRICE"
+    assert not refused.allowed and refused.intent is None
+
+
 @pytest.mark.parametrize("mode", [RunMode.SIM, RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
 def test_all_policy_vetoes_stay_empty_through_actual_runner(mode, monkeypatch, capsys):
     set_config_overrides({"SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": mode.value,
@@ -193,6 +254,31 @@ def test_existing_quote_time_owner_preserves_future_stale_unknown_and_history(of
     assert not decision(facts(row)).allowed
 
 
+@pytest.mark.parametrize("flags", [True, 0, ("UNRECOGNIZED", ["MD_STALE"])])
+@pytest.mark.parametrize("with_snapshot", [False, True], ids=["row-quote", "retained-row-quote"])
+def test_malformed_quote_rejection_flags_refuse_without_aborting_p03_evaluation(flags, with_snapshot):
+    evidence = quote_evidence(NOW, "LAST_TRADE")
+    evidence["rejection_flags"] = flags
+    row = candidate(quote_evidence=evidence)
+    snapshot = MarketSnapshot(
+        symbol="MRV", last=110., bid=109.99, ask=110.01, asof_utc=NOW,
+        market_timestamp_utc=NOW, timestamp_source="LAST_TRADE",
+    ) if with_snapshot else None
+    verdict = decision(facts(row, snapshot))
+    assert not verdict.allowed and verdict.reason == "QUOTE_TIME_UNKNOWN_OR_INVALID"
+
+
+def test_malformed_snapshot_quality_flags_refuse_instead_of_using_candidate_quote():
+    snapshot = MarketSnapshot(
+        symbol="MRV", last=110., bid=109.99, ask=110.01, asof_utc=NOW,
+        market_timestamp_utc=NOW, timestamp_source="LAST_TRADE",
+        data_quality_flags=(["MD_STALE"],),
+    )
+    measured = facts(candidate(), snapshot)
+    assert not decision(measured).allowed
+    assert measured.source_fact_errors == ("INVALID_SNAPSHOT_QUALITY_FLAGS",)
+
+
 @pytest.mark.parametrize("change", [{"last": float("nan")}, {"last": None},
     {"ask": None}, {"bid": 120.}, {"symbol": "FOREIGN"}, {"con_id": 999},
     {"market_timestamp_utc": NOW + timedelta(seconds=1)},
@@ -241,3 +327,238 @@ def test_direct_policy_decimal_spread_is_not_rejected_for_binary_subtraction_err
     assert measured.spread != measured.ask - measured.bid
     assert decision(measured).allowed
     assert not decision(replace(measured, spread=0.01)).allowed
+
+
+def test_p03_runner_accepts_scanner_rounded_spread_and_rejects_conflicting_spread(monkeypatch, capsys):
+    from src.scanner.scanner_runner import _spread_values
+
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    bid, ask = 109.99, 110.010049
+    published_spread, _ = _spread_values(SimpleNamespace(bid=bid, ask=ask))
+    assert published_spread == 0.02 and published_spread != ask - bid
+    valid = candidate(bid=bid, ask=ask, spread=published_spread)
+    conflicting = candidate(symbol="BAD", bid=bid, ask=ask, spread=0.0201)
+    assert facts(valid).spread == ask - bid
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[conflicting, valid], snapshots={},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["MRV"]
+    assert "symbol=BAD decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad_marker", [
+    {},
+    {"volume_deceleration_flag": "false"},
+    {"failed_breakout_up_flag": 1},
+    {"failed_breakout_down_flag": []},
+    {"rejection_wick_up_flag": 0},
+    {"rejection_wick_down_flag": "true"},
+], ids=["qualified-fixture", "volume", "breakout-up", "breakout-down", "wick-up", "wick-down"])
+def test_selected_p03_rejects_malformed_exhaustion_evidence(bad_marker, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts",
+        lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    row = candidate(**{"volume_deceleration_flag": True, **bad_marker})
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[row], snapshots={},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM,
+        session_phase="RTH_MID",
+    )
+
+    if bad_marker:
+        assert intents == []
+        assert "reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
+    else:
+        assert len(intents) == 1
+        assert intents[0].direction == "SHORT"
+        assert intents[0].stop_loss_price == 110.75
+
+
+@pytest.mark.parametrize("field", ["data_quality_flags", "data_integrity_flags"])
+@pytest.mark.parametrize("malformed", [True, 0, "MD_STALE", [[]]])
+def test_p03_rejects_malformed_scanner_quality_and_continues(field, malformed, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts",
+        lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    malformed_row = candidate(symbol="BAD", **{field: malformed})
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[malformed_row, candidate()], snapshots={},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM,
+        session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["MRV"]
+    assert "symbol=BAD decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("candidate_id, snapshot_id, admitted", [
+    (123, None, False),
+    (None, 123, False),
+    (123, 123.0, False),
+    (1, True, False),
+    (0, 0, False),
+    ("123", "123", False),
+    (123, 123, True),
+    (None, None, True),
+])
+def test_p03_runner_binds_snapshot_to_candidate_contract(
+    candidate_id, snapshot_id, admitted, monkeypatch, capsys,
+):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    snapshot = MarketSnapshot(
+        symbol="MRV", con_id=snapshot_id, last=110., bid=109.99, ask=110.01,
+        asof_utc=NOW, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE",
+    )
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion",
+        watchlist=[candidate(con_id=candidate_id), candidate(symbol="NEXT")],
+        snapshots={"MRV": snapshot},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM,
+        session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == (["MRV", "NEXT"] if admitted else ["NEXT"])
+    if not admitted:
+        assert "symbol=MRV decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("contract_id", [0, -1, True, 123.0, "123"])
+def test_p03_candidate_only_quote_refuses_invalid_contract_id(contract_id, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion",
+        watchlist=[
+            candidate(symbol="BAD", con_id=contract_id),
+            candidate(symbol="IDENTIFIED", con_id=123),
+            candidate(symbol="SYMBOL_ONLY", con_id=None),
+        ],
+        snapshots={}, session_label="RTH", timestamp_utc=NOW.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["IDENTIFIED", "SYMBOL_ONLY"]
+    assert "symbol=BAD decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("row", [
+    candidate(symbol="BAD", hod=110., lod=111.),
+    long_candidate(symbol="BAD", hod=89., lod=90.),
+    candidate(symbol="BAD", hod=110., lod=0.),
+    candidate(symbol="BAD", hod=110., lod=-1.),
+    long_candidate(symbol="BAD", hod=0., lod=None),
+    long_candidate(symbol="BAD", hod=-1., lod=None),
+], ids=["short-inverted", "long-inverted", "zero-low", "negative-low", "zero-high", "negative-high"])
+def test_selected_p03_refuses_invalid_session_range(row, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts",
+        lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    valid = candidate(hod=110., lod=109.)
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[row, valid], snapshots={},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM,
+        session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["MRV"]
+    assert "symbol=BAD decision=SKIP reason=INVALID_SESSION_RANGE" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("symbol", [123, True, ["MRV"], "  "], ids=["integer", "bool", "list", "blank"])
+def test_p03_runner_skips_a_malformed_symbol_before_snapshot_lookup(monkeypatch, symbol):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    result = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[candidate(symbol=symbol), candidate()], snapshots={},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in result] == ["MRV"]
+
+
+@pytest.mark.parametrize(("changes", "admitted"), [
+    ({"asof_utc": NOW + timedelta(seconds=1)}, False),
+    ({"asof_utc": NOW - timedelta(seconds=3)}, False),
+    ({"asof_utc": NOW.replace(tzinfo=None)}, False),
+    ({"asof_utc": "unverified"}, False),
+    ({"asof_utc": None}, False),
+    ({"request_completed_at_utc": NOW - timedelta(seconds=2)}, False),
+    ({"request_started_at_utc": NOW + timedelta(seconds=1)}, False),
+    ({"field_received_at_utc": {"ask": NOW + timedelta(seconds=1)}}, False),
+    ({"field_received_at_utc": ["unverified"]}, False),
+    ({"snapshot_complete": True, "snapshot_completed_at_utc": NOW - timedelta(seconds=2),
+      "request_completed_at_utc": NOW}, False),
+    ({"snapshot_complete": True, "snapshot_completed_at_utc": NOW - timedelta(milliseconds=500),
+      "request_completed_at_utc": NOW, "field_received_at_utc": {"ask": NOW}}, False),
+    ({"snapshot_complete": True, "snapshot_completed_at_utc": NOW,
+      "request_completed_at_utc": NOW, "field_received_at_utc": {"ask": NOW}}, True),
+    ({"request_started_at_utc": NOW - timedelta(seconds=2),
+      "request_completed_at_utc": NOW, "field_received_at_utc": {"ask": NOW}}, True),
+])
+def test_p03_runner_checks_snapshot_acquisition_clock(changes, admitted, monkeypatch):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    snapshot = MarketSnapshot(
+        symbol="MRV", con_id=123, last=110., bid=109.99, ask=110.01,
+        asof_utc=NOW, market_timestamp_utc=NOW - timedelta(seconds=1), timestamp_source="LAST_TRADE",
+    )
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[candidate(con_id=123), candidate(symbol="NEXT")],
+        snapshots={"MRV": replace(snapshot, **changes)}, session_label="RTH", timestamp_utc=NOW.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == (["MRV", "NEXT"] if admitted else ["NEXT"])

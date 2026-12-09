@@ -40,6 +40,7 @@ def benchmark_facts(facts):
         quote = replace(
             facts.quote, symbol=symbol, close=facts.quote.last, volume=None, client_id=71, connection_epoch=2,
             asof_utc=END + timedelta(seconds=.35), market_data_type_received_at_utc=END + timedelta(seconds=.1),
+            received_at_utc=END + timedelta(seconds=.2),
             market_data_type_confirmation_source="IBKR_MARKET_DATA_TYPE_CALLBACK",
             request_started_at_utc=at(.05), snapshot_completed_at_utc=at(.25), request_completed_at_utc=at(.3),
             completion_reason="snapshot_end", field_availability={**dict.fromkeys(prices, True), "volume": False},
@@ -106,6 +107,26 @@ def test_companion_replay_preserves_both_sources_and_grants_no_signal_authority(
         })
     assert measure_completed_atr(context, assessed_at=NOW).atr_usd == measure_completed_atr(
         standard, assessed_at=NOW).atr_usd
+
+
+def test_companion_rejects_snapshot_receipt_before_request(benchmark_facts):
+    parts = benchmark_facts()
+    parts["quote"] = replace(parts["quote"], received_at_utc=END)
+    with pytest.raises(CompletedContextError, match="QUOTE_ACQUISITION_CLOCK_CONFLICT"):
+        build_benchmark_completed_context(**parts)
+
+
+@pytest.mark.parametrize("contradiction", [{"error_code": 162}, {"partial_count": 2}])
+def test_companion_rejects_a_rehashed_contradictory_history_receipt(benchmark_facts, contradiction):
+    context = build_benchmark_completed_context(**benchmark_facts())
+    bundle = bundle_for(context)
+    bundle["schema"] = BENCHMARK_COMPANION_INPUT_SCHEMA
+    row, = bundle["sessions"]
+    row["source_facts"]["history"].update(contradiction)
+    row["expected_source_sha256"] = _context_fingerprint(row["source_facts"])
+
+    with pytest.raises(CompletedContextError, match="HISTORY_REQUEST_UNVERIFIED"):
+        report(bundle)
 
 
 @pytest.mark.parametrize(("field", "value", "code"), [

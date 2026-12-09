@@ -1,0 +1,335 @@
+from dataclasses import fields, replace
+from datetime import datetime, timedelta, timezone
+import json
+
+import pytest
+
+from src.config.config_resolver import set_config_overrides
+from src.config.runtime_config import RunMode
+from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycle, PositionLifecycleEngine, PositionState
+from src.domain.market_snapshot import MarketSnapshot
+from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
+from src.ibkr.market_data_client import HistoricalDataResult, historical_request_spec
+from src.market_data.candidate_identity import CandidateIdentity
+from src.risk.risk_engine import RiskEngine
+from src.scanner.result_models import CandidateMetrics
+from src.strategy.strategy_runner import StrategyRunner
+from src.strategies.common.candles.candle_types import Candle
+from src.strategies.opening_drive.strategy import OpeningDriveReplayCandidate, OpeningDriveStrategy
+from test_next_session_catalyst import receipt
+
+
+@pytest.mark.parametrize("mode", tuple(RunMode))
+def test_runner_distinguishes_the_opening_drive_simulation(mode: RunMode) -> None:
+    set_config_overrides({
+        "SELECTED_STRATEGY": "opening_drive",
+        "RUN_MODE": mode.value,
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    try:
+        runner = StrategyRunner()
+        assert len(runner.strategies) == 1
+        assert isinstance(runner.strategies[0], OpeningDriveStrategy)
+
+        def process():
+            return runner.process(
+                strategy_key="opening_drive",
+                watchlist=[{"symbol": "TEST"}],
+                snapshots={},
+                session_label="RTH",
+                timestamp_utc="2026-11-13T14:38:00+00:00",
+                mode=mode,
+                session_phase="MORNING",
+            )
+
+        intents = process()
+        if mode == RunMode.SIM:
+            assert len(intents) == 1
+            assert intents[0].synthetic
+            assert intents[0].strategy_name == "OpeningDriveStrategy"
+            assert intents == process()
+        else:
+            assert intents == []
+    finally:
+        set_config_overrides(None)
+
+
+def configure_measured_replay(monkeypatch, strategy_key, **overrides):
+    monkeypatch.setenv("TRADING_DEFAULT_CAPITAL", "1000")
+    set_config_overrides({
+        "SELECTED_STRATEGY": strategy_key, "RUN_MODE": "SIM", "LIVE_EXECUTION_PROBE_MODE": False,
+        "MARKET_SESSION_COVERAGE": json.dumps(receipt("2026-11-12", "2026-11-13")),
+        "SESSION_PHASE_OVERRIDE": "", "RISK_PROFILE": "NORMAL",
+        "RISK_MAX_POSITION_SIZE": 4,
+        "FORCE_RISK_APPROVAL_FOR_TRADE_READY": False, "FORCE_EXECUTION_ON_TRADE_READY": False,
+        **overrides,
+    })
+
+
+@pytest.fixture
+def measured_opening(monkeypatch):
+    configure_measured_replay(monkeypatch, "opening_drive")
+    opened = datetime(2026, 11, 13, 14, 30, tzinfo=timezone.utc)
+    acquired = opened + timedelta(minutes=6, seconds=2)
+    bars = tuple(
+        Candle(10.20, 10.30, 10.10, 10.24, 1000, opened + timedelta(minutes=index))
+        for index in range(5)
+    ) + (Candle(10.26, 10.42, 10.25, 10.40, 1500, opened + timedelta(minutes=5)),)
+    row = CandidateMetrics(**{
+        **{key.name: None for key in fields(CandidateMetrics)},
+        "symbol": "TEST", "con_id": 42, "reference_price": 9.9, "rvol": 2.5,
+        "halted": False, "ssr": False, "data_quality_ok": True,
+    })
+    identity = CandidateIdentity(symbol=row.symbol, con_id=row.con_id, sec_type="STK", currency="USD")
+    request = historical_request_spec(end_date_time="", duration_str="1800 S", bar_size_setting="1 min",
+                                      what_to_show="TRADES", use_rth=1, format_date=2,
+                                      keep_up_to_date=False, chart_options=[])
+    history = HistoricalDataResult(
+        "COMPLETE_BARS", bars=bars, end_received=True, request_id=117,
+        contract_identity=identity, dispatched_contract_identity=identity, request_spec=request,
+        request_dispatched_at_utc=(acquired - timedelta(seconds=1)).isoformat(),
+        completed_at_utc=acquired.isoformat(),
+    )
+    quote = MarketSnapshot(
+        symbol=row.symbol, con_id=row.con_id, last=10.40, bid=10.39, ask=10.41, asof_utc=acquired,
+        market_timestamp_utc=acquired - timedelta(seconds=1), timestamp_source="LAST_TRADE",
+        returned_market_data_type="LIVE", market_data_type_confirmed=True, snapshot_complete=True,
+    )
+    try:
+        yield OpeningDriveReplayCandidate(row, history, target_r=2.0, maximum_hold=timedelta(minutes=5)), quote, acquired
+    finally:
+        set_config_overrides(None)
+
+
+def _run_replay(runner, entry, quote, assessed_at, *, mode=RunMode.SIM):
+    return runner.process(strategy_key="opening_drive", watchlist=[entry], snapshots={entry.symbol: quote},
+                          session_label="RTH", timestamp_utc=assessed_at.isoformat(),
+                          mode=mode, session_phase="RTH_OPEN")
+
+
+@pytest.mark.parametrize("fault", ["incomplete_range", "previous_session", "forming", "foreign_history",
+                                  "foreign_quote", "stale_quote", "wide_spread", "touch", "entered_range"])
+def test_runner_refuses_unqualified_measured_opening_drive_without_scaffold_fallback(measured_opening, fault):
+    entry, quote, now = measured_opening
+    bars = list(entry.history.bars)
+    if fault == "incomplete_range":
+        del bars[1]
+    if fault == "previous_session":
+        bars = [replace(bar, timestamp=bar.timestamp - timedelta(days=1)) for bar in bars]
+    if fault == "forming":
+        bars[-1] = replace(bars[-1], timestamp=now)
+    if fault == "foreign_history":
+        entry = replace(entry, history=replace(entry.history, dispatched_contract_identity=
+                                               replace(entry.history.contract_identity, con_id=99)))
+    if fault == "foreign_quote":
+        quote = replace(quote, con_id=99)
+    if fault == "stale_quote":
+        quote = replace(quote, market_timestamp_utc=now - timedelta(seconds=61))
+    if fault == "wide_spread":
+        quote = replace(quote, ask=10.60)
+    if fault == "touch":
+        bars[-1] = replace(bars[-1], high=10.30, close=10.30)
+    if fault == "entered_range":
+        quote = replace(quote, bid=10.30)
+    entry = replace(entry, history=replace(entry.history, bars=tuple(bars)))
+    assert _run_replay(StrategyRunner(), entry, quote, now) == []
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_measured_opening_drive_does_not_admit_non_sim_modes(measured_opening, mode):
+    entry, quote, now = measured_opening
+    assert _run_replay(StrategyRunner(), entry, quote, now, mode=mode) == []
+
+
+def test_measured_opening_drive_freezes_range_and_deduplicates_the_first_break(measured_opening):
+    entry, quote, now = measured_opening
+    runner = StrategyRunner()
+    touched = replace(entry.history.bars[-1], high=10.30, close=10.30)
+    assert _run_replay(runner, replace(entry, history=replace(entry.history,
+                       bars=entry.history.bars[:-1] + (touched,))), quote, now) == []
+    revised_opening = (replace(entry.history.bars[0], high=10.32),) + entry.history.bars[1:]
+    assert _run_replay(runner, replace(entry, history=replace(entry.history, bars=revised_opening)), quote, now) == []
+    intent, = _run_replay(runner, entry, quote, now)
+    assert intent.synthetic and intent.setup_family_id == "OPENING_RANGE_BREAKOUT" and intent.trigger_id == "XL_ORB_BREAK"
+    assert intent.stop_loss_price == intent.invalidation_level == 10.10
+    assert intent.setup_metadata["range_completed_at_utc"] == "2026-11-13T14:35:00+00:00"
+    assert intent.setup_metadata["trigger_completed_at_utc"] == "2026-11-13T14:36:00+00:00"
+    assert _run_replay(runner, entry, quote, now) == []
+
+
+@pytest.mark.parametrize("gap", [0, 1], ids=["already-broken", "missing-post-range-bar"])
+def test_opening_drive_replay_requires_the_first_contiguous_break(measured_opening, gap):
+    entry, quote, now = measured_opening
+    later = now + timedelta(minutes=1 + gap)
+    repeated = replace(entry.history.bars[-1], timestamp=later - timedelta(minutes=1, seconds=2))
+    entry = replace(entry, history=replace(entry.history, completed_at_utc=later.isoformat(),
+                                           bars=entry.history.bars + (repeated,)))
+    quote = replace(quote, asof_utc=later, market_timestamp_utc=later - timedelta(seconds=1))
+    assert _run_replay(StrategyRunner(), entry, quote, later) == []
+
+
+@pytest.mark.parametrize("quantity", [1, 4], ids=["full-fill", "partial-fill"])
+@pytest.mark.parametrize("target_r", [1.5, 2.0], ids=["hypothesis-1.5R", "hypothesis-2R"])
+def test_measured_opening_drive_replays_risk_owned_stop_and_explicit_exit(measured_opening, quantity, target_r):
+    entry, quote, now = measured_opening
+    runner = StrategyRunner()
+    intent, = _run_replay(runner, replace(entry, target_r=target_r), quote, now)
+    assert intent.take_profit_price == pytest.approx(quote.ask + target_r * (quote.ask - intent.stop_loss_price))
+    risk = RiskEngine()
+    ordinary = risk.evaluate_trade_intent(intent)
+    assert not ordinary.allowed and ordinary.execution_blocked
+    decision = risk.assess_simulated_trade_intent(intent, assessed_at=now)
+    assert decision.qualified and decision.max_simulated_quantity >= quantity, decision
+
+    position = PositionLifecycle(symbol=intent.symbol, trader_type=intent.trader_type)
+    positions = PositionLifecycleEngine()
+    opened = positions.apply_intent(
+        position, LifecycleIntent.OPEN, run_mode=RunMode.SIM, requested_quantity=quantity,
+        strategy_owner=intent.strategy_name, stop_loss_price=intent.stop_loss_price,
+        reason="Measured P05 replay", risk_approved=decision.qualified,
+    )
+    assert opened.accepted
+    assert position.state == (PositionState.OPEN if quantity == 1 else PositionState.PARTIALLY_FILLED)
+    filled = position.current_size
+    assert filled == (1 if quantity == 1 else 2)
+
+    managed = PostFillLifecycleEngine(run_mode="SIM")
+    protected = managed.activate_trade_management_after_fill(
+        trade_id=intent.decision_id, symbol=intent.symbol, side=intent.direction, strategy_id=intent.strategy_name,
+        intended_qty=quantity, filled_qty=filled, avg_fill_price=quote.ask, preserve_selected_protection=True,
+        stop_loss_price=intent.stop_loss_price, take_profit_price=intent.take_profit_price,
+    )
+    assert protected["success"]
+    stop = protected["installed_stop_metadata"]
+    assert stop["quantity"] == filled and stop["trigger_price"] == 10.10 and stop["status"] == "REGISTERED"
+    assert stop["broker_order_id"] is None
+
+    exit_bar = Candle(10.40, 10.41, 10.25, 10.28, 1400, now + timedelta(minutes=1))
+    strategy = runner.strategies[0]
+    assert strategy.replay_exit_reason(intent, bar=exit_bar, assessed_at=exit_bar.timestamp, filled_at=now) is None
+    exit_at = exit_bar.timestamp + timedelta(minutes=1)
+    reason = strategy.replay_exit_reason(intent, bar=exit_bar, assessed_at=exit_at, filled_at=now)
+    assert reason == "REPLAY_RANGE_FAILURE"
+    eliminated = managed.record_exit_fill(trade_id=intent.decision_id, fill_price=exit_bar.close,
+                                         fill_time=exit_at.isoformat(), actual_qty=filled, reason=reason)
+    assert eliminated["success"] and managed.get_trade(intent.decision_id).filled_qty == 0
+    closed = positions.apply_intent(position, LifecycleIntent.FULL_EXIT, run_mode=RunMode.SIM,
+                                    requested_quantity=filled, reason=reason)
+    assert closed.accepted and position.state == PositionState.CLOSED and position.current_size == 0
+
+
+def test_simulated_risk_assessment_preserves_the_circuit_breaker(measured_opening):
+    entry, quote, now = measured_opening
+    intent, = _run_replay(StrategyRunner(), entry, quote, now)
+    risk = RiskEngine()
+    risk.stop_controller.trip_breaker("replay-test", reason="loss ceiling", source="test")
+    decision = risk.assess_simulated_trade_intent(intent, assessed_at=now)
+    assert not decision.qualified and decision.max_simulated_quantity == 0
+    assert "CIRCUIT_BREAKER_TRIPPED" in decision.reason_codes
+
+
+@pytest.mark.parametrize("fault", ["non_synthetic", "forced", "naive_clock"])
+def test_simulated_risk_assessment_requires_synthetic_unforced_evidence(measured_opening, fault):
+    entry, quote, now = measured_opening
+    intent, = _run_replay(StrategyRunner(), entry, quote, now)
+    if fault == "non_synthetic":
+        intent.synthetic = False
+    if fault == "forced":
+        intent.force_execute = True
+    if fault == "naive_clock":
+        now = now.replace(tzinfo=None)
+    with pytest.raises(ValueError, match="Simulation risk assessment requires"):
+        RiskEngine().assess_simulated_trade_intent(intent, assessed_at=now)
+
+
+@pytest.mark.parametrize("mode", ["PAPER", "READ_ONLY", "LIVE"])
+def test_measured_replay_risk_cannot_be_requested_in_other_modes(measured_opening, mode):
+    entry, quote, now = measured_opening
+    intent, = _run_replay(StrategyRunner(), entry, quote, now)
+    set_config_overrides({"RUN_MODE": mode, "EXECUTION_ENABLED": False})
+    with pytest.raises(ValueError, match="synthetic SIM intent"):
+        RiskEngine().assess_simulated_trade_intent(intent, assessed_at=now)
+
+
+@pytest.mark.parametrize("filled", [0, 1], ids=["unfilled", "partially-filled"])
+def test_measured_opening_drive_replays_expiry_without_retiring_filled_exposure(measured_opening, filled):
+    entry, quote, now = measured_opening
+    intent, = _run_replay(StrategyRunner(), entry, quote, now)
+    risk = RiskEngine().assess_simulated_trade_intent(intent, assessed_at=now)
+    assert risk.qualified and risk.max_simulated_quantity >= 2
+    cutoff = datetime.fromisoformat(intent.setup_metadata["opening_cutoff_utc"])
+    replay_clock = cutoff - timedelta(microseconds=1)
+    owner = PositionLifecycleEngine(now_fn=lambda: replay_clock)
+    position = PositionLifecycle(symbol=intent.symbol, trader_type=intent.trader_type)
+    opened = owner.apply_intent(
+        position, LifecycleIntent.OPEN, run_mode=RunMode.SIM, requested_quantity=2,
+        filled_quantity_override=filled, fill_status_override="PARTIAL" if filled else "PENDING",
+        strategy_owner=intent.strategy_name, entry_intent_id=intent.decision_id,
+        reason="Measured opening-range entry awaiting a simulated fill", risk_approved=risk.qualified,
+    )
+    assert opened.accepted
+    early = owner.expire_simulated_entry(position, run_mode=RunMode.SIM, expires_at=cutoff)
+    assert not early.accepted
+    replay_clock = cutoff
+    assert not owner.expire_simulated_entry(position, run_mode=RunMode.PAPER, expires_at=cutoff).accepted
+    expired = owner.expire_simulated_entry(position, run_mode=RunMode.SIM, expires_at=cutoff)
+    if filled:
+        assert not expired.accepted and position.state == PositionState.PARTIALLY_FILLED
+        assert position.current_size == filled
+    else:
+        assert early.rejection_reason_code == "SIM_ENTRY_EXPIRY_NOT_DUE"
+        assert expired.accepted and position.state == PositionState.REJECTED
+        assert expired.transitions[0].fill_status == "EXPIRED"
+        assert not position.current_size and position.active_stop_order_id is None
+        assert not owner.expire_simulated_entry(position, run_mode=RunMode.SIM, expires_at=cutoff).accepted
+
+
+@pytest.mark.parametrize(("variant", "expected"), [
+    ("stop_and_target", "REPLAY_RANGE_LOW_STOP"), ("target", "REPLAY_TARGET"), ("expired", "REPLAY_TIME_STOP"),
+    ("cutoff", "REPLAY_OPENING_CUTOFF"), ("hold", None),
+])
+def test_measured_opening_drive_replay_exit_uses_post_fill_completed_bar(measured_opening, variant, expected):
+    entry, quote, filled_at = measured_opening
+    runner = StrategyRunner()
+    intent, = _run_replay(runner, entry, quote, filled_at)
+    begun = filled_at + timedelta(minutes=1)
+    high, low = 10.45, 10.35
+    if variant in {"stop_and_target", "target"}:
+        high = intent.take_profit_price
+    if variant == "stop_and_target":
+        low = intent.stop_loss_price
+    if variant == "expired":
+        begun = filled_at + timedelta(minutes=4)
+    if variant == "cutoff":
+        begun = datetime.fromisoformat(intent.setup_metadata["opening_cutoff_utc"]) - timedelta(minutes=1)
+    bar = Candle(10.40, high, low, 10.40, 1200, begun)
+    assert runner.strategies[0].replay_exit_reason(intent, bar=bar, assessed_at=begun + timedelta(minutes=1),
+                                                   filled_at=filled_at) == expected
+
+
+def test_p05_trade_must_follow_the_opening_break_bar_close(measured_opening):
+    entry, quote, now = measured_opening
+    bar_end = entry.history.bars[-1].timestamp + timedelta(minutes=1)
+    for trade_time, accepted in (
+        (bar_end - timedelta(microseconds=1), False), (bar_end, True),
+    ):
+        snapshot = replace(quote, market_timestamp_utc=trade_time)
+        assert bool(_run_replay(StrategyRunner(), entry, snapshot, now)) is accepted
+
+
+@pytest.mark.parametrize("stop_event", ["trigger_touches_floor", "prior_bar_breaches_floor"])
+def test_opening_range_stop_event_invalidates_the_first_break(measured_opening, stop_event):
+    replay, quote, now = measured_opening
+    bars = list(replay.history.bars)
+    if stop_event == "trigger_touches_floor":
+        bars[-1] = replace(bars[-1], low=10.10)
+    else:
+        break_bar = bars[-1]
+        bars[-1] = Candle(10.25, 10.29, 10.09, 10.24, 1000, break_bar.timestamp)
+        bars.append(replace(break_bar, timestamp=break_bar.timestamp + timedelta(minutes=1)))
+        now += timedelta(minutes=1)
+        quote = replace(quote, asof_utc=now, market_timestamp_utc=now - timedelta(seconds=1))
+    history = replace(replay.history, bars=tuple(bars),
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=now.isoformat())
+    assert _run_replay(StrategyRunner(), replace(replay, history=history), quote, now) == []

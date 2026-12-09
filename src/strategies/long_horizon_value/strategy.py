@@ -53,8 +53,9 @@ class LongHorizonValueStrategy(BaseStrategy):
         )
         intents = list(result.get("trade_intents", []))
         reports = list(result.get("reports", []))
+        diagnostic_candidates = sum(report.get("status") == "FALLBACK_DIAGNOSTIC" for report in reports)
         print(
             "[LHV][SUMMARY] "
-            f"reports={len(reports)} intents={len(intents)} execution_allowed={mode == RunMode.LIVE}"
+            f"reports={len(reports)} intents={len(intents)} diagnostic_candidates={diagnostic_candidates}"
         )
         return intents

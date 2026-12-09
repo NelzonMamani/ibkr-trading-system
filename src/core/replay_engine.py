@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 from src.config.runtime_config import RunMode, get_run_mode
 from src.core.run_event_timeline import build_timeline_from_storage
 from src.events.event_invariants import check_invariants, EventInvariantError
 from src.events.event_schema import EventSchemaError, validate_event
 from src.storage.sqlite_store import SQLiteStore
+
+if TYPE_CHECKING:
+    from src.core.sim_market_replay import SimMarketCycle, SimReplayTrade
 
 
 @dataclass
@@ -71,6 +74,15 @@ class ReplayEngine:
                 ) from exc
         self.replay(events)
         return events
+
+    def replay_market_cycles(self, *, strategy_key: str, cycles: Iterable[SimMarketCycle],
+                             requested_quantity: int) -> tuple[SimReplayTrade, ...]:
+        """Run explicit offline SIM market cycles without reading storage."""
+        from src.core.sim_market_replay import run_sim_market_cycles
+
+        return run_sim_market_cycles(
+            strategy_key=strategy_key, cycles=cycles, requested_quantity=requested_quantity,
+        )
 
     def _log_event(self, event: Any) -> None:
         print(

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
+from math import isclose, isfinite, ulp
 from typing import Iterable
 
 from src.config.runtime_config import RunMode
 from src.core.take_profit_authority import TakeProfitAuthority
 from src.domain.market_snapshot import MarketSnapshot
+from src.domain.quote_freshness import TIME_REJECTIONS, evidence_rejection, quote_time_rejection
 from src.models.data_models import TradeIntent
 from src.scanner.result_models import CandidateMetrics
 from src.strategy_portfolio.contracts import StrategyIdentity
@@ -16,6 +20,7 @@ from src.strategies.ross_momentum.strategy_policy import (
     UniverseSource,
     UniverseSpec as RossUniverseSpec,
 )
+from src.strategies.statistical_intraday_momentum.signal_engine.features import validate_quote_acquisition_clock
 
 
 @dataclass(frozen=True)
@@ -144,13 +149,28 @@ def decide_trade_intent(
     *,
     candidate: CandidateMetrics,
     snapshot: MarketSnapshot | None,
+    assessed_at: datetime,
     policy: StatisticalIntradayMomentumPolicy,
     mode: RunMode,
     strategy_name: str,
     trader_type: str,
 ) -> tuple[TradeIntent | None, list[str]]:
+    if snapshot is not None and not isinstance(snapshot, MarketSnapshot):
+        return None, ["INVALID_SNAPSHOT"]
     reasons: list[str] = []
-    flags = list(candidate.data_quality_flags or [])
+    flags: list[str] = []
+    for source_flags in (
+        getattr(candidate, "data_quality_flags", None),
+        getattr(candidate, "data_integrity_flags", None),
+        getattr(snapshot, "data_quality_flags", None),
+    ):
+        if source_flags is None:
+            continue
+        if not isinstance(source_flags, (list, tuple, set, frozenset)) or not all(
+            isinstance(flag, str) for flag in source_flags
+        ):
+            return None, ["INVALID_DATA_QUALITY_FLAGS"]
+        flags.extend(source_flags)
     if flags:
         blocked_flags = _blocked_data_quality_flags(flags, mode)
         if blocked_flags:
@@ -158,39 +178,96 @@ def decide_trade_intent(
     if reasons:
         return None, reasons
 
-    last_price = candidate.last_price
-    if snapshot is not None and snapshot.last is not None:
-        last_price = snapshot.last
+    retained_evidence = getattr(candidate, "quote_evidence", None)
+    if retained_evidence is not None:
+        if not isinstance(retained_evidence, Mapping):
+            return None, ["INVALID_QUOTE_EVIDENCE"]
+        retained_flags = retained_evidence.get("rejection_flags")
+        if retained_flags is not None and (
+            not isinstance(retained_flags, (list, tuple, set, frozenset))
+            or not all(isinstance(flag, str) for flag in retained_flags)
+        ):
+            return None, ["INVALID_QUOTE_EVIDENCE"]
+        rejection = evidence_rejection(retained_evidence, now=assessed_at)
+        if rejection:
+            return None, [f"QUOTE_EVIDENCE_BLOCKED:{rejection}"]
+
+    candidate_con_id = getattr(candidate, "con_id", None)
+    if candidate_con_id is not None and (type(candidate_con_id) is not int or candidate_con_id <= 0):
+        return None, ["UNVERIFIED_QUOTE_SECURITY"]
+    if snapshot is not None:
+        if snapshot.symbol != candidate.symbol:
+            return None, ["FOREIGN_QUOTE_SYMBOL"]
+        snapshot_con_id = snapshot.con_id
+        if candidate_con_id is not None or snapshot_con_id is not None:
+            if (candidate_con_id is None
+                    or type(snapshot_con_id) is not int or snapshot_con_id <= 0):
+                return None, ["UNVERIFIED_QUOTE_SECURITY"]
+            if candidate_con_id != snapshot_con_id:
+                return None, ["FOREIGN_QUOTE_SECURITY"]
+        if snapshot.market_timestamp_utc is not None or snapshot.timestamp_source != "UNKNOWN":
+            rejection = quote_time_rejection(
+                snapshot.market_timestamp_utc, snapshot.timestamp_source, now=assessed_at,
+            )
+            if rejection:
+                return None, [f"QUOTE_EVIDENCE_BLOCKED:{rejection}"]
+            try:
+                validate_quote_acquisition_clock(vars(snapshot), assessed_at=assessed_at)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None, ["QUOTE_EVIDENCE_BLOCKED:QUOTE_ACQUISITION_CLOCK_CONFLICT"]
+
+    last_price = snapshot.last if snapshot is not None else candidate.last_price
     if last_price is None:
         return None, ["INSUFFICIENT_DATA_LAST"]
+    if not _finite_number(last_price) or last_price <= 0:
+        return None, ["INVALID_LAST_PRICE"]
 
     gap_pct = candidate.gap_pct if candidate.gap_pct is not None else candidate.pct_change
     rvol = candidate.rvol if candidate.rvol is not None else candidate.relative_volume
     dollar_volume = candidate.dollar_volume
-    if gap_pct is None or gap_pct < 2.0:
+    if gap_pct is not None and not _finite_number(gap_pct):
+        reasons.append("INVALID_GAP")
+    elif gap_pct is None or gap_pct < 2.0:
         reasons.append("GAP_BELOW_MIN")
-    if rvol is None or rvol < 1.5:
+    if rvol is not None and not _finite_number(rvol):
+        reasons.append("INVALID_RVOL")
+    elif rvol is None or rvol < 1.5:
         reasons.append("RVOL_BELOW_MIN")
-    if dollar_volume is None or dollar_volume < policy.universe.min_dollar_volume:
+    if dollar_volume is not None and not _finite_number(dollar_volume):
+        reasons.append("INVALID_DOLLAR_VOLUME")
+    elif dollar_volume is None or dollar_volume < policy.universe.min_dollar_volume:
         reasons.append("LIQUIDITY_BELOW_MIN")
 
-    bid = candidate.bid
-    ask = candidate.ask
-    spread = candidate.spread
     if snapshot is not None:
-        if snapshot.bid is not None:
-            bid = snapshot.bid
-        if snapshot.ask is not None:
-            ask = snapshot.ask
-    if bid is not None and ask is not None:
-        spread = ask - bid
-    if spread is not None and last_price:
-        spread_bps = (spread / last_price) * 10000.0
-        if spread_bps > policy.universe.max_spread_bps and mode != RunMode.SIM:
+        bid, ask, spread = snapshot.bid, snapshot.ask, None
+        if bid is None or ask is None:
+            return None, ["INCOMPLETE_SNAPSHOT_QUOTE"]
+    else:
+        bid, ask, spread = candidate.bid, candidate.ask, candidate.spread
+    complete_quote = bid is not None and ask is not None
+    if (any(not _finite_number(price) or price <= 0 for price in (bid, ask) if price is not None)
+            or (complete_quote and bid > ask)):
+        reasons.append("INVALID_BID_ASK")
+    else:
+        measured_spread = ask - bid if complete_quote else spread
+        if spread is not None and (
+            not _finite_number(spread) or spread < 0
+            # Scanner publications round the spread to four decimals.
+            or (complete_quote and not isclose(
+                spread, measured_spread, rel_tol=0.0, abs_tol=0.00005 + ulp(bid) + ulp(ask),
+            ))
+        ):
+            reasons.append("INVALID_SPREAD")
+        elif measured_spread is not None and mode != RunMode.SIM and (
+            (measured_spread / last_price) * 10000.0 > policy.universe.max_spread_bps
+        ):
             reasons.append("SPREAD_TOO_WIDE")
 
     if reasons:
         return None, reasons
+
+    if not complete_quote:
+        return None, ["INCOMPLETE_CANDIDATE_QUOTE"]
 
     stop_distance = max(last_price * 0.01, 0.01)
     stop_loss_price = round(max(last_price - stop_distance, 0.01), 4)
@@ -201,6 +278,8 @@ def decide_trade_intent(
         r_multiple=2.0,
         decimals=4,
     )
+    if not (_finite_number(take_profit_price) and 0 < stop_loss_price < last_price < take_profit_price):
+        return None, ["INVALID_PROTECTION_PRICES"]
     confidence = _confidence_score(gap_pct, rvol)
     rationale_parts = [
         f"gap_pct={gap_pct}",
@@ -229,6 +308,15 @@ def decide_trade_intent(
     return intent, []
 
 
+def _finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (float, int)):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _blocked_data_quality_flags(flags: Iterable[str], mode: RunMode) -> list[str]:
     critical_flags = {
         "MISSING_LAST",
@@ -237,7 +325,8 @@ def _blocked_data_quality_flags(flags: Iterable[str], mode: RunMode) -> list[str
         "MD_TIMEOUT",
         "CONTRACT_QUALIFY_FAILED",
         "QUOTE_UNAVAILABLE",
-    }
+        "STALE_SNAPSHOT",
+    } | TIME_REJECTIONS
     blocked = []
     for flag in flags:
         if flag == "MOCK" and mode == RunMode.SIM:

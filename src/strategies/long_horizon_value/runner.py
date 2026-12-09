@@ -5,24 +5,27 @@ Orchestrator calls this runner; it emits TradeIntents only.
 
 from __future__ import annotations
 
+import math
 from typing import Iterable
 
 from src.config.runtime_config import RunMode
 from src.models.data_models import TradeIntent
+from src.strategies.long_horizon_value.contracts.watchlist import normalize_watchlist_symbol, watchlist_symbol_value
 from src.strategies.long_horizon_value.strategy_policy_v2 import POLICY_V2
-from src.strategies.long_horizon_value.valuation_engine import compute_valuation_snapshot
+from src.strategies.long_horizon_value.valuation_engine import ValuationSnapshot, compute_valuation_snapshot
 
 
 class LongHorizonValueRunner:
     def run(self, context):
-        """Deterministic watchlist-to-intent adapter for Wave 2 validation."""
+        """Evaluate the existing watchlist preview without admitting trades."""
         watchlist = self._coerce_watchlist(context)
         mode = self._resolve_mode(context)
+        mode_label = mode.value if mode is not None else "UNKNOWN"
         session_label = self._resolve_session_label(context)
         reports = [
             {
-                "status": "READY",
-                "reason": "LongHorizonValue deterministic fallback pipeline active.",
+                "status": "DIAGNOSTIC_ONLY",
+                "reason": "Watchlist preview has no underwriting or execution authority.",
                 "watchlist_k": len(watchlist),
             }
         ]
@@ -34,75 +37,95 @@ class LongHorizonValueRunner:
         )
         reports.append(underwriting_report)
 
-        intents: list[TradeIntent] = []
+        candidates: list[TradeIntent] = []
         fallback_allowed = mode in {RunMode.SIM, RunMode.PAPER}
         if not fallback_allowed:
             reports.append(
                 {
                     "status": "FALLBACK_DISABLED",
                     "reason": "Deterministic fallback is only allowed in SIM/PAPER.",
-                    "mode": mode.value,
+                    "mode": mode_label,
                 }
             )
 
+        found_symbol = False
         for row in watchlist:
             if not fallback_allowed:
                 break
             symbol = self._symbol_of(row)
             if not symbol:
                 continue
-            intent = TradeIntent(
+            found_symbol = True
+            flags = row.get("data_quality_flags") if isinstance(row, dict) else getattr(row, "data_quality_flags", None)
+            if flags is None:
+                flags = ()
+            if (not isinstance(flags, (list, tuple, set, frozenset))
+                    or any(not isinstance(flag, str) or not flag.strip() for flag in flags)):
+                reports.append({"status": "INVALID_WATCHLIST_QUALITY_FLAGS", "symbol": symbol})
+                continue
+            candidate = TradeIntent(
                 symbol=symbol,
                 direction="LONG",
                 strategy_name="LongHorizonValue",
                 confidence=0.55,
-                rationale="Deterministic long-horizon value fallback: watchlist candidate accepted.",
+                rationale="Watchlist-only placeholder for a long-horizon value preview.",
                 trader_type="LONG_HORIZON_VALUE",
                 pattern_name="LHV_DETERMINISTIC_FALLBACK",
-                data_quality_flags=list(getattr(row, "data_quality_flags", []) or []),
+                data_quality_flags=list(flags),
+                synthetic=True,
             )
-            intents.append(intent)
-            # Keep deterministic issuance conservative: single intent per cycle.
+            candidates.append(candidate)
+            # Keep the preview deterministic: one candidate per cycle.
             break
 
-        if not intents and watchlist:
+        if fallback_allowed and not found_symbol and watchlist:
             reports.append(
                 {
                     "status": "NO_SYMBOLS",
-                    "reason": "Watchlist rows missing symbol field.",
+                    "reason": "Watchlist has no nonblank text symbol.",
                 }
             )
 
-        intents, approval_reports = self._enforce_manual_approval_gate(intents=intents, context=context, mode=mode)
+        candidates, approval_reports = self._enforce_manual_approval_gate(intents=candidates, context=context, mode=mode)
         reports.extend(approval_reports)
-        intents, allocation_reports = self._apply_capital_allocation_layer(intents=intents, context=context)
+        candidates, allocation_reports = self._apply_capital_allocation_layer(intents=candidates, context=context)
         reports.extend(allocation_reports)
-        intents, valuation_reports = self._apply_valuation_scenario_layer(watchlist=watchlist, intents=intents, context=context)
+        candidates, valuation_reports = self._apply_valuation_scenario_layer(watchlist=watchlist, intents=candidates, context=context)
         reports.extend(valuation_reports)
+        reports.extend({
+            "status": "FALLBACK_DIAGNOSTIC",
+            "symbol": candidate.symbol,
+            "direction": candidate.direction,
+            "reason": candidate.rationale,
+            "synthetic": candidate.synthetic,
+            "executable": False,
+        } for candidate in candidates)
 
         reports.append(
             {
                 "status": "SUMMARY",
-                "mode": mode.value,
+                "mode": mode_label,
                 "session_label": session_label,
-                "trade_intents": len(intents),
+                "trade_intents": 0,
+                "diagnostic_candidates": len(candidates),
             }
         )
-        return {"trade_intents": intents, "reports": reports, "metrics": {"watchlist_k": len(watchlist)}}
+        return {"trade_intents": [], "reports": reports, "metrics": {"watchlist_k": len(watchlist)}}
 
     def _enforce_manual_approval_gate(
         self,
         *,
         intents: list[TradeIntent],
         context,
-        mode: RunMode,
+        mode: RunMode | None,
     ) -> tuple[list[TradeIntent], list[dict]]:
         if not intents:
             return intents, []
 
         reports: list[dict] = []
         mode_label = str(getattr(mode, "value", mode) or "").upper()
-        manual_approval = bool(context.get("manual_approval")) if isinstance(context, dict) else bool(getattr(context, "manual_approval", False))
+        manual_approval = (context.get("manual_approval") if isinstance(context, dict)
+                           else getattr(context, "manual_approval", None))
         gated_actions = {str(action).upper() for action in POLICY_V2.long_horizon_underwriting_batch.manual_approval_required_for}
 
         for intent in intents:
@@ -115,7 +138,7 @@ class LongHorizonValueRunner:
             if action not in gated_actions:
                 continue
 
-            if mode_label == RunMode.READ_ONLY.value or not manual_approval:
+            if mode_label == RunMode.READ_ONLY.value or manual_approval is not True:
                 setattr(intent, "executable", False)
                 setattr(intent, "approval_status", "PENDING_MANUAL_APPROVAL")
                 reports.append(
@@ -133,8 +156,9 @@ class LongHorizonValueRunner:
             return intents, []
 
         policy_model = POLICY_V2.long_horizon_capital_allocation
-        risk_model = POLICY_V2.risk_model
-        max_position_pct = float(risk_model.max_position_pct)
+        portfolio_constraints = POLICY_V2.long_horizon_portfolio_constraints
+        max_position_pct = min(POLICY_V2.risk_model.max_position_pct, portfolio_constraints.max_single_position_pct)
+        max_new_allocation_pct = portfolio_constraints.max_new_allocation_pct
         tier_order = tuple(str(tier).upper() for tier in policy_model.conviction_tiers)
         tier_target_weights = {str(tier).upper(): float(weight) for tier, weight in policy_model.tier_target_weights.items()}
         default_tier = tier_order[-1] if tier_order else ""
@@ -146,15 +170,23 @@ class LongHorizonValueRunner:
                 continue
 
             tier = self._resolve_conviction_tier(context=context, symbol=getattr(intent, "symbol", None), default_tier=default_tier)
-            target_weight = tier_target_weights.get(tier, tier_target_weights.get(default_tier, 0.0))
+            target_weight = tier_target_weights.get(tier)
+            if target_weight is None:
+                reports.append({"status": "INVALID_CONVICTION_TIER", "symbol": intent.symbol, "action": action})
+                continue
             target_weight = min(float(target_weight), max_position_pct)
             existing_position_weight = self._resolve_existing_position_weight(context=context, symbol=getattr(intent, "symbol", None))
+            if existing_position_weight is None:
+                reports.append({"status": "INVALID_EXISTING_POSITION_WEIGHT",
+                                "symbol": getattr(intent, "symbol", None), "action": action})
+                continue
+            remaining_weight = max(target_weight - existing_position_weight, 0.0)
 
             if action == "BUY" or existing_position_weight <= 0.0:
-                tranche_weight = 0.5 * target_weight
+                proposed_weight = 0.5 * target_weight
             else:
-                remaining_weight = max(target_weight - existing_position_weight, 0.0)
-                tranche_weight = remaining_weight / 3.0
+                proposed_weight = remaining_weight / 3.0
+            tranche_weight = min(proposed_weight, remaining_weight, max_new_allocation_pct)
 
             setattr(intent, "target_weight", float(target_weight))
             setattr(intent, "proposed_tranche_weight", float(tranche_weight))
@@ -190,18 +222,17 @@ class LongHorizonValueRunner:
             symbol = self._symbol_of(row)
             if not symbol:
                 continue
-            normalized = str(symbol).upper()
-            if normalized not in watchlist_symbols:
-                watchlist_symbols.append(normalized)
+            if symbol not in watchlist_symbols:
+                watchlist_symbols.append(symbol)
 
-        snapshots_by_symbol: dict[str, object] = {}
+        snapshots_by_symbol: dict[str, ValuationSnapshot | None] = {}
         for symbol in watchlist_symbols:
             snapshot, missing = compute_valuation_snapshot(symbol=symbol, context=context, default_scenarios=default_scenarios)
+            snapshots_by_symbol[symbol] = snapshot
             if snapshot is None:
                 reports.append({"status": "VALUATION_DATA_MISSING", "symbol": symbol, "missing": missing})
                 continue
 
-            snapshots_by_symbol[symbol] = snapshot
             reports.append(
                 {
                     "status": "VALUATION_SCENARIO_SNAPSHOT",
@@ -211,7 +242,7 @@ class LongHorizonValueRunner:
                     "price": snapshot.price,
                     "mos": snapshot.implied_margin_of_safety,
                     "band": snapshot.action_band,
-                    "buy_gate_passed": bool(snapshot.implied_margin_of_safety is not None and snapshot.implied_margin_of_safety >= 0.15),
+                    "buy_gate_passed": snapshot.buy_gate_passed,
                 }
             )
 
@@ -220,16 +251,16 @@ class LongHorizonValueRunner:
             if action not in {"BUY", "ADD"}:
                 continue
 
-            symbol = str(getattr(intent, "symbol", "") or "").upper()
+            symbol = self._symbol_of(intent)
             if not symbol:
                 continue
 
             if symbol not in snapshots_by_symbol:
                 snapshot, missing = compute_valuation_snapshot(symbol=symbol, context=context, default_scenarios=default_scenarios)
+                snapshots_by_symbol[symbol] = snapshot
                 if snapshot is None:
                     reports.append({"status": "VALUATION_DATA_MISSING", "symbol": symbol, "missing": missing})
                     continue
-                snapshots_by_symbol[symbol] = snapshot
                 reports.append(
                     {
                         "status": "VALUATION_SCENARIO_SNAPSHOT",
@@ -239,20 +270,18 @@ class LongHorizonValueRunner:
                         "price": snapshot.price,
                         "mos": snapshot.implied_margin_of_safety,
                         "band": snapshot.action_band,
-                        "buy_gate_passed": bool(snapshot.implied_margin_of_safety is not None and snapshot.implied_margin_of_safety >= 0.15),
+                        "buy_gate_passed": snapshot.buy_gate_passed,
                     }
                 )
 
             snapshot = snapshots_by_symbol[symbol]
+            if snapshot is None:
+                continue
             setattr(intent, "valuation_weighted_intrinsic", float(snapshot.weighted_intrinsic_value))
             setattr(intent, "valuation_mos", snapshot.implied_margin_of_safety)
             setattr(intent, "valuation_band", snapshot.action_band)
             setattr(intent, "valuation_scenarios", dict(snapshot.intrinsic_value_by_scenario))
-            setattr(
-                intent,
-                "buy_gate_passed",
-                bool(snapshot.implied_margin_of_safety is not None and snapshot.implied_margin_of_safety >= 0.15),
-            )
+            setattr(intent, "buy_gate_passed", snapshot.buy_gate_passed)
 
         return intents, reports
 
@@ -281,9 +310,9 @@ class LongHorizonValueRunner:
     def _run_underwriting_batch(self, *, session_label: str, watchlist: list[object], context) -> dict:
         del context
         return {
-            "status": "UNDERWRITING_BATCH_EXECUTED",
+            "status": "UNDERWRITING_UNAVAILABLE",
             "session_label": session_label,
-            "artifact": "underwriting_dossier",
+            "reason": "The runner has no underwriting source integration.",
             "candidate_count": len(watchlist),
         }
 
@@ -300,14 +329,11 @@ class LongHorizonValueRunner:
         return []
 
     @staticmethod
-    def _resolve_mode(context) -> RunMode:
-        raw = None
-        if isinstance(context, dict):
-            raw = context.get("mode")
-        else:
-            raw = getattr(context, "mode", None)
-        label = str(raw or RunMode.SIM.value).upper()
-        return RunMode.__members__.get(label, RunMode.SIM)
+    def _resolve_mode(context) -> RunMode | None:
+        raw = context.get("mode") if isinstance(context, dict) else getattr(context, "mode", None)
+        if isinstance(raw, RunMode):
+            return raw
+        return RunMode.__members__.get(str(raw or "").strip().upper())
 
     @staticmethod
     def _resolve_session_label(context) -> str:
@@ -318,42 +344,39 @@ class LongHorizonValueRunner:
             raw = getattr(context, "session_label", None)
         return str(raw or "UNKNOWN").upper()
 
-    @staticmethod
-    def _resolve_conviction_tier(*, context, symbol: str | None, default_tier: str) -> str:
+    def _resolve_conviction_tier(self, *, context, symbol: str | None, default_tier: str) -> str:
         if isinstance(context, dict):
             payload = context.get("conviction_tier")
         else:
             payload = getattr(context, "conviction_tier", None)
 
         if isinstance(payload, dict):
-            if symbol and symbol in payload:
-                return str(payload[symbol]).upper()
-            return str(payload.get("default", default_tier)).upper()
-        return str(payload or default_tier).upper()
+            payload = watchlist_symbol_value(payload, symbol, missing=payload.get("default", default_tier))
+        elif payload is None:
+            return default_tier
+        return str(payload).upper()
 
-    @staticmethod
-    def _resolve_existing_position_weight(*, context, symbol: str | None) -> float:
+    def _resolve_existing_position_weight(self, *, context, symbol: str | None) -> float | None:
         if isinstance(context, dict):
             payload = context.get("existing_position_weight", 0.0)
         else:
             payload = getattr(context, "existing_position_weight", 0.0)
 
         if isinstance(payload, dict):
-            if symbol and symbol in payload:
-                payload = payload[symbol]
-            else:
-                payload = payload.get("default", 0.0)
+            payload = watchlist_symbol_value(payload, symbol, missing=payload.get("default", 0.0))
 
+        if isinstance(payload, bool):
+            return None
         try:
-            return float(payload)
-        except (TypeError, ValueError):
-            return 0.0
+            weight = float(payload)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return weight if math.isfinite(weight) and 0.0 <= weight <= 1.0 else None
 
     @staticmethod
     def _symbol_of(row: object) -> str | None:
-        if isinstance(row, dict):
-            return row.get("symbol")
-        return getattr(row, "symbol", None)
+        symbol = row.get("symbol") if isinstance(row, dict) else getattr(row, "symbol", None)
+        return normalize_watchlist_symbol(symbol) or None
 
     @staticmethod
     def _resolve_intent_action(intent: TradeIntent) -> str:

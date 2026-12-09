@@ -8,7 +8,6 @@ from ibapi.contract import Contract
 from ibapi.execution import Execution
 from ibapi.order import Order
 from ibapi.order_state import OrderState
-from ibapi.commission_report import CommissionReport
 
 from src.brokers.base_broker import BrokerOrderRequest
 from src.core.active_trade_registry import ActiveTradeRegistry
@@ -21,6 +20,7 @@ from src.execution.trade_management_engine import TradeManagementEngine
 from src.models.execution_result import ExecutionResult
 from src.core.engines.trade_lifecycle_engine import NativeRoundtripFeeObservation
 from src.ibkr.mutation_audit import snapshot as mutations
+from src.ibkr.sdk_profile import LEGACY_SDK_VERSION, require_supported_sdk
 from test_p02_observable_local_cooldown import (
     local_component, NOW, ACCOUNT, _observe, _settle,
     native_execution_client, no_external_activity, forbid_io, _reset_config,
@@ -173,8 +173,21 @@ def _execution(h, *, native_id, execution_id, side, quantity, cumulative, price,
 
 
 def _report(h, execution_id, amount):
-    report = CommissionReport(); report.execId = execution_id; report.commission = amount; report.currency = 'USD'
-    h.client.commissionReport(report)
+    if require_supported_sdk() == LEGACY_SDK_VERSION:
+        from ibapi.commission_report import CommissionReport
+
+        report = CommissionReport()
+        report.commission = amount
+        callback = h.client.commissionReport
+    else:
+        from ibapi.commission_and_fees_report import CommissionAndFeesReport
+
+        report = CommissionAndFeesReport()
+        report.commissionAndFees = amount
+        callback = h.client.commissionAndFeesReport
+    report.execId = execution_id
+    report.currency = 'USD'
+    callback(report)
     return report
 
 

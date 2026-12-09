@@ -142,6 +142,29 @@ def _context_identity(identity):
     return tuple(identity[key] for key in ("con_id", "symbol", "sec_type", "currency"))
 
 
+def validate_quote_acquisition_clock(quote: Mapping, *, assessed_at: datetime) -> None:
+    """Check that the market timestamp and receipts agree with the acquisition and decision clocks."""
+    quote_asof = _context_utc(quote["asof_utc"])
+    if quote_asof > assessed_at:
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    field_receipts = quote["field_received_at_utc"]
+    if not isinstance(field_receipts, Mapping):
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    request_started_at = quote["request_started_at_utc"]
+    request_completed_at = quote["request_completed_at_utc"]
+    started_at = _context_utc(request_started_at) if request_started_at is not None else None
+    completed_at = _context_utc(request_completed_at) if request_completed_at is not None else quote_asof
+    callback_receipts = [_context_utc(quote[name]) for name in (
+        "snapshot_completed_at_utc", "received_at_utc", "market_data_type_received_at_utc",
+    ) if quote[name] is not None]
+    callback_receipts.extend(_context_utc(value) for value in field_receipts.values())
+    market_time = _context_utc(quote["market_timestamp_utc"])
+    if (not market_time <= completed_at <= quote_asof or (started_at is not None and started_at > completed_at)
+            or any((started_at is not None and stamp < started_at) or stamp > completed_at
+                   for stamp in callback_receipts)):
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+
+
 def _benchmark_companion_volume(source, identity, window, assessed_at, history_completed):
     """Validate an independent native day-volume callback against its completed quote."""
     from src.ibkr.sdk_profile import SUPPORTED_DIAGNOSTIC_SDKS
@@ -277,13 +300,16 @@ def _completed_context_values(source, *, assessed_at, benchmark_companion=False)
             or type(quote["con_id"]) is not int or quote["con_id"] != identity[0]
             or quote["symbol"] != identity[1]):
         raise CompletedContextError("SECURITY_CONFLICT")
-    for source_identity in (history["contract_identity"], history["dispatched_contract_identity"], reference["qualified_identity"]):
-        if any(source_identity[key] is not None and source["identity"][key] is not None
-               and source_identity[key] != source["identity"][key]
-               for key in ("exchange", "primary_exchange", "trading_class", "local_symbol")):
+    source_identities = (source["identity"], history["contract_identity"],
+                         history["dispatched_contract_identity"], reference["qualified_identity"])
+    for key in ("exchange", "primary_exchange", "trading_class", "local_symbol"):
+        retained_values = {owner[key] for owner in source_identities if owner[key] is not None}
+        if len(retained_values) > 1:
             raise CompletedContextError("SECURITY_ROUTING_CONFLICT")
     spec = history["request_spec"]
     if (history["status"] != "COMPLETE_BARS" or history["end_received"] is not True
+            or history.get("error_code") is not None
+            or type(history.get("partial_count")) is not int or history["partial_count"] != 0
             or type(history["request_id"]) is not int or history["request_id"] <= 0
             or not isinstance(spec, dict) or spec.get("bar_size_setting") != "1 min"
             or spec.get("what_to_show") != "TRADES" or type(spec.get("format_date")) is not int
@@ -315,8 +341,7 @@ def _completed_context_values(source, *, assessed_at, benchmark_companion=False)
     if evidence_rejection(quote_evidence(quote["market_timestamp_utc"], quote["timestamp_source"],
                                         quote["data_quality_flags"]), now=now):
         raise CompletedContextError("QUOTE_TIME_REJECTED")
-    if not _context_utc(quote["market_timestamp_utc"]) <= _context_utc(quote["asof_utc"]) <= now:
-        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    validate_quote_acquisition_clock(quote, assessed_at=now)
     last, bid, ask = (_context_number(quote[key], positive=True) for key in ("last", "bid", "ask"))
     volume = (_benchmark_companion_volume(source, identity, window, now, completed)
               if benchmark_companion else _context_number(quote["volume"]))
@@ -581,7 +606,7 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
             derived_hash = _context_fingerprint(values)
             if derived_hash != row["expected_derived_sha256"]:
                 refuse("OFFLINE_DERIVED_CONFLICT")
-            key = (_context_identity(source["identity"]), values["completed_context_calendar"]["target_session"])
+            key = (source["reference"]["identity_key"], values["completed_context_calendar"]["target_session"])
             if key in seen:
                 refuse("OFFLINE_DUPLICATE_SESSION")
             seen.add(key)

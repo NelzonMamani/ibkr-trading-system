@@ -67,6 +67,7 @@ from src.ibkr.market_data_client import (
 from src.ibkr.read_only_guard import assert_read_only_allows
 from src.ibkr.evidence_safety import register_account, sanitize
 from src.ibkr.volume_calibration import HISTORICAL_BASIS, load_paper_volume_calibration
+from src.utils.time_utils import to_ny_time
 
 
 
@@ -2632,13 +2633,13 @@ class IbkrClient(EWrapper, EClient):
                 "tags": set(), "completed_at": None}
             if settled_usd:
                 query["settled_usd"] = True
-                query["cash_as_of_date"] = started_at.astimezone(ZoneInfo("America/New_York")).date()
+                query["cash_as_of_date"] = to_ny_time(started_at).date()
             if capital_currency is not None:
                 query["capital_currency"] = capital_currency
                 query["capital_facts"] = {}
             context["account_currency_query"] = query
         sent = cancelled = False
-        cleanup_error = None
+        cleanup_failed = False
         try:
             with self._lock:
                 if self._account_currency_query_current(req_id, query):
@@ -2687,18 +2688,22 @@ class IbkrClient(EWrapper, EClient):
                         and type(self.client_id) is int and self.client_id == client_id
                         and not self._request_id_conflicted(req_id)):
                     cancelled = True
+                    context["account_currency_cleanup_failed"] = False
                     try:
                         if settled_usd:
                             self.cancelAccountUpdatesMulti(req_id)
                         else:
                             self.cancelAccountSummary(req_id)
-                    except Exception as exc:
-                        cleanup_error = str(exc)
+                    except Exception:
+                        cleanup_failed = True
+                    finally:
+                        callback_failed = context.pop("account_currency_cleanup_failed")
+                        cleanup_failed = cleanup_failed or callback_failed
         with self._lock:
             # Recheck current scope after cleanup callbacks, without restoring
             # the retired request or renewing its completion timestamp.
             self._account_currency_query_current(req_id, query, allow_complete=True, retired=True)
-            if cleanup_error is not None or (
+            if cleanup_failed or (
                     capital_currency is not None and query["status"] == "COMPLETE" and not cancelled):
                 query["status"] = "CLEANUP_UNCONFIRMED"
             if (capital_currency is not None and query["status"] == "COMPLETE"
@@ -2710,7 +2715,7 @@ class IbkrClient(EWrapper, EClient):
                 currency=query["currency"] if complete else None,
                 completed_at=query["completed_at"] if complete else None,
                 tags=tuple(sorted(query["tags"])), cancelled=cancelled)
-            if (capital_currency is None and not settled_usd and complete and cancelled and cleanup_error is None
+            if (capital_currency is None and not settled_usd and complete and cancelled and not cleanup_failed
                     and self._request_context_by_req_id.get(req_id) is context
                     and context.get("account_currency_query") is None
                     and req_id not in self._request_type_by_req_id):
@@ -2742,8 +2747,11 @@ class IbkrClient(EWrapper, EClient):
         elif status == "COMPLETE":
             from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
             stamp = query["completed_at"]
-            age = (datetime.now(timezone.utc) - stamp).total_seconds()
-            if not 0 <= age <= get_ibkr_snapshot_max_age_seconds():
+            now = datetime.now(timezone.utc)
+            age = (now - stamp).total_seconds()
+            if query.get("settled_usd") and to_ny_time(now).date() != query["cash_as_of_date"]:
+                status = "SETTLED_CASH_DATE_CHANGED"
+            elif not 0 <= age <= get_ibkr_snapshot_max_age_seconds():
                 status = "STALE"
             else:
                 return False
@@ -2757,8 +2765,10 @@ class IbkrClient(EWrapper, EClient):
     def _capital_currency_fresh(currency):
         from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
 
-        age = (datetime.now(timezone.utc) - currency.completed_at).total_seconds()
-        return 0 <= age <= get_ibkr_snapshot_max_age_seconds()
+        now = datetime.now(timezone.utc)
+        age = (now - currency.completed_at).total_seconds()
+        return (0 <= age <= get_ibkr_snapshot_max_age_seconds()
+                and (currency.settled_cash is None or to_ny_time(now).date() == to_ny_time(currency.completed_at).date()))
 
     @staticmethod
     def _account_capital_amount(value):
@@ -4070,7 +4080,7 @@ class IbkrClient(EWrapper, EClient):
             now = datetime.now(timezone.utc)
             if query.get("settled_cash") is None:
                 query["status"] = "SETTLED_CASH_UNAVAILABLE"
-            elif now.astimezone(ZoneInfo("America/New_York")).date() != query["cash_as_of_date"]:
+            elif to_ny_time(now).date() != query["cash_as_of_date"]:
                 query["status"] = "SETTLED_CASH_DATE_CHANGED"
             else:
                 query["status"] = "COMPLETE"
@@ -4192,6 +4202,10 @@ class IbkrClient(EWrapper, EClient):
                 if currency_query is not None:
                     currency_query["status"] = "ERROR"
                     currency_query["event"].set()
+                elif "account_currency_cleanup_failed" in context:
+                    # The official SDK can report a failed cancel via error()
+                    # before returning normally to the retired request owner.
+                    context["account_currency_cleanup_failed"] = True
                 return
             unknown_market_req = int(errorCode) == 300 and reqId >= 0 and request_type is None
             if unknown_market_req:

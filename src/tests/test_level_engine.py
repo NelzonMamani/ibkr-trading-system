@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
+
+import pytest
 
 from src.core.engines.level_engine import LevelEngine
 from src.strategies.common.candles.candle_types import Candle
@@ -83,6 +86,31 @@ def test_level_engine_computes_vwap() -> None:
         6,
     )
     assert levels["vwap"] == expected
+
+
+@pytest.mark.parametrize("invalid_field", [
+    {"volume": -100.0}, {"volume": float("nan")}, {"volume": float("inf")},
+    {"volume": True}, {"volume": "invalid"}, {"close": float("nan")}, {"low": -1.0},
+    {"close": 12.0}, {"high": 1e308, "low": 1e308, "close": 1e308, "volume": 1e308},
+])
+def test_level_engine_rejects_invalid_measured_vwap_inputs(invalid_field) -> None:
+    candles = _candles()
+    candles[1] = replace(candles[1], **invalid_field)
+    levels = LevelEngine().compute_levels(
+        symbol="TEST", candles=candles, intraday_data={"session": "RTH", "last_price": 10.6},
+        premarket_data={},
+    )
+
+    assert levels["vwap"] is None
+    assert "MISSING_VWAP" in levels["missing_level_flags"]
+
+
+def test_level_engine_preserves_zero_volume_and_weighted_price() -> None:
+    candles = _candles()
+    candles[1] = replace(candles[1], volume=0.0)
+    levels = LevelEngine().compute_levels("TEST", candles, {"session": "RTH"}, {})
+    reference = LevelEngine().compute_levels("TEST", candles[:1] + candles[2:], {"session": "RTH"}, {})
+    assert levels["vwap"] == reference["vwap"]
 
 
 def test_level_engine_computes_ema_values() -> None:
