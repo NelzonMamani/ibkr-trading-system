@@ -15,6 +15,8 @@ from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.candles.functional import average_range
+from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate,
     aware_time,
@@ -36,6 +38,11 @@ _REPLAY_CHANNEL = RangeMeasurementSpec(confirmation_window_bars=3)
 @dataclass(frozen=True)
 class SupportResistanceReplayCandidate(IntradayReplayCandidate):
     """Use target_r as the minimum reward-to-risk for the range projection."""
+
+
+@dataclass(frozen=True)
+class ChannelRangeExpansionReplayCandidate(SupportResistanceReplayCandidate):
+    """Replay a direct expanding break above a completed resistance channel."""
 
 
 class SupportResistanceChannelStrategy(BaseStrategy):
@@ -120,43 +127,55 @@ class SupportResistanceChannelStrategy(BaseStrategy):
         if evidence is None or row.con_id in self._replay_entries:
             return None
         bars = contiguous_regular_bars(replay.history, window.current_open)
-        if len(bars) < _REPLAY_CHANNEL.formation_bars + 2:
+        expansion = isinstance(replay, ChannelRangeExpansionReplayCandidate)
+        if len(bars) < _REPLAY_CHANNEL.formation_bars + (1 if expansion else 2):
             return None
-        retest = bars[-1]
-        retest_end = fresh_trigger_bar_end(retest, evidence, assessed_at)
-        if retest_end is None or retest.volume <= 0:
+        current = bars[-1]
+        trigger_end = fresh_trigger_bar_end(current, evidence, assessed_at)
+        if trigger_end is None or current.volume <= 0:
             return None
 
+        if expansion:
+            baseline = bars[-(_REPLAY_CHANNEL.formation_bars + 1):-1]
+            baseline_range = average_range(baseline)
+            measured = detect_setup_family(
+                "SF_RANGE_EXPANSION", SetupContext(candles=[current], indicators={"avg_range": baseline_range}),
+            )
+            if not measured.detected or current.close <= current.open:
+                return None
         pattern = confirmed_rectangle_break(
-            self._range_pattern, bars=bars[:-1], symbol=row.symbol,
-            spread=quote.ask - quote.bid, assessed_at=retest.timestamp,
+            self._range_pattern, bars=bars if expansion else bars[:-1], symbol=row.symbol,
+            spread=quote.ask - quote.bid, assessed_at=assessed_at if expansion else current.timestamp,
         )
         if pattern is None:
             return None
 
         details = pattern.setup_metadata
         resistance = pattern.trigger_level
-        stop = retest.low
-        if (not resistance - details["boundary_tolerance"] <= stop <= resistance
-                or retest.close <= resistance or quote.bid <= resistance):
+        if current.close <= resistance or quote.bid <= resistance:
+            return None
+        stop = pattern.stop_level if expansion else current.low
+        if not expansion and not resistance - details["boundary_tolerance"] <= stop <= resistance:
             return None
         target = resistance + details["range_height"]
         if not isfinite(target) or (target - quote.ask) / (quote.ask - stop) < replay.target_r:
             return None
         self._replay_entries.add(row.con_id)
+        pattern_name = "Channel range expansion" if expansion else "Channel resistance retest"
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=pattern.confidence,
-            rationale="Measured SIM resistance break with a separate completed retest of the frozen channel.",
-            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="Channel resistance retest",
-            setup_family_id="SF_KEY_LEVEL_BREAK", trigger_id="XL_RANGE_BREAK",
-            decision_id=f"P10:{row.con_id}:{retest_end.isoformat()}",
+            rationale=f"Measured SIM {pattern_name.lower()} against the frozen channel.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=pattern_name,
+            setup_family_id="SF_RANGE_EXPANSION" if expansion else "SF_KEY_LEVEL_BREAK", trigger_id="XL_RANGE_BREAK",
+            decision_id=f"P10:{row.con_id}:{trigger_end.isoformat()}",
             stop_loss_price=stop, take_profit_price=target, invalidation_level=stop,
             setup_metadata={
                 "con_id": row.con_id,
-                "channel_branch": "LONG_ABOVE_RESISTANCE_RETEST",
+                "channel_branch": "LONG_RANGE_EXPANSION" if expansion else "LONG_ABOVE_RESISTANCE_RETEST",
+                **({"baseline_avg_range": baseline_range} if expansion else {}),
                 "formation_start_utc": details["formation_start_timestamp"].isoformat(),
-                "breakout_completed_at_utc": retest.timestamp.isoformat(),
-                "trigger_completed_at_utc": retest_end.isoformat(),
+                "breakout_completed_at_utc": (trigger_end if expansion else current.timestamp).isoformat(),
+                "trigger_completed_at_utc": trigger_end.isoformat(),
                 "channel_resistance": resistance,
                 "channel_support": pattern.stop_level,
                 "opening_cutoff_utc": window.opening_end.isoformat(),
@@ -169,13 +188,15 @@ class SupportResistanceChannelStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if (intent.strategy_name != self.name or intent.setup_family_id != "SF_KEY_LEVEL_BREAK"
+        if (intent.strategy_name != self.name or intent.setup_family_id not in {"SF_KEY_LEVEL_BREAK", "SF_RANGE_EXPANSION"}
                 or intent.trigger_id != "XL_RANGE_BREAK"):
             return None
+        expansion = intent.setup_family_id == "SF_RANGE_EXPANSION"
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
             failure_level=(intent.setup_metadata or {}).get("channel_resistance"),
-            stop_reason="REPLAY_RETEST_LOW_STOP", failure_reason="REPLAY_CHANNEL_RETEST_FAILED",
+            stop_reason="REPLAY_CHANNEL_SUPPORT_STOP" if expansion else "REPLAY_RETEST_LOW_STOP",
+            failure_reason="REPLAY_CHANNEL_RESISTANCE_LOSS" if expansion else "REPLAY_CHANNEL_RETEST_FAILED",
         )
 
     def _qualifies(self, *, symbol: str, timestamp_utc: str, session_phase: str) -> bool:
