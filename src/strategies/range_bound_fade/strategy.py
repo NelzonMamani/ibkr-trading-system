@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime
-from types import SimpleNamespace
 from typing import List
 
 from src.config.runtime_config import RunMode
 from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
+from src.strategies.common.synthetic_watchlist import first_synthetic_watchlist_symbol
 
 
 class RangeBoundFadeStrategy(BaseStrategy):
@@ -22,12 +22,6 @@ class RangeBoundFadeStrategy(BaseStrategy):
 
     def evaluate_exit_signals(self, active_trades: List, current_tick: int) -> List[ExitSignal]:
         return []
-
-    @staticmethod
-    def _candidate(entry: object) -> object:
-        if isinstance(entry, dict):
-            return SimpleNamespace(symbol=entry.get("symbol"))
-        return entry
 
     @staticmethod
     def _score(seed: str, *, scale: int = 10_000) -> float:
@@ -42,19 +36,12 @@ class RangeBoundFadeStrategy(BaseStrategy):
         except ValueError:
             return -1
 
-    def _first_symbol(self, watchlist: List[object]) -> str | None:
-        for entry in watchlist:
-            symbol = getattr(self._candidate(entry), "symbol", None)
-            if symbol:
-                return str(symbol)
-        return None
-
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
         del snapshots, session_label
         # The proxy has no market-data authority.
         if mode != RunMode.SIM:
             return []
-        symbol = self._first_symbol(watchlist)
+        symbol = first_synthetic_watchlist_symbol(watchlist)
         if not symbol:
             return []
         if not self._qualifies(symbol=symbol, timestamp_utc=timestamp_utc, session_phase=session_phase):
