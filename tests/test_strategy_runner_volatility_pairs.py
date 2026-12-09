@@ -80,9 +80,11 @@ def test_selected_strategy_refuses_missing_and_unqualified_signal(strategy_key, 
 def test_malformed_candidate_neither_emits_nor_aborts_next_candidate(strategy_key, malformed, capsys):
     invalid = {"symbol": "BAD", **USABLE[strategy_key], **malformed}
     valid = {"symbol": "NEXT", **USABLE[strategy_key]}
-    intents = _run_selected_strategy(strategy_key, RunMode.PAPER, [invalid, valid])
+    mode = RunMode.SIM if strategy_key == CONTRACTION else RunMode.PAPER
+    intents = _run_selected_strategy(strategy_key, mode, [invalid, valid])
     if strategy_key == CONTRACTION:
         assert [intent.symbol for intent in intents] == ["NEXT"]
+        assert all(intent.synthetic for intent in intents)
     else:
         assert intents == []
         out = capsys.readouterr().out
