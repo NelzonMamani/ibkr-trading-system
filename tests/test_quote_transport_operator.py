@@ -1,10 +1,12 @@
 import importlib.util
 import threading
 from datetime import datetime, timezone
+from importlib.metadata import version
 from types import SimpleNamespace as NS
 import pytest
 from ibapi.contract import Contract
 from src.core import acquisition
+from src.ibkr.sdk_profile import LEGACY_SDK_VERSION, OFFICIAL_SDK_VERSION
 
 from scripts.certification import quote_transport_diagnostic as payload
 
@@ -668,19 +670,35 @@ def test_live_volume_profile_accepts_automatic_selection_without_symbol_before_p
 
 
 def _sdk_scanner_row():
-    """Decode the scanner schema installed on the laptop, without a socket."""
+    """Decode a synthetic scanner row using the installed SDK, without a socket."""
     from ibapi.decoder import Decoder
-    from importlib.metadata import version
-    assert version('ibapi') == '9.81.1.post1'
     rows, ends = [], []
     wrapper = NS(
         scannerData=lambda req, rank, details, *rest: rows.append(NS(rank=rank, contractDetails=details)),
         scannerDataEnd=ends.append,
     )
-    fields = ['20', '3', '71', '1',  # Message, version, request and row count.
-              '0', '123', 'SYNTH', 'STK', '', '0', '', 'NASDAQ', 'USD',
-              'SYNTH', 'NASDAQ', 'NMS', '', '', '', '']
-    Decoder(wrapper, 157).processScannerDataMsg(iter(item.encode() for item in fields))
+    installed = version('ibapi')
+    if installed == OFFICIAL_SDK_VERSION:
+        from ibapi.protobuf.ScannerData_pb2 import ScannerData
+        packet = ScannerData(reqId=71)
+        element = packet.scannerDataElement.add(rank=0, marketName='NASDAQ')
+        element.contract.conId = 123
+        element.contract.symbol = 'SYNTH'
+        element.contract.secType = 'STK'
+        element.contract.exchange = 'NASDAQ'
+        element.contract.currency = 'USD'
+        element.contract.localSymbol = 'SYNTH'
+        element.contract.tradingClass = 'NMS'
+        protobuf_events = []
+        wrapper.scannerDataProtoBuf = protobuf_events.append
+        Decoder(wrapper, 226).processScannerDataMsgProtoBuf(packet.SerializeToString())
+        assert protobuf_events == [packet]
+    else:
+        assert installed == LEGACY_SDK_VERSION
+        fields = ['20', '3', '71', '1',  # Message, version, request and row count.
+                  '0', '123', 'SYNTH', 'STK', '', '0', '', 'NASDAQ', 'USD',
+                  'SYNTH', 'NASDAQ', 'NMS', '', '', '', '']
+        Decoder(wrapper, 157).processScannerDataMsg(iter(item.encode() for item in fields))
     assert ends == [71] and len(rows) == 1
     assert rows[0].contractDetails.contract.primaryExchange == ''
     return rows[0]
@@ -713,13 +731,15 @@ def test_auto_volume_qualifies_real_sdk_scanner_contract_before_live_quote(monke
     f.reqMktData = quote
     def evidence(ticker):
         now = datetime.now(timezone.utc).isoformat()
+        sdk_version = version('ibapi')
         return {
-            'source': 'IBKR_NATIVE_TICK_SIZE', 'sdk_distribution': '9.81.1.post1',
+            'source': 'IBKR_NATIVE_TICK_SIZE', 'sdk_distribution': sdk_version,
             'session_basis': 'IBKR_CURRENT_TRADING_DAY_CUMULATIVE',
             'security_type': ticker.contract.secType, 'currency': ticker.contract.currency,
             'primary_exchange': ticker.contract.primaryExchange, 'symbol': ticker.contract.symbol,
             'market_data_status': 'LIVE', 'tick_type': 8, 'con_id': ticker.contract.conId,
-            'client_id': 71, 'server_version': 157, 'connection_epoch': 0, 'request_id': 1,
+            'client_id': 71, 'server_version': 226 if sdk_version == OFFICIAL_SDK_VERSION else 157,
+            'connection_epoch': 0, 'request_id': 1,
             'market_timestamp_utc': now, 'received_at_utc': now, 'raw_value': 39018, 'unit': 'UNKNOWN',
         }
     f.snapshot_volume_evidence = evidence
