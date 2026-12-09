@@ -127,7 +127,8 @@ def _require_state_files(state):
     order_id_error = "PAPER_RELEASE_ORDER_ID_STATE_INVALID"
     reserved_id = _read_state_json(order_id, order_id_error).get("last_reserved_order_id")
     try:
-        if type(reserved_id) not in {int, str} or int(reserved_id) <= 0:
+        # A later reservation advances this value and must fit the native signed 32-bit ID.
+        if type(reserved_id) not in {int, str} or not 0 < int(reserved_id) < 2**31 - 1:
             raise ValueError
     except ValueError:
         raise _ReleaseInputError(order_id_error) from None
