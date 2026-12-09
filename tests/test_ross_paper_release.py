@@ -617,6 +617,77 @@ def test_laptop_preflight_rejects_unattested_sdk_before_broker_import(monkeypatc
         operator.require_calibrated_sdk({"sdk_distribution": "10.50.2"})
 
 
+def _volume_witness_record():
+    captured_at = "2026-11-25T10:59:59+00:00"
+    native_scope = {"con_id": 123, "client_id": 71, "connection_epoch": 1, "server_version": 226}
+    return {
+        "schema": "ROSS_IBKR_EXACT_CONTRACT_VOLUME_V2",
+        "probe": {
+            "watchlist": dict(native_scope, source="IBKR_NATIVE_TICK_SIZE", sdk_distribution="10.50.2",
+                              session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE", security_type="STK",
+                              currency="USD", primary_exchange="NASDAQ", market_data_status="LIVE",
+                              tick_type=8, request_id=1000, symbol="TEST", raw_value=1200000,
+                              market_timestamp_utc=captured_at, received_at_utc=captured_at),
+            "history": dict(native_scope, basis="IBKR_RTH_TRADES_DAILY", end_received=True,
+                            completed_at_utc=captured_at, bars=[["20261124", 400000]]),
+        },
+        "comparison": {"tws_build": "10.50.2", "con_id": 123, "watchlist_observed_at": captured_at,
+                       "watchlist_shares": 1200000, "historical_bar_date": "20261124",
+                       "historical_bar_shares": 400000, "watchlist_shares_setting": True,
+                       "historical_shares_setting": True},
+    }
+
+
+@pytest.mark.parametrize(("fault", "gate"), [
+    ("boolean_epoch", "HISTORICAL_PROBE_UNVERIFIED"),
+    ("float_contract", "HISTORICAL_PROBE_UNVERIFIED"),
+    ("impossible_date", "HISTORICAL_COMPARISON_DATE"),
+    ("duplicate_contract", "CALIBRATION_FORMAT"),
+    ("nested_json", "CALIBRATION_FORMAT"),
+    ("missing_symbol", "WATCHLIST_COMPARISON_MISMATCH"),
+    ("blank_symbol", "WATCHLIST_COMPARISON_MISMATCH"),
+    ("untyped_sdk", "WATCHLIST_COMPARISON_MISMATCH"),
+    ("untyped_primary_exchange", "WATCHLIST_COMPARISON_MISMATCH"),
+])
+def test_offline_preflight_refuses_ambiguous_volume_witness(tmp_path, monkeypatch, fault, gate):
+    now = datetime(2026, 11, 25, 11, tzinfo=timezone.utc)
+    monkeypatch.setattr(release_operator, "datetime", SimpleNamespace(now=lambda tz: now))
+    monkeypatch.setattr(release_operator, "_verified_sdk", lambda: "10.50.2")
+    monkeypatch.setattr(release_operator, "runtime_inventory", lambda **_: {"completed": True, "runtimes": []})
+
+    record = _volume_witness_record()
+    history = record["probe"]["history"]
+    watchlist = record["probe"]["watchlist"]
+    if fault == "boolean_epoch":
+        history["connection_epoch"] = True
+    elif fault == "float_contract":
+        history["con_id"] = 123.0
+    elif fault == "impossible_date":
+        record["comparison"]["historical_bar_date"] = "20261100"
+        history["bars"][0][0] = "20261100"
+    elif fault == "missing_symbol":
+        del watchlist["symbol"]
+    elif fault == "blank_symbol":
+        watchlist["symbol"] = " "
+    elif fault == "untyped_sdk":
+        watchlist["sdk_distribution"] = ["10.50.2"]
+    elif fault == "untyped_primary_exchange":
+        watchlist["primary_exchange"] = ["NASDAQ"]
+    payload = json.dumps(record)
+    if fault == "duplicate_contract":
+        payload = payload.replace('"con_id": 123', '"con_id": 999, "con_id": 123', 1)
+    elif fault == "nested_json":
+        payload = "[" * 2000 + payload + "]" * 2000
+    witness = tmp_path / "volume-witness.json"
+    witness.write_text(payload, encoding="utf-8")
+
+    report = release_operator._check_only(tmp_path, None, None, witness, None)
+
+    assert report["checks"]["current_volume_witness"] == f"PAPER_RELEASE_VOLUME_{gate}"
+    assert report["paper_ready"] is False
+    assert witness.read_text(encoding="utf-8") == payload
+
+
 @pytest.mark.parametrize(("planned_start", "opening_status", "private_evidence"), [
     ("2026-11-27T15:08:59+00:00", "VERIFIED_FOR_PLAN", False),
     ("2026-11-27T15:09:00+00:00", "PAPER_RELEASE_REVIEWED_OPENING_ENVELOPE_REQUIRED", False),
@@ -669,24 +740,7 @@ def test_offline_preflight_checks_inputs_before_opening_without_mutation(
             "quantity": 1, "max_limit_price": "20", "max_fee": "0.35",
             "valid_until_utc": "2026-11-30T22:00:00Z", "broker_reference": "private test fixture",
         }), encoding="utf-8")
-        captured_at = "2026-11-25T10:59:59+00:00"
-        native_scope = {"con_id": 123, "client_id": 71, "connection_epoch": 0, "server_version": 226}
-        (state / "volume-witness.json").write_text(json.dumps({
-            "schema": "ROSS_IBKR_EXACT_CONTRACT_VOLUME_V2",
-            "probe": {
-                "watchlist": dict(native_scope, source="IBKR_NATIVE_TICK_SIZE", sdk_distribution="10.50.2",
-                                  session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE", security_type="STK",
-                                  currency="USD", primary_exchange="NASDAQ", market_data_status="LIVE",
-                                  tick_type=8, request_id=1000, symbol="TEST", raw_value=1200000,
-                                  market_timestamp_utc=captured_at, received_at_utc=captured_at),
-                "history": dict(native_scope, basis="IBKR_RTH_TRADES_DAILY", end_received=True,
-                                completed_at_utc=captured_at, bars=[["20261124", 400000]]),
-            },
-            "comparison": {"tws_build": "10.50.2", "con_id": 123, "watchlist_observed_at": captured_at,
-                           "watchlist_shares": 1200000, "historical_bar_date": "20261124",
-                           "historical_bar_shares": 400000, "watchlist_shares_setting": True,
-                           "historical_shares_setting": True},
-        }), encoding="utf-8")
+        (state / "volume-witness.json").write_text(json.dumps(_volume_witness_record()), encoding="utf-8")
     original_files = sorted(tmp_path.rglob("*"))
     before = dict(os.environ)
     monkeypatch.setattr(sys, "argv", ["operator", "--check-only", "--state", str(state),
