@@ -28,8 +28,10 @@ def evaluate_momentum_reclaim_trigger(pattern_result, inputs):
     trigger_level = _safe_float(payload.get("trigger_level"))
     invalidation_level = _safe_float(payload.get("invalidation_level")) or _safe_float(payload.get("stop_level"))
 
+    family = payload.get("setup_family_id")
+    standalone_vwap = family == "SF_VWAP_RECLAIM"
     base = {
-        "trigger_type": ("XL_VWAP_RECLAIM" if payload.get("setup_family_id") == "VWAP_RECLAIM"
+        "trigger_type": ("XL_VWAP_RECLAIM" if family in ("VWAP_RECLAIM", "SF_VWAP_RECLAIM")
                          else "XL_MOMENTUM_RECLAIM"),
         "trigger_price_reference": trigger_level,
         "invalidation_price_reference": invalidation_level,
@@ -79,7 +81,8 @@ def evaluate_momentum_reclaim_trigger(pattern_result, inputs):
             "trigger_reason": "missing_price_fields",
         }
 
-    crossed_reclaim = prev_close <= trigger_level and last_close > trigger_level
+    previous_below = prev_close < trigger_level if standalone_vwap else prev_close <= trigger_level
+    crossed_reclaim = previous_below and last_close > trigger_level
     continuation_confirmed = last_close >= last_open or last_high >= trigger_level
     fired = crossed_reclaim and continuation_confirmed
     reason = "momentum_reclaim_confirmed" if fired else "awaiting_reclaim_confirmation"

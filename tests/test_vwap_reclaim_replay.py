@@ -42,7 +42,7 @@ def test_vwap_reclaim_runner_replays_risk_owned_fill_protection_and_exit(measure
     replay, quote, now = measured_reclaim
     runner = StrategyRunner()
     intent, = _dispatch(runner, replay, quote, now)
-    assert intent.synthetic and intent.setup_family_id == "VWAP_RECLAIM"
+    assert intent.synthetic and intent.setup_family_id == "SF_VWAP_RECLAIM"
     assert intent.trigger_id == "XL_VWAP_RECLAIM" and intent.stop_loss_price == 10.20
     assert intent.setup_metadata["vwap"] == pytest.approx(10.311667)
     assert intent.take_profit_price == pytest.approx(10.83)
@@ -250,3 +250,24 @@ def test_p06_replay_requires_literal_integer_contract_on_dispatched_history(meas
     quote = replace(quote, con_id=1)
     assert not _dispatch(StrategyRunner(), malformed, quote, now)
     assert _dispatch(StrategyRunner(), valid, quote, now)[0].trigger_id == "XL_VWAP_RECLAIM"
+
+
+@pytest.mark.parametrize("fault", ["flush_only_touches_vwap", "no_flush_trades", "ordinary_participation",
+                                  "reclaim_no_longer_latest", "last_trade_precedes_reclaim_close"])
+def test_vwap_reclaim_requires_current_dislocation_and_participation(measured_reclaim, fault):
+    entry, quote, now = measured_reclaim
+    first, flush, reclaim = entry.history.bars
+    if fault == "flush_only_touches_vwap":
+        first = replace(first, high=10.40, low=10.20, close=10.30)
+        flush = replace(flush, high=10.40, low=10.20, close=10.30)
+    if fault == "no_flush_trades":
+        flush = replace(flush, volume=0)
+    if fault == "ordinary_participation":
+        reclaim = replace(reclaim, volume=1000)
+    if fault == "reclaim_no_longer_latest":
+        now += timedelta(minutes=2)
+        quote = replace(quote, asof_utc=now, market_timestamp_utc=now - timedelta(seconds=1))
+    if fault == "last_trade_precedes_reclaim_close":
+        quote = replace(quote, market_timestamp_utc=reclaim.timestamp + timedelta(seconds=59))
+    entry = replace(entry, history=replace(entry.history, bars=(first, flush, reclaim)))
+    assert not _dispatch(StrategyRunner(), entry, quote, now)
