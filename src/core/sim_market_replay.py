@@ -57,6 +57,11 @@ class SimReplayTrade:
     remaining: int
     state: PositionState
     exit_reason: str | None
+    entry_fill_price: Decimal | None = None
+    entry_filled_at: datetime | None = None
+    exit_fill_price: Decimal | None = None
+    exit_filled_at: datetime | None = None
+    gross_realised_pnl: Decimal | None = None
 
 
 @dataclass
@@ -72,15 +77,21 @@ class _OwnedReplay:
     exit_reason: str | None = None
     closed_on: date | None = None
     realised_pnl: Decimal = Decimal(0)
+    exit_fill_price: Decimal | None = None
+    exit_filled_at: datetime | None = None
 
     def receipt(self, post_fill: PostFillLifecycleEngine) -> SimReplayTrade:
         managed = post_fill.get_trade(self.intent.decision_id)
         working_protection = managed.stop.quantity if self.position.current_size and managed and managed.stop else 0
+        entry_price = Decimal(str(managed.avg_fill_price)) if managed is not None and self.entry_filled else None
         return SimReplayTrade(
             self.intent.decision_id, self.intent.setup_family_id, self.intent.trigger_id,
             self.position.strategy_owner, self.contract_id, self.entry_filled,
             self.initial_protection, working_protection, self.expired_entry_quantity,
             self.position.current_size, self.position.state, self.exit_reason,
+            entry_fill_price=entry_price, entry_filled_at=self.entered_at if entry_price is not None else None,
+            exit_fill_price=self.exit_fill_price, exit_filled_at=self.exit_filled_at,
+            gross_realised_pnl=self.realised_pnl if self.exit_filled_at is not None else None,
         )
 
 
@@ -213,6 +224,8 @@ def _manage_trade(trade, cycle, exit_decision, positions, post_fill):
     trade.exit_reason = reason
     trade.closed_on = to_ny_time(cycle.assessed_at).date()
     trade.realised_pnl = round(Decimal(str(closed["realized_pnl"])), 2)
+    trade.exit_fill_price = Decimal(str(fill_price))
+    trade.exit_filled_at = cycle.assessed_at
 
 
 def _risk_exposure(

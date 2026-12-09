@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta
+from decimal import Decimal
 import json
 
 import pytest
@@ -41,6 +42,7 @@ def test_zero_fill_waits_for_cutoff_and_retires_without_protection(measured_open
     assert pending.decision_id == decision_id
     assert pending.state == PositionState.PENDING_ENTRY
     assert pending.entry_filled == pending.initial_protection == pending.remaining == 0
+    assert pending.entry_fill_price is None and pending.entry_filled_at is None
 
     cutoff = datetime.fromisoformat("2026-11-13T15:30:00+00:00")
     before = SimMarketCycle(cutoff - timedelta(seconds=1), "RTH", "RTH_OPEN")
@@ -50,12 +52,14 @@ def test_zero_fill_waits_for_cutoff_and_retires_without_protection(measured_open
     assert rejected.entry_filled == rejected.initial_protection == rejected.remaining == 0
     assert rejected.exit_reason == "SIM_ENTRY_EXPIRED_UNFILLED"
     assert rejected.expired_entry_quantity == 4 and rejected.working_protection == 0
+    assert rejected.exit_fill_price is None and rejected.exit_filled_at is None
+    assert rejected.gross_realised_pnl is None
 
 
 @pytest.mark.parametrize("filled", [1, 2, 4])
 def test_only_owned_sim_fill_is_protected_then_closed(measured_opening, filled):
     decision_id, entry = _opening_order(measured_opening, fill=filled)
-    replay, _, now = measured_opening
+    replay, quote, now = measured_opening
     contract_id = replay.candidate.con_id
     bar = Candle(10.40, 10.45, 10.25, 10.28, 1200, now + timedelta(minutes=1))
     forming = SimMarketCycle(bar.timestamp, "RTH", "RTH_OPEN",
@@ -71,6 +75,8 @@ def test_only_owned_sim_fill_is_protected_then_closed(measured_opening, filled):
     assert held.strategy_owner == "OpeningDriveStrategy"
     assert held.entry_filled == held.initial_protection == held.remaining == filled
     assert held.state == (PositionState.OPEN if filled == 4 else PositionState.PARTIALLY_FILLED)
+    assert held.entry_fill_price == Decimal(str(quote.ask)) and held.entry_filled_at == now
+    assert held.exit_fill_price is None and held.exit_filled_at is None and held.gross_realised_pnl is None
 
     valid = replace(wrong_decision, assessed_at=at_close + timedelta(seconds=2),
                     exit_bars={decision_id: SimReplayExitBar(contract_id, bar)})
@@ -78,6 +84,9 @@ def test_only_owned_sim_fill_is_protected_then_closed(measured_opening, filled):
     assert closed.decision_id == held.decision_id and closed.contract_id == contract_id
     assert closed.state == PositionState.CLOSED and closed.remaining == 0
     assert closed.initial_protection == filled and closed.exit_reason == "REPLAY_RANGE_FAILURE"
+    assert (closed.entry_fill_price, closed.entry_filled_at) == (held.entry_fill_price, held.entry_filled_at)
+    assert closed.exit_fill_price == Decimal("10.28") and closed.exit_filled_at == valid.assessed_at
+    assert closed.gross_realised_pnl == Decimal("-0.13") * filled
 
 
 def test_power_hour_uses_early_exchange_close_in_shared_replay(measured_opening, monkeypatch):
@@ -167,6 +176,7 @@ def test_later_pending_fill_is_decision_bound_and_protected_once(measured_openin
     held, = _run([entry, foreign, other_decision, valid, duplicate, prefill_bar])
     assert held.remaining == held.entry_filled == held.initial_protection == quantity
     assert held.state == (PositionState.PARTIALLY_FILLED if quantity == 2 else PositionState.OPEN)
+    assert held.entry_fill_price == Decimal("10.40") and held.entry_filled_at == at_fill
 
     postfill_bar = replace(before_fill, timestamp=at_fill + timedelta(minutes=1))
     end = replace(prefill_bar, assessed_at=postfill_bar.timestamp + timedelta(minutes=1),
