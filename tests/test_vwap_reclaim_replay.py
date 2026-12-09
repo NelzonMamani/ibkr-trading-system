@@ -94,6 +94,21 @@ def test_vwap_reclaim_measured_evidence_stays_in_sim(measured_reclaim, mode):
     assert not _dispatch(StrategyRunner(), entry, quote, now, mode=mode)
 
 
+@pytest.mark.parametrize("contradiction", [
+    pytest.param({"error_code": 162}, id="historical-request-error"),
+    pytest.param({"partial_count": 2}, id="partial-bars"),
+    pytest.param({"partial_count": False}, id="noninteger-partial-count"),
+])
+def test_completed_history_cannot_also_report_request_failure(measured_reclaim, contradiction):
+    replay, quote, now = measured_reclaim
+    invalid = replace(replay, history=replace(replay.history, **contradiction))
+    runner = StrategyRunner()
+
+    assert _dispatch(runner, invalid, quote, now) == []
+    intent, = _dispatch(runner, replay, quote, now)
+    assert intent.trigger_id == "XL_VWAP_RECLAIM" and intent.synthetic
+
+
 @pytest.mark.parametrize("field", ["reference_price", "rvol", "target_r", "ask"])
 def test_out_of_range_measurement_is_refused_before_consuming_the_replay(measured_reclaim, field):
     replay, quote, now = measured_reclaim
