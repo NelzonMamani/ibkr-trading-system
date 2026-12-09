@@ -29,7 +29,8 @@ def evaluate_momentum_reclaim_trigger(pattern_result, inputs):
     invalidation_level = _safe_float(payload.get("invalidation_level")) or _safe_float(payload.get("stop_level"))
 
     base = {
-        "trigger_type": "XL_MOMENTUM_RECLAIM",
+        "trigger_type": ("XL_VWAP_RECLAIM" if payload.get("setup_family_id") == "VWAP_RECLAIM"
+                         else "XL_MOMENTUM_RECLAIM"),
         "trigger_price_reference": trigger_level,
         "invalidation_price_reference": invalidation_level,
     }

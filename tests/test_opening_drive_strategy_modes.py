@@ -54,16 +54,20 @@ def test_runner_distinguishes_the_opening_drive_simulation(mode: RunMode) -> Non
         set_config_overrides(None)
 
 
-@pytest.fixture
-def measured_opening(monkeypatch):
+def configure_measured_replay(monkeypatch, strategy_key):
     monkeypatch.setenv("TRADING_DEFAULT_CAPITAL", "1000")
     set_config_overrides({
-        "SELECTED_STRATEGY": "opening_drive", "RUN_MODE": "SIM", "LIVE_EXECUTION_PROBE_MODE": False,
+        "SELECTED_STRATEGY": strategy_key, "RUN_MODE": "SIM", "LIVE_EXECUTION_PROBE_MODE": False,
         "MARKET_SESSION_COVERAGE": json.dumps(receipt("2026-11-12", "2026-11-13")),
         "SESSION_PHASE_OVERRIDE": "", "RISK_PROFILE": "NORMAL",
         "RISK_MAX_POSITION_SIZE": 4,
         "FORCE_RISK_APPROVAL_FOR_TRADE_READY": False, "FORCE_EXECUTION_ON_TRADE_READY": False,
     })
+
+
+@pytest.fixture
+def measured_opening(monkeypatch):
+    configure_measured_replay(monkeypatch, "opening_drive")
     opened = datetime(2026, 11, 13, 14, 30, tzinfo=timezone.utc)
     acquired = opened + timedelta(minutes=6, seconds=2)
     bars = tuple(
@@ -300,6 +304,16 @@ def test_measured_opening_drive_replay_exit_uses_post_fill_completed_bar(measure
     bar = Candle(10.40, high, low, 10.40, 1200, begun)
     assert runner.strategies[0].replay_exit_reason(intent, bar=bar, assessed_at=begun + timedelta(minutes=1),
                                                    filled_at=filled_at) == expected
+
+
+def test_p05_trade_must_follow_the_opening_break_bar_close(measured_opening):
+    entry, quote, now = measured_opening
+    bar_end = entry.history.bars[-1].timestamp + timedelta(minutes=1)
+    for trade_time, accepted in (
+        (bar_end - timedelta(microseconds=1), False), (bar_end, True),
+    ):
+        snapshot = replace(quote, market_timestamp_utc=trade_time)
+        assert bool(_run_replay(StrategyRunner(), entry, snapshot, now)) is accepted
 
 
 @pytest.mark.parametrize("stop_event", ["trigger_touches_floor", "prior_bar_breaches_floor"])

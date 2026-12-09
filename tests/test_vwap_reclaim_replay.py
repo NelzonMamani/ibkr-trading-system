@@ -1,0 +1,252 @@
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from src.config.runtime_config import RunMode
+from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycle, PositionLifecycleEngine, PositionState
+from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
+from src.risk.risk_engine import RiskEngine
+from src.strategy.strategy_runner import StrategyRunner
+from src.strategies.common.candles.candle_types import Candle
+from src.strategies.vwap_reclaim.strategy import VwapReclaimReplayCandidate
+from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
+
+
+@pytest.fixture
+def measured_reclaim(measured_opening, monkeypatch):
+    opening, quote, _ = measured_opening
+    configure_measured_replay(monkeypatch, "vwap_reclaim")
+    start = opening.history.bars[0].timestamp
+    bars = (
+        Candle(10.35, 10.40, 10.30, 10.38, 1000, start),
+        Candle(10.36, 10.37, 10.20, 10.22, 1000, start + timedelta(minutes=1)),
+        Candle(10.25, 10.45, 10.23, 10.40, 2000, start + timedelta(minutes=2)),
+    )
+    now = start + timedelta(minutes=3, seconds=2)
+    history = replace(opening.history, bars=bars,
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=now.isoformat())
+    quote = replace(quote, asof_utc=now, market_timestamp_utc=now - timedelta(seconds=1))
+    return VwapReclaimReplayCandidate(opening.candidate, history, 2.0, timedelta(minutes=5)), quote, now
+
+
+def _dispatch(runner, entry, quote, now, *, mode=RunMode.SIM):
+    return runner.process(strategy_key="vwap_reclaim", watchlist=[entry], snapshots={entry.symbol: quote},
+                          session_label="RTH", timestamp_utc=now.isoformat(),
+                          mode=mode, session_phase="RTH_OPEN")
+
+
+@pytest.mark.parametrize("quantity", [1, 4])
+def test_vwap_reclaim_runner_replays_risk_owned_fill_protection_and_exit(measured_reclaim, quantity):
+    replay, quote, now = measured_reclaim
+    runner = StrategyRunner()
+    intent, = _dispatch(runner, replay, quote, now)
+    assert intent.synthetic and intent.setup_family_id == "VWAP_RECLAIM"
+    assert intent.trigger_id == "XL_VWAP_RECLAIM" and intent.stop_loss_price == 10.20
+    assert intent.setup_metadata["vwap"] == pytest.approx(10.311667)
+    assert intent.take_profit_price == pytest.approx(10.83)
+    assert not _dispatch(runner, replay, quote, now)
+
+    risk = RiskEngine()
+    normal = risk.evaluate_trade_intent(intent)
+    decision = risk.assess_simulated_trade_intent(intent, assessed_at=now)
+    assert not normal.allowed and normal.execution_blocked
+    assert decision.qualified and decision.max_simulated_quantity >= quantity
+
+    positions = PositionLifecycleEngine()
+    position = PositionLifecycle(symbol=intent.symbol, trader_type=intent.trader_type)
+    assert positions.apply_intent(
+        position, LifecycleIntent.OPEN, run_mode=RunMode.SIM, requested_quantity=quantity,
+        strategy_owner=intent.strategy_name, stop_loss_price=intent.stop_loss_price,
+        reason="Measured P06 replay", risk_approved=decision.qualified,
+    ).accepted
+    filled = position.current_size
+    assert filled == (1 if quantity == 1 else 2)
+    management = PostFillLifecycleEngine(run_mode="SIM")
+    protection = management.activate_trade_management_after_fill(
+        trade_id=intent.decision_id, symbol=intent.symbol, side=intent.direction, strategy_id=intent.strategy_name,
+        intended_qty=quantity, filled_qty=filled, avg_fill_price=quote.ask, preserve_selected_protection=True,
+        stop_loss_price=intent.stop_loss_price, take_profit_price=intent.take_profit_price,
+    )
+    assert protection["success"]
+    stop = protection["installed_stop_metadata"]
+    assert stop["quantity"] == filled and stop["trigger_price"] == 10.20
+    assert stop["broker_order_id"] is None
+
+    bar = Candle(10.38, 10.41, 10.25, 10.28, 1300, now + timedelta(minutes=1))
+    assessed = bar.timestamp + timedelta(minutes=1)
+    strategy = runner.strategies[0]
+    assert strategy.replay_exit_reason(intent, bar=bar, assessed_at=bar.timestamp, filled_at=now) is None
+    reason = strategy.replay_exit_reason(intent, bar=bar, assessed_at=assessed, filled_at=now)
+    assert reason == "REPLAY_VWAP_LOSS"
+    assert management.record_exit_fill(trade_id=intent.decision_id, fill_price=bar.close,
+                                       fill_time=assessed.isoformat(), actual_qty=filled, reason=reason)["success"]
+    assert management.get_trade(intent.decision_id).filled_qty == 0
+    assert positions.apply_intent(position, LifecycleIntent.FULL_EXIT, run_mode=RunMode.SIM,
+                                  requested_quantity=filled, reason=reason).accepted
+    assert position.state == PositionState.CLOSED and position.current_size == 0
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_vwap_reclaim_measured_evidence_stays_in_sim(measured_reclaim, mode):
+    entry, quote, now = measured_reclaim
+    assert not _dispatch(StrategyRunner(), entry, quote, now, mode=mode)
+
+
+@pytest.mark.parametrize("contradiction", [
+    pytest.param({"error_code": 162}, id="historical-request-error"),
+    pytest.param({"partial_count": 2}, id="partial-bars"),
+    pytest.param({"partial_count": False}, id="noninteger-partial-count"),
+])
+def test_completed_history_cannot_also_report_request_failure(measured_reclaim, contradiction):
+    replay, quote, now = measured_reclaim
+    invalid = replace(replay, history=replace(replay.history, **contradiction))
+    runner = StrategyRunner()
+
+    assert _dispatch(runner, invalid, quote, now) == []
+    intent, = _dispatch(runner, replay, quote, now)
+    assert intent.trigger_id == "XL_VWAP_RECLAIM" and intent.synthetic
+
+
+@pytest.mark.parametrize("field", ["reference_price", "rvol", "target_r", "ask"])
+def test_out_of_range_measurement_is_refused_before_consuming_the_replay(measured_reclaim, field):
+    replay, quote, now = measured_reclaim
+    runner = StrategyRunner()
+    oversized = 10**400
+    invalid_replay, invalid_quote = replay, quote
+    if field in {"reference_price", "rvol"}:
+        invalid_replay = replace(replay, candidate=replace(replay.candidate, **{field: oversized}))
+    elif field == "target_r":
+        invalid_replay = replace(replay, target_r=oversized)
+    else:
+        invalid_quote = replace(quote, ask=oversized)
+
+    assert not _dispatch(runner, invalid_replay, invalid_quote, now)
+    assert len(_dispatch(runner, replay, quote, now)) == 1
+
+
+@pytest.mark.parametrize("fault", ["no_reclaim", "missing_anchor", "forming", "volume", "stale", "foreign",
+                                  "unconfirmed_quote", "misordered_history"])
+def test_vwap_reclaim_refuses_bad_evidence_without_scaffold_fallback(measured_reclaim, fault):
+    entry, quote, now = measured_reclaim
+    first, sweep, reclaim = entry.history.bars
+    if fault == "no_reclaim":
+        reclaim = replace(reclaim, close=10.31)
+    if fault == "missing_anchor":
+        first = replace(first, timestamp=first.timestamp - timedelta(minutes=1))
+    if fault == "forming":
+        reclaim = replace(reclaim, timestamp=now)
+    if fault == "volume":
+        reclaim = replace(reclaim, volume=100)
+    if fault == "stale":
+        quote = replace(quote, market_timestamp_utc=now - timedelta(minutes=5))
+    if fault == "foreign":
+        quote = replace(quote, con_id=entry.candidate.con_id + 1)
+    if fault == "unconfirmed_quote":
+        quote = replace(quote, snapshot_complete="false")
+    if fault == "misordered_history":
+        entry = replace(entry, history=replace(entry.history,
+                                               request_dispatched_at_utc=(now + timedelta(seconds=1)).isoformat()))
+    entry = replace(entry, history=replace(entry.history, bars=(first, sweep, reclaim)))
+    assert not _dispatch(StrategyRunner(), entry, quote, now)
+
+
+def test_a_measured_p05_candidate_cannot_fall_back_to_p06_symbol_proxy(measured_opening, monkeypatch):
+    opening, quote, now = measured_opening
+    configure_measured_replay(monkeypatch, "vwap_reclaim")
+    assert not _dispatch(StrategyRunner(), opening, quote, now)
+
+
+@pytest.mark.parametrize("symbol", [123, True, ["TEST"], "  "], ids=["integer", "bool", "list", "blank"])
+def test_measured_reclaim_refuses_invalid_symbol_without_losing_the_next_row(measured_reclaim, symbol):
+    valid, quote, now = measured_reclaim
+    identity = replace(valid.history.contract_identity, symbol=symbol)
+    malformed = replace(
+        valid, candidate=replace(valid.candidate, symbol=symbol),
+        history=replace(valid.history, contract_identity=identity, dispatched_contract_identity=identity),
+    )
+    snapshots = {valid.symbol: quote}
+    if not isinstance(symbol, list):
+        snapshots[symbol] = replace(quote, symbol=symbol)
+    result = StrategyRunner().process(
+        strategy_key="vwap_reclaim", watchlist=[malformed, valid], snapshots=snapshots,
+        session_label="RTH", timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    assert [intent.symbol for intent in result] == [valid.symbol]
+
+
+@pytest.mark.parametrize("fault", ["candidate", "identity", "dispatch_identity", "request", "format", "end"])
+def test_measured_reclaim_rejects_malformed_receipts_and_preserves_next_row(measured_reclaim, fault):
+    valid, quote, now = measured_reclaim
+    history = valid.history
+    candidate = valid.candidate
+    if fault == "candidate":
+        from types import SimpleNamespace
+        candidate = SimpleNamespace(symbol=valid.symbol)
+    elif fault == "identity":
+        identity = {"symbol": valid.symbol, "con_id": candidate.con_id}
+        history = replace(history, contract_identity=identity, dispatched_contract_identity=identity)
+    elif fault == "dispatch_identity":
+        history = replace(history, dispatched_contract_identity={"con_id": candidate.con_id})
+    elif fault == "request":
+        history = replace(history, request_spec={"bar_size_setting": "1 min", "what_to_show": "TRADES"})
+    elif fault == "format":
+        history = replace(history, request_spec=replace(history.request_spec, format_date=2.0))
+    else:
+        history = replace(history, end_received="False")
+    malformed = replace(valid, candidate=candidate, history=history)
+    assert not _dispatch(StrategyRunner(), malformed, quote, now)
+    returned = StrategyRunner().process(
+        strategy_key="vwap_reclaim", watchlist=[malformed, valid], snapshots={valid.symbol: quote},
+        session_label="RTH", timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    assert len(returned) == 1
+    assert returned[0].trigger_id == "XL_VWAP_RECLAIM"
+
+
+@pytest.mark.parametrize(("fault", "admitted"), [
+    ("request_before_trade", False), ("request_started_late", False),
+    ("field_received_late", False), ("malformed_field_receipts", False),
+    ("matching_callback_boundaries", True),
+])
+def test_p06_replay_checks_optional_owned_quote_receipt_times(measured_reclaim, fault, admitted):
+    replay, quote, now = measured_reclaim
+    if fault == "request_before_trade":
+        quote = replace(quote, request_completed_at_utc=now - timedelta(seconds=2))
+    elif fault == "request_started_late":
+        quote = replace(quote, request_started_at_utc=now + timedelta(seconds=1))
+    elif fault == "field_received_late":
+        quote = replace(quote, field_received_at_utc={"bid": now + timedelta(seconds=1)})
+    elif fault == "malformed_field_receipts":
+        quote = replace(quote, field_received_at_utc=["unverified"])
+    else:
+        quote = replace(
+            quote, request_started_at_utc=now - timedelta(seconds=2), request_completed_at_utc=now,
+            field_received_at_utc={"bid": now, "ask": now},
+        )
+    assert bool(_dispatch(StrategyRunner(), replay, quote, now)) is admitted
+
+
+def test_p06_trade_must_follow_the_reclaim_bar_close(measured_reclaim):
+    entry, quote, now = measured_reclaim
+    bar_end = entry.history.bars[-1].timestamp + timedelta(minutes=1)
+    for trade_time, accepted in (
+        (bar_end - timedelta(microseconds=1), False), (bar_end, True),
+    ):
+        snapshot = replace(quote, market_timestamp_utc=trade_time)
+        assert bool(_dispatch(StrategyRunner(), entry, snapshot, now)) is accepted
+
+
+@pytest.mark.parametrize("alias", [1.0, True])
+def test_p06_replay_requires_literal_integer_contract_on_dispatched_history(measured_reclaim, alias):
+    entry, quote, now = measured_reclaim
+    contract = replace(entry.history.contract_identity, con_id=1)
+    malformed_contract = replace(contract, con_id=alias)
+    valid = replace(entry, candidate=replace(entry.candidate, con_id=1),
+                    history=replace(entry.history, contract_identity=contract,
+                                    dispatched_contract_identity=contract))
+    malformed = replace(valid, history=replace(valid.history, dispatched_contract_identity=malformed_contract))
+    quote = replace(quote, con_id=1)
+    assert not _dispatch(StrategyRunner(), malformed, quote, now)
+    assert _dispatch(StrategyRunner(), valid, quote, now)[0].trigger_id == "XL_VWAP_RECLAIM"

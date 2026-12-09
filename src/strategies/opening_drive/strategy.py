@@ -6,50 +6,25 @@ import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import isfinite
-from numbers import Real
 from types import SimpleNamespace
 from typing import List
 
 from src.config.runtime_config import RunMode
 from src.core.engines.trigger_engine import TriggerEngine
-from src.domain.market_snapshot import MarketSnapshot
-from src.domain.quote_freshness import evidence_rejection, quote_evidence
-from src.ibkr.market_data_client import HistoricalDataResult
-from src.market_data.session_pct_change import covered_opening_window, normalize_session_label
 from src.models.data_models import PatternResult, TradeIntent
-from src.scanner.result_models import CandidateMetrics
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.patterns.pattern_orb import completed_opening_range_candles
-from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.common.intraday_replay import (
+    IntradayReplayCandidate, aware_time, long_replay_exit_reason, opening_replay_window, validate_replay_evidence,
+)
 from src.strategies.opening_drive.strategy_policy_v2 import POLICY_V2
 
 
 @dataclass(frozen=True)
-class OpeningDriveReplayCandidate:
-    """An explicit SIM input using a retained, end-confirmed history receipt."""
-
-    candidate: CandidateMetrics
-    history: HistoricalDataResult
-    target_r: float
-    maximum_hold: timedelta
-
-    @property
-    def symbol(self) -> str:
-        return self.candidate.symbol
-
-
-def _aware(value: datetime | str | None) -> datetime | None:
-    try:
-        parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
-    except ValueError:
-        return None
-    return parsed if isinstance(parsed, datetime) and parsed.utcoffset() is not None else None
-
-
-def _positive(value: object) -> bool:
-    return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value) and value > 0
+class OpeningDriveReplayCandidate(IntradayReplayCandidate):
+    """An explicit SIM input for standalone Opening Drive."""
 
 
 class OpeningDriveStrategy(BaseStrategy):
@@ -88,8 +63,8 @@ class OpeningDriveStrategy(BaseStrategy):
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
         if mode != RunMode.SIM:
             return []
-        replay_candidates = [entry for entry in watchlist if isinstance(entry, OpeningDriveReplayCandidate)]
-        if replay_candidates:
+        if any(isinstance(entry, IntradayReplayCandidate) for entry in watchlist):
+            replay_candidates = [entry for entry in watchlist if isinstance(entry, OpeningDriveReplayCandidate)]
             return self._evaluate_replay(replay_candidates, snapshots, session_label, timestamp_utc)
 
         # Ordinary SIM callers retain the explicitly synthetic timestamp scaffold.
@@ -112,11 +87,9 @@ class OpeningDriveStrategy(BaseStrategy):
         ]
 
     def _evaluate_replay(self, candidates, snapshots, session_label, timestamp_utc):
-        assessed_at = _aware(timestamp_utc)
-        if assessed_at is None or normalize_session_label(session_label) not in {"RTH", "RTH_OPEN"}:
-            return []
-        window = covered_opening_window(assessed_at)
-        if window is None or window.phase != "RTH_OPEN":
+        assessed_at = aware_time(timestamp_utc)
+        window = opening_replay_window(assessed_at, session_label)
+        if window is None:
             return []
         if self._replay_session is not None and window.target_session < self._replay_session:
             return []
@@ -134,32 +107,14 @@ class OpeningDriveStrategy(BaseStrategy):
     def _replay_entry(self, replay, snapshot, assessed_at, window):
         row, history = replay.candidate, replay.history
         con_id = row.con_id
-        if (type(con_id) is not int or con_id <= 0 or con_id in self._replay_entries
-                or row.data_quality_ok is not True or row.data_quality_flags or row.data_integrity_flags
-                or row.halted is not False or row.ssr is not False or not _positive(row.reference_price)
-                or not _positive(row.rvol) or not _positive(replay.target_r)
-                or not isinstance(replay.maximum_hold, timedelta) or replay.maximum_hold <= timedelta(0)):
-            return None
-        if not self._replay_quote_valid(snapshot, row.symbol, con_id, assessed_at):
+        evidence = validate_replay_evidence(
+            replay, snapshot, assessed_at=assessed_at,
+            spread_max_pct=POLICY_V2.liquidity_sanity_model.spread_max_pct,
+        )
+        if evidence is None or con_id in self._replay_entries:
             return None
 
-        if (not isinstance(history, HistoricalDataResult) or history.status != "COMPLETE_BARS"
-                or type(history.request_id) is not int or history.request_id <= 0):
-            return None
-        identity, request = history.contract_identity, history.request_spec
-        dispatched = _aware(history.request_dispatched_at_utc)
-        completed = _aware(history.completed_at_utc)
-        if (identity != history.dispatched_contract_identity or identity is None
-                or type(identity.con_id) is not int
-                or (identity.symbol, identity.con_id, identity.sec_type, identity.currency) != (row.symbol, con_id, "STK", "USD")
-                or request is None or request.bar_size_setting != "1 min" or request.what_to_show != "TRADES"
-                or request.format_date != 2 or request.timestamp_semantics != "UTC_BAR_START"
-                or request.keep_up_to_date is not False or dispatched is None or completed is None
-                or not dispatched <= completed <= assessed_at or not all(isinstance(bar, Candle) for bar in history)
-                or abcd_candle_rejection(history, observed_at_utc=completed, require_clock=True)):
-            return None
-
-        opening = completed_opening_range_candles(history, completed)
+        opening = completed_opening_range_candles(history, evidence.history_completed_at)
         if not opening:
             return None
         frozen = self._replay_ranges.setdefault(con_id, opening)
@@ -172,7 +127,7 @@ class OpeningDriveStrategy(BaseStrategy):
             return None
         last = subsequent[-1]
         bar_end = last.timestamp + minute
-        if bar_end > completed or bar_end > _aware(snapshot.asof_utc):
+        if bar_end > evidence.history_completed_at or bar_end > evidence.quote_trade_at:
             return None
         orh = max(bar.high for bar in frozen)
         orl = min(bar.low for bar in frozen)
@@ -213,46 +168,16 @@ class OpeningDriveStrategy(BaseStrategy):
         intent.entry_price = snapshot.ask
         return intent
 
-    @staticmethod
-    def _replay_quote_valid(snapshot, symbol, con_id, assessed_at):
-        if (not isinstance(snapshot, MarketSnapshot) or snapshot.symbol != symbol
-                or type(snapshot.con_id) is not int or snapshot.con_id != con_id
-                or not snapshot.snapshot_complete or snapshot.market_data_type_confirmed is not True
-                or snapshot.returned_market_data_type != "LIVE" or snapshot.data_quality_flags
-                or not all(_positive(value) for value in (snapshot.last, snapshot.bid, snapshot.ask))
-                or snapshot.ask <= snapshot.bid):
-            return False
-        trade_at, acquired_at = _aware(snapshot.market_timestamp_utc), _aware(snapshot.asof_utc)
-        return (trade_at is not None and acquired_at is not None and trade_at <= acquired_at <= assessed_at
-                and evidence_rejection(quote_evidence(trade_at, snapshot.timestamp_source), now=assessed_at) is None
-                and (snapshot.ask - snapshot.bid) / snapshot.last * 100 <= POLICY_V2.liquidity_sanity_model.spread_max_pct)
-
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
         """Choose an offline exit from a completed post-fill minute for this replay."""
-        metadata = intent.setup_metadata or {}
-        cutoff = _aware(metadata.get("opening_cutoff_utc"))
-        assessed = _aware(assessed_at)
-        filled = _aware(filled_at)
-        started = _aware(bar.timestamp)
-        if (intent.strategy_name != self.name or not intent.synthetic or intent.trigger_id != "XL_ORB_BREAK"
-                or cutoff is None or assessed is None or filled is None or started is None
-                or not all(_positive(value) for value in (intent.stop_loss_price, intent.take_profit_price,
-                                                          metadata.get("range_high"), metadata.get("replay_maximum_hold_seconds")))
-                or started < filled or started + timedelta(minutes=1) > assessed
-                or abcd_candle_rejection([bar], observed_at_utc=assessed, require_clock=True)):
+        if intent.strategy_name != self.name or intent.trigger_id != "XL_ORB_BREAK":
             return None
-        if bar.low <= intent.stop_loss_price:
-            return "REPLAY_RANGE_LOW_STOP"
-        if bar.high >= intent.take_profit_price:
-            return "REPLAY_TARGET"
-        if bar.close <= metadata["range_high"]:
-            return "REPLAY_RANGE_FAILURE"
-        if assessed >= cutoff:
-            return "REPLAY_OPENING_CUTOFF"
-        if (assessed - filled).total_seconds() >= metadata["replay_maximum_hold_seconds"]:
-            return "REPLAY_TIME_STOP"
-        return None
+        return long_replay_exit_reason(
+            intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
+            failure_level=(intent.setup_metadata or {}).get("range_high"),
+            stop_reason="REPLAY_RANGE_LOW_STOP", failure_reason="REPLAY_RANGE_FAILURE",
+        )
 
     def _qualifies(self, *, timestamp_utc: str, session_phase: str) -> bool:
         normalized_phase = str(session_phase or "").upper()
