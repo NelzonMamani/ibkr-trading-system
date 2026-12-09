@@ -24,8 +24,12 @@ from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
 from src.strategies.ross_momentum.patterns.pattern_types import PatternResult
+from src.strategies.ross_momentum.strategy_policy import RangeMeasurementSpec
 from src.strategies.strategy_contracts import SessionContext
 from src.utils.time_utils import to_ny_time
+
+
+SIM_RECTANGLE_MEASUREMENT = RangeMeasurementSpec(confirmation_window_bars=2)
 
 
 @dataclass(frozen=True)
