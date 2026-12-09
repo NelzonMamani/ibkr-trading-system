@@ -10,6 +10,8 @@ from types import SimpleNamespace
 from typing import List
 
 from src.config.runtime_config import RunMode
+from src.core.engines.level_engine import LevelEngine
+from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
 from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategy.base_strategy import BaseStrategy
@@ -20,11 +22,13 @@ from src.strategies.common.foundation_detectors import SetupContext, detect_setu
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate,
     aware_time,
+    completed_rectangle,
     confirmed_rectangle_break,
     contiguous_regular_bars,
     fresh_trigger_bar_end,
     long_replay_exit_reason,
     opening_replay_window,
+    positive_number,
     validate_replay_evidence,
 )
 from src.strategies.ross_momentum.strategy_policy import RangeMeasurementSpec
@@ -43,6 +47,11 @@ class SupportResistanceReplayCandidate(IntradayReplayCandidate):
 @dataclass(frozen=True)
 class ChannelRangeExpansionReplayCandidate(SupportResistanceReplayCandidate):
     """Replay a direct expanding break above a completed resistance channel."""
+
+
+@dataclass(frozen=True)
+class ChannelVwapReclaimReplayCandidate(SupportResistanceReplayCandidate):
+    """Replay a completed support rejection with a separate VWAP reclaim."""
 
 
 class SupportResistanceChannelStrategy(BaseStrategy):
@@ -115,6 +124,7 @@ class SupportResistanceChannelStrategy(BaseStrategy):
         for replay in candidates:
             intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
             if intent is not None:
+                self._replay_entries.add(replay.candidate.con_id)
                 intents.append(intent)
         return intents
 
@@ -134,6 +144,8 @@ class SupportResistanceChannelStrategy(BaseStrategy):
         trigger_end = fresh_trigger_bar_end(current, evidence, assessed_at)
         if trigger_end is None or current.volume <= 0:
             return None
+        if isinstance(replay, ChannelVwapReclaimReplayCandidate):
+            return self._support_reclaim(replay, quote, bars, assessed_at, trigger_end, window)
 
         if expansion:
             baseline = bars[-(_REPLAY_CHANNEL.formation_bars + 1):-1]
@@ -160,7 +172,6 @@ class SupportResistanceChannelStrategy(BaseStrategy):
         target = resistance + details["range_height"]
         if not isfinite(target) or (target - quote.ask) / (quote.ask - stop) < replay.target_r:
             return None
-        self._replay_entries.add(row.con_id)
         pattern_name = "Channel range expansion" if expansion else "Channel resistance retest"
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=pattern.confidence,
@@ -186,10 +197,74 @@ class SupportResistanceChannelStrategy(BaseStrategy):
         intent.entry_price = quote.ask
         return intent
 
+    def _support_reclaim(self, replay, quote, bars, assessed_at, trigger_end, window):
+        row = replay.candidate
+        probe, current = bars[-2:]
+        baseline = bars[:-2]
+        pattern = completed_rectangle(
+            self._range_pattern, bars=baseline, symbol=row.symbol, spread=quote.ask - quote.bid,
+            assessed_at=probe.timestamp,
+        )
+        if pattern is None or any(bar.volume <= 0 for bar in bars[:-1]):
+            return None
+        support = pattern.stop_level
+        resistance = pattern.trigger_level
+        levels = LevelEngine().compute_levels(row.symbol, bars[:-1], {"session": "RTH"}, {})
+        vwap = levels["vwap"]
+        if not positive_number(vwap) or not support < vwap < resistance:
+            return None
+        key_reclaim = detect_setup_family(
+            "SF_KEY_LEVEL_RECLAIM", SetupContext(candles=[probe, current], indicators={"key_level": support}),
+        )
+        stop = probe.low
+        if (not key_reclaim.detected or current.close <= current.open or current.close >= resistance
+                or not stop < support < vwap < quote.bid < quote.ask < resistance
+                or current.volume <= sum(bar.volume / len(baseline) for bar in baseline)
+                or (resistance - quote.ask) / (quote.ask - stop) < replay.target_r):
+            return None
+
+        setup = {
+            "setup_family_id": "SF_VWAP_RECLAIM", "trigger_level": vwap,
+            "stop_level": stop, "invalidation_level": stop, "source": "canonical_pattern_result",
+            "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
+                                 "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
+        }
+        trigger, = TriggerEngine().evaluate_triggers(
+            symbol=row.symbol, candles=bars, levels=levels, structure={}, setups=[setup],
+        )
+        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "XL_VWAP_RECLAIM":
+            return None
+        intent = TradeIntent(
+            symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=pattern.confidence,
+            rationale="Measured SIM channel support rejection with prior-only VWAP reclaimed.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="Channel support reclaim",
+            setup_family_id="SF_KEY_LEVEL_RECLAIM", trigger_id=trigger["trigger_type"],
+            decision_id=f"P10:{row.con_id}:{trigger_end.isoformat()}",
+            stop_loss_price=stop, take_profit_price=resistance, invalidation_level=stop,
+            setup_metadata={
+                "con_id": row.con_id, "channel_branch": "LONG_SUPPORT_RECLAIM",
+                "formation_start_utc": pattern.setup_metadata["formation_start_timestamp"].isoformat(),
+                "trigger_completed_at_utc": trigger_end.isoformat(),
+                "channel_resistance": resistance, "channel_support": support, "vwap": vwap,
+                "opening_cutoff_utc": window.opening_end.isoformat(),
+                "replay_minimum_target_r": replay.target_r,
+                "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds(),
+            },
+        )
+        intent.entry_price = quote.ask
+        return intent
+
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if (intent.strategy_name != self.name or intent.setup_family_id not in {"SF_KEY_LEVEL_BREAK", "SF_RANGE_EXPANSION"}
-                or intent.trigger_id != "XL_RANGE_BREAK"):
+        if intent.strategy_name != self.name:
+            return None
+        if intent.setup_family_id == "SF_KEY_LEVEL_RECLAIM" and intent.trigger_id == "XL_VWAP_RECLAIM":
+            return long_replay_exit_reason(
+                intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
+                failure_level=(intent.setup_metadata or {}).get("channel_support"),
+                stop_reason="REPLAY_CHANNEL_SWEEP_STOP", failure_reason="REPLAY_CHANNEL_SUPPORT_LOSS",
+            )
+        if intent.setup_family_id not in {"SF_KEY_LEVEL_BREAK", "SF_RANGE_EXPANSION"} or intent.trigger_id != "XL_RANGE_BREAK":
             return None
         expansion = intent.setup_family_id == "SF_RANGE_EXPANSION"
         return long_replay_exit_reason(
