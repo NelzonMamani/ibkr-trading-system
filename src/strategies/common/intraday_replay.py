@@ -1,6 +1,6 @@
 """Shared end-confirmed evidence and long exits for offline intraday replays."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from math import isfinite
 from numbers import Real
@@ -9,11 +9,15 @@ from src.domain.market_snapshot import MarketSnapshot
 from src.domain.quote_freshness import evidence_rejection, snapshot_quote_evidence
 from src.ibkr.market_data_client import HistoricalDataResult, HistoricalRequestSpec
 from src.market_data.candidate_identity import CandidateIdentity
-from src.market_data.session_pct_change import covered_opening_window, normalize_session_label
+from src.market_data.session_pct_change import (
+    _RTH_OPEN, CoveredOpeningWindow, covered_opening_window, normalize_session_label,
+    resolve_market_session_context,
+)
 from src.models.data_models import TradeIntent
 from src.scanner.result_models import CandidateMetrics
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.utils.time_utils import to_ny_time
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,39 @@ def opening_replay_window(assessed_at: datetime | None, session_label: str):
         return None
     window = covered_opening_window(assessed_at)
     return window if window is not None and window.phase == "RTH_OPEN" else None
+
+
+def covered_regular_session_window(now: datetime) -> CoveredOpeningWindow | None:
+    """Project the same reviewed session into a regular-hours replay."""
+    if aware_time(now) is None:
+        return None
+
+    market_now = to_ny_time(now)
+    opening = datetime.combine(market_now.date(), _RTH_OPEN, market_now.tzinfo)
+    window = covered_opening_window(opening)
+    if window is None or not window.current_open <= now < window.current_close:
+        return None
+
+    context = resolve_market_session_context(now)
+    if context.source != "TIME" or context.coarse != "RTH":
+        return None
+    return replace(window, phase=context.phase)
+
+
+def contiguous_regular_bars(history: HistoricalDataResult, opened_at: datetime) -> list[Candle]:
+    """Select the continuous one-minute series from the reviewed regular open."""
+    bars = [bar for bar in history if bar.timestamp >= opened_at]
+    if any(bar.timestamp != opened_at + timedelta(minutes=index) for index, bar in enumerate(bars)):
+        return []
+    return bars
+
+
+def fresh_trigger_bar_end(bar: Candle, evidence: ReplayReceiptTimes, assessed_at: datetime) -> datetime | None:
+    minute = timedelta(minutes=1)
+    ended_at = bar.timestamp + minute
+    if not assessed_at - minute < ended_at <= min(evidence.history_completed_at, evidence.quote_trade_at):
+        return None
+    return ended_at
 
 
 def validate_replay_evidence(
@@ -111,9 +148,11 @@ def validate_replay_evidence(
 
 def long_replay_exit_reason(intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                             filled_at: datetime, failure_level: float,
-                            stop_reason: str, failure_reason: str) -> str | None:
+                            stop_reason: str, failure_reason: str,
+                            cutoff_key: str = "opening_cutoff_utc",
+                            cutoff_reason: str = "REPLAY_OPENING_CUTOFF") -> str | None:
     metadata = intent.setup_metadata or {}
-    cutoff = aware_time(metadata.get("opening_cutoff_utc"))
+    cutoff = aware_time(metadata.get(cutoff_key))
     assessed, filled, started = (aware_time(value) for value in (assessed_at, filled_at, bar.timestamp))
     max_hold = metadata.get("replay_maximum_hold_seconds")
     if (not intent.synthetic or intent.direction != "LONG"
@@ -130,7 +169,7 @@ def long_replay_exit_reason(intent: TradeIntent, *, bar: Candle, assessed_at: da
     if bar.close <= failure_level:
         return failure_reason
     if assessed >= cutoff:
-        return "REPLAY_OPENING_CUTOFF"
+        return cutoff_reason
     if (assessed - filled).total_seconds() >= max_hold:
         return "REPLAY_TIME_STOP"
     return None

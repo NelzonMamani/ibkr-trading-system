@@ -17,7 +17,8 @@ from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.intraday_replay import (
-    IntradayReplayCandidate, aware_time, long_replay_exit_reason, opening_replay_window, validate_replay_evidence,
+    IntradayReplayCandidate, aware_time, contiguous_regular_bars, fresh_trigger_bar_end, long_replay_exit_reason,
+    opening_replay_window, validate_replay_evidence,
 )
 from src.strategies.vwap_reclaim.strategy_policy_v2 import POLICY_V2
 
@@ -108,15 +109,16 @@ class VwapReclaimStrategy(BaseStrategy):
         )
         if evidence is None or row.con_id in self._replay_entries:
             return None
-        minute = timedelta(minutes=1)
-        bars = [bar for bar in replay.history if bar.timestamp >= window.current_open]
-        if len(bars) < 3 or any(bar.timestamp != window.current_open + index * minute
-                                for index, bar in enumerate(bars)):
+        bars = contiguous_regular_bars(replay.history, window.current_open)
+        if len(bars) < 3:
             return None
         previous, current = bars[-2:]
-        trigger_completed = current.timestamp + minute
-        if (trigger_completed > evidence.history_completed_at or trigger_completed > evidence.quote_trade_at
-                or current.volume < sum(bar.volume for bar in bars[:-1]) / (len(bars) - 1)):
+        trigger_completed = fresh_trigger_bar_end(current, evidence, assessed_at)
+        if trigger_completed is None:
+            return None
+        prior_bars = bars[:-1]
+        if (any(bar.volume <= 0 for bar in prior_bars)
+                or current.volume <= sum(bar.volume / len(prior_bars) for bar in prior_bars)):
             return None
         # Freeze the session VWAP before the trigger bar can change the threshold.
         levels = LevelEngine().compute_levels(row.symbol, bars[:-1], {"session": "RTH"}, {})

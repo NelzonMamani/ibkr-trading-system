@@ -54,7 +54,7 @@ def test_runner_distinguishes_the_opening_drive_simulation(mode: RunMode) -> Non
         set_config_overrides(None)
 
 
-def configure_measured_replay(monkeypatch, strategy_key):
+def configure_measured_replay(monkeypatch, strategy_key, **overrides):
     monkeypatch.setenv("TRADING_DEFAULT_CAPITAL", "1000")
     set_config_overrides({
         "SELECTED_STRATEGY": strategy_key, "RUN_MODE": "SIM", "LIVE_EXECUTION_PROBE_MODE": False,
@@ -62,6 +62,7 @@ def configure_measured_replay(monkeypatch, strategy_key):
         "SESSION_PHASE_OVERRIDE": "", "RISK_PROFILE": "NORMAL",
         "RISK_MAX_POSITION_SIZE": 4,
         "FORCE_RISK_APPROVAL_FOR_TRADE_READY": False, "FORCE_EXECUTION_ON_TRADE_READY": False,
+        **overrides,
     })
 
 
