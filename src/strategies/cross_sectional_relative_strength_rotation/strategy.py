@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 import hashlib
 from math import isfinite
 import random
@@ -21,8 +21,8 @@ from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
 from src.strategies.common.intraday_replay import (
-    IntradayReplayCandidate, aware_time, bound_replay_history, contiguous_regular_bars,
-    covered_regular_session_window, fresh_trigger_bar_end, long_replay_exit_reason,
+    IntradayReplayCandidate, aware_time, bound_adjusted_replay_daily_history, contiguous_regular_bars,
+    covered_replay_close_sessions, fresh_trigger_bar_end, long_replay_exit_reason,
     opening_replay_window, validate_replay_evidence,
 )
 from src.strategies.common.patterns.pattern_ema_pullback import detect_ema_pullback
@@ -147,14 +147,11 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
                     or type(replay.cohort_contract_ids) is not frozenset or replay.cohort_contract_ids != declared):
                 return None
             history = replay.daily_history
-            receipt = bound_replay_history(history, row=row, assessed_at=window.current_open)
+            receipt = bound_adjusted_replay_daily_history(history, row=row, assessed_at=window.current_open)
             if receipt is None or len(history) != _RETURN_COUNT + 1:
                 return None
-            request, dispatched, _ = receipt
-            if (request.bar_size_setting != "1 day" or request.what_to_show != "ADJUSTED_LAST"
-                    or type(request.use_rth) is not int or request.use_rth != 1
-                    or type(request.format_date) is not int or request.format_date != 1
-                    or request.timestamp_semantics != "SIM_SESSION_CLOSE" or dispatched < window.previous_close):
+            dispatched, _ = receipt
+            if dispatched < window.previous_close:
                 return None
             member_times = tuple(bar.timestamp for bar in history)
             if member_times[-1] != window.previous_close or (timestamps is not None and timestamps != member_times):
@@ -171,10 +168,8 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
             symbols.add(symbol)
             scores.append((replay, strength))
 
-        for previous_close, close in zip(timestamps, timestamps[1:]):
-            session = covered_regular_session_window(close - timedelta(minutes=1))
-            if session is None or session.current_close != close or session.previous_close != previous_close:
-                return None
+        if not covered_replay_close_sessions(timestamps):
+            return None
         return min(scores, key=lambda item: (-item[1], item[0].symbol))
 
     def _replay_entry(self, replay, quote, strength, assessed_at, window):

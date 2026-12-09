@@ -103,6 +103,17 @@ def covered_regular_session_window(now: datetime) -> CoveredOpeningWindow | None
     return replace(window, phase=context.phase)
 
 
+def covered_replay_close_sessions(closes: tuple[datetime, ...]) -> tuple[CoveredOpeningWindow, ...]:
+    """Prove each adjacent daily close against the reviewed session calendar."""
+    sessions = []
+    for previous_close, close in zip(closes, closes[1:]):
+        session = covered_regular_session_window(close - timedelta(minutes=1))
+        if session is None or session.current_close != close or session.previous_close != previous_close:
+            return ()
+        sessions.append(session)
+    return tuple(sessions)
+
+
 def contiguous_regular_bars(history: HistoricalDataResult, opened_at: datetime) -> list[Candle]:
     """Select the continuous one-minute series from the reviewed regular open."""
     bars = [bar for bar in history if bar.timestamp >= opened_at]
@@ -220,6 +231,22 @@ def bound_replay_history(
             or abcd_candle_rejection(history, observed_at_utc=completed, require_clock=True)):
         return None
     return request, dispatched, completed
+
+
+def bound_adjusted_replay_daily_history(
+        history: HistoricalDataResult, *, row: CandidateMetrics, assessed_at: datetime,
+) -> tuple[datetime, datetime] | None:
+    """Admit explicitly synthetic daily adjusted-close fixtures only."""
+    receipt = bound_replay_history(history, row=row, assessed_at=assessed_at)
+    if receipt is None:
+        return None
+    request, dispatched, completed = receipt
+    if (request.bar_size_setting != "1 day" or request.what_to_show != "ADJUSTED_LAST"
+            or type(request.use_rth) is not int or request.use_rth != 1
+            or type(request.format_date) is not int or request.format_date != 1
+            or request.timestamp_semantics != "SIM_SESSION_CLOSE"):
+        return None
+    return dispatched, completed
 
 
 def completed_rectangle(
