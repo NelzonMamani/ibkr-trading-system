@@ -3377,7 +3377,7 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
     'cancelled', 'fill_during_cancel', 'late_fill', 'missing_terminal',
     'late_fill_at_disconnect', 'wrong_client_cancel',
     'callback_inflight_at_disconnect', 'amended_stop_at_disconnect', 'inactive_before_cancel',
-    'drain_hook_failure',
+    'drain_hook_failure', 'stop_remaining_conflict',
     'amended_entry_before_cancel',
 ])
 def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_evidence(
@@ -3428,7 +3428,7 @@ def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_eviden
     resolved, = [row for row in events if row['event'] == 'PAPER_RELEASE_SHUTDOWN_RESOLVED']
     state = shutdown['after']
     if outcome in {'fill_during_cancel', 'late_fill', 'late_fill_at_disconnect',
-                   'callback_inflight_at_disconnect', 'amended_stop_at_disconnect'}:
+                   'callback_inflight_at_disconnect', 'amended_stop_at_disconnect', 'stop_remaining_conflict'}:
         stop, = protection
         assert stop['role'] == 'stop' and stop['order']['auxPrice'] == 10.35
         assert state['protection'][entry['root_id']]['protected']
@@ -3444,6 +3444,9 @@ def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_eviden
             assert any(h['receipt']['gate'] == 'PAPER_RELEASE_SHUTDOWN_CALLBACK_IN_FLIGHT' for h in holds)
         if outcome == 'amended_stop_at_disconnect':
             assert any(h['receipt']['gate'] == 'PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED' for h in holds)
+        if outcome == 'stop_remaining_conflict':
+            assert shutdown['stop_remaining_callbacks'] == [0, 1]
+            assert any(h['receipt']['gate'] == 'PAPER_RELEASE_SHUTDOWN_PROTECTION_UNCONFIRMED' for h in holds)
     else:
         assert not protection and not state['registry'] and not state['post_fill']
         assert shutdown['execution_queries'] == [0]

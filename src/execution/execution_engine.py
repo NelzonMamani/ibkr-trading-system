@@ -5865,9 +5865,11 @@ class ExecutionEngine:
                         and row.metadata.get("client_id") == entry["native_client_id"]):
                     stop_id = int(child["broker_order_id"])
                     observed_status = client.cached_order_status(stop_id)
+                    observed_quantities = (observed_status.get("filled"), observed_status.get("remaining"))
                     if (client.cached_native_executions(stop_id) or (observed_status
                             and (str(observed_status.get("status") or "").upper() not in {"SUBMITTED", "PRESUBMITTED"}
-                                 or observed_status.get("filled") != 0
+                                 or any(isinstance(quantity, bool) for quantity in observed_quantities)
+                                 or observed_quantities != (0, 1)
                                  or observed_status.get("status_client_id") != entry["native_client_id"]
                                  or observed_status.get("status_parent_id") != native_id
                                  or observed_status.get("status_connection_epoch") != entry["native_connection_epoch"]
