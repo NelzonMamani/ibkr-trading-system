@@ -9,6 +9,11 @@
 # Its schema is ROSS_PAPER_EXTERNAL_FRACTIONS_V1 with the Paper account and
 # positions containing con_id integers and exact signed decimal quantity strings.
 # Ross requires a fresh match against the complete broker position inventory.
+# For the account status, use Paper TWS with Read-Only API enabled. Set
+# ROSS_PAPER_EXPECTED_ACCOUNT locally and use the verified IBKR SDK Python with
+# -I -B to run scripts/certification/capture_ross_paper_external_inventory.py --account-only.
+# The summary reports position and order counts plus settled USD status.
+# Exact entry price and written fee terms still govern whether cash is sufficient.
 # For the read-only candidate, set ROSS_PAPER_EXPECTED_ACCOUNT and use the
 # verified IBKR SDK Python with -I -B to run
 # scripts/certification/capture_ross_paper_external_inventory.py --private-dir <folder>.

@@ -28,6 +28,11 @@ from scripts.certification import capture_ross_paper_external_inventory as inven
     ("position_incomplete", "PAPER_EXTERNAL_POSITIONS_UNVERIFIED"),
     ("disconnect_unverified", "PAPER_EXTERNAL_DISCONNECT_UNVERIFIED"),
     ("mutation_attempt", "PAPER_EXTERNAL_MUTATION_AUDIT_UNVERIFIED"),
+    ("account_positive", "PAPER_ACCOUNT_READ_ONLY"),
+    ("account_nonpositive", "PAPER_ACCOUNT_READ_ONLY"),
+    ("account_blockers", "PAPER_ACCOUNT_READ_ONLY"),
+    ("account_unverified_cash", "PAPER_ACCOUNT_READ_ONLY"),
+    ("account_changed_scope", "PAPER_EXTERNAL_POSITIONS_UNVERIFIED"),
 ])
 def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypatch, capsys, case, status):
     from ibapi.client import EClient
@@ -38,6 +43,7 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
     from test_account_open_order_observer import order_row
 
     account = "DU90001"
+    account_only = case.startswith("account_")
     traces = []
 
     def connect(observer):
@@ -55,7 +61,7 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
         assert requested_account == account and model == ""
         traces.append("positions")
         quantity = {"whole_share": "-1", "changed": "-0.8" if traces.count("positions") == 2 else "-0.9"}.get(case, "-0.9")
-        if case != "flat":
+        if case == "account_blockers" or not account_only and case != "flat":
             for symbol, con_id, amount in [("TESTA", 11, quantity), ("TESTB", 12, "-0.1111")]:
                 contract = Contract()
                 contract.symbol, contract.conId, contract.secType = symbol, con_id, "STK"
@@ -65,9 +71,29 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
 
     def orders(observer):
         traces.append("orders")
-        if case == "working_order":
+        if case in {"working_order", "account_blockers"}:
             observer.openOrder(*order_row(account=account, client_id=999))
         observer.openOrderEnd()
+
+    def settled_usd(observer, request_id, requested_account, model, ledger_and_nlv):
+        assert requested_account == account and model == "" and ledger_and_nlv is False
+        traces.append("settled-cash")
+        query = observer._request_context_by_req_id[request_id]["account_currency_query"]
+        current_date = query["cash_as_of_date"].strftime("%Y%m%d")
+        cash = "10.125" if case == "account_positive" else "-24.315"
+        tag = "SettledCashByDate" if case == "account_unverified_cash" else "SettledCashByDate-S"
+        observer.accountUpdateMulti(request_id, account, "", tag, f"{current_date}:{cash}", "USD")
+        observer.accountUpdateMultiEnd(request_id)
+
+    def capital_summary(observer, request_id, group, tags):
+        assert group == "All" and set(tags.split(",")) == {"NetLiquidation", "AvailableFunds", "BuyingPower"}
+        traces.append("capital")
+        for tag in tags.split(","):
+            observer.accountSummary(request_id, account, tag, "90000", "USD")
+        observer.accountSummaryEnd(request_id)
+        if case == "account_changed_scope":
+            observer.managedAccounts("DU90002")
+            observer.managedAccounts(account)
 
     def disconnect(observer):
         traces.append("disconnect")
@@ -86,25 +112,60 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
     monkeypatch.setattr(EClient, "reqPositionsMulti", positions)
     monkeypatch.setattr(EClient, "cancelPositionsMulti", lambda *_: traces.append("retire-position-query"))
     monkeypatch.setattr(EClient, "reqAllOpenOrders", orders)
+    if account_only:
+        monkeypatch.setattr(EClient, "reqAccountUpdatesMulti", settled_usd)
+        monkeypatch.setattr(EClient, "cancelAccountUpdatesMulti", lambda *_: traces.append("retire-settled-cash"))
+        monkeypatch.setattr(EClient, "reqAccountSummary", capital_summary)
+        monkeypatch.setattr(EClient, "cancelAccountSummary", lambda *_: traces.append("retire-capital"))
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / inventory_capture.CANDIDATE_NAME).write_text("leave this candidate untouched", encoding="utf-8")
     for name in ("connect", "placeOrder", "cancelOrder", "reqGlobalCancel"):
         monkeypatch.setattr(EClient, name, forbidden)
     if case == "mutation_attempt":
         monkeypatch.setattr(mutation_audit, "snapshot", lambda: {"place": 1, "modify": 0, "cancel": 0})
 
-    ready = case in {"fractional", "flat"}
+    complete = case in {"fractional", "flat", "account_positive", "account_nonpositive", "account_blockers"}
+    args = ["--account-only"] if account_only else ["--private-dir", str(tmp_path)]
     previous_umask = os.umask(0o022) if os.name == "posix" else None
     try:
-        assert inventory_capture.main(["--private-dir", str(tmp_path)]) == (0 if ready else 2)
+        assert inventory_capture.main(args) == (0 if complete else 2)
     finally:
         if previous_umask is not None:
             os.umask(previous_umask)
     output = capsys.readouterr()
-    assert json.loads(output.out)["status"] == status
-    assert not output.err and all(secret not in output.out for secret in (account, "TESTA", "-0.1111", str(tmp_path)))
+    report = json.loads(output.out)
+    assert report["status"] == status
+    assert not output.err and all(secret not in output.out for secret in (
+        account, "TESTA", "-0.1111", "10.125", "-24.315", "90000", str(tmp_path),
+    ))
     assert traces[0] == "connect" and traces[-1] == "disconnect"
     path = tmp_path / inventory_capture.CANDIDATE_NAME
     assert not (tmp_path / "external-positions.json").exists()
-    if case == "fractional":
+    if account_only:
+        assert path.read_text(encoding="utf-8") == "leave this candidate untouched"
+        assert list(tmp_path.iterdir()) == [path]
+        if case != "account_changed_scope":
+            capital_reads = [] if case == "account_unverified_cash" else ["capital", "retire-capital"]
+            assert traces == [
+                "connect", "positions", "retire-position-query", "orders", "settled-cash", "retire-settled-cash",
+                *capital_reads, "positions", "retire-position-query", "disconnect",
+            ]
+            observed = datetime.fromisoformat(report["observed_at_utc"])
+            assert observed.tzinfo == timezone.utc
+            assert report["positions"] == (2 if case == "account_blockers" else 0)
+            assert report["open_orders"] == (1 if case == "account_blockers" else 0)
+            assert report["settled_usd_state"] == {
+                "account_positive": "POSITIVE", "account_unverified_cash": "UNVERIFIED",
+            }.get(case, "NONPOSITIVE")
+            assert report["blocked_checks"] == {
+                "account_positive": [],
+                "account_nonpositive": ["PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT"],
+                "account_blockers": ["PAPER_RELEASE_START_NOT_FLAT", "PAPER_RELEASE_ACCOUNT_ORDERS_PRESENT",
+                                     "PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT"],
+                "account_unverified_cash": ["PAPER_CAPITAL_SETTLED_CASH_UNAVAILABLE"],
+            }[case]
+        assert report["paper_ready"] is False
+    elif case == "fractional":
         if os.name == "posix":
             assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert traces == ["connect", "positions", "retire-position-query", "orders", "positions",
