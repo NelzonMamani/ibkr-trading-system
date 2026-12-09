@@ -5842,6 +5842,13 @@ class ExecutionEngine:
             canonical = self._trade_lifecycle_engine.get_trade(root_id)
             inventory = self._pmh_complete_inventory()
             self._validate_native_binding(root_id, entry, {})
+
+            def recheck_entry_callbacks():
+                current = client.cached_order_status(native_id)
+                if (current != facts or isinstance(current.get("filled"), bool)
+                        or client.cached_native_executions(native_id) != executions):
+                    raise RuntimeError("PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY")
+
             if (life is not None and life.filled_qty == 0 and canonical is not None
                     and canonical.quantity_open == 0 and canonical.quantity_closed == 1
                     and not positions and not inventory and not self.trade_registry.snapshot()):
@@ -5849,6 +5856,7 @@ class ExecutionEngine:
 
                 def finalize_closed():
                     self._validate_native_binding(root_id, entry, {})
+                    recheck_entry_callbacks()
                     if self._provider.cached_open_orders(client):
                         raise RuntimeError("PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED")
                     if inventory_guard is not None:
@@ -5882,6 +5890,7 @@ class ExecutionEngine:
                     def finalize_protected():
                         with client._lock:
                             self._validate_native_binding(root_id, entry, {})
+                            recheck_entry_callbacks()
                             if (client.cached_order_status(stop_id) != observed_status
                                     or client.cached_native_executions(stop_id)
                                     or self._provider.cached_open_orders(client) != inventory):

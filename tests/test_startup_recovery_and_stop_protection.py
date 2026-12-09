@@ -2455,21 +2455,25 @@ try:
             orders.clear()
             client.orderStatus(entry_id, 'Cancelled', 0, 1, 0., entry_id, 0, 0., callback_client_id, '', 0.)
 
+        def entry_fill_status(avg_price):
+            client.orderStatus(entry_id, 'Filled', 1, 0, avg_price,
+                entry_id, 0, raw['execution']['price'], client_id, '', 0.)
+
         def deliver_fill(*, fill_status):
             orders.clear()
             positions[:] = [NS(symbol=raw['contract']['symbol'],position=1,
                 con_id=raw['contract']['conId'],avgCost=raw['execution']['price'],account=account)]
             client.execDetails(-1,fill_contract,execution)
             if fill_status:
-                client.orderStatus(entry_id,'Filled',1,0,raw['execution']['price'],
-                    entry_id,0,raw['execution']['price'],client_id,'',0.)
+                entry_fill_status(raw['execution']['price'])
 
         def memory_cancel(order_id):
             if (order_id != entry_id or shutdown['cancel_calls']
                     or not native_namespace(database_snapshot())['orders'][root]['shutdown_cancel_sent']):
                 raise ForbiddenExternalIO('UNOWNED_OR_REPEATED_SYNTHETIC_SHUTDOWN_CANCEL')
             shutdown['cancel_calls'].append(order_id)
-            if case in {'fill_during_cancel', 'amended_stop_at_disconnect', 'stop_remaining_conflict'}:
+            if case in {'fill_during_cancel', 'amended_stop_at_disconnect', 'stop_remaining_conflict',
+                        'entry_fill_status_changed_at_disconnect'}:
                 deliver_fill(fill_status=True)
             elif case == 'wrong_client_cancel':
                 cancelled(callback_client_id=client_id + 1)
@@ -2537,7 +2541,10 @@ try:
                         raise ForbiddenExternalIO('SYNTHETIC_CALLBACK_PUBLICATION_TIMEOUT')
                 return ensure_registry()
             client._ensure_order_state_registry = pause_execution_publication
-        if case in {'late_fill_at_disconnect', 'callback_inflight_at_disconnect', 'amended_stop_at_disconnect'}:
+        if case == 'entry_fill_status_changed_at_disconnect':
+            shutdown['entry_fill_status_updates'] = []
+        if case in {'late_fill_at_disconnect', 'callback_inflight_at_disconnect', 'amended_stop_at_disconnect',
+                    'entry_fill_status_changed_at_disconnect'}:
             actual_disconnect = client.disconnect
             late_delivered = []
             def observe_final_shutdown(**kwargs):
@@ -2553,6 +2560,9 @@ try:
                         amended = copy.deepcopy(working_stop.order)
                         amended.auxPrice += 0.01
                         client.openOrder(working_stop.orderId, working_stop.contract, amended, working_stop.orderState)
+                    elif case == 'entry_fill_status_changed_at_disconnect':
+                        entry_fill_status(raw['execution']['price'] + 0.01)
+                        shutdown['entry_fill_status_updates'].append('contradictory')
                     else:
                         deliver_fill(fill_status=False)
                     late_delivered.append(True)
@@ -2587,6 +2597,10 @@ try:
             if case == 'amended_entry_before_cancel' and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY':
                 if shutdown['cancel_calls']:
                     raise ForbiddenExternalIO('SYNTHETIC_AMENDED_ENTRY_CANCELLED')
+            if (case == 'entry_fill_status_changed_at_disconnect'
+                    and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY'):
+                entry_fill_status(raw['execution']['price'])
+                shutdown['entry_fill_status_updates'].append('corrected')
             if case == 'callback_inflight_at_disconnect' and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_CALLBACK_IN_FLIGHT':
                 resume_callback.set()
                 callback_threads[0].join(timeout=5)
