@@ -184,6 +184,21 @@ def validate_replay_evidence(
     if trade_at is None or evidence_rejection(snapshot_quote_evidence(snapshot), now=assessed_at) is not None:
         return None
 
+    receipt = bound_replay_history(history, row=row, assessed_at=assessed_at)
+    if receipt is None:
+        return None
+    request, _, completed = receipt
+    if (request.bar_size_setting != "1 min" or request.what_to_show != "TRADES"
+            or type(request.format_date) is not int or request.format_date != 2
+            or request.timestamp_semantics != "UTC_BAR_START"):
+        return None
+    return ReplayReceiptTimes(completed, trade_at)
+
+
+def bound_replay_history(
+        history: HistoricalDataResult, *, row: CandidateMetrics, assessed_at: datetime,
+) -> tuple[HistoricalRequestSpec, datetime, datetime] | None:
+    """Use the same end, request and contract evidence for replay timeframes."""
     if (not isinstance(history, HistoricalDataResult) or history.status != "COMPLETE_BARS"
             or history.end_received is not True or history.error_code is not None
             or type(history.partial_count) is not int or history.partial_count != 0
@@ -198,15 +213,13 @@ def validate_replay_evidence(
             or type(identity.con_id) is not int
             or type(dispatched_identity.con_id) is not int
             or identity != dispatched_identity
-            or (identity.symbol, identity.con_id, identity.sec_type, identity.currency) != (row.symbol, con_id, "STK", "USD")
+            or (identity.symbol, identity.con_id, identity.sec_type, identity.currency) != (row.symbol, row.con_id, "STK", "USD")
             or not isinstance(request, HistoricalRequestSpec)
-            or request.bar_size_setting != "1 min" or request.what_to_show != "TRADES"
-            or type(request.format_date) is not int or request.format_date != 2 or request.timestamp_semantics != "UTC_BAR_START"
             or request.keep_up_to_date is not False or dispatched is None or completed is None
             or not dispatched <= completed <= assessed_at or not all(isinstance(bar, Candle) for bar in history)
             or abcd_candle_rejection(history, observed_at_utc=completed, require_clock=True)):
         return None
-    return ReplayReceiptTimes(completed, trade_at)
+    return request, dispatched, completed
 
 
 def completed_rectangle(
