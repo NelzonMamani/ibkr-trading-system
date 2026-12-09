@@ -305,7 +305,10 @@ def _check_only(state, calendar, calendar_sha256, witness, planned_start):
 
 
 def run(state, evidence, calendar, calendar_sha256, witness=None):
+    from src.core.capital_management_authority import PaperEntryFeeCeiling
     from src.core.paper_release import ExternalPaperInventory
+    from src.ibkr.volume_calibration import load_paper_volume_calibration
+    from src.market_data.session_pct_change import covered_opening_window
 
     try:
         _require_exclusive_process()
@@ -319,9 +322,13 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
     fee_ceiling = state / "entry-fee-ceiling.json"
     if not fee_ceiling.is_file():
         return "PAPER_RELEASE_ENTRY_COST_AUTHORITY_REQUIRED", 2
+    account = os.environ.get("ROSS_PAPER_EXPECTED_ACCOUNT")
     inventory_path = state / "external-positions.json"
-    external_inventory = ExternalPaperInventory.load(inventory_path, optional=True,
-        expected_account=os.environ.get("ROSS_PAPER_EXPECTED_ACCOUNT"))
+    external_inventory = ExternalPaperInventory.load(inventory_path, optional=True, expected_account=account)
+    now = datetime.now(timezone.utc)
+    calibration = load_paper_volume_calibration(witness, now=now)
+    require_calibrated_sdk(calibration)
+    fee_terms = PaperEntryFeeCeiling.load(fee_ceiling, expected_account=account, now=now)
 
     # Apply only the controlled PAPER profile and the explicit calendar receipt.
     env_keys = {name for item in CONFIG_REGISTRY.values() for name in item["env"]}
@@ -339,6 +346,7 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
         IBKR_MARKET_DATA_TYPE="LIVE", IBKR_FALLBACK_ENABLED="false",
         SCANNER_DATA_SOURCE="IBKR", ROSS_PAPER_RELEASE_ENABLED="1",
         ROSS_TWS_VOLUME_COMPARATOR_PATH=str(witness),
+        ROSS_TWS_VOLUME_CALIBRATION_SHA256=calibration["calibration_id"],
         ROSS_PAPER_ENTRY_FEE_CEILING_PATH=str(fee_ceiling),
         DECISION_TRACE_PATH=str(evidence / "decision-trace.jsonl"),
         TRACE_LOG_DIR=str(evidence / "trace"),
@@ -355,16 +363,6 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
     )
     if external_inventory is not None:
         os.environ["ROSS_PAPER_EXTERNAL_INVENTORY_PATH"] = str(inventory_path)
-    from src.core.capital_management_authority import PaperEntryFeeCeiling
-    from src.ibkr.volume_calibration import load_paper_volume_calibration
-    from src.market_data.session_pct_change import covered_opening_window
-
-    now = datetime.now(timezone.utc)
-    calibration = load_paper_volume_calibration(witness, now=now)
-    require_calibrated_sdk(calibration)
-    os.environ["ROSS_TWS_VOLUME_CALIBRATION_SHA256"] = calibration["calibration_id"]
-    fee_terms = PaperEntryFeeCeiling.load(
-        fee_ceiling, expected_account=os.environ.get("ROSS_PAPER_EXPECTED_ACCOUNT"), now=now)
     try:
         start = _opening_envelope(now, covered_opening_window)
     except _ReleaseInputError as exc:

@@ -361,7 +361,11 @@ def test_release_fee_ceiling_requires_applicable_private_broker_receipt(tmp_path
         "valid_until_utc": "2026-11-23T15:00:00Z", "broker_reference": "inert receipt",
     }
     path.write_text(json.dumps(receipt), encoding=encoding)
-    assert PaperEntryFeeCeiling.load(path, expected_account="DU123", now=stamp).max_fee == Decimal("0")
+    ceiling = PaperEntryFeeCeiling.load(path, expected_account="DU123", now=stamp)
+    assert ceiling.max_fee == Decimal("0")
+    ceiling.require_rth_close(ceiling.valid_until_utc - timedelta(seconds=1))
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_COST_AUTHORITY_BEFORE_SESSION_CLOSE"):
+        ceiling.require_rth_close(ceiling.valid_until_utc)
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_COST_AUTHORITY_WRONG_ACCOUNT"):
         PaperEntryFeeCeiling.load(path, expected_account="DU456", now=stamp)
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_COST_AUTHORITY_EXPIRED"):
@@ -371,6 +375,27 @@ def test_release_fee_ceiling_requires_applicable_private_broker_receipt(tmp_path
     path.write_text(json.dumps(receipt), encoding=encoding)
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_COST_AUTHORITY_INVALID"):
         PaperEntryFeeCeiling.load(path, expected_account="DU123", now=stamp)
+
+
+@pytest.mark.parametrize("account", [None, "", "U123", "DUK"])
+def test_release_fee_receipt_refuses_a_matching_non_paper_account(tmp_path, account):
+    from src.core.capital_management_authority import PaperEntryFeeCeiling
+
+    path = tmp_path / "entry-fee-ceiling.json"
+    path.write_text(json.dumps(_fee_ceiling_record(account)), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_COST_AUTHORITY_INVALID"):
+        PaperEntryFeeCeiling.load(path, expected_account=account,
+                                  now=datetime.fromisoformat("2026-11-25T11:00:00+00:00"))
+
+
+def _fee_ceiling_record(account, *, valid_until="2026-11-30T22:00:00Z"):
+    return {
+        "schema": "IBKR_CONFIRMED_USD_ENTRY_FEE_CEILING_V1", "account": account,
+        "currency": "USD", "security_type": "STK", "exchange": "SMART", "side": "BUY",
+        "quantity": 1, "max_limit_price": "20", "max_fee": "0.35",
+        "valid_until_utc": valid_until, "broker_reference": "private test fixture",
+    }
 
 
 @pytest.mark.parametrize("quantity", [1, 0.125])
@@ -703,6 +728,37 @@ def _volume_witness_record():
     }
 
 
+def test_runtime_rejects_unscoped_fee_terms_before_applying_paper_profile(tmp_path, monkeypatch):
+    from hashlib import sha256
+    import socket
+
+    now = datetime.fromisoformat("2026-11-25T11:00:00+00:00")
+    monkeypatch.setattr(release_operator, "datetime", SimpleNamespace(now=lambda _: now))
+    monkeypatch.setattr(release_operator, "_verified_sdk", lambda: "10.50.2")
+    monkeypatch.setattr(release_operator, "runtime_inventory", lambda **_: {"completed": True, "runtimes": []})
+    monkeypatch.setattr(release_operator.os, "environ", release_operator.os.environ.copy())
+    monkeypatch.delenv("ROSS_PAPER_EXPECTED_ACCOUNT", raising=False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unscoped fee terms reached broker or opening-window admission")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(release_operator, "_opening_envelope", forbidden)
+    monkeypatch.setitem(sys.modules, "src.main", None)
+    state = tmp_path / "private-state"
+    _create_private_state(state)
+    (state / "volume-witness.json").write_text(json.dumps(_volume_witness_record()), encoding="utf-8")
+    (state / "entry-fee-ceiling.json").write_text(json.dumps(_fee_ceiling_record(None)), encoding="utf-8")
+    calendar = tmp_path / "calendar.json"
+    calendar.write_text('{"coverage":{},"holidays":"","half_days":"","early_close":"13:00"}', encoding="utf-8")
+    previous_environment = dict(os.environ)
+
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_COST_AUTHORITY_INVALID"):
+        release_operator.run(state, tmp_path, calendar, sha256(calendar.read_bytes()).hexdigest())
+
+    assert dict(os.environ) == previous_environment
+
+
 @pytest.mark.parametrize(("fault", "gate"), [
     ("boolean_epoch", "HISTORICAL_PROBE_UNVERIFIED"),
     ("float_contract", "HISTORICAL_PROBE_UNVERIFIED"),
@@ -799,12 +855,8 @@ def test_offline_preflight_checks_inputs_before_opening_without_mutation(
     state = tmp_path / "private-state"
     _create_private_state(state)
     if private_evidence:
-        (state / "entry-fee-ceiling.json").write_text(json.dumps({
-            "schema": "IBKR_CONFIRMED_USD_ENTRY_FEE_CEILING_V1", "account": "DU987654321",
-            "currency": "USD", "security_type": "STK", "exchange": "SMART", "side": "BUY",
-            "quantity": 1, "max_limit_price": "20", "max_fee": "0.35",
-            "valid_until_utc": "2026-11-30T22:00:00Z", "broker_reference": "private test fixture",
-        }), encoding="utf-8")
+        (state / "entry-fee-ceiling.json").write_text(
+            json.dumps(_fee_ceiling_record("DU987654321")), encoding="utf-8")
         (state / "volume-witness.json").write_text(json.dumps(_volume_witness_record()), encoding="utf-8")
     original_files = sorted(tmp_path.rglob("*"))
     before = dict(os.environ)
