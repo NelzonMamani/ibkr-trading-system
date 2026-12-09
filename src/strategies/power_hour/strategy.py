@@ -144,7 +144,8 @@ class PowerHourStrategy(BaseStrategy):
         high = levels["hod"]
         stop = previous.low
         average_volume = sum(bar.volume for bar in bars[-6:-1]) / 5
-        if high is None or not stop < high < snapshot.bid or not 0 < average_volume <= current.volume:
+        if (high is None or not stop < high < snapshot.bid or current.low <= stop
+                or not 0 < average_volume <= current.volume):
             return None
         setup = {
             "setup_family_id": "SF_HIGH_OF_DAY_BREAK", "trigger_level": high,
