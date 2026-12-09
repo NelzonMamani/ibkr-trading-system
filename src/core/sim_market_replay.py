@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from src.config.config_resolver import get_config
@@ -15,6 +15,7 @@ from src.risk.risk_engine import RiskEngine, SimulationRiskExposure
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.intraday_replay import IntradayReplayCandidate, aware_time, positive_number
+from src.utils.time_utils import to_ny_time
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,8 @@ class _OwnedReplay:
     initial_protection: int
     expired_entry_quantity: int = 0
     exit_reason: str | None = None
+    closed_on: date | None = None
+    realised_pnl: Decimal = Decimal(0)
 
     def receipt(self, post_fill: PostFillLifecycleEngine) -> SimReplayTrade:
         managed = post_fill.get_trade(self.intent.decision_id)
@@ -208,12 +211,22 @@ def _manage_trade(trade, cycle, exit_decision, positions, post_fill):
     if not settled.accepted or position.current_size or post_fill.get_trade(intent.decision_id).filled_qty:
         raise RuntimeError("SIM exit left exposure in a lifecycle owner")
     trade.exit_reason = reason
+    trade.closed_on = to_ny_time(cycle.assessed_at).date()
+    trade.realised_pnl = round(Decimal(str(closed["realized_pnl"])), 2)
 
 
-def _risk_exposure(trades: Iterable[_OwnedReplay], post_fill: PostFillLifecycleEngine) -> SimulationRiskExposure:
+def _risk_exposure(
+    trades: Iterable[_OwnedReplay], post_fill: PostFillLifecycleEngine, *, assessed_at: datetime,
+) -> SimulationRiskExposure:
     occupied = 0
     notional = Decimal(0)
+    closed_today = 0
+    realised_today = Decimal(0)
+    replay_date = to_ny_time(assessed_at).date()
     for trade in trades:
+        if trade.closed_on == replay_date:
+            closed_today += 1
+            realised_today += trade.realised_pnl
         position = trade.position
         owns_entry_remainder = position.state in {PositionState.PENDING_ENTRY, PositionState.PARTIALLY_FILLED}
         if not owns_entry_remainder and not position.current_size:
@@ -224,7 +237,7 @@ def _risk_exposure(trades: Iterable[_OwnedReplay], post_fill: PostFillLifecycleE
         if position.current_size:
             fill_price = post_fill.get_trade(trade.intent.decision_id).avg_fill_price
             notional += position.current_size * Decimal(str(fill_price))
-    return SimulationRiskExposure(occupied, notional)
+    return SimulationRiskExposure(occupied, notional, closed_today, realised_today)
 
 
 def run_sim_market_cycles(*, strategy_key: str, cycles: Iterable[SimMarketCycle],
@@ -273,7 +286,8 @@ def run_sim_market_cycles(*, strategy_key: str, cycles: Iterable[SimMarketCycle]
                    for trade in trades.values()):
                 continue
             decision = risk.assess_simulated_trade_intent(
-                intent, assessed_at=cycle_time, exposure=_risk_exposure(trades.values(), post_fill),
+                intent, assessed_at=cycle_time,
+                exposure=_risk_exposure(trades.values(), post_fill, assessed_at=cycle_time),
             )
             if not decision.qualified or requested_quantity > decision.max_simulated_quantity:
                 continue

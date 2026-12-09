@@ -105,7 +105,7 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
             contraction_pct = finite_measurement(getattr(candidate, "contraction_pct", None))
             breakout_volume_ratio = finite_measurement(getattr(candidate, "breakout_volume_ratio", None))
             breakout_triggered = getattr(candidate, "breakout_triggered", None)
-            if (contraction_pct is not None and contraction_pct != 0 and contraction_pct <= 2.0
+            if (contraction_pct is not None and 0 < contraction_pct <= 2.0
                     and breakout_triggered is True
                     and breakout_volume_ratio is not None and breakout_volume_ratio >= 1.5):
                 intents.append(

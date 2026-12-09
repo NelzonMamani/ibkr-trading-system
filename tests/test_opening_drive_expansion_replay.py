@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -77,3 +78,21 @@ def test_opening_drive_expansion_refuses_incomplete_impulse_and_replay_evidence(
 def test_opening_drive_expansion_is_sim_only(measured_opening_expansion, mode):
     drive, quote, now = measured_opening_expansion
     assert not _run_replay(StrategyRunner(), drive, quote, now, mode=mode)
+
+
+@pytest.mark.parametrize("fault", ["absent", "symbol_only", "duck_quote"])
+def test_opening_drive_refuses_malformed_candidate_then_evaluates_valid_row(measured_opening_expansion, fault):
+    drive, quote, now = measured_opening_expansion
+    malformed = {
+        "absent": None,
+        "symbol_only": SimpleNamespace(symbol=drive.symbol),
+        "duck_quote": SimpleNamespace(**vars(drive.candidate)),
+    }[fault]
+    intents = StrategyRunner().process(
+        strategy_key="opening_drive", watchlist=[replace(drive, candidate=malformed, target_r=drive.target_r + 1), drive],
+        snapshots={drive.symbol: quote}, session_label="RTH", timestamp_utc=now.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    intent, = intents
+    assert intent.symbol == drive.symbol and intent.setup_family_id == "SF_OPENING_DRIVE"
+    assert intent.take_profit_price == pytest.approx(quote.ask + drive.target_r * (quote.ask - intent.stop_loss_price))
