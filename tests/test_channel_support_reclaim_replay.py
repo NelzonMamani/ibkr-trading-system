@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -86,3 +87,20 @@ def test_channel_support_reclaim_refuses_unqualified_setup(measured_support_recl
 def test_channel_support_reclaim_is_sim_only(measured_support_reclaim, mode):
     candidate, quote, now = measured_support_reclaim
     assert not _dispatch(StrategyRunner(), candidate, quote, now, mode=mode)
+
+
+@pytest.mark.parametrize("fault", ["untyped_scanner_row", "unrepresentable_reference", "partial_history"])
+def test_channel_reclaim_requires_typed_successful_receipts(measured_support_reclaim, fault):
+    replay, quote, now = measured_support_reclaim
+    if fault == "untyped_scanner_row":
+        malformed = replace(replay, candidate=SimpleNamespace(symbol=replay.symbol))
+    elif fault == "unrepresentable_reference":
+        malformed = replace(replay, candidate=replace(replay.candidate, reference_price=10**400))
+    else:
+        malformed = replace(replay, history=replace(replay.history, partial_count=2))
+
+    runner = StrategyRunner()
+    assert not _dispatch(runner, malformed, quote, now)
+    intent, = _dispatch(runner, replay, quote, now)
+    assert intent.trigger_id == "XL_VWAP_RECLAIM" and intent.stop_loss_price == 9.98
+    assert intent.take_profit_price == 10.44
