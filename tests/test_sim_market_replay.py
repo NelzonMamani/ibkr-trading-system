@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta
+import json
 
 import pytest
 from ibapi.client import EClient
@@ -8,6 +9,7 @@ from src.core.position_lifecycle_engine import PositionState
 from src.core.replay_engine import ReplayEngine
 from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimReplayExitBar
 from src.strategies.common.candles.candle_types import Candle
+from test_next_session_catalyst import receipt
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 from test_power_hour_replay import _replay
 
@@ -187,3 +189,85 @@ def test_later_receipt_cannot_revive_or_overfill_an_entry(measured_opening, faul
     assert trade.initial_protection == trade.entry_filled == trade.remaining == 0
     expected = PositionState.REJECTED if fault == "at_cutoff" else PositionState.PENDING_ENTRY
     assert trade.state == expected
+
+
+def _other_opening(measured_opening, *, delay=0, days=0, fill=4):
+    candidate, quote, now = measured_opening
+    now += timedelta(days=days, minutes=delay)
+    identity = replace(candidate.history.contract_identity, symbol="NEXT", con_id=43)
+    bars = tuple(replace(bar, timestamp=bar.timestamp + timedelta(days=days)) for bar in candidate.history.bars)
+    trigger = bars[-1]
+    continuation = tuple(
+        replace(bars[0], low=10.15, timestamp=trigger.timestamp + timedelta(minutes=index)) for index in range(delay)
+    )
+    bars = (*bars[:-1], *continuation, replace(trigger, timestamp=trigger.timestamp + timedelta(minutes=delay)))
+    history = replace(candidate.history, bars=bars, request_id=118, contract_identity=identity,
+                      dispatched_contract_identity=identity, completed_at_utc=now.isoformat(),
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat())
+    candidate = replace(candidate, candidate=replace(candidate.candidate, symbol="NEXT", con_id=43), history=history)
+    quote = replace(quote, symbol="NEXT", con_id=43, asof_utc=now, market_timestamp_utc=now - timedelta(seconds=1))
+    return _opening_order((candidate, quote, now), fill=fill)
+
+
+@pytest.mark.parametrize("filled", [None, 2, 4])
+def test_market_replay_applies_portfolio_slot_limit_to_pending_and_owned_trades(measured_opening, monkeypatch, filled):
+    original, first = _opening_order(measured_opening, fill=filled)
+    other, second = _other_opening(measured_opening)
+    combined = replace(first, candidates=first.candidates + second.candidates,
+                       snapshots=first.snapshots | second.snapshots, entry_fills=first.entry_fills | second.entry_fills)
+    configure_measured_replay(monkeypatch, "opening_drive", RISK_MAX_OPEN_POSITIONS=2)
+    assert [trade.decision_id for trade in _run([combined])] == [original, other]
+    configure_measured_replay(monkeypatch, "opening_drive", RISK_MAX_OPEN_POSITIONS=1)
+    assert [trade.decision_id for trade in _run([combined])] == [original]
+
+
+@pytest.mark.parametrize("filled", [None, 2, 4])
+def test_market_replay_applies_remaining_notional_to_next_entry(measured_opening, monkeypatch, filled):
+    _, first = _opening_order(measured_opening, fill=filled)
+    _, second = _other_opening(measured_opening)
+    combined = replace(first, candidates=first.candidates + second.candidates,
+                       snapshots=first.snapshots | second.snapshots, entry_fills=first.entry_fills | second.entry_fills)
+    configure_measured_replay(monkeypatch, "opening_drive", RISK_MAX_OPEN_POSITIONS=2,
+                              RISK_ACCOUNT_EQUITY=1000.0, RISK_MAX_TOTAL_EXPOSURE_PCT=6.5)
+    assert len(_run([combined])) == 1
+
+
+@pytest.mark.parametrize("limit,allowed", [(4.163, False), (4.164, True)])
+def test_market_replay_bounds_first_entry_by_portfolio_notional(measured_opening, monkeypatch, limit, allowed):
+    _, cycle = _opening_order(measured_opening, fill=4)
+    configure_measured_replay(monkeypatch, "opening_drive", RISK_ACCOUNT_EQUITY=1000.0, RISK_MAX_TOTAL_EXPOSURE_PCT=limit)
+    assert bool(_run([cycle])) == allowed
+
+
+def test_market_replay_releases_owned_slot_before_next_entry(measured_opening, monkeypatch):
+    candidate, _, now = measured_opening
+    original, first = _opening_order(measured_opening, fill=2)
+    other, second = _other_opening(measured_opening, delay=2)
+    bar = Candle(10.39, 10.45, 10.25, 10.28, 1300, now + timedelta(minutes=1))
+    with_exit = replace(second, exit_bars={original: SimReplayExitBar(candidate.candidate.con_id, bar)})
+    configure_measured_replay(monkeypatch, "opening_drive", RISK_MAX_OPEN_POSITIONS=1)
+    assert [trade.decision_id for trade in _run([first, second])] == [original]
+    closed, opened = _run([first, with_exit])
+    assert closed.decision_id == original and closed.state == PositionState.CLOSED and closed.remaining == 0
+    assert opened.decision_id == other and opened.state == PositionState.OPEN and opened.remaining == 4
+
+
+def test_market_replay_releases_only_expired_partial_remainder_notional(measured_opening, monkeypatch):
+    original, first = _opening_order(measured_opening, fill=2)
+    other, next_session = _other_opening(measured_opening, days=3)
+    configure_measured_replay(
+        monkeypatch, "opening_drive", RISK_MAX_OPEN_POSITIONS=2, RISK_ACCOUNT_EQUITY=1000.0,
+        RISK_MAX_TOTAL_EXPOSURE_PCT=6.2,
+        MARKET_SESSION_COVERAGE=json.dumps(receipt("2026-11-12", "2026-11-16")),
+    )
+    held, = _run([first, next_session])
+    assert held.decision_id == original and held.expired_entry_quantity == 2 and held.remaining == 2
+
+    configure_measured_replay(
+        monkeypatch, "opening_drive", RISK_MAX_OPEN_POSITIONS=2, RISK_ACCOUNT_EQUITY=1000.0,
+        RISK_MAX_TOTAL_EXPOSURE_PCT=6.3,
+        MARKET_SESSION_COVERAGE=json.dumps(receipt("2026-11-12", "2026-11-16")),
+    )
+    held, opened = _run([first, next_session])
+    assert held.expired_entry_quantity == 2 and held.remaining == held.initial_protection == 2
+    assert opened.decision_id == other and opened.remaining == 4

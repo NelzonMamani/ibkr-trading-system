@@ -15,10 +15,12 @@ from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.candles.functional import average_range
+from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
 from src.strategies.common.patterns.pattern_orb import completed_opening_range_candles
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate, aware_time, fresh_trigger_bar_end, long_replay_exit_reason,
-    opening_replay_window, validate_replay_evidence,
+    opening_replay_window, positive_number, validate_replay_evidence,
 )
 from src.strategies.opening_drive.strategy_policy_v2 import POLICY_V2
 
@@ -26,6 +28,11 @@ from src.strategies.opening_drive.strategy_policy_v2 import POLICY_V2
 @dataclass(frozen=True)
 class OpeningDriveReplayCandidate(IntradayReplayCandidate):
     """An explicit SIM input for standalone Opening Drive."""
+
+
+@dataclass(frozen=True)
+class OpeningDriveExpansionReplayCandidate(OpeningDriveReplayCandidate):
+    """Require directional opening expansion in addition to the first range break."""
 
 
 @dataclass(frozen=True)
@@ -111,13 +118,15 @@ class OpeningDriveStrategy(BaseStrategy):
         return intents
 
     def _replay_entry(self, replay, snapshot, assessed_at, window):
-        row, history = replay.candidate, replay.history
-        con_id = row.con_id
         evidence = validate_replay_evidence(
             replay, snapshot, assessed_at=assessed_at,
             spread_max_pct=POLICY_V2.liquidity_sanity_model.spread_max_pct,
         )
-        if evidence is None or con_id in self._replay_entries:
+        if evidence is None:
+            return None
+        row, history = replay.candidate, replay.history
+        con_id = row.con_id
+        if con_id in self._replay_entries:
             return None
 
         opening = completed_opening_range_candles(history, evidence.history_completed_at)
@@ -159,19 +168,33 @@ class OpeningDriveStrategy(BaseStrategy):
         if not trigger["trigger_ready_now"] or trigger["trigger_type"] != expected_trigger:
             return None
 
+        is_drive = isinstance(replay, OpeningDriveExpansionReplayCandidate)
+        baseline_range = None
+        pattern_name = "Opening Range Retest" if retest else "Opening Range Breakout"
+        family = setup["setup_family_id"]
+        if is_drive:
+            baseline_range = average_range(frozen)
+            if not positive_number(baseline_range) or last.close <= last.open:
+                return None
+            context = SetupContext(candles=[*frozen, last], indicators={"avg_range": baseline_range})
+            if not detect_setup_family("SF_OPENING_DRIVE", context).detected:
+                return None
+            pattern_name = "Opening Drive Expansion"
+            family = "SF_OPENING_DRIVE"
+
         target = snapshot.ask + replay.target_r * (snapshot.ask - orl)
         if not isfinite(target) or target <= snapshot.ask:
             return None
         self._replay_entries.add(con_id)
-        pattern_name = "Opening Range Retest" if retest else "Opening Range Breakout"
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.70,
             rationale=f"Measured SIM {pattern_name}. Target and holding time are replay hypotheses.",
             trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=pattern_name,
-            setup_family_id=setup["setup_family_id"], trigger_id=trigger["trigger_type"],
+            setup_family_id=family, trigger_id=trigger["trigger_type"],
             decision_id=f"P05:{con_id}:{bar_end.isoformat()}", stop_loss_price=orl,
             take_profit_price=target, invalidation_level=orl,
             setup_metadata={"range_high": orh, "range_low": orl, "con_id": con_id,
+                            **({"opening_baseline_range": baseline_range} if is_drive else {}),
                             "range_started_at_utc": frozen[0].timestamp.isoformat(),
                             "range_completed_at_utc": range_end.isoformat(),
                             "trigger_completed_at_utc": bar_end.isoformat(),

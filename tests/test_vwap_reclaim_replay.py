@@ -271,3 +271,21 @@ def test_vwap_reclaim_requires_current_dislocation_and_participation(measured_re
         quote = replace(quote, market_timestamp_utc=reclaim.timestamp + timedelta(seconds=59))
     entry = replace(entry, history=replace(entry.history, bars=(first, flush, reclaim)))
     assert not _dispatch(StrategyRunner(), entry, quote, now)
+
+
+@pytest.mark.parametrize("symbol", [123, True, ["TEST"], "  "], ids=["integer", "bool", "list", "blank"])
+def test_measured_reclaim_refuses_invalid_symbol_without_losing_the_next_row(measured_reclaim, symbol):
+    valid, quote, now = measured_reclaim
+    identity = replace(valid.history.contract_identity, symbol=symbol)
+    malformed = replace(
+        valid, candidate=replace(valid.candidate, symbol=symbol),
+        history=replace(valid.history, contract_identity=identity, dispatched_contract_identity=identity),
+    )
+    snapshots = {valid.symbol: quote}
+    if not isinstance(symbol, list):
+        snapshots[symbol] = replace(quote, symbol=symbol)
+    result = StrategyRunner().process(
+        strategy_key="vwap_reclaim", watchlist=[malformed, valid], snapshots=snapshots,
+        session_label="RTH", timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    assert [intent.symbol for intent in result] == [valid.symbol]

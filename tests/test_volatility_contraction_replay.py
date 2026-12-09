@@ -5,11 +5,15 @@ import pytest
 
 from src.config.runtime_config import RunMode
 from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycle, PositionLifecycleEngine, PositionState
+from src.core.replay_engine import ReplayEngine
+from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimReplayExitBar
 from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
 from src.risk.risk_engine import RiskEngine
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
-from src.strategies.volatility_contraction_breakout.strategy import VolatilityContractionReplayCandidate
+from src.strategies.volatility_contraction_breakout.strategy import (
+    VolatilityBullFlagReplayCandidate, VolatilityContractionReplayCandidate, VolatilityTightFlagReplayCandidate,
+)
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 
 
@@ -48,6 +52,23 @@ def test_measured_coil_is_sim_only(measured_coil, mode):
 def test_foreign_replay_cannot_fall_back_to_coil_proxy(measured_coil):
     _, opening, quote, now = measured_coil
     assert _dispatch(StrategyRunner(), opening, quote, now) == []
+
+
+@pytest.mark.parametrize("invalid_pct", [-0.01, "-200", 0, 2.01])
+def test_contraction_proxy_refuses_values_outside_positive_magnitude_range(measured_coil, invalid_pct):
+    _, _, _, now = measured_coil
+    signal = {"breakout_triggered": True, "breakout_volume_ratio": 1.5}
+    intents = StrategyRunner().process(
+        strategy_key="volatility_contraction_breakout",
+        watchlist=[
+            {"symbol": "BAD", "contraction_pct": invalid_pct, **signal},
+            {"symbol": "QUALIFIED", "contraction_pct": 2.0, **signal},
+        ],
+        snapshots={}, session_label="RTH", timestamp_utc=now.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    intent, = intents
+    assert intent.symbol == "QUALIFIED" and intent.synthetic
 
 
 @pytest.mark.parametrize("fault", ["no_compression", "wrong_units", "expanding_coil", "wick_only", "weak_break",
@@ -131,3 +152,169 @@ def test_coil_replays_a_protected_fill_and_loss_of_expansion(measured_coil, requ
     assert positions.apply_intent(position, LifecycleIntent.FULL_EXIT, run_mode=RunMode.SIM,
                                   requested_quantity=filled, reason=reason).accepted
     assert position.state == PositionState.CLOSED and position.current_size == 0
+
+
+@pytest.fixture
+def measured_tight_flag(measured_coil):
+    coil, _, quote, _ = measured_coil
+    start = coil.history.bars[0].timestamp
+    rows = [
+        (10.00, 10.20, 9.99, 10.18, 1300),
+        (10.18, 10.45, 10.16, 10.42, 1600),
+        (10.42, 10.80, 10.40, 10.76, 2000),
+        (10.76, 10.79, 10.68, 10.72, 1200),
+        (10.72, 10.75, 10.66, 10.70, 980),
+        (10.70, 10.73, 10.64, 10.68, 900),
+        (10.68, 10.71, 10.63, 10.69, 860),
+        (10.69, 10.72, 10.65, 10.70, 840),
+        (10.70, 10.90, 10.69, 10.88, 2100),
+    ]
+    bars = tuple(Candle(*row, start + timedelta(minutes=index)) for index, row in enumerate(rows))
+    now = bars[-1].timestamp + timedelta(minutes=1, seconds=2)
+    history = replace(coil.history, bars=bars, completed_at_utc=now.isoformat(),
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat())
+    quote = replace(quote, last=10.88, bid=10.87, ask=10.89, asof_utc=now,
+                    market_timestamp_utc=now - timedelta(seconds=1))
+    entry = VolatilityTightFlagReplayCandidate(
+        coil.candidate, history, coil.target_r, coil.maximum_hold, coil.reference_bars, coil.maximum_compression_ratio,
+    )
+    return entry, quote, now
+
+
+def test_tight_flag_creates_only_one_owned_entry_and_flattens_on_lost_resistance(measured_tight_flag):
+    entry, quote, now = measured_tight_flag
+    runner = StrategyRunner()
+    intent, = _dispatch(runner, entry, quote, now)
+    assert (intent.setup_family_id, intent.trigger_id) == ("SF_TIGHT_FLAG", "XL_FLAG_BREAK")
+    assert intent.setup_metadata["flag_resistance"] == 10.79
+    assert intent.stop_loss_price == intent.invalidation_level == 10.63
+    assert not _dispatch(runner, entry, quote, now)
+
+    decision_id = intent.decision_id
+    key = entry.candidate.con_id
+    setup = SimMarketCycle(now, "RTH", "RTH_OPEN", (entry,), {entry.symbol: quote})
+    fill = SimMarketCycle(now + timedelta(minutes=1), "RTH", "RTH_OPEN",
+                          later_entry_fills={decision_id: SimReplayEntryFill(key, 2, quote.ask)})
+    bar = Candle(10.85, 10.88, 10.71, 10.75, 900, now + timedelta(minutes=2))
+    exit_cycle = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+                                exit_bars={decision_id: SimReplayExitBar(key, bar)})
+    trade, = ReplayEngine().replay_market_cycles(
+        strategy_key="volatility_contraction_breakout", cycles=(setup, fill, exit_cycle), requested_quantity=4,
+    )
+    assert trade.state == PositionState.CLOSED and trade.remaining == 0
+    assert trade.entry_filled == trade.initial_protection == 2
+    assert trade.exit_reason == "REPLAY_TIGHT_FLAG_FAILED"
+
+
+def test_contraction_only_is_ineligible_for_tight_flag_template(measured_coil, measured_tight_flag):
+    coil, _, quote, now = measured_coil
+    tight, _, _ = measured_tight_flag
+    assert _dispatch(StrategyRunner(), coil, quote, now)[0].setup_family_id == "SF_VOLATILITY_CONTRACTION"
+    assert not _dispatch(StrategyRunner(), replace(tight, history=coil.history), quote, now)
+
+
+@pytest.mark.parametrize("fault", ["weak_break", "wick_only", "flag_low_lost", "quote_inside", "stale_trade"])
+def test_tight_flag_refuses_unqualified_breakout_evidence(measured_tight_flag, fault):
+    entry, quote, now = measured_tight_flag
+    bar = entry.history.bars[-1]
+    if fault == "weak_break":
+        bar = replace(bar, volume=200)
+    if fault == "wick_only":
+        bar = replace(bar, close=10.79)
+    if fault == "flag_low_lost":
+        bar = replace(bar, low=10.63)
+    if fault == "quote_inside":
+        quote = replace(quote, last=10.78, bid=10.77, ask=10.79)
+    if fault == "stale_trade":
+        quote = replace(quote, market_timestamp_utc=bar.timestamp + timedelta(seconds=59))
+    entry = replace(entry, history=replace(entry.history, bars=(*entry.history.bars[:-1], bar)))
+    assert not _dispatch(StrategyRunner(), entry, quote, now)
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_tight_flag_is_sim_only(measured_tight_flag, mode):
+    entry, quote, now = measured_tight_flag
+    assert not _dispatch(StrategyRunner(), entry, quote, now, mode=mode)
+
+
+@pytest.fixture
+def measured_bull_flag(measured_tight_flag):
+    tight, quote, now = measured_tight_flag
+    bars = list(tight.history.bars)
+    bars[5] = replace(bars[5], low=10.47)
+    bars[6] = replace(bars[6], low=10.54)
+    history = replace(tight.history, bars=tuple(bars))
+    bull = VolatilityBullFlagReplayCandidate(
+        tight.candidate, history, tight.target_r, tight.maximum_hold, tight.reference_bars,
+        tight.maximum_compression_ratio,
+    )
+    return bull, replace(tight, history=history), quote, now
+
+
+def test_bull_flag_can_break_a_valid_flag_that_exceeds_the_tight_width(measured_bull_flag):
+    bull, tight, quote, now = measured_bull_flag
+    assert not _dispatch(StrategyRunner(), tight, quote, now)
+    intent, = _dispatch(StrategyRunner(), bull, quote, now)
+    assert (intent.setup_family_id, intent.trigger_id) == ("SF_BULL_FLAG", "XL_FLAG_BREAK")
+    assert intent.stop_loss_price == intent.invalidation_level == 10.47
+    assert intent.setup_metadata["flag_resistance"] == 10.79
+
+    key = intent.decision_id
+    entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (bull,), {bull.symbol: quote}, {key: 2})
+    bar = Candle(10.85, 10.88, 10.71, 10.75, 900, now + timedelta(minutes=1))
+    closing = SimMarketCycle(
+        bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+        exit_bars={key: SimReplayExitBar(bull.candidate.con_id, bar)},
+    )
+    owned, = ReplayEngine().replay_market_cycles(
+        strategy_key="volatility_contraction_breakout", cycles=(entry,), requested_quantity=4,
+    )
+    assert owned.state == PositionState.PARTIALLY_FILLED
+    assert owned.entry_filled == owned.initial_protection == owned.working_protection == 2
+    closed, = ReplayEngine().replay_market_cycles(
+        strategy_key="volatility_contraction_breakout", cycles=(entry, closing), requested_quantity=4,
+    )
+    assert closed.state == PositionState.CLOSED and closed.remaining == closed.working_protection == 0
+    assert closed.exit_reason == "REPLAY_BULL_FLAG_FAILED"
+
+
+@pytest.mark.parametrize("fault", ["weak_impulse", "widening_flag", "low_volume", "foreign_quote", "at_resistance"])
+def test_bull_flag_refuses_unqualified_formation_or_breakout(measured_bull_flag, fault):
+    bull, _, quote, now = measured_bull_flag
+    bars = list(bull.history.bars)
+    if fault == "weak_impulse":
+        bars[1] = replace(bars[1], open=10.44)
+    elif fault == "widening_flag":
+        bars[7] = replace(bars[7], low=10.53)
+    elif fault == "low_volume":
+        bars[-1] = replace(bars[-1], volume=200)
+    elif fault == "foreign_quote":
+        quote = replace(quote, con_id=bull.candidate.con_id + 1)
+    else:
+        quote = replace(quote, last=10.80, bid=10.79, ask=10.81)
+    bull = replace(bull, history=replace(bull.history, bars=tuple(bars)))
+    assert not _dispatch(StrategyRunner(), bull, quote, now)
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_bull_flag_is_sim_only(measured_bull_flag, mode):
+    bull, _, quote, now = measured_bull_flag
+    assert not _dispatch(StrategyRunner(), bull, quote, now, mode=mode)
+
+
+@pytest.mark.parametrize("fault", ["history_error", "noninteger_dispatched_contract", "noninteger_format"])
+def test_bull_flag_requires_typed_successful_history(measured_bull_flag, fault):
+    bull, _, quote, now = measured_bull_flag
+    history = bull.history
+    if fault == "history_error":
+        malformed = replace(history, error_code=162)
+    elif fault == "noninteger_dispatched_contract":
+        dispatched = replace(history.dispatched_contract_identity, con_id=float(bull.candidate.con_id))
+        malformed = replace(history, dispatched_contract_identity=dispatched)
+    else:
+        malformed = replace(history, request_spec=replace(history.request_spec, format_date=2.0))
+
+    runner = StrategyRunner()
+    assert not _dispatch(runner, replace(bull, history=malformed), quote, now)
+    intent, = _dispatch(runner, bull, quote, now)
+    assert intent.trigger_id == "XL_FLAG_BREAK" and intent.stop_loss_price == 10.47
