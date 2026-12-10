@@ -2591,6 +2591,27 @@ try:
                     late_delivered.append(True)
                 return actual_disconnect(**kwargs)
             client.disconnect = observe_final_shutdown
+        if case == 'stale_positions_at_disconnect':
+            from datetime import timedelta
+            from src.core import paper_release as release_owner
+
+            actual_disconnect = client.disconnect
+            release_clock = release_owner.datetime
+            shutdown['position_receipt_expired'] = False
+
+            def expire_position_receipt(**kwargs):
+                if kwargs.get('final_authorization') is None or shutdown['position_receipt_expired']:
+                    return actual_disconnect(**kwargs)
+                expiry = release_clock.now(timezone.utc) + timedelta(
+                    seconds=release_owner.get_ibkr_snapshot_max_age_seconds() + 1)
+                shutdown['position_receipt_expired'] = True
+                release_owner.datetime = NS(now=lambda _: expiry)
+                try:
+                    return actual_disconnect(**kwargs)
+                finally:
+                    release_owner.datetime = release_clock
+
+            client.disconnect = expire_position_receipt
         os.environ['PR1090_EVIDENCE_DIR'] = str(Path(report_path).parent)
         def observe_shutdown_hold(seconds):
             handoff_path = Path(report_path).parent / 'pending-entry-handoff.json'

@@ -11,8 +11,6 @@ import statistics
 from typing import List
 
 from src.config.runtime_config import RunMode
-from src.core.engines.level_engine import LevelEngine
-from src.core.engines.trigger_engine import TriggerEngine
 from src.ibkr.market_data_client import HistoricalDataResult
 from src.models.data_models import PatternResult, TradeIntent
 from src.scanner.result_models import CandidateMetrics
@@ -21,15 +19,12 @@ from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
 from src.strategies.common.intraday_replay import (
-    IntradayReplayCandidate, aware_time, bound_adjusted_replay_daily_history, contiguous_regular_bars,
+    IntradayReplayCandidate, aware_time, bound_adjusted_replay_daily_history, confirmed_ema_pullback, contiguous_regular_bars,
     covered_replay_close_sessions, fresh_trigger_bar_end, long_replay_exit_reason,
     opening_replay_window, validate_replay_evidence,
 )
-from src.strategies.common.patterns.pattern_ema_pullback import detect_ema_pullback
 from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbols
 from src.strategies.cross_sectional_relative_strength_rotation.strategy_policy_v2 import POLICY_V2
-from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
-from src.strategies.strategy_contracts import SessionContext
 
 
 _LEADER = "SF_RELATIVE_STRENGTH_LEADER"
@@ -197,26 +192,10 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
                 _LEADER, SetupContext(bars, indicators={"relative_strength": strength})).detected:
             return None
 
-        levels = LevelEngine().compute_levels(row.symbol, bars[:-1], {"session": "RTH"}, {})
-        reclaim = detect_ema_pullback(PatternInputs(
-            symbol=row.symbol, timeframe="1m", candles=bars, observed_at_utc=assessed_at,
-            session_context=SessionContext.REGULAR, levels=LevelSet(),
-            indicators=IndicatorSet(ema9=levels["ema9"], ema20=levels["ema20"], vwap=levels["vwap"]),
-            liquidity_context=LiquidityContext(spread=quote.ask - quote.bid, rvol=row.rvol),
-            primary_timeframe="1m", execution_refinement_timeframe="1m", timeframe_provenance={"1m": "PRESENT"},
-        ))
-        if not reclaim.detected or not reclaim.stop_level < reclaim.trigger_level < quote.bid:
-            return None
-        trigger, = TriggerEngine().evaluate_triggers(
-            symbol=row.symbol, candles=bars, levels={"rvol": row.rvol}, structure={}, setups=[{
-                "setup_family_id": reclaim.setup_family_id, "trigger_level": reclaim.trigger_level,
-                "stop_level": reclaim.stop_level, "invalidation_level": reclaim.invalidation_level,
-                "source": "canonical_pattern_result",
-                "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
-                                     "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
-            }],
+        reclaim = confirmed_ema_pullback(
+            symbol=row.symbol, bars=bars, snapshot=quote, rvol=row.rvol, assessed_at=assessed_at,
         )
-        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "XL_EMA_PULLBACK_BREAKOUT":
+        if reclaim is None:
             return None
         target = quote.ask + replay.target_r * (quote.ask - reclaim.stop_level)
         if not isfinite(target) or target <= quote.ask:
@@ -229,7 +208,7 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
             setup_family_id=_LEADER, trigger_id=_EMA_RECLAIM, decision_id=f"P16:{row.con_id}:{trigger_at}",
             stop_loss_price=reclaim.stop_level, take_profit_price=target, invalidation_level=reclaim.invalidation_level,
             setup_metadata={
-                "con_id": row.con_id, "route_trigger": trigger["trigger_type"], "relative_strength": strength,
+                "con_id": row.con_id, "route_trigger": reclaim.trigger_type, "relative_strength": strength,
                 "ranking_contract_ids": tuple(sorted(replay.cohort_contract_ids)),
                 "ranking_asof_utc": window.previous_close.isoformat(), "reclaim_breakout_level": reclaim.trigger_level,
                 "trigger_completed_at_utc": trigger_at, "opening_cutoff_utc": window.opening_end.isoformat(),

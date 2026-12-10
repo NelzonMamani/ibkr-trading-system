@@ -7,7 +7,7 @@ import pytest
 from src.config.runtime_config import RunMode
 from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycle, PositionLifecycleEngine, PositionState
 from src.core.replay_engine import ReplayEngine
-from src.core.sim_market_replay import SimMarketCycle, SimReplayExitBar
+from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimReplayExitBar
 from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
 from src.market_data.session_pct_change import covered_opening_window
 from src.risk.risk_engine import RiskEngine
@@ -295,3 +295,57 @@ def test_power_hour_requires_a_full_post_entry_minute_before_actual_close(measur
     )
     assert settled.state == PositionState.CLOSED and settled.remaining == 0
     assert settled.exit_reason == "REPLAY_SESSION_CLOSE" and settled.exit_filled_at == close
+
+
+@pytest.mark.parametrize("early_close", [False, True])
+@pytest.mark.parametrize("initial_fill", [0, 2])
+def test_power_hour_expires_entry_without_fabricating_a_late_fill_or_exit(
+    measured_opening, monkeypatch, early_close, initial_fill,
+):
+    entry, quote, now, close = _replay(measured_opening, monkeypatch, early_close=early_close)
+    intent, = _run(StrategyRunner(), entry, quote, now)
+    decision_id = intent.decision_id
+    requested = SimMarketCycle(now, "RTH", "RTH_LATE", (entry,), {entry.symbol: quote}, {decision_id: initial_fill})
+    last_start = close - timedelta(minutes=1)
+    late = SimMarketCycle(
+        last_start + datetime.resolution, "RTH", "RTH_LATE",
+        later_entry_fills={decision_id: SimReplayEntryFill(entry.candidate.con_id, 4, quote.ask)},
+    )
+    trade, = ReplayEngine().replay_market_cycles(
+        strategy_key="power_hour", cycles=[requested, late], requested_quantity=4,
+    )
+    assert trade.state == (PositionState.OPEN if initial_fill else PositionState.REJECTED)
+    assert trade.expired_entry_quantity == 4 - initial_fill
+    assert trade.remaining == trade.entry_filled == trade.initial_protection == trade.working_protection == initial_fill
+    assert trade.exit_reason == (None if initial_fill else "SIM_ENTRY_EXPIRED_UNFILLED")
+    assert trade.exit_fill_price is None and trade.exit_filled_at is None and trade.gross_realised_pnl is None
+    assert trade.entry_filled_at == (now if initial_fill else None)
+
+
+@pytest.mark.parametrize("early_close", [False, True])
+def test_power_hour_pending_boundary_fill_can_close_on_the_last_owned_bar(measured_opening, monkeypatch, early_close):
+    entry, quote, now, close = _replay(measured_opening, monkeypatch, early_close=early_close)
+    intent, = _run(StrategyRunner(), entry, quote, now)
+    decision_id = intent.decision_id
+    requested = SimMarketCycle(now, "RTH", "RTH_LATE", (entry,), {entry.symbol: quote})
+    last_start = close - timedelta(minutes=1)
+    boundary = SimMarketCycle(
+        last_start, "RTH", "RTH_LATE",
+        later_entry_fills={decision_id: SimReplayEntryFill(entry.candidate.con_id, 2, quote.ask)},
+    )
+    repeated = replace(boundary, assessed_at=last_start + datetime.resolution)
+    unfinished = [requested, boundary, repeated, SimMarketCycle(close, "RTH", "RTH_LATE")]
+    held, = ReplayEngine().replay_market_cycles(strategy_key="power_hour", cycles=unfinished, requested_quantity=4)
+    assert held.state == PositionState.OPEN
+    assert held.entry_filled == held.initial_protection == held.working_protection == held.remaining == 2
+    assert held.expired_entry_quantity == 2 and held.entry_filled_at == last_start
+    assert held.exit_reason is None and held.gross_realised_pnl is None
+
+    last_bar = Candle(10.38, 10.45, 10.31, 10.35, 1300, last_start)
+    exit_cycle = replace(unfinished[-1], exit_bars={decision_id: SimReplayExitBar(entry.candidate.con_id, last_bar)})
+    closed, = ReplayEngine().replay_market_cycles(
+        strategy_key="power_hour", cycles=[*unfinished[:-1], exit_cycle], requested_quantity=4,
+    )
+    assert closed.state == PositionState.CLOSED and closed.remaining == closed.working_protection == 0
+    assert closed.entry_filled == closed.initial_protection == closed.expired_entry_quantity == 2
+    assert closed.exit_reason == "REPLAY_SESSION_CLOSE" and closed.exit_filled_at == close

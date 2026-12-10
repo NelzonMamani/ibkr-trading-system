@@ -85,6 +85,16 @@ def test_p20_refuses_incomplete_or_contradictory_settlement_cohorts(owned_settle
     assert "[META_ALLOCATOR][SIM_OBSERVATION]" not in capsys.readouterr().out
 
 
+def test_p20_refuses_a_settlement_from_outside_the_owned_replay_session(owned_settlement, capsys):
+    trade, now = owned_settlement
+    next_session = now + timedelta(days=3)
+    delayed_exit = replace(trade, exit_filled_at=next_session)
+    cohort = SimSettlementCohort((delayed_exit,))
+    assert measure_sim_sleeve_settlements(cohort, assessed_at=next_session) == ()
+    assert _process(cohort, next_session) == []
+    assert "[META_ALLOCATOR][SIM_OBSERVATION]" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE, RunMode.READ_ONLY])
 def test_p20_settlement_research_is_only_available_to_sim(owned_settlement, capsys, mode):
     trade, now = owned_settlement

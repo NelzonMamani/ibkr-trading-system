@@ -3383,7 +3383,7 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
     'late_fill_at_disconnect', 'wrong_client_cancel',
     'callback_inflight_at_disconnect', 'amended_stop_at_disconnect', 'inactive_before_cancel',
     'drain_hook_failure', 'stop_remaining_conflict',
-    'amended_entry_before_cancel', 'entry_fill_status_changed_at_disconnect',
+    'amended_entry_before_cancel', 'entry_fill_status_changed_at_disconnect', 'stale_positions_at_disconnect',
 ])
 def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_evidence(
         reassessment, monkeypatch, tmp_path, no_external_activity, runtime_schema_template, outcome):
@@ -3458,7 +3458,12 @@ def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_eviden
             assert any(h['receipt']['gate'] == 'PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY' for h in holds)
     else:
         assert not protection and not state['registry'] and not state['post_fill']
-        assert shutdown['execution_queries'] == [0]
+        if outcome == 'stale_positions_at_disconnect':
+            assert shutdown['position_receipt_expired']
+            assert any(h['receipt']['gate'] == 'PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE' for h in holds)
+            assert shutdown['execution_queries'] == [0, 0]
+        else:
+            assert shutdown['execution_queries'] == [0]
         assert state['capital_reserved'] == state['capital_used'] == 0
         assert resolved['gate'] == 'PAPER_RELEASE_SHUTDOWN_CANCELLED_UNFILLED'
         if outcome == 'missing_terminal':

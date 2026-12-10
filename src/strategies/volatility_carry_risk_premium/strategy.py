@@ -42,7 +42,7 @@ class VolatilityCarryRiskPremiumStrategy(BaseStrategy):
             iv_rank = finite_measurement(getattr(candidate, "iv_rank", None))
             realized_vol = finite_measurement(getattr(candidate, "realized_vol", None))
             implied_vol = finite_measurement(getattr(candidate, "implied_vol", None))
-            if (iv_rank is not None and iv_rank >= 0.7
+            if (iv_rank is not None and 0.7 <= iv_rank <= 1.0
                     and realized_vol is not None and realized_vol > 0
                     and implied_vol is not None and implied_vol >= 1.2 * realized_vol):
                 print(f"[VOLATILITY_CARRY][BLOCK] symbol={symbol} reason=VOLATILITY_INSTRUMENT_UNQUALIFIED")

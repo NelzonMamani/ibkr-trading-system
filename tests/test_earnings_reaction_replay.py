@@ -10,6 +10,7 @@ from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimRe
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.event_earnings_reaction.strategy import (
+    EarningsGapBaseReplayCandidate,
     EarningsOpeningRangeRetestReplayCandidate, EarningsReactionReplayCandidate, EarningsReplayRelease,
 )
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
@@ -194,3 +195,79 @@ def test_earnings_opening_retest_refuses_unqualified_retest_bars(earnings_retest
 def test_earnings_opening_retest_is_sim_only(earnings_retest, mode):
     retest, quote, now = earnings_retest
     assert not _process(StrategyRunner(), retest, quote, now, mode=mode)
+
+
+@pytest.fixture
+def earnings_gap_base(earnings_opening):
+    replay, quote, _ = earnings_opening
+    start = replay.history.bars[-1].timestamp + timedelta(minutes=1)
+    consolidation = tuple(
+        Candle(10.42, 10.50 - (index % 2) * 0.01, 10.35 + (index % 2) * 0.01, 10.44, 1000,
+               start + timedelta(minutes=index))
+        for index in range(6)
+    )
+    breakout = Candle(10.46, 10.56, 10.43, 10.54, 1800, start + timedelta(minutes=6))
+    now = breakout.timestamp + timedelta(minutes=1, seconds=2)
+    history = replace(replay.history, bars=(*replay.history.bars, *consolidation, breakout),
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=now.isoformat())
+    candidate = EarningsGapBaseReplayCandidate(
+        replay.candidate, history, replay.target_r, replay.maximum_hold, replay.release,
+    )
+    quote = replace(quote, last=10.54, bid=10.53, ask=10.55, asof_utc=now,
+                    market_timestamp_utc=now - timedelta(seconds=1))
+    return candidate, quote, now
+
+
+def test_earnings_gap_base_uses_the_later_base_levels_for_owned_fill_and_exit(earnings_gap_base, earnings_opening):
+    candidate, quote, now = earnings_gap_base
+    opening, early_quote, early_time = earnings_opening
+    runner = StrategyRunner()
+    assert not _process(runner, replace(candidate, history=opening.history), early_quote, early_time)
+    intent, = _process(runner, candidate, quote, now)
+    assert intent.synthetic and (intent.setup_family_id, intent.trigger_id) == ("SF_EARNINGS_REACTION", "XL_RANGE_BREAK")
+    assert intent.setup_metadata["earnings_event_id"] == candidate.release.event_id
+    assert intent.setup_metadata["range_high"] == 10.50
+    assert intent.setup_metadata["gap_reference_close"] == 10.00
+    assert intent.stop_loss_price == intent.invalidation_level == 10.35
+    assert not _process(runner, candidate, quote, now)
+
+    decision_id = intent.decision_id
+    contract_id = candidate.candidate.con_id
+    entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (candidate,), {quote.symbol: quote})
+    fill = SimMarketCycle(now + timedelta(minutes=1), "RTH", "RTH_OPEN", later_entry_fills={
+        decision_id: SimReplayEntryFill(contract_id, 2, quote.ask),
+    })
+    bar = Candle(10.54, 10.55, 10.44, 10.48, 1200, now + timedelta(minutes=2))
+    exit_cycle = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN", exit_bars={
+        decision_id: SimReplayExitBar(contract_id, bar),
+    })
+    trade, = ReplayEngine().replay_market_cycles(
+        strategy_key=STRATEGY_KEY, cycles=(entry, fill, exit_cycle), requested_quantity=4,
+    )
+    assert trade.entry_filled == trade.initial_protection == 2
+    assert trade.state == PositionState.CLOSED and trade.remaining == trade.working_protection == 0
+    assert trade.exit_reason == "REPLAY_GAP_BASE_FAILURE"
+
+
+@pytest.mark.parametrize("index, changes", [
+    (5, {"low": 10.00}),  # The gap filled before the qualifying base formed.
+    (-3, {"low": 10.32}),  # The later base lacks a flat floor.
+    (-1, {"close": 10.50}),  # The trigger only wicks above resistance.
+    (-1, {"volume": 1000}),
+    (-1, {"low": 10.35}),
+])
+def test_earnings_gap_base_requires_an_unfilled_gap_and_confirmed_base(earnings_gap_base, index, changes):
+    candidate, quote, now = earnings_gap_base
+    bars = list(candidate.history.bars)
+    bars[index] = replace(bars[index], **changes)
+    bad = replace(candidate, history=replace(candidate.history, bars=tuple(bars)))
+    runner = StrategyRunner()
+    assert not _process(runner, bad, quote, now)
+    assert len(_process(runner, candidate, quote, now)) == 1
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_earnings_gap_base_is_sim_only(earnings_gap_base, mode):
+    candidate, quote, now = earnings_gap_base
+    assert not _process(StrategyRunner(), candidate, quote, now, mode=mode)

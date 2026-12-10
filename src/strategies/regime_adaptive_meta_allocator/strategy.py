@@ -13,6 +13,7 @@ from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.intraday_replay import aware_time
+from src.utils.time_utils import to_ny_time
 
 if TYPE_CHECKING:
     from src.core.sim_market_replay import SimReplayTrade
@@ -55,7 +56,8 @@ def measure_sim_sleeve_settlements(
                 or type(trade.working_protection) is not int or trade.working_protection != 0):
             return ()
         entry_at, exit_at = aware_time(trade.entry_filled_at), aware_time(trade.exit_filled_at)
-        if entry_at is None or exit_at is None or not entry_at < exit_at <= assessed:
+        if (entry_at is None or exit_at is None or not entry_at < exit_at <= assessed
+                or to_ny_time(entry_at).date() != to_ny_time(exit_at).date()):
             return ()
         entry_price, exit_price, pnl = trade.entry_fill_price, trade.exit_fill_price, trade.gross_realised_pnl
         if (not all(isinstance(value, Decimal) and value.is_finite() for value in (entry_price, exit_price, pnl))

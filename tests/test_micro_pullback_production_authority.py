@@ -26,7 +26,8 @@ TAIL = [
 ]
 
 
-def actual_run(monkeypatch, tmp_path, *, state="ready", duplicate=False, mode=RunMode.READ_ONLY, full_registry=False):
+def actual_run(monkeypatch, tmp_path, *, state="ready", duplicate=False,
+               mode=RunMode.READ_ONLY, full_registry=False, execution_start_offset=None):
     strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
     rows = [(10.,10.02,9.98,10.,1000)]*44 + TAIL
     execution = [(10.7,10.75,10.65,10.72,500)]*49 + [(10.7,10.9,10.69,10.88,2100)]
@@ -88,11 +89,21 @@ def actual_run(monkeypatch, tmp_path, *, state="ready", duplicate=False, mode=Ru
         # after it. The breakout itself may still be forming.
         delta = timedelta(seconds=1)
         data["1m"] = [replace(c,timestamp=c.timestamp+delta) for c in data["1m"]]
+        data["10s"] = _candles(execution, end=CLOCK, step_seconds=10)
     if state in {"execution_at_max_age","execution_over_max_age"}:
         data["1m"] = _candles(rows,end=CLOCK.replace(minute=33,second=30))
         end = CLOCK-timedelta(seconds=60,microseconds=1 if state == "execution_over_max_age" else 0)
         data["10s"] = _candles(execution,end=end,step_seconds=10)
+    if execution_start_offset is not None:
+        # With the primary breakout bar at 14:35:00, the pause closes at
+        # 14:35:00. Shift the entire fast stream so it stays contiguous.
+        data["1m"] = [replace(c,timestamp=c.timestamp+timedelta(minutes=1)) for c in data["1m"]]
+        pause_end = data["1m"][-1].timestamp
+        data["10s"] = _candles(execution, end=pause_end+execution_start_offset, step_seconds=10)
     if state == "source_breakout_extremes": data["1m"][-1] = replace(data["1m"][-1],high=10.95,low=10.4)
+    if state == "source_breakout_overlaps_pullback":
+        data["1m"][-1] = replace(data["1m"][-1],
+                                timestamp=data["1m"][-2].timestamp+timedelta(seconds=30))
     if state in {"impulse_nan", "pullback_nan", "pullback_negative_volume"}:
         index = -5 if state == "impulse_nan" else -3
         change = {"volume": -1.} if state == "pullback_negative_volume" else {"low": float("nan")}
@@ -201,6 +212,33 @@ def test_existing_intrabar_execution_does_not_acquire_a_new_close_gate(monkeypat
     assert results[0].detected and len(intents) == 1
     own = next(c for c in calls if c[0].get("source") == "canonical_pattern_result")
     assert own[1]["candles"][-1].timestamp == CLOCK and own[2]["trigger_ready_now"]
+
+
+@pytest.mark.parametrize("state", ["ready", "green_pause_hammer"])
+@pytest.mark.parametrize("offset,ready", [(-1, False), (0, True)])
+def test_micro_execution_witness_cannot_begin_before_its_selected_pause_closes(
+        monkeypatch, tmp_path, state, offset, ready):
+    _, intents, results, calls, inputs = actual_run(
+        monkeypatch, tmp_path, state=state, execution_start_offset=timedelta(microseconds=offset))
+    assert results[0].detected
+    payload, execution, outcome = next(c for c in calls if c[0].get("source") == "canonical_pattern_result")
+    pause_end = inputs[0].candles[-2].timestamp + timedelta(minutes=1)
+    assert execution["candles"][-1].timestamp == pause_end + timedelta(microseconds=offset)
+    assert payload["execution_stream"]["stream_provenance"] == "PRESENT"
+    assert payload["setup_metadata"]["pullback_completed_at"] == pause_end.isoformat()
+    assert outcome["trigger_ready_now"] is ready
+    if ready:
+        assert len(intents) == 1 and intents[0].entry_price == results[0].trigger_level
+    else:
+        assert outcome["trigger_reason"] == "micro_execution_precedes_completed_pullback"
+        assert intents == []
+
+
+def test_micro_primary_breakout_cannot_overlap_its_completed_pause(monkeypatch, tmp_path):
+    _, intents, results, _, _ = actual_run(monkeypatch, tmp_path, state="source_breakout_overlaps_pullback")
+    assert not results[0].detected
+    assert results[0].rejection_reason == "breakout_overlaps_pullback_structure"
+    assert not intents
 
 
 def test_native_duplicate_occurrences_keep_selection_identity(monkeypatch,tmp_path):

@@ -13,7 +13,7 @@ from src.market_data.session_pct_change import resolve_market_session_context
 from src.models.data_models import TradeIntent
 from src.strategies.common.intraday_replay import aware_time
 from src.strategies.long_horizon_value.contracts.watchlist import normalize_watchlist_symbol, watchlist_symbol_value
-from src.strategies.long_horizon_value.deep_value_research import DeepValueReplayCandidate, observe_deep_value
+from src.strategies.long_horizon_value.deep_value_research import DeepValueReplayCandidate, observe_deep_value_cohort
 from src.strategies.long_horizon_value.strategy_policy_v2 import POLICY_V2
 from src.strategies.long_horizon_value.valuation_engine import ValuationSnapshot, compute_valuation_snapshot
 
@@ -135,7 +135,7 @@ class LongHorizonValueRunner:
             return [skipped]
         if actual_session not in (*allowed, "WEEKEND"):
             return [skipped]
-        return [observe_deep_value(candidate, assessed_at=assessed_at) for candidate in candidates]
+        return observe_deep_value_cohort(candidates, assessed_at=assessed_at)
 
     def _enforce_manual_approval_gate(
         self,

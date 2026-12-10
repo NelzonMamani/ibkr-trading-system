@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
+import pytest
+
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.patterns.pattern_ema_pullback import detect_ema_pullback
+from src.strategies.common.patterns.pattern_vwap_pullback import detect_vwap_pullback
 from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
 from src.strategies.strategy_contracts import SessionContext
 
@@ -61,3 +66,23 @@ def test_rejects_weak_trend() -> None:
     result = detect_ema_pullback(_inputs(_valid_candles(), ema9=10.28, ema20=10.36))
     assert result.detected is False
     assert result.rejection_reason == "no_trend_alignment"
+
+
+@pytest.mark.parametrize("family", ["EMA_PULLBACK", "VWAP_PULLBACK"])
+@pytest.mark.parametrize("field,value", [
+    ("rvol", float("inf")), ("rvol", float("nan")),
+    ("spread", float("nan")), ("spread", -0.02), ("spread", False),
+])
+def test_native_reclaim_liquidity_must_be_finite_and_in_range(family, field, value):
+    if family == "EMA_PULLBACK":
+        detect, inputs = detect_ema_pullback, _inputs(_valid_candles())
+    else:
+        from test_vwap_pullback_pattern import _inputs as vwap_inputs, _valid_candles as vwap_candles
+
+        detect, inputs = detect_vwap_pullback, vwap_inputs(vwap_candles())
+
+    assert detect(inputs).detected
+    faulty = replace(inputs, liquidity_context=replace(inputs.liquidity_context, **{field: value}))
+    result = detect(faulty)
+    assert not result.detected
+    assert result.rejection_reason == "invalid_inputs"

@@ -109,11 +109,13 @@ def _open_trade(intent: TradeIntent, cycle: SimMarketCycle, requested_quantity: 
                 positions: PositionLifecycleEngine, post_fill: PostFillLifecycleEngine) -> _OwnedReplay | None:
     metadata = intent.setup_metadata or {}
     contract_id = metadata.get("con_id")
-    expires_at = aware_time(metadata.get("opening_cutoff_utc") or metadata.get("session_close_utc"))
+    exit_cutoff = aware_time(metadata.get("opening_cutoff_utc") or metadata.get("session_close_utc"))
+    expires_at = aware_time(metadata.get("replay_entry_expires_at_utc", exit_cutoff))
     session_window = covered_regular_session_window(cycle.assessed_at)
     if (intent.synthetic is not True or intent.direction != "LONG" or not intent.decision_id
             or not intent.setup_family_id or not intent.trigger_id or type(contract_id) is not int or contract_id <= 0
-            or session_window is None or expires_at is None or expires_at <= cycle.assessed_at
+            or session_window is None or exit_cutoff is None or expires_at is None
+            or not cycle.assessed_at < expires_at <= exit_cutoff
             or not all(positive_number(price) for price in
                        (intent.stop_loss_price, getattr(intent, "entry_price", None), intent.take_profit_price))
             or not intent.stop_loss_price < intent.entry_price < intent.take_profit_price):

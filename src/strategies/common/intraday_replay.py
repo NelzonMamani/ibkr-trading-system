@@ -23,6 +23,7 @@ from src.scanner.result_models import CandidateMetrics
 from src.setup_engine.setup_families.bull_flag import BullFlagPattern
 from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.patterns.pattern_ema_pullback import detect_ema_pullback
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
 from src.strategies.ross_momentum.patterns.pattern_types import PatternResult
@@ -332,6 +333,33 @@ def confirmed_flag_break(
         structure={}, setups=[setup],
     )
     return pattern if trigger["trigger_ready_now"] and trigger["trigger_type"] == "BULL_FLAG_BREAKOUT" else None
+
+
+def confirmed_ema_pullback(
+        *, symbol: str, bars: list[Candle], snapshot: MarketSnapshot, rvol: float, assessed_at: datetime,
+) -> PatternResult | None:
+    """Confirm an EMA reclaim using levels from before the trigger candle."""
+    levels = LevelEngine().compute_levels(symbol, bars[:-1], {"session": "RTH"}, {})
+    reclaim = detect_ema_pullback(PatternInputs(
+        symbol=symbol, timeframe="1m", candles=bars, observed_at_utc=assessed_at,
+        session_context=SessionContext.REGULAR, levels=LevelSet(),
+        indicators=IndicatorSet(ema9=levels["ema9"], ema20=levels["ema20"], vwap=levels["vwap"]),
+        liquidity_context=LiquidityContext(spread=snapshot.ask - snapshot.bid, rvol=rvol),
+        primary_timeframe="1m", execution_refinement_timeframe="1m", timeframe_provenance={"1m": "PRESENT"},
+    ))
+    if not reclaim.detected or not reclaim.stop_level < reclaim.trigger_level < snapshot.bid:
+        return None
+    trigger, = TriggerEngine().evaluate_triggers(
+        symbol=symbol, candles=bars, levels={"rvol": rvol}, structure={}, setups=[{
+            "setup_family_id": reclaim.setup_family_id, "trigger_level": reclaim.trigger_level,
+            "stop_level": reclaim.stop_level, "invalidation_level": reclaim.invalidation_level,
+            "source": "canonical_pattern_result",
+            "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
+                                 "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
+        }],
+    )
+    return reclaim if trigger["trigger_ready_now"] and trigger["trigger_type"] == "XL_EMA_PULLBACK_BREAKOUT" else None
+
 
 def long_replay_exit_reason(intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                             filled_at: datetime, failure_level: float,

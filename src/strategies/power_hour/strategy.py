@@ -105,8 +105,9 @@ class PowerHourStrategy(BaseStrategy):
         window = covered_regular_session_window(assessed_at)
         if window is None or assessed_at < window.current_close - timedelta(hours=1):
             return []
-        # An immediate SIM fill still needs a complete post-entry minute for the close exit.
-        if assessed_at > window.current_close - timedelta(minutes=1):
+        # A fill at the final minute's start can use that bar. Expiry is exclusive.
+        entry_expires_at = window.current_close - timedelta(minutes=1) + datetime.resolution
+        if assessed_at >= entry_expires_at:
             return []
         if self._replay_session is not None and window.target_session < self._replay_session:
             return []
@@ -115,14 +116,14 @@ class PowerHourStrategy(BaseStrategy):
             self._replay_entries.clear()
         intents = []
         for replay in candidates:
-            intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
+            intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window, entry_expires_at)
             if intent is not None:
                 intents.append(intent)
         return intents
 
     def _replay_entry(
         self, replay: PowerHourReplayCandidate, snapshot: MarketSnapshot | None,
-        assessed_at: datetime, window: CoveredOpeningWindow,
+        assessed_at: datetime, window: CoveredOpeningWindow, entry_expires_at: datetime,
     ) -> TradeIntent | None:
         row = replay.candidate
         evidence = validate_replay_evidence(
@@ -198,6 +199,7 @@ class PowerHourStrategy(BaseStrategy):
             setup_metadata={**setup_metadata, "con_id": row.con_id,
                             "trigger_completed_at_utc": trigger_completed.isoformat(),
                             "session_close_utc": window.current_close.isoformat(),
+                            "replay_entry_expires_at_utc": entry_expires_at.isoformat(),
                             "replay_target_r": replay.target_r,
                             "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds()},
         )

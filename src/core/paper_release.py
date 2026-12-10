@@ -213,7 +213,12 @@ class PaperRelease:
 
     def shutdown_inventory_guard(self, client, positions, matches, revision, *, owned_stop=None):
         if self.external_inventory is None:
-            return None
+            def recheck_flat_positions():
+                if not _fresh(positions.completed_at):
+                    raise RuntimeError("PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE")
+
+            recheck_flat_positions()
+            return recheck_flat_positions
         if not matches or self.external_activity:
             raise RuntimeError("PAPER_RELEASE_SHUTDOWN_EXTERNAL_INVENTORY_MISMATCH")
         orders = self.observe_account_orders(client)
@@ -312,6 +317,8 @@ class PaperRelease:
         self._check(client, engine, datetime.now(timezone.utc), require_recovery=require_recovery)
         if all_orders is not None and not _fresh(all_orders.completed_at):
             raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE")
+        if not _fresh(positions.completed_at):
+            raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
         if final_entry and all_orders is not None:
             self._account_orders_observed_at = all_orders.completed_at
         return positions
@@ -335,10 +342,10 @@ class PaperRelease:
             with self.lock:
                 checkpoint()
                 self._check(client, engine, datetime.now(timezone.utc))
-                if self.external_inventory is not None and not _fresh(positions.completed_at):
-                    raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
                 if not _fresh(orders_observed_at):
                     raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE")
+                if not _fresh(positions.completed_at):
+                    raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
                 self._entry_con_id = con_id
                 self.attempted = True
         return consume
