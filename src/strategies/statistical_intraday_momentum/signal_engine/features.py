@@ -669,9 +669,17 @@ def _replay_offline_atr(raw, *, expected_sha256, include_p03_structure=False):
 def offline_benchmark_alignment(
         spy_input: bytes, qqq_input: bytes, *, spy_sha256: str, qqq_sha256: str,
         expected_report_sha256: Mapping[str, str] | None = None,
+        expected_companion_sha256: Mapping[str, str | None] | None = None,
         include_p03_structure: bool = False,
 ) -> bytes:
-    """Align completed RTH minutes. Optional P03 research uses each original assessment."""
+    """Align completed RTH minutes, with optional retained report and sidecar proofs.
+
+    An expected companion mapping covers both symbols. A None entry commits to
+    the strict input mode with no companion. P03 research uses each original
+    assessment.
+    """
+    if expected_companion_sha256 is not None and set(expected_companion_sha256) != {"SPY", "QQQ"}:
+        raise CompletedContextError("BENCHMARK_ALIGNMENT_COMPANION_CONFLICT")
     reports = {}
     sessions = {}
     for symbol, raw, expected in (("SPY", spy_input, spy_sha256), ("QQQ", qqq_input, qqq_sha256)):
@@ -691,6 +699,11 @@ def offline_benchmark_alignment(
             if day in indexed:
                 raise CompletedContextError("BENCHMARK_ALIGNMENT_DUPLICATE_SESSION")
             source = session["source_facts"]
+            if expected_companion_sha256 is not None:
+                companion = source.get("volume_companion")
+                digest = _context_fingerprint(companion) if companion is not None else None
+                if digest != expected_companion_sha256[symbol]:
+                    raise CompletedContextError("BENCHMARK_ALIGNMENT_COMPANION_CONFLICT")
             if include_p03_structure:
                 key = (source["reference"]["identity_key"], day)
                 session["p03_opening_structure"] = opening_structure[key]

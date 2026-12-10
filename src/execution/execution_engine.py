@@ -4357,7 +4357,8 @@ class ExecutionEngine:
                     return False
                 # A callback can contradict the working inventory before it reaches accounting.
                 client = self._native_callback_client()
-                facts = client.cached_order_status(int(child["broker_order_id"]))
+                stop_id = int(child["broker_order_id"])
+                facts = client.cached_order_status(stop_id)
                 self._validate_native_binding(child_id, child, facts)
                 if "native_account_scope_generation" in parent:
                     epoch = parent["native_connection_epoch"]
@@ -4365,6 +4366,22 @@ class ExecutionEngine:
                     if (facts.get("status_connection_epoch", epoch) != epoch
                             or facts.get("status_account_generation", generation) != generation):
                         return False
+                # Execution callbacks and order status can arrive independently.
+                executions = client.cached_native_executions(stop_id)
+                self._require_execution_permanent_id_match(child, executions)
+                self._require_execution_account_scope_match(parent, client, executions)
+                expected_execution = (stop_id, parent["account"], client.client_id,
+                    client._position_connection_epoch, parent["security_id"], parent["symbol"], "SLD")
+                accounted = 0
+                for execution in executions:
+                    shares, cumulative = execution["shares"], execution["cumQty"]
+                    if ((execution["orderId"], execution["account"], execution["clientId"],
+                         execution["connection_epoch"], execution["conId"], execution["symbol"], execution["side"])
+                            != expected_execution or execution["timestamp_utc"] > now
+                            or cumulative != int(cumulative) or cumulative - shares != accounted
+                            or cumulative > retained_stop_filled):
+                        return False
+                    accounted = int(cumulative)
                 status = facts.get("status")
                 return (
                     not facts.get("broker_error_code")

@@ -134,21 +134,25 @@ def test_p02_offline_alignment_requires_the_committed_reports_to_reproduce(bench
         offline_benchmark_alignment(spy, qqq, **kwargs)
 
 
+def _retain_capture_inputs(rows, private, inputs):
+    for row in rows:
+        symbol = row["symbol"]
+        replay_input = inputs[symbol]
+        replay_sha = hashlib.sha256(replay_input).hexdigest()
+        report = offline_atr_report(replay_input, expected_sha256=replay_sha)
+        row["completed_1m"] = json.loads(report)["sessions"][0]["coverage"]["completed_1m"]
+        for key, data in (("input", replay_input), ("report", report)):
+            (private / f"{symbol}-offline-{key}.json").write_bytes(data)
+            row[key] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
 def test_private_replay_measures_p03_at_each_original_assessment(benchmark_input, capture, capsys):
     records, write_zip, private = capture
     inputs = {
         "SPY": benchmark_input("SPY", 123, drop_last=True, classification="MARKET_UNVERIFIED"),
         "QQQ": benchmark_input("QQQ", 456, classification="MARKET_UNVERIFIED"),
     }
-    for row in records["terminal/benchmark-capture-summary.json"]["assets"]:
-        symbol = row["symbol"]
-        replay_input = inputs[symbol]
-        replay_sha = hashlib.sha256(replay_input).hexdigest()
-        report = offline_atr_report(replay_input, expected_sha256=replay_sha)
-        row["completed_1m"] = 34 if symbol == "SPY" else 35
-        for key, data in (("input", replay_input), ("report", report)):
-            (private / f"{symbol}-offline-{key}.json").write_bytes(data)
-            row[key] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    _retain_capture_inputs(records["terminal/benchmark-capture-summary.json"]["assets"], private, inputs)
     capsys.readouterr()
 
     argv = [str(write_zip()), "--expected-head", HEAD, "--private-capture", str(private), "--align-private"]
@@ -184,6 +188,52 @@ def test_private_research_keeps_p03_unknown_for_an_atr_only_companion(benchmark_
     assert spy_structure["direction"] == "UNKNOWN" and spy_structure["last_completed_5m_end_utc"] is None
     assert members["QQQ"]["p03_opening_structure"]["direction"] == "UP"
     assert report["eligible"] is report["approved_dataset"] is False
+
+
+@pytest.mark.parametrize("fault", [None, "missing_sidecar", "strict_with_sidecar", "contradictory_sidecar"])
+def test_private_replay_binds_sidecar_to_the_companion_input(
+        benchmark_input, benchmark_facts, capture, capsys, fault,
+):
+    records, write_zip, private = capture
+    parts = benchmark_facts("SPY")
+    companion = parts["volume_companion"]
+    context = build_benchmark_completed_context(**parts)
+    bundle = bundle_for(context)
+    bundle["schema"] = BENCHMARK_COMPANION_INPUT_SCHEMA
+    bundle["classification"] = "MARKET_UNVERIFIED"
+    inputs = {
+        "SPY": (benchmark_input("SPY", 123, classification="MARKET_UNVERIFIED")
+                if fault == "strict_with_sidecar" else encoded(bundle)),
+        "QQQ": benchmark_input("QQQ", 456, classification="MARKET_UNVERIFIED"),
+    }
+    rows = records["terminal/benchmark-capture-summary.json"]["assets"]
+    _retain_capture_inputs(rows, private, inputs)
+    if fault != "missing_sidecar":
+        if fault == "contradictory_sidecar":
+            native = companion["native_volume"]
+            companion = dict(companion, native_volume=dict(native, raw_value=native["raw_value"] + 1))
+        witness = encoded(companion)
+        (private / "SPY-volume-companion.json").write_bytes(witness)
+        rows[0].update(quote_volume_source="LIVE_STREAM_COMPANION",
+                       volume_companion={"bytes": len(witness), "sha256": hashlib.sha256(witness).hexdigest()})
+    capsys.readouterr()
+
+    argv = [str(write_zip()), "--expected-head", HEAD]
+    assert review_benchmark_main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["private_files_verified"] is False
+    exit_code = review_benchmark_main([*argv, "--private-capture", str(private), "--align-private"])
+    result = json.loads(capsys.readouterr().out)
+    if fault is None:
+        assert exit_code == 0
+        replay = result["private_alignment"]
+        structure = replay["p03_structure_research"]
+        assert replay["common_completed_1m"] == 35
+        assert structure["benchmarks"]["SPY"]["direction"] == "UNKNOWN"
+        assert structure["benchmarks"]["QQQ"]["direction"] == "UP"
+    else:
+        assert exit_code == 2
+        assert result["reason"] == "PRIVATE_ALIGNMENT_COMPANION_CONFLICT"
+    assert result["PAPER_READY"] is False
 
 
 @pytest.mark.parametrize("later_spy_id, later_qqq_id, aligned", [

@@ -85,6 +85,7 @@ def _review_alignment(retained, rows):
             retained["SPY-offline-input.json"], retained["QQQ-offline-input.json"],
             spy_sha256=spy["input"]["sha256"], qqq_sha256=qqq["input"]["sha256"],
             expected_report_sha256={row["symbol"]: row["report"]["sha256"] for row in rows},
+            expected_companion_sha256={row["symbol"]: row.get("volume_companion", {}).get("sha256") for row in rows},
             include_p03_structure=True,
         )
     except ConfigResolutionError:
@@ -92,6 +93,8 @@ def _review_alignment(retained, rows):
     except CompletedContextError as exc:
         if str(exc) == "BENCHMARK_ALIGNMENT_REPORT_CONFLICT":
             raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_REPORT_CONFLICT") from None
+        if str(exc) == "BENCHMARK_ALIGNMENT_COMPANION_CONFLICT":
+            raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_COMPANION_CONFLICT") from None
         raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_REPLAY_REFUSED") from None
     report = json.loads(aligned)
     _require(report["classification"] == "MARKET_UNVERIFIED" and len(report["sessions"]) == 1,
