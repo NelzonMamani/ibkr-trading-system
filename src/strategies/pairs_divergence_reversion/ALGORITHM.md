@@ -17,7 +17,7 @@ Absolute thresholds of 1 and 2 are configurable research conventions. A positive
 
 | Method | Formation and dislocation |
 |---|---|
-| DISTANCE_NORMALIZED | Rebase both formation paths, compare spread with its historical center and dispersion. The independent formation_distance helper supplies the distance ranking metric. |
+| DISTANCE_NORMALIZED | Rebase both formation paths, compare spread with its historical center and dispersion. rank_distance_universe evaluates every unordered pair in a supplied point-in-time universe with synchronized, independently qualified formation receipts, ranking the squared distance with a stable tie break. |
 | LOG_RATIO | Compare log left/right with its historical center and standard deviation. |
 | ROBUST_LOG_RATIO | Use median and scaled median absolute deviation after prior two-sided reversion evidence. |
 | EMPIRICAL_RATIO_TAIL | Convert historical rank in the ratio distribution to a normal-score tail, after prior two-sided reversion evidence. |
@@ -41,7 +41,7 @@ The three economic parity choices use economic_divergence directly. They measure
 2. Select a method and catalogue family with PairSetupRequest. The normal StrategyRunner.process in SIM can log the signal. assess_pair_setup also returns its identity, sign and timestamps. The existing measure_pair_spread_reentry path retains its original one-sided semantics.
 3. For an offline two-leg round trip use open_from_setup with matching contract IDs, signed whole-share quantities, simultaneous eligible quotes, executable depth, and a valid short locate. The receipt controls the earliest possible entry. The caller owns sizing, inventory and net exposures.
 4. Evaluate convergence, divergence limit, relationship invalidation, locate loss and holding-time expiry with exit_reason. close_pair marks both legs on executable sides and subtracts modeled fees and borrow. The borrow approximation uses starting short notional and elapsed days. Dividends, corporate actions, variable borrow, asynchronous partial fills and portfolio collateral need separate models.
-5. The ordinary adapter submits zero broker orders. The offline simulator assumes both quoted fills are immediately available. Automated pair discovery, portfolio competition between overlapping pairs, causal walk-forward calibration and real broker two-leg risk management still need separate evidence.
+5. The ordinary adapter submits zero broker orders. The offline simulator assumes both quoted fills are immediately available. Automated point-in-time universe acquisition, portfolio competition between overlapping pairs, causal walk-forward calibration and real broker two-leg risk management still need separate evidence.
 
 ## Source reading
 
