@@ -252,3 +252,74 @@ def test_range_edge_probe_rejects_near_misses_before_consuming(measured_edge_pro
     runner = StrategyRunner()
     assert _dispatch(runner, rejected, invalid_quote, now) == []
     assert len(_dispatch(runner, entry, quote, now)) == 1
+
+
+@pytest.mark.parametrize("kind,family", [
+    ("failure", "SF_RANGE_FAILURE"), ("rotation", "SF_RANGE_BOUND_FADE"), ("vwap", "SF_VWAP_FADE"),
+])
+def test_named_range_fades_protect_partial_fill_and_exit(measured_fade, kind, family):
+    from src.strategies.range_bound_fade.strategy import (
+        RangeFailureReplayCandidate, RangeRotationReplayCandidate, RangeVwapFadeReplayCandidate,
+    )
+    base, _, quote, now = measured_fade
+    bars = list(base.history.bars)
+    if kind == "failure":
+        candidate_type = RangeFailureReplayCandidate
+        bars[-2] = replace(bars[-2], open=10.05, volume=900)
+    elif kind == "rotation":
+        candidate_type = RangeRotationReplayCandidate
+        for index, close in enumerate((10.1, 10.65, 10.13)):
+            bars[index] = replace(bars[index], close=close)
+    else:
+        candidate_type = RangeVwapFadeReplayCandidate
+    replay = candidate_type(base.candidate, replace(base.history, bars=tuple(bars)), base.target_r,
+                            base.maximum_hold, base.baseline_bars)
+    runner = StrategyRunner()
+    intent, = _dispatch(runner, replay, quote, now)
+    assert intent.setup_family_id == family
+    assert intent.trigger_id == "XL_LIQUIDITY_SWEEP_RECLAIM"
+    assert intent.stop_loss_price == 9.9
+    target = (sum((bar.high + bar.low + bar.close) * bar.volume for bar in bars[:-2])
+              / (3 * sum(bar.volume for bar in bars[:-2]))) if kind == "vwap" else 10.4
+    assert intent.take_profit_price == pytest.approx(target)
+    assert not _dispatch(runner, replay, quote, now)
+    for mode in (RunMode.READ_ONLY, RunMode.PAPER, RunMode.LIVE):
+        assert not _dispatch(StrategyRunner(), replay, quote, now, mode=mode)
+    entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (replay,), {quote.symbol: quote}, {intent.decision_id: 2})
+    bar = Candle(10.13, 10.60, 10.01, 10.45, 1000, now + timedelta(minutes=1))
+    exit_cycle = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+                                exit_bars={intent.decision_id: SimReplayExitBar(base.candidate.con_id, bar)})
+    trade, = ReplayEngine().replay_market_cycles(strategy_key="range_bound_fade",
+                                                  cycles=(entry, exit_cycle), requested_quantity=4)
+    assert trade.entry_filled == trade.initial_protection == 2
+    assert trade.state == PositionState.CLOSED and trade.exit_reason == "REPLAY_TARGET"
+
+    if kind == "failure":
+        bars[-1] = replace(bars[-1], volume=bars[-2].volume)
+    elif kind == "rotation":
+        bars[1] = replace(bars[1], close=10.4)
+    else:
+        # Positive midpoint reward can still be insufficient for the VWAP objective.
+        replay = replace(replay, target_r=1.16)
+    assert not _dispatch(StrategyRunner(), replace(replay, history=replace(replay.history, bars=tuple(bars))), quote, now)
+
+
+def test_completed_box_requires_two_candle_sweep_and_preserves_family(measured_edge_probe):
+    from src.strategies.range_bound_fade.strategy import RangeBoundFadeBoxSweepReplayCandidate
+
+    edge, quote, now = measured_edge_probe
+    old_probe = edge.history.bars[-1]
+    sweep = replace(old_probe, low=9.99, close=10.01)
+    reclaim = Candle(10.01, 10.12, 10.00, 10.09, 1200, old_probe.timestamp + timedelta(minutes=1))
+    now += timedelta(minutes=1)
+    quote = replace(quote, asof_utc=now, market_timestamp_utc=now - timedelta(seconds=1))
+    history = replace(edge.history, bars=(*edge.history.bars[:-1], sweep, reclaim),
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=now.isoformat())
+    entry = RangeBoundFadeBoxSweepReplayCandidate(edge.candidate, history, 0.5, edge.maximum_hold, 6)
+    intent, = _dispatch(StrategyRunner(), entry, quote, now)
+    assert (intent.setup_family_id, intent.trigger_id) == ("SF_BOX_RANGE", "XL_LIQUIDITY_SWEEP_RECLAIM")
+    assert intent.stop_loss_price == sweep.low
+    assert intent.take_profit_price == pytest.approx(10.24)
+    no_sweep = replace(entry, history=replace(history, bars=(*history.bars[:-2], old_probe, reclaim)))
+    assert not _dispatch(StrategyRunner(), no_sweep, quote, now)
