@@ -675,6 +675,28 @@ def test_laptop_preflight_refuses_missing_private_evidence(tmp_path, monkeypatch
                         witness) == (expected, 2)
 
 
+@pytest.mark.parametrize("payload", [
+    b'{"coverage":{},"holidays":"","holidays":"2026-11-26","half_days":"","early_close":"13:00"}',
+    b'{"coverage":{"schema":"old","schema":"new"},"holidays":"","half_days":"","early_close":"13:00"}',
+])
+def test_reviewed_calendar_refuses_duplicate_members_before_runtime(tmp_path, monkeypatch, payload):
+    from hashlib import sha256
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Ambiguous calendar reached the next preflight stage")
+
+    calendar = tmp_path / "calendar.json"
+    calendar.write_bytes(payload)
+    digest = sha256(payload).hexdigest()
+    monkeypatch.setattr(release_operator, "runtime_inventory",
+                        lambda **_: {"completed": True, "runtimes": []})
+    monkeypatch.setattr(release_operator, "_require_state_files", unexpected)
+
+    assert release_operator.run(None, tmp_path, calendar, digest) == (
+        "PAPER_RELEASE_CALENDAR_FORMAT_INVALID", 2)
+    assert calendar.read_bytes() == payload
+
+
 @pytest.mark.parametrize("installed,captured,accepted", [
     ("10.50.2", "10.50.2", True),
     ("9.81.1.post1", "9.81.1.post1", True),
