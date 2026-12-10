@@ -62,6 +62,10 @@ Family IDs below omit the common `SF_` prefix. The first-rule column gives an im
 | **P19 Long Horizon Quality Compounder** | LONG_TERM_ACCUMULATION, DAILY_TREND_PULLBACK, MACRO_REGIME_SHIFT. | Screen as-of profitability, growth and financial strength, combine with an adopted valuation rule, then use capped accumulation. Evaluate deterioration and position trims after new reporting or material events over quarters or longer. | [P19 algorithm](P19_LONG_HORIZON_QUALITY_COMPOUNDER/GOVERNANCE/ALGORITHM.md) · [Asness et al., Quality Minus Junk](https://link.springer.com/article/10.1007/s11142-018-9470-2) |
 | **P20 Regime Adaptive Meta Allocator** | HIGH_VOLATILITY_REGIME, LOW_VOLATILITY_REGIME and MACRO_REGIME_SHIFT. The repeated high-volatility label in the catalogue is one family. | Consume validated signals and positions from the registered strategies in shadow; allocate existing risk budgets at regime/fixed rebalance boundaries. Compare costs, turnover and drawdown with fixed budgets. Reuse the portfolio and risk owners for allocation. | [P20 algorithm](P20_REGIME_ADAPTIVE_META_ALLOCATOR/GOVERNANCE/ALGORITHM.md) · [Moreira and Muir, volatility-managed portfolios](https://www.nber.org/papers/w22208) |
 
+## P03 setup enablement
+
+The policy rejects both long and short proposals when all four setup switches are off. Regression coverage uses otherwise qualifying snapshots for each direction in [P03 veto fidelity](../../tests/test_p03_veto_fidelity.py). The policy retains its generic fallback classification when a family is enabled. Family-specific entry, protection and exit still require separate evidence.
+
 ## Standalone P05 measured replay evidence
 
 The integration candidate reviewed on 10 December 2026 (`a39062a2250d38c83a2b09b40497c89e23a5fe64`) contains four measured paths in the registered [Opening Drive adapter](../../src/strategies/opening_drive/strategy.py). They run in SIM with controlled historical bars and quotes. The adapter returns no intents in READ_ONLY, PAPER or LIVE.

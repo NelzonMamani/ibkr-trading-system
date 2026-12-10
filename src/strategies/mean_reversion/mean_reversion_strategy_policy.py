@@ -385,6 +385,12 @@ class MeanReversionStrategyPolicy:
         if atr is None or atr < self.cfg.min_atr_required:
             return self._deny(facts, "NO_VALID_ATR")
 
+        if not any((self.cfg.enable_failed_breakout_reversion,
+                    self.cfg.enable_vwap_extension_snapback,
+                    self.cfg.enable_ema_stretch_reversion,
+                    self.cfg.enable_exhaustion_spike_time_reversion)):
+            return self._deny(facts, "NO_ENABLED_SETUP_FAMILY")
+
         # Trade frequency guard (optional, stateful)
         if self._symbol_trade_counts.get(facts.symbol, 0) >= self.cfg.max_trades_per_symbol_per_day:
             return self._deny(facts, "MAX_TRADES_PER_SYMBOL_REACHED")

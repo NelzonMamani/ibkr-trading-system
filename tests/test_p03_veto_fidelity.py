@@ -651,3 +651,21 @@ def test_p03_runner_checks_snapshot_acquisition_clock(changes, admitted, monkeyp
         mode=RunMode.SIM, session_phase="RTH_MID",
     )
     assert [intent.symbol for intent in intents] == (["MRV", "NEXT"] if admitted else ["NEXT"])
+
+
+@pytest.mark.parametrize("make_row", [candidate, long_candidate])
+def test_no_enabled_setup_families_produces_no_proposal(make_row):
+    measured = facts(make_row())
+    assert decision(measured).allowed
+    policy = MeanReversionStrategyPolicy(MeanReversionPolicyConfig(
+        enable_failed_breakout_reversion=False,
+        enable_vwap_extension_snapback=False,
+        enable_ema_stretch_reversion=False,
+        enable_exhaustion_spike_time_reversion=False,
+    ))
+
+    result = policy.evaluate_symbol(measured, calm())
+
+    assert not result.allowed
+    assert result.reason == "NO_ENABLED_SETUP_FAMILY"
+    assert result.intent is None
