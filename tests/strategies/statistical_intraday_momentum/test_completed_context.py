@@ -128,12 +128,22 @@ def test_actual_wire_end_provider_context_and_native_component(facts):
     pytest.param({"error_code": 162}, id="historical-request-error"),
     pytest.param({"partial_count": 2}, id="partial-bars"),
     pytest.param({"partial_count": False}, id="noninteger-partial-count"),
+    pytest.param({"callback_start": None}, id="missing-callback-start"),
+    pytest.param({"callback_end": None}, id="missing-callback-end"),
+    pytest.param({"callback_end": 1}, id="non-string-callback-end"),
 ])
 def test_completed_context_refuses_conflicting_history_receipts(facts, contradiction):
     assert build(facts)["symbol"] == "SYNTH"
     invalid = replace(facts.history, **contradiction)
     with pytest.raises(CompletedContextError, match="HISTORY_REQUEST_UNVERIFIED"):
         build(facts, history=invalid)
+
+
+def test_completed_context_keeps_empty_raw_callback_fields(facts):
+    history = replace(facts.history, callback_start="", callback_end="")
+    context = build(facts, history=history)
+    assert context.source_facts["history"]["callback_start"] == ""
+    assert context.source_facts["history"]["callback_end"] == ""
 
 
 @pytest.mark.parametrize("fault", [
@@ -536,6 +546,16 @@ def test_offline_atr_invalid_inputs_refuse(facts, fault):
     if fault in ('missing_fact','foreign','forming','missing_quote'):
         row['expected_source_sha256']=_context_fingerprint(row['source_facts'])
     with pytest.raises(CompletedContextError): report(bundle)
+
+
+@pytest.mark.parametrize("field", ["callback_start", "callback_end"])
+def test_offline_atr_refuses_rehashed_history_without_raw_end_callback_fields(facts, field):
+    bundle = bundle_for(build(facts))
+    row, = bundle["sessions"]
+    del row["source_facts"]["history"][field]
+    row["expected_source_sha256"] = _context_fingerprint(row["source_facts"])
+    with pytest.raises(CompletedContextError, match="HISTORY_REQUEST_UNVERIFIED"):
+        report(bundle)
 
 
 def test_atr_mutation_staleness_and_overflow_refuse(facts):

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 
@@ -64,6 +66,25 @@ def evaluate_premarket_high_break_trigger(pattern_result, inputs):
 
     last = candles[-1]
     prev = candles[-2]
+    metadata = payload.get("setup_metadata")
+    if canonical and isinstance(metadata, dict) and "premarket_reference" in metadata:
+        reference = metadata["premarket_reference"]
+        stamp = reference.get("coverage_end") if isinstance(reference, dict) else None
+        try:
+            coverage_end = datetime.fromisoformat(stamp)
+        except (TypeError, ValueError):
+            coverage_end = None
+        if coverage_end is None or coverage_end.utcoffset() is None:
+            reason = "pmh_missing_reference_coverage_end"
+        elif _read(last, "timestamp") < coverage_end:
+            # A bar inside the measurement cannot break a level it helped set.
+            reason = "pmh_execution_precedes_completed_reference"
+        else:
+            reason = None
+        if reason:
+            return {"trigger_type": "XL_PREMARKET_HIGH_BREAK", "trigger_state": "BLOCKED",
+                    "trigger_ready_now": False, "trigger_reason": reason,
+                    "trigger_price_reference": trigger_level, "invalidation_price_reference": invalidation_level}
     last_close = _safe_float(_read(last, "close"))
     prev_close = _safe_float(_read(prev, "close"))
     last_low = _safe_float(_read(last, "low"))

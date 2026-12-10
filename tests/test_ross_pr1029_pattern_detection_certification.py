@@ -704,6 +704,36 @@ def test_native_gap_context_can_reuse_validated_open_outside_rolling_tail():
     assert measured.trigger_level is measured.stop_level is None
 
 
+@pytest.mark.parametrize("session", [SessionContext.PRE, SessionContext.REGULAR])
+@pytest.mark.parametrize("bar_minutes", [1, 5])
+def test_native_gap_fill_requires_a_prior_close_test_after_the_opening_bar(session, bar_minutes):
+    from src.setup_engine.setup_families.ross_families import GapFillReversalPattern
+
+    source = _gap_context_inputs()
+    start = source.candles[0].timestamp
+    if session == SessionContext.PRE:
+        start -= timedelta(hours=5, minutes=30)
+    step = timedelta(minutes=bar_minutes)
+    candles = [
+        replace(candle, timestamp=start + index * step)
+        for index, candle in enumerate(source.candles[-5:])
+    ]
+    candles[0] = replace(candles[0], open=10.4, high=10.45, low=9.3)
+    timeframe = f"{bar_minutes}m"
+    inputs = replace(source, candles=candles, timeframe=timeframe, primary_timeframe=timeframe,
+                     observed_at_utc=start + len(candles) * step, session_context=session)
+    pattern = GapFillReversalPattern()
+
+    opening_only = _run_single(pattern, inputs)
+    assert not opening_only.detected
+    assert opening_only.rejection_reason == "gap_fill_level_not_tested_before_confirmation"
+
+    genuine_test = replace(candles[1], low=source.levels.prior_close)
+    context = _run_single(pattern, replace(inputs, candles=[candles[0], genuine_test, *candles[2:]]))
+    assert context.detected and context.non_entry_signal
+    assert context.setup_metadata["fill_test_timestamp"] == genuine_test.timestamp
+
+
 def test_native_gap_context_preserves_premarket_origin_and_session_boundary():
     from dataclasses import replace
     from src.setup_engine.setup_families.ross_families import GapFillReversalPattern

@@ -79,6 +79,7 @@ def test_p15_measures_formed_hedge_and_out_of_sample_reentry_without_order_inten
 
 @pytest.mark.parametrize("fault", [
     "foreign_dispatch", "late_fit", "future_outcome", "stale_outcomes", "misaligned_closes", "unadjusted",
+    "reused_request_id", "conflicting_listing",
     "bad_quality", "same_contract", "same_symbol", "flat_hedge", "no_excursion", "no_reentry", "already_converged",
 ])
 def test_p15_rejects_unqualified_pair_research_without_falling_back(paired_daily_closes, capsys, fault):
@@ -105,6 +106,18 @@ def test_p15_rejects_unqualified_pair_research_without_falling_back(paired_daily
     elif fault == "unadjusted":
         request = replace(right.outcomes.request_spec, what_to_show="TRADES")
         right = replace(right, outcomes=replace(right.outcomes, request_spec=request))
+    elif fault == "reused_request_id":
+        right = replace(right, outcomes=replace(right.outcomes, request_id=right.formation.request_id))
+    elif fault == "conflicting_listing":
+        formation_listing = replace(right.formation.contract_identity, primary_exchange="NYSE")
+        outcome_listing = replace(right.outcomes.contract_identity, primary_exchange="NASDAQ")
+        right = replace(
+            right,
+            formation=replace(right.formation, contract_identity=formation_listing,
+                              dispatched_contract_identity=formation_listing),
+            outcomes=replace(right.outcomes, contract_identity=outcome_listing,
+                             dispatched_contract_identity=outcome_listing),
+        )
     elif fault == "bad_quality":
         right = replace(right, candidate=replace(right.candidate, data_integrity_flags=["CONTRACT_CONFLICT"]))
     elif fault == "same_contract":
@@ -121,10 +134,10 @@ def test_p15_rejects_unqualified_pair_research_without_falling_back(paired_daily
         left = replace(left, outcomes=replace(left.outcomes, bars=tuple(bars)))
     malformed = PairedAdjustedCloseCandidate(left, right)
 
-    assert measure_pair_spread_reentry(malformed, assessed_at=assessed) is None
     proxy = {"symbol": "ALFA", "pair_symbol": "BETA", "zscore": -3, "spread_reversion_signal": True}
     assert _process(malformed, assessed, RunMode.SIM, proxy) == []
     assert "[PAIRS][" not in capsys.readouterr().out
+    assert measure_pair_spread_reentry(malformed, assessed_at=assessed) is None
 
 
 @pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])

@@ -92,6 +92,9 @@ def measure_pair_spread_reentry(
         return None
     if None in (*formation_receipts, *outcome_receipts):
         return None
+    if any(leg.formation.request_id == leg.outcomes.request_id
+           or leg.formation.contract_identity != leg.outcomes.contract_identity for leg in legs):
+        return None
     if len(candidate.left.formation) < 3 or len(candidate.left.outcomes) != 2:
         return None
     formation_times = tuple(bar.timestamp for bar in candidate.left.formation)
