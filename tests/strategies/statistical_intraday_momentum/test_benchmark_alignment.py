@@ -112,3 +112,26 @@ def test_p02_offline_alignment_cannot_substitute_benchmark_bytes(benchmark_input
     spy, qqq = benchmark_input("SPY", 123), benchmark_input("QQQ", 456)
     with pytest.raises(CompletedContextError, match="OFFLINE_HASH_CONFLICT"):
         offline_benchmark_alignment(spy, qqq, spy_sha256="0" * 64, qqq_sha256=hashlib.sha256(qqq).hexdigest())
+
+
+@pytest.mark.parametrize("later_spy_id, later_qqq_id, aligned", [
+    pytest.param(123, 456, True, id="stable-identities"),
+    pytest.param(321, 456, False, id="spy-identity-replacement"),
+    pytest.param(456, 123, False, id="benchmark-identity-swap"),
+])
+def test_p02_multisession_alignment_requires_stable_benchmark_identities(
+        benchmark_input, later_spy_id, later_qqq_id, aligned,
+):
+    inputs = []
+    for symbol, first_id, later_id in (("SPY", 123, later_spy_id), ("QQQ", 456, later_qqq_id)):
+        first = json.loads(benchmark_input(symbol, first_id))
+        later = json.loads(benchmark_input(symbol, later_id, following_session=True))
+        first["sessions"].extend(later["sessions"])
+        inputs.append(encoded(first))
+
+    if aligned:
+        report = _align(*inputs)
+        assert [row["trading_date"] for row in report["sessions"]] == ["2026-11-13", "2026-11-16"]
+    else:
+        with pytest.raises(CompletedContextError, match="BENCHMARK_ALIGNMENT_SECURITY_CONFLICT"):
+            _align(*inputs)
