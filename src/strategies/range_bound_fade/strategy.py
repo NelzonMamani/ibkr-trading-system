@@ -9,6 +9,7 @@ from math import isfinite
 from typing import List
 
 from src.config.runtime_config import RunMode
+from src.core.engines.level_engine import LevelEngine
 from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
 from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
@@ -22,6 +23,7 @@ from src.strategies.common.intraday_replay import (
     SIM_RECTANGLE_MEASUREMENT,
     aware_time,
     completed_rectangle,
+    covered_regular_session_window,
     contiguous_regular_bars,
     fresh_trigger_bar_end,
     long_replay_exit_reason,
@@ -40,8 +42,45 @@ class RangeBoundFadeReplayCandidate(IntradayReplayCandidate):
 
 
 @dataclass(frozen=True)
+class RangeFadeResearchCandidate(RangeBoundFadeReplayCandidate):
+    method: str
+    side: str
+    profile: object | None = None
+    previous_history: object | None = None
+    footprint: object | None = None
+
+
+@dataclass(frozen=True)
+class RangeFadeDiscoveryCandidate(RangeBoundFadeReplayCandidate):
+    """Select eligible fades from completed observations without a method label."""
+    profile: object | None = None
+    previous_history: object | None = None
+    footprint: object | None = None
+
+
+@dataclass(frozen=True)
 class RangeBoundFadeEdgeProbeReplayCandidate(RangeBoundFadeReplayCandidate):
     """Request a SIM rotation after a completed lower-edge rejection."""
+
+
+@dataclass(frozen=True)
+class RangeFailureReplayCandidate(RangeBoundFadeReplayCandidate):
+    """Require the breakdown candle body to be recovered on increasing volume."""
+
+
+@dataclass(frozen=True)
+class RangeRotationReplayCandidate(RangeBoundFadeReplayCandidate):
+    """Require successive rotations between established upper and lower edges."""
+
+
+@dataclass(frozen=True)
+class RangeVwapFadeReplayCandidate(RangeBoundFadeReplayCandidate):
+    """Fade a lower-edge dislocation back toward the pre-probe regular-session VWAP."""
+
+
+@dataclass(frozen=True)
+class RangeBoundFadeBoxSweepReplayCandidate(RangeBoundFadeReplayCandidate):
+    """Require a validated rectangle and a completed two-bar sweep reclaim."""
 
 
 class RangeBoundFadeStrategy(BaseStrategy):
@@ -91,17 +130,34 @@ class RangeBoundFadeStrategy(BaseStrategy):
 
     def _evaluate_replay(self, candidates, snapshots, session_label, timestamp_utc):
         assessed_at = aware_time(timestamp_utc)
-        window = opening_replay_window(assessed_at, session_label)
+        if assessed_at is None or session_label not in {"RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE"}:
+            return []
+        window = covered_regular_session_window(assessed_at)
         if window is None or (self._replay_session is not None and window.target_session < self._replay_session):
             return []
         if self._replay_session != window.target_session:
             self._replay_session = window.target_session
             self._replay_entries.clear()
-        intents = []
+        by_contract = {}
         for replay in candidates:
-            intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
+            quote = snapshots.get(replay.symbol)
+            if isinstance(replay, (RangeFadeResearchCandidate, RangeFadeDiscoveryCandidate)):
+                from .research_entry import measured_fade_entry
+                intent = measured_fade_entry(self, replay, quote, assessed_at, window,
+                                             discover=isinstance(replay, RangeFadeDiscoveryCandidate))
+            elif opening_replay_window(assessed_at, session_label) is not None:
+                intent = self._replay_entry(replay, quote, assessed_at, window)
+            else:
+                continue
             if intent is not None:
-                intents.append(intent)
+                by_contract.setdefault(replay.candidate.con_id, []).append(intent)
+        intents = []
+        for contract, choices in by_contract.items():
+            first = choices[0]
+            if contract in self._replay_entries or any(choice != first for choice in choices[1:]):
+                continue
+            self._replay_entries.add(contract)
+            intents.append(first)
         return intents
 
     def _replay_entry(self, replay, quote, assessed_at, window):
@@ -137,8 +193,10 @@ class RangeBoundFadeStrategy(BaseStrategy):
                 or max(probe.high, reclaim.high) >= upper):
             return None
 
+        target = midpoint
         edge_metadata = {}
-        if edge_probe:
+        box_sweep = isinstance(replay, RangeBoundFadeBoxSweepReplayCandidate)
+        if edge_probe or box_sweep:
             if length != SIM_RECTANGLE_MEASUREMENT.formation_bars:
                 return None
             box = completed_rectangle(
@@ -147,6 +205,7 @@ class RangeBoundFadeStrategy(BaseStrategy):
             )
             if box is None:
                 return None
+        if edge_probe:
             tolerance = box.setup_metadata["boundary_tolerance"]
             if not (lower - tolerance <= probe.low <= lower < probe.close and probe.high < quote.bid):
                 return None
@@ -168,18 +227,53 @@ class RangeBoundFadeStrategy(BaseStrategy):
             )
             if not trigger["trigger_ready_now"] or trigger["trigger_type"] != trigger_id:
                 return None
-        reward, risk = midpoint - quote.ask, quote.ask - probe.low
+            if box_sweep:
+                family = "SF_BOX_RANGE"
+                pattern_name = "Box boundary sweep reclaim"
+            elif isinstance(replay, RangeFailureReplayCandidate):
+                body_high = max(probe.open, probe.close)
+                if (probe.close >= probe.open or reclaim.close <= body_high
+                        or reclaim.volume <= probe.volume or quote.bid <= body_high):
+                    return None
+                family, pattern_name = "SF_RANGE_FAILURE", "Failed downside range escape"
+                edge_metadata["failed_body_high"] = body_high
+            elif isinstance(replay, RangeRotationReplayCandidate):
+                # Alternating visits prevent a few overlapping bars near one edge
+                # from establishing a rotating market. Quarter zones are SIM assumptions.
+                quarter = (upper - lower) / 4
+                visits = []
+                for bar in baseline:
+                    side = "low" if bar.close <= lower + quarter else "high" if bar.close >= upper - quarter else None
+                    if side and (not visits or visits[-1] != side):
+                        visits.append(side)
+                if len(visits) < 3 or reclaim.close <= reclaim.open:
+                    return None
+                family, pattern_name = "SF_RANGE_BOUND_FADE", "Repeated range rotation"
+                edge_metadata["alternating_edge_visits"] = len(visits)
+            elif isinstance(replay, RangeVwapFadeReplayCandidate):
+                prior = bars[:-confirmation_bars]
+                if any(bar.volume <= 0 for bar in prior):
+                    return None
+                vwap = LevelEngine().compute_levels(row.symbol, prior, {"session": "RTH"}, {})["vwap"]
+                if (vwap is None or not isfinite(vwap) or not quote.ask < vwap < upper
+                        or reclaim.close <= reclaim.open or (vwap - probe.close) / vwap < 0.01):
+                    return None
+                family, pattern_name = "SF_VWAP_FADE", "Below-VWAP range fade"
+                target = vwap
+                edge_metadata["pre_probe_session_vwap"] = vwap
+        reward, risk = target - quote.ask, quote.ask - probe.low
+        if not isfinite(risk) or risk <= 0:
+            return None
         if reward / risk < replay.target_r:
             return None
 
-        self._replay_entries.add(row.con_id)
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.55,
-            rationale="Measured SIM rejection below a prior box. Midpoint and holding window are replay hypotheses.",
+            rationale="Measured SIM lower-edge rotation. Target and holding window are replay hypotheses.",
             trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=pattern_name,
             setup_family_id=family, trigger_id=trigger_id,
             decision_id=f"P09:{row.con_id}:{trigger_completed.isoformat()}",
-            stop_loss_price=probe.low, take_profit_price=midpoint, invalidation_level=probe.low,
+            stop_loss_price=probe.low, take_profit_price=target, invalidation_level=probe.low,
             setup_metadata={
                 "con_id": row.con_id,
                 **edge_metadata,
@@ -201,8 +295,13 @@ class RangeBoundFadeStrategy(BaseStrategy):
                            filled_at: datetime) -> str | None:
         if intent.strategy_name != self.name:
             return None
+        if (intent.setup_metadata or {}).get("range_method"):
+            from .research_entry import measured_fade_exit
+            return measured_fade_exit(intent, bar, assessed_at, filled_at)
         setup = (intent.setup_family_id, intent.trigger_id)
-        if setup == ("SF_KEY_LEVEL_RECLAIM", "XL_LIQUIDITY_SWEEP_RECLAIM"):
+        if intent.trigger_id == "XL_LIQUIDITY_SWEEP_RECLAIM" and intent.setup_family_id in {
+            "SF_BOX_RANGE", "SF_KEY_LEVEL_RECLAIM", "SF_RANGE_FAILURE", "SF_RANGE_BOUND_FADE", "SF_VWAP_FADE",
+        }:
             stop_reason = "REPLAY_SWEEP_LOW_STOP"
         elif setup == ("SF_BOX_RANGE", "RANGE_EDGE_REJECTION"):
             stop_reason = "REPLAY_EDGE_PROBE_STOP"
