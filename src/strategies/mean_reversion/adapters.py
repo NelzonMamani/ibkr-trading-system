@@ -140,6 +140,14 @@ def build_scanner_facts(
         if (type(snapshot.snapshot_complete) is not bool
                 or (snapshot.snapshot_complete and snapshot.snapshot_completed_at_utc is None)):
             errors.append("UNVERIFIED_SNAPSHOT_COMPLETION")
+        market_types = (snapshot.market_data_type, snapshot.returned_market_data_type)
+        confirmation = snapshot.market_data_type_confirmed
+        # Older replay fixtures may omit feed metadata. A broker receipt that
+        # declares a feed must confirm its actual type, even if the request differed.
+        omitted_market_type = market_types == ("UNKNOWN", "UNKNOWN") and confirmation is False
+        confirmed_live = market_types in (("LIVE", "LIVE"), ("UNKNOWN", "LIVE")) and confirmation is True
+        if not (omitted_market_type or confirmed_live):
+            errors.append("UNVERIFIED_SNAPSHOT_MARKET_DATA_TYPE")
         if _valid_quality_flags(snapshot.data_quality_flags):
             evidence = snapshot_quote_evidence(snapshot)
         else:
