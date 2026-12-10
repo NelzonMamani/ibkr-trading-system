@@ -369,24 +369,35 @@ def test_p02_runner_revalidates_matching_snapshot_quote_time(offset, admitted, r
         assert f"QUOTE_EVIDENCE_BLOCKED:{reason}" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("fault", [None, "trade_after_return", "acquired_after_dispatch", "field_after_return"])
+@pytest.mark.parametrize("fault", [None, "trade_after_return", "acquired_after_dispatch", "field_after_return",
+                                  "trade_after_snapshot_end", "price_callback_after_snapshot_end"])
 def test_p02_runner_requires_coherent_matching_snapshot_receipts(fault, capsys):
     from datetime import timedelta
 
     configure("statistical_intraday_momentum", IBKR_SNAPSHOT_MAX_AGE_SECONDS=15)
     assessed = datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc)
     completed = assessed - timedelta(seconds=1)
+    snapshot_end = completed - timedelta(microseconds=1)
     changes = {
         None: {},
         "trade_after_return": {"market_timestamp_utc": completed + timedelta(microseconds=1)},
         "acquired_after_dispatch": {"asof_utc": assessed + timedelta(microseconds=1)},
         "field_after_return": {"field_received_at_utc": {"last": assessed.isoformat()}},
+        "trade_after_snapshot_end": {
+            "snapshot_completed_at_utc": snapshot_end.isoformat(),
+            "field_received_at_utc": {"last": snapshot_end.isoformat()},
+        },
+        "price_callback_after_snapshot_end": {
+            "snapshot_completed_at_utc": snapshot_end.isoformat(), "market_timestamp_utc": snapshot_end,
+            "field_received_at_utc": {"ask": completed.isoformat()},
+        },
     }
     snapshot = MarketSnapshot(**{
         "symbol": "TEST", "con_id": 42, "last": 110., "bid": 109.99, "ask": 110.01,
         "asof_utc": assessed, "market_timestamp_utc": completed, "timestamp_source": "LAST_TRADE",
         "request_started_at_utc": (completed - timedelta(seconds=1)).isoformat(),
         "request_completed_at_utc": completed.isoformat(),
+        "snapshot_completed_at_utc": completed.isoformat(), "snapshot_complete": True,
         "field_received_at_utc": {"last": completed.isoformat()},
         **changes[fault],
     })

@@ -1,7 +1,7 @@
 """Broker quote time admission. Receipt/acquisition clocks are never substitutes."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from copy import copy
 from dataclasses import is_dataclass, replace
 from datetime import datetime, timezone
@@ -86,6 +86,15 @@ def snapshot_quote_evidence(snapshot):
     return evidence
 
 
+def snapshot_end_precedes_price(
+        snapshot_end: datetime | None, market_time: datetime, price_receipts: Iterable[datetime],
+) -> bool:
+    """Check a supplied snapshot end against its contributing price observations."""
+    return snapshot_end is not None and (
+        market_time > snapshot_end or any(stamp > snapshot_end for stamp in price_receipts)
+    )
+
+
 def _snapshot_receipt_rejection(receipts, acquired_at, market_time):
     """Validate supplied local receipt clocks against their request interval."""
     invalid = 'MD_SNAPSHOT_RECEIPT_CHRONOLOGY'
@@ -101,11 +110,8 @@ def _snapshot_receipt_rejection(receipts, acquired_at, market_time):
             return invalid
         if any(stamp > completed or (started is not None and stamp < started) for stamp in stamps.values()):
             return invalid
-        snapshot_end = stamps.get('snapshot_completed_at_utc')
-        if snapshot_end is not None and (
-            trade > snapshot_end
-            or any(stamps.get(field, snapshot_end) > snapshot_end for field in ('field.bid', 'field.ask', 'field.last'))
-        ):
+        price_receipts = (stamps[field] for field in ('field.bid', 'field.ask', 'field.last') if field in stamps)
+        if snapshot_end_precedes_price(stamps.get('snapshot_completed_at_utc'), trade, price_receipts):
             return invalid
     except (ValueError, TypeError, OverflowError):
         return invalid
