@@ -340,7 +340,7 @@ def test_automatic_live_volume_requires_completed_nonempty_scanner_before_any_qu
     assert f.scans == 1 and not f.requests and not f.cancelled and not private
 
 
-@pytest.mark.parametrize('failure', ['stale', 'future', 'delayed', 'missing_end', 'missing_fields'])
+@pytest.mark.parametrize('failure', ['stale', 'future', 'volume_before_trade', 'delayed', 'missing_end', 'missing_fields'])
 def test_automatic_live_volume_never_pairs_history_for_unqualified_quote(monkeypatch, failure):
     from datetime import timedelta
     f = Fake('missing' if failure == 'missing_end' else 'success')
@@ -352,6 +352,8 @@ def test_automatic_live_volume_never_pairs_history_for_unqualified_quote(monkeyp
             ticker.lastTime -= timedelta(seconds=103)
         elif failure == 'future':
             ticker.lastTime += timedelta(seconds=103)
+        elif failure == 'volume_before_trade':
+            ticker.received = ticker.lastTime - timedelta(seconds=1)
         elif failure == 'delayed':
             ticker.marketDataType = 3
         elif failure == 'missing_fields':
@@ -375,6 +377,8 @@ def test_automatic_live_volume_never_pairs_history_for_unqualified_quote(monkeyp
     outcome = payload.acquire(f, lambda *a: None, put_private=private.__setitem__, requested_type='LIVE')
     assert f.scans == 1 and len(f.requests) == 1 and f.cancelled == [1] and not f._market_events
     assert outcome['native_volume_sample_status'] != 'LIVE_TICK8_CAPTURED_UNITS_UNVERIFIED'
+    if failure == 'volume_before_trade':
+        assert outcome['native_volume_sample_status'] == 'ROSS_VOLUME_STALE_OR_UNTIMED'
     assert 'native-volume.json' in private and 'volume-probe.json' not in private
 
 
@@ -385,9 +389,11 @@ def test_automatic_live_volume_never_pairs_history_for_unqualified_quote(monkeyp
     ('stale', 'different_epoch', 2, None),
     ('stale', 'wrong_request', 2, None),
     ('stale', 'stale_volume', 2, None),
+    ('stale', 'volume_before_trade', 2, None),
     ('stale', 'stop', 1, None),
     ('stale', 'session_closed', 1, None),
     ('fresh', None, 1, 1),
+    ('volume_before_trade', None, 1, None),
     ('delayed', None, 1, None),
     ('missing_end', None, 1, None),
     ('missing_fields', None, 1, None),
@@ -430,6 +436,8 @@ def test_exact_live_volume_retries_only_a_stale_completed_quote(
             ticker.lastTime = None
         elif outcome == 'future':
             ticker.lastTime += timedelta(seconds=154)
+        elif outcome == 'volume_before_trade':
+            ticker.received = ticker.lastTime - timedelta(seconds=1)
         return ticker
 
     def evidence(ticker):
@@ -730,7 +738,7 @@ def test_auto_volume_qualifies_real_sdk_scanner_contract_before_live_quote(monke
         return request(contract, **flags)
     f.reqMktData = quote
     def evidence(ticker):
-        now = datetime.now(timezone.utc).isoformat()
+        observed_at = ticker.lastTime.isoformat()
         sdk_version = version('ibapi')
         return {
             'source': 'IBKR_NATIVE_TICK_SIZE', 'sdk_distribution': sdk_version,
@@ -740,7 +748,7 @@ def test_auto_volume_qualifies_real_sdk_scanner_contract_before_live_quote(monke
             'market_data_status': 'LIVE', 'tick_type': 8, 'con_id': ticker.contract.conId,
             'client_id': 71, 'server_version': 226 if sdk_version == OFFICIAL_SDK_VERSION else 157,
             'connection_epoch': 0, 'request_id': 1,
-            'market_timestamp_utc': now, 'received_at_utc': now, 'raw_value': 39018, 'unit': 'UNKNOWN',
+            'market_timestamp_utc': observed_at, 'received_at_utc': observed_at, 'raw_value': 39018, 'unit': 'UNKNOWN',
         }
     f.snapshot_volume_evidence = evidence
     def history(contract, **parameters):
