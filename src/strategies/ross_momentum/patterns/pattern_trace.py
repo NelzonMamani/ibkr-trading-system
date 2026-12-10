@@ -15,6 +15,12 @@ from src.market_data.reference_resolver import PersistentReferenceCache
 from src.adapters.data import historical_data_provider
 from src.market_data.float_provider import FloatProvider
 from src.domain.market_snapshot import MarketSnapshot
+from src.domain.quote_freshness import (
+    evidence_rejection,
+    quote_row_contract_ids,
+    snapshot_quote_evidence,
+    snapshot_quote_security_rejection,
+)
 from src.domain.volume_evidence import READ_ONLY_VOLUME_DIAGNOSTIC, verified_volume_shares
 from src.market_data.session_pct_change import compute_session_relative_volume_with_provenance, normalize_session_label
 from src.scanner.result_models import CandidateMetrics
@@ -439,6 +445,23 @@ def infer_symbol_source(row: Any) -> str:
     return "watchlist"
 
 
+def _manual_hod_snapshot_matches(
+    row: Any, snapshot: MarketSnapshot | None, history_identity: CandidateIdentity, observed_at_utc: datetime,
+) -> bool:
+    manual = (str(_get_value(row, "watchlist_source")).upper() == "MANUAL_FOCUS"
+              or str(_get_value(row, "promotion_reason")).lower() == "manual_focus")
+    return (
+        manual
+        and quote_row_contract_ids(row) == (None, None)
+        and isinstance(snapshot, MarketSnapshot)
+        and snapshot.source == "IBKR"
+        and snapshot.symbol == history_identity.symbol
+        and snapshot.con_id == history_identity.con_id
+        and snapshot_quote_security_rejection(row, snapshot) is None
+        and evidence_rejection(snapshot_quote_evidence(snapshot), now=observed_at_utc) is None
+    )
+
+
 def _selected_market_volume(row: Any, snapshot: MarketSnapshot | None, mode=None) -> tuple[float | None, bool]:
     selection = _get_value(row, "volume_evidence")
     snapshot_evidence = getattr(snapshot, "volume_evidence", None)
@@ -690,22 +713,25 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
         _safe_float(_get_value(row, "pm_low")),
         premarket_low,
     )
-    established_hod = _established_rth_hod(rth_reference_candles, observed_at_utc) if _is_rth_session(session) else None
-    # Keep only the five completed OR source bars from the already fetched
-    # same-contract 1m response. The rolling strategy window remains unchanged.
+    established_hod = None
     opening_range = None
     opening_range_con_id = None
+    # Both RTH measurements use end-confirmed, candidate-bound 1m history.
+    # HOD can also bind manual-only rows through their qualified broker quote.
     if _is_rth_session(session) and isinstance(intraday_bars, HistoricalDataResult):
         opening_range = ()
         history_identity = intraday_bars.contract_identity
         if (intraday_bars.completed and isinstance(history_identity, CandidateIdentity)
                 and history_identity.symbol == identity.symbol
-                and type(identity.con_id) is int and identity.con_id > 0
-                and type(history_identity.con_id) is int and history_identity.con_id == identity.con_id
+                and type(history_identity.con_id) is int and history_identity.con_id > 0
                 and history_identity.sec_type == "STK"):
-            opening_range = tuple(completed_opening_range_candles(rth_reference_candles, observed_at_utc))
-            if opening_range:
-                opening_range_con_id = identity.con_id
+            row_matches = type(identity.con_id) is int and identity.con_id == history_identity.con_id
+            if row_matches or _manual_hod_snapshot_matches(row, snapshot, history_identity, observed_at_utc):
+                established_hod = _established_rth_hod(rth_reference_candles, observed_at_utc)
+            if row_matches:
+                opening_range = tuple(completed_opening_range_candles(rth_reference_candles, observed_at_utc))
+                if opening_range:
+                    opening_range_con_id = identity.con_id
     # Reuse the SAME already-validated completed RTH reference. No new fetch,
     # repeated validation or legacy HOD/Key-level reinterpretation.
     rth_open_price = rth_open_timestamp = None

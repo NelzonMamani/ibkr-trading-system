@@ -159,3 +159,27 @@ def test_p19_conflicting_copies_of_one_filing_suppress_its_observation_and_compa
 def test_p19_identical_copies_of_one_filing_are_observed_once(annual_filing, capsys):
     assert _process(annual_filing, others=(replace(annual_filing),)) == []
     assert capsys.readouterr().out.count("[QUALITY][SIM_OBSERVATION]") == 1
+
+
+@pytest.mark.parametrize("conflict", ["issuer", "symbol"])
+def test_p19_conflicting_contract_bindings_suppress_dependent_filing_measurements(contiguous_filings, capsys, conflict):
+    filing = contiguous_filings.latest
+    conflicting = replace(filing, identity=replace(filing.identity, symbol="SAMEID"), filing_symbol="SAMEID")
+    if conflict == "issuer":
+        issuer = 5172
+        accession = "0000005172-24-000001"
+        conflicting = replace(
+            filing, issuer_cik=issuer,
+            gross_profit=replace(filing.gross_profit, issuer_cik=issuer, accession=accession),
+            assets=replace(filing.assets, issuer_cik=issuer, accession=accession),
+        )
+    other_class = replace(
+        filing, identity=replace(filing.identity, con_id=55, symbol="OTHER"), filing_symbol="OTHER",
+    )
+    assert measure_issuer_profitability(conflicting, assessed_at=AFTER_PUBLIC_FILING) is not None
+    assert _process(contiguous_filings, others=(filing, conflicting, other_class)) == []
+    output = capsys.readouterr().out
+    assert "[QUALITY][SIM_COMPARISON]" not in output
+    observations = [line for line in output.splitlines() if line.startswith("[QUALITY][SIM_OBSERVATION]")]
+    assert len(observations) == 1
+    assert f"symbol=OTHER cik={CIK}" in observations[0]

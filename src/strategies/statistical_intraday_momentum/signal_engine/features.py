@@ -554,6 +554,11 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
     configuration must reproduce each supplied derived fingerprint. No config is
     installed from the input. MARKET_UNVERIFIED is a label, never data approval.
     """
+    report, _ = _replay_offline_atr(raw, expected_sha256=expected_sha256)
+    return report
+
+
+def _replay_offline_atr(raw, *, expected_sha256, include_p03_structure=False):
     def refuse(reason):
         raise CompletedContextError(reason)
 
@@ -600,6 +605,7 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
             refuse("OFFLINE_SCHEMA_INVALID")
         benchmark_companion = bundle["schema"] == BENCHMARK_COMPANION_INPUT_SCHEMA
         reports, seen = [], set()
+        opening_structure = {}
         for row in bundle["sessions"]:
             if (type(row) is not dict or set(row) != {"source_facts", "assessed_at",
                     "expected_source_sha256", "expected_derived_sha256"}
@@ -622,6 +628,16 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
             context_type = BenchmarkVolumeCompanionContext if benchmark_companion else CompletedSignalContext
             context = context_type(source, values, source_hash, derived_hash)
             measurement = measure_completed_atr(context, assessed_at=assessed)
+            if include_p03_structure:
+                from src.strategies.mean_reversion.regime_permissions import classify_benchmark_opening_structure
+
+                # The ATR-only volume companion does not satisfy the strict P03 quote prerequisite.
+                blocks = () if benchmark_companion else values["bars_5m"][-3:]
+                opening_structure[key] = dict(
+                    direction=classify_benchmark_opening_structure(blocks).value,
+                    assessed_at_utc=assessed.isoformat(),
+                    last_completed_5m_end_utc=blocks[-1]["end_timestamp"].isoformat() if len(blocks) == 3 else None,
+                )
             history = source["history"]
             reports.append(dict(measurement=asdict(measurement), identity=source["identity"],
                 source_facts=source,
@@ -636,12 +652,14 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
                 quote_availability=("VALIDATED_COMPLETED_QUOTE_AND_VOLUME_COMPANION" if benchmark_companion
                                     else "VALIDATED_CONTEXT_QUOTE"), costs_availability="UNAVAILABLE"))
         schema = BENCHMARK_COMPANION_REPORT_SCHEMA if benchmark_companion else "P02_ATR_REPORT_V1"
-        return json.dumps(dict(schema=schema, input_sha256=actual_hash,
+        report = json.dumps(dict(schema=schema, input_sha256=actual_hash,
             dataset_id=bundle["dataset_id"], classification=bundle["classification"],
             approved_dataset=False, performance_claims=False, sessions=reports),
             sort_keys=True, allow_nan=False, separators=(",", ":"),
             default=lambda value: {"datetime": value.isoformat(), "fold": value.fold}
                 if isinstance(value, datetime) else refuse("OFFLINE_ENCODING_INVALID")).encode("utf-8")
+        # Research results stay outside the original retained ATR report bytes.
+        return report, opening_structure
     except (KeyError, TypeError, ValueError, OverflowError, AttributeError, RecursionError) as exc:
         if isinstance(exc, CompletedContextError):
             raise
@@ -651,12 +669,25 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
 def offline_benchmark_alignment(
         spy_input: bytes, qqq_input: bytes, *, spy_sha256: str, qqq_sha256: str,
         expected_report_sha256: Mapping[str, str] | None = None,
+        expected_companion_sha256: Mapping[str, str | None] | None = None,
+        expected_account_scope_sha256: str | None = None,
+        include_p03_structure: bool = False,
 ) -> bytes:
-    """Align common completed RTH minutes, optionally reproducing retained ATR reports."""
+    """Align completed RTH minutes, with optional retained report and sidecar proofs.
+
+    An expected companion mapping covers both symbols. A None entry commits to
+    the strict input mode with no companion. When supplied, the original
+    account scope commitment also binds each retained companion. P03 research
+    uses each original assessment.
+    """
+    if expected_companion_sha256 is not None and set(expected_companion_sha256) != {"SPY", "QQQ"}:
+        raise CompletedContextError("BENCHMARK_ALIGNMENT_COMPANION_CONFLICT")
     reports = {}
     sessions = {}
     for symbol, raw, expected in (("SPY", spy_input, spy_sha256), ("QQQ", qqq_input, qqq_sha256)):
-        replay = offline_atr_report(raw, expected_sha256=expected)
+        replay, opening_structure = _replay_offline_atr(
+            raw, expected_sha256=expected, include_p03_structure=include_p03_structure,
+        )
         if (expected_report_sha256 is not None
                 and hashlib.sha256(replay).hexdigest() != expected_report_sha256.get(symbol)):
             raise CompletedContextError("BENCHMARK_ALIGNMENT_REPORT_CONFLICT")
@@ -669,8 +700,19 @@ def offline_benchmark_alignment(
             day = session["calendar"]["target_session"]
             if day in indexed:
                 raise CompletedContextError("BENCHMARK_ALIGNMENT_DUPLICATE_SESSION")
-            indexed[day] = session
             source = session["source_facts"]
+            companion = source.get("volume_companion")
+            if expected_companion_sha256 is not None:
+                digest = _context_fingerprint(companion) if companion is not None else None
+                if digest != expected_companion_sha256[symbol]:
+                    raise CompletedContextError("BENCHMARK_ALIGNMENT_COMPANION_CONFLICT")
+            if (companion is not None and expected_account_scope_sha256 is not None
+                    and companion["snapshot_scope"]["account_scope_sha256"] != expected_account_scope_sha256):
+                raise CompletedContextError("BENCHMARK_ALIGNMENT_COMPANION_SCOPE_CONFLICT")
+            if include_p03_structure:
+                key = (source["reference"]["identity_key"], day)
+                session["p03_opening_structure"] = opening_structure[key]
+            indexed[day] = session
             history = source["history"]
             for identity in (source["identity"], history["contract_identity"],
                              history["dispatched_contract_identity"], source["reference"]["qualified_identity"]):
@@ -716,6 +758,8 @@ def offline_benchmark_alignment(
                 atr_pct_by_end={end: value for end, value in zip(measurement["update_at"], measurement["atr_pct"],
                                                                 strict=True) if end <= covered_until},
             )
+            if include_p03_structure:
+                members[symbol]["p03_opening_structure"] = session["p03_opening_structure"]
         aligned.append(dict(trading_date=day, covered_until_utc=covered_until,
                             minute_starts_utc=minutes, members=members))
 

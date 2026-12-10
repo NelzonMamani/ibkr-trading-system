@@ -275,9 +275,12 @@ def test_hod_preserves_native_liquidity_trend_volume_and_shape_laws():
 
 @pytest.mark.parametrize('fault',['none','gap','duplicate','short','old','delayed','invalid_early_ohlc'])
 @pytest.mark.parametrize('session,elapsed',[('RTH_MID',185),('MORNING',90)])
-def test_runtime_acquisition_keeps_full_rth_reference_separate_from_rolling_inputs(monkeypatch,fault,session,elapsed):
+def test_runtime_acquisition_keeps_full_rth_reference_separate_from_rolling_inputs(monkeypatch,tmp_path,fault,session,elapsed):
     from dataclasses import replace
     from datetime import datetime,timedelta,timezone
+    from src.ibkr.market_data_client import HistoricalDataResult
+    from src.market_data.candidate_identity import CandidateIdentity
+    from src.market_data.reference_resolver import PersistentReferenceCache
     from src.strategies.ross_momentum.patterns import pattern_trace as trace
     start=datetime(2026,10,20,13,30,tzinfo=timezone.utc)
     now=start+timedelta(minutes=elapsed,seconds=30)
@@ -286,12 +289,15 @@ def test_runtime_acquisition_keeps_full_rth_reference_separate_from_rolling_inpu
         @classmethod
         def now(cls,tz=None):return fetch_clock[0]
     monkeypatch.setattr(trace,'datetime',Clock)
+    monkeypatch.setattr(trace,'PersistentReferenceCache',lambda:PersistentReferenceCache(tmp_path/'reference.json'))
     base=_inputs().candles[-1]
     bars=[replace(base,timestamp=start+timedelta(minutes=i)) for i in range(elapsed+1)]
     bars[3]=replace(bars[3],high=12.)
     bars[-1]=replace(bars[-1],high=99.) # Forming source cannot establish HOD.
     calls=[]
     def external(*,symbol,timeframe,limit):
+        if timeframe=='1m' and limit==elapsed+332:
+            return HistoricalDataResult('UNVERIFIED')  # The PRE bootstrap is separate from the RTH bundle.
         calls.append((timeframe,limit))
         if timeframe!='1m':return []
         selected=list(bars[-limit:])
@@ -303,9 +309,10 @@ def test_runtime_acquisition_keeps_full_rth_reference_separate_from_rolling_inpu
         if fault=='duplicate':selected[40]=selected[39]
         if fault=='short':selected=selected[-50:]
         if fault=='old':selected=[replace(c,timestamp=c.timestamp-timedelta(days=1)) for c in selected]
-        return selected
+        return HistoricalDataResult('COMPLETE_BARS',tuple(selected),True,
+            contract_identity=CandidateIdentity(symbol=symbol,con_id=123))
     monkeypatch.setattr(trace,'get_intraday_bars',external)
-    row=dict(last_price=10.52,volume=1000000,prior_close=9.8,float_millions=8.,rvol=3.,
+    row=dict(con_id=123,last_price=10.52,volume=1000000,prior_close=9.8,float_millions=8.,rvol=3.,
         bid=10.51,ask=10.53,spread=.02)
     inputs,_=trace.build_runtime_pattern_inputs(symbol='HODH',row=row,snapshot=None,
         session_label=session,session_phase=session)
@@ -330,15 +337,18 @@ def test_runtime_acquisition_keeps_full_rth_reference_separate_from_rolling_inpu
         assert inputs.levels.rth_open_price==bars[0].open
         assert inputs.levels.rth_open_timestamp==start
         assert rolling.levels.rth_open_price is rolling.levels.rth_open_timestamp is None
-        # Ignore only the two newly exposed reference facts; every existing
-        # provenance assertion from the original rolling-tail comparison stays.
+        # A rolling-only response lacks the earlier context for both distinct
+        # RTH references. Compare every remaining fact and provenance field.
+        assert inputs.levels.opening_range_candles and inputs.levels.opening_range_con_id==123
+        assert rolling.levels.opening_range_candles==() and rolling.levels.opening_range_con_id is None
         comparable_provenance=dict(inputs.level_provenance)
         for key in ('rth_open_price','rth_open_timestamp'):
             assert inputs.level_provenance[key]=='PRESENT'
             assert rolling.level_provenance[key]=='MISSING'
             comparable_provenance[key]=rolling.level_provenance[key]
         assert replace(inputs,levels=replace(inputs.levels,established_rth_hod=None,
-            rth_open_price=None,rth_open_timestamp=None),level_provenance=comparable_provenance)==rolling
+            rth_open_price=None,rth_open_timestamp=None,opening_range_candles=(),
+            opening_range_con_id=None),level_provenance=comparable_provenance)==rolling
 
 
 @pytest.mark.parametrize('stamp,session,expected',[

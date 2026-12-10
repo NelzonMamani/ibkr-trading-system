@@ -85,6 +85,16 @@ def test_p20_refuses_incomplete_or_contradictory_settlement_cohorts(owned_settle
     assert "[META_ALLOCATOR][SIM_OBSERVATION]" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("protection", [0, 1, 3, 2.0])
+def test_p20_requires_initial_protection_matching_the_entry_fill(owned_settlement, capsys, protection):
+    trade, now = owned_settlement
+    invalid = replace(trade, decision_id="invalid-stop-receipt", initial_protection=protection)
+    cohort = SimSettlementCohort((trade, invalid))
+
+    assert _process(cohort, now) == []
+    assert "[META_ALLOCATOR][SIM_OBSERVATION]" not in capsys.readouterr().out
+
+
 def test_p20_refuses_a_settlement_from_outside_the_owned_replay_session(owned_settlement, capsys):
     trade, now = owned_settlement
     next_session = now + timedelta(days=3)

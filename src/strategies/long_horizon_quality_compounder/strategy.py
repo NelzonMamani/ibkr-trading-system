@@ -135,11 +135,13 @@ def measure_filing_cohort(
         research: list[IssuerProfitabilityReplayCandidate | IssuerProfitabilityComparisonCandidate],
         *, assessed_at: datetime,
 ) -> tuple[IssuerProfitabilityObservation | IssuerProfitabilityComparison, ...]:
-    """Keep one observation per measurement and reject conflicting filing facts."""
+    """Keep one observation per measurement with consistent facts and security bindings."""
     filing_facts: dict[tuple[int, str], tuple[AnnualFilingFact, AnnualFilingFact]] = {}
-    conflicting: set[tuple[int, str]] = set()
+    contract_bindings: dict[int, tuple[str, int]] = {}
+    conflicting_filings: set[tuple[int, str]] = set()
+    conflicting_contracts: set[int] = set()
     measurements: dict[
-        IssuerProfitabilityObservation | IssuerProfitabilityComparison, set[tuple[int, str]],
+        IssuerProfitabilityObservation | IssuerProfitabilityComparison, set[tuple[int, int, str]],
     ] = {}
     for candidate in research:
         if isinstance(candidate, IssuerProfitabilityComparisonCandidate):
@@ -153,12 +155,21 @@ def measure_filing_cohort(
 
         dependencies = measurements.setdefault(result, set())
         for filing in filings:
-            key = filing.issuer_cik, filing.gross_profit.accession
+            con_id, issuer_cik = filing.identity.con_id, filing.issuer_cik
+            accession = filing.gross_profit.accession
+            binding = filing.symbol, issuer_cik
+            if contract_bindings.setdefault(con_id, binding) != binding:
+                conflicting_contracts.add(con_id)
+            key = issuer_cik, accession
             facts = filing.gross_profit, filing.assets
             if filing_facts.setdefault(key, facts) != facts:
-                conflicting.add(key)
-            dependencies.add(key)
-    return tuple(result for result, dependencies in measurements.items() if not conflicting & dependencies)
+                conflicting_filings.add(key)
+            dependencies.add((con_id, issuer_cik, accession))
+    return tuple(
+        result for result, dependencies in measurements.items()
+        if not any(con_id in conflicting_contracts or (issuer_cik, accession) in conflicting_filings
+                   for con_id, issuer_cik, accession in dependencies)
+    )
 
 
 class LongHorizonQualityCompounderStrategy(BaseStrategy):

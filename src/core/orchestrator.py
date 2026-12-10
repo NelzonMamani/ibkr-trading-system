@@ -7642,32 +7642,23 @@ class CoreOrchestrator:
         )
         print(fault_event)
         action = decide_recovery_action(fault, self.run_mode)
+        action_payload = fault_to_payload(fault, self.run_mode, action)
+        fallback_reason = None
+        if action in (RecoveryAction.RETRY, RecoveryAction.SKIP_STAGE):
+            fallback_reason = f"FAULT_{action.value}_NOT_IMPLEMENTED"
+            action = RecoveryAction.ABORT_CYCLE
+            action_payload["fallback_reason"] = fallback_reason
+        action_payload["effective_action"] = action.value
         action_event = self.event_collector.emit(
             event_type="FAULT_ACTION_TAKEN",
             source="Orchestrator",
-            payload=fault_to_payload(fault, self.run_mode, action),
+            payload=action_payload,
         )
         print(action_event)
 
         if action == RecoveryAction.IGNORE:
             print("[FAULT] Action=IGNORE — continuing cycle execution.")
             return True
-        if action == RecoveryAction.RETRY:
-            print("[FAULT] Action=RETRY — bounded retry not implemented; aborting cycle.")
-            self._trace_halt(
-                reason_code="FAULT_RETRY_NOT_IMPLEMENTED",
-                message=fault.message,
-                stage="FAULT",
-            )
-            return False
-        if action == RecoveryAction.SKIP_STAGE:
-            print("[FAULT] Action=SKIP_STAGE — skipping stage not implemented; aborting cycle.")
-            self._trace_halt(
-                reason_code="FAULT_SKIP_STAGE_NOT_IMPLEMENTED",
-                message=fault.message,
-                stage="FAULT",
-            )
-            return False
         if action == RecoveryAction.SKIP_CYCLE:
             print("[FAULT] Action=SKIP_CYCLE — skipping the remainder of this cycle.")
             return True
@@ -7676,9 +7667,10 @@ class CoreOrchestrator:
             self._degraded = True
             return True
         if action == RecoveryAction.ABORT_CYCLE:
-            print("[FAULT] Action=ABORT_CYCLE — aborting current cycle safely.")
+            reason_code = fallback_reason or "FAULT_ABORT_CYCLE"
+            print(f"[FAULT] Action=ABORT_CYCLE Reason={reason_code} — aborting current cycle safely.")
             self._trace_halt(
-                reason_code="FAULT_ABORT_CYCLE",
+                reason_code=reason_code,
                 message=fault.message,
                 stage="FAULT",
             )

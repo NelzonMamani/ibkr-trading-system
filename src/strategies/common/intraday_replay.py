@@ -209,7 +209,11 @@ def validate_replay_evidence(
     request, _, completed = receipt
     if (request.bar_size_setting != "1 min" or request.what_to_show != "TRADES"
             or type(request.format_date) is not int or request.format_date != 2
-            or request.timestamp_semantics != "UTC_BAR_START"):
+            or request.timestamp_semantics != "UTC_BAR_START"
+            or type(request.use_rth) is not int or request.use_rth not in {0, 1}
+            or request.chart_options_empty is not True
+            or not isinstance(request.duration_str, str) or not request.duration_str
+            or not isinstance(request.end_date_time, str)):
         return None
     return ReplayReceiptTimes(completed, trade_at)
 

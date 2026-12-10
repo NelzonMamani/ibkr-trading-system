@@ -73,7 +73,7 @@ def _match_retained_files(directory, commitments, *, retain=()):
     return retained
 
 
-def _review_alignment(retained, rows):
+def _review_alignment(retained, rows, *, account_scope_sha256):
     from src.config.config_resolver import ConfigResolutionError
     from src.strategies.statistical_intraday_momentum.signal_engine.features import (
         CompletedContextError, offline_benchmark_alignment,
@@ -85,12 +85,19 @@ def _review_alignment(retained, rows):
             retained["SPY-offline-input.json"], retained["QQQ-offline-input.json"],
             spy_sha256=spy["input"]["sha256"], qqq_sha256=qqq["input"]["sha256"],
             expected_report_sha256={row["symbol"]: row["report"]["sha256"] for row in rows},
+            expected_companion_sha256={row["symbol"]: row.get("volume_companion", {}).get("sha256") for row in rows},
+            expected_account_scope_sha256=account_scope_sha256,
+            include_p03_structure=True,
         )
     except ConfigResolutionError:
         raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_CONFIGURATION_UNVERIFIED") from None
     except CompletedContextError as exc:
         if str(exc) == "BENCHMARK_ALIGNMENT_REPORT_CONFLICT":
             raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_REPORT_CONFLICT") from None
+        if str(exc) == "BENCHMARK_ALIGNMENT_COMPANION_CONFLICT":
+            raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_COMPANION_CONFLICT") from None
+        if str(exc) == "BENCHMARK_ALIGNMENT_COMPANION_SCOPE_CONFLICT":
+            raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_COMPANION_SCOPE_CONFLICT") from None
         raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_REPLAY_REFUSED") from None
     report = json.loads(aligned)
     _require(report["classification"] == "MARKET_UNVERIFIED" and len(report["sessions"]) == 1,
@@ -104,6 +111,11 @@ def _review_alignment(retained, rows):
         "trading_date": session["trading_date"],
         "common_completed_1m": count,
         "sha256": hashlib.sha256(aligned).hexdigest(),
+        "p03_structure_research": {
+            "admission": "UNKNOWN",
+            "major_macro_event_window": "UNKNOWN",
+            "benchmarks": {symbol: session["members"][symbol]["p03_opening_structure"] for symbol in _SYMBOLS},
+        },
     }
 
 
@@ -182,8 +194,15 @@ def review_capture(path, *, expected_head, private_capture=None, align_private=F
     for row in rows:
         symbol = row["symbol"]
         commitments[symbol + "-raw.json"] = _commitment(row.get("raw"))
+        has_volume_companion = "volume_companion" in row
+        if has_volume_companion:
+            commitments[symbol + "-volume-companion.json"] = _commitment(row["volume_companion"])
+
         status = row.get("status")
         if status == "MEASUREMENT_RECORDED":
+            expected_volume_source = "LIVE_STREAM_COMPANION" if has_volume_companion else None
+            _require(row.get("quote_volume_source") == expected_volume_source,
+                     "BENCHMARK_VOLUME_SOURCE_INVALID")
             count = row.get("completed_1m")
             _require(type(count) is int and count > 0 and row.get("quote_available") is True
                      and row.get("costs_available") is False and row.get("reason") is None,
@@ -217,7 +236,7 @@ def review_capture(path, *, expected_head, private_capture=None, align_private=F
             # The configuration resolver can print effective values when
             # replay initializes. Only the bounded review result is shareable.
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                result["private_alignment"] = _review_alignment(retained, rows)
+                result["private_alignment"] = _review_alignment(retained, rows, account_scope_sha256=account["sha256"])
     return result
 
 

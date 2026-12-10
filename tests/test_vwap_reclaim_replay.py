@@ -113,6 +113,23 @@ def test_completed_history_cannot_also_report_request_failure(measured_reclaim, 
     assert intent.trigger_id == "XL_VWAP_RECLAIM" and intent.synthetic
 
 
+@pytest.mark.parametrize(("change", "accepted"), [
+    ({"use_rth": 0}, True), ({"use_rth": 1}, True),
+    ({"use_rth": True}, False), ({"use_rth": 2}, False),
+    ({"chart_options_empty": False}, False), ({"chart_options_empty": 1}, False),
+    ({"duration_str": ""}, False), ({"end_date_time": None}, False),
+])
+def test_measured_reclaim_requires_valid_completed_history_request_parameters(measured_reclaim, change, accepted):
+    replay, quote, now = measured_reclaim
+    spec = replace(replay.history.request_spec, **change)
+    entry = replace(replay, history=replace(replay.history, request_spec=spec))
+    runner = StrategyRunner()
+
+    assert bool(_dispatch(runner, entry, quote, now)) is accepted
+    if not accepted:
+        assert _dispatch(runner, replay, quote, now)[0].trigger_id == "XL_VWAP_RECLAIM"
+
+
 @pytest.mark.parametrize("field", ["reference_price", "rvol", "target_r", "ask"])
 def test_out_of_range_measurement_is_refused_before_consuming_the_replay(measured_reclaim, field):
     replay, quote, now = measured_reclaim

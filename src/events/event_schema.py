@@ -562,6 +562,8 @@ FAULT_DETECTED_SCHEMA = {
 FAULT_ACTION_TAKEN_SCHEMA = {
     **FAULT_DETECTED_SCHEMA,
     "recommended_action": str,
+    "effective_action": str,
+    "fallback_reason": str,
 }
 
 SHUTDOWN_BASE_SCHEMA = {
@@ -1421,7 +1423,7 @@ OPTIONAL_FIELDS: Dict[str, Set[str]] = {
         "stage_exception",
     },
     "FAULT_DETECTED": {"stack_hint", "recommended_action"},
-    "FAULT_ACTION_TAKEN": {"stack_hint"},
+    "FAULT_ACTION_TAKEN": {"stack_hint", "effective_action", "fallback_reason"},
     "SHUTDOWN_HOOK_FAILED": {
         "exception_type",
         "exception_message",

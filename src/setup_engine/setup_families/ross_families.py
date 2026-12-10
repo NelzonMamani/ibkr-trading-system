@@ -255,6 +255,7 @@ class FirstPullbackPattern(PatternBase):
             return self._rejected("malformed_candles" if rejection == "INVALID_CANDLE_DATA"
                                   else "FIRST_PULLBACK_" + rejection, inputs)
         clock = inputs.observed_at_utc
+        completion_metadata = {}
         if clock is not None:
             if isinstance(clock, str):
                 clock = datetime.fromisoformat(clock)  # Validated above.
@@ -263,10 +264,14 @@ class FirstPullbackPattern(PatternBase):
                 return self._rejected("FIRST_PULLBACK_UNKNOWN_CANDLE_INTERVAL", inputs)
             # The five structural bars must be complete. The final reclaim
             # candle supplies no anchors; retain existing direct-break timing.
-            if any(c.timestamp + timedelta(seconds=seconds) > clock for c in candles[-6:-1]):
+            structure_completed_at = candles[-2].timestamp + timedelta(seconds=seconds)
+            if structure_completed_at > clock:
                 return self._rejected("FIRST_PULLBACK_INCOMPLETE_STRUCTURE", inputs)
             if not has_contiguous_candle_history(candles[-6:-1], seconds):
                 return self._rejected("FIRST_PULLBACK_GAPPED_STRUCTURE", inputs)
+            if candles[-1].timestamp < structure_completed_at:
+                return self._rejected("FIRST_PULLBACK_RECLAIM_PRECEDES_COMPLETED_STRUCTURE", inputs)
+            completion_metadata["structure_completed_at"] = structure_completed_at.isoformat()
         impulse = candles[-6:-3]
         pullback = candles[-3:-1]
         trigger = candles[-1]
@@ -304,6 +309,7 @@ class FirstPullbackPattern(PatternBase):
             invalidation_level=pullback_low,
             setup_metadata={
                 **dict(detected.setup_metadata or {}),
+                **completion_metadata,
                 "pullback_high": pullback_high,
                 "pullback_low": pullback_low,
                 "structure_timeframe": inputs.primary_timeframe,

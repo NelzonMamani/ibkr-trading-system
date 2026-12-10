@@ -18,9 +18,12 @@ from test_first_pullback_production_handoff import ROWS
 
 def first_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=False,
                  market_fault='none',position_case='complete_empty',runtime_options=None):
+    clock_time=(13,34,0) if market_fault=='overlapping_reclaim_execution' else None
     h=pmh_joined(reassessment,monkeypatch,tmp_path,news_fault=news_fault,peer=peer,
-        position_case=position_case,runtime_options=runtime_options)
+        position_case=position_case,runtime_options=runtime_options,clock_time=clock_time)
     end=h.life.clock.current.replace(second=0,microsecond=0)
+    if market_fault=='overlapping_reclaim_execution':
+        end+=timedelta(minutes=1)
     rows=[(9.2,9.3,9.1,9.25,900)]*44+ROWS
     rows[20]=(9.2,11.,9.1,9.25,900)  # Genuine pre-session high; no competing PMH breakout.
     h.streams.clear()
@@ -54,8 +57,21 @@ def first_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=Fals
         minutes=h.streams['1m']
         shift=confirm-minutes[-1].timestamp
         minutes[:]=[replace(bar,timestamp=bar.timestamp+shift) for bar in minutes]
+        execution=h.streams['10s']
+        # Preserve the structural minute subdivisions and observe the reclaim
+        # on the opening timestamp of the first bar after the structure.
+        h.streams['10s']=[replace(bar,timestamp=bar.timestamp+shift) for bar in execution
+            if bar.timestamp+shift<confirm]+[replace(execution[-1],timestamp=confirm)]
     elif market_fault=='source_boundary':
         h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=h.life.clock.current-timedelta(seconds=49))
+    elif market_fault=='overlapping_reclaim_source':
+        confirm=h.streams['1m'][-2].timestamp+timedelta(seconds=50)
+        h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=confirm)
+    elif market_fault=='overlapping_reclaim_execution':
+        confirm=h.streams['1m'][-1].timestamp
+        execution=h.streams['10s'][-1]
+        h.streams['10s']=[b for b in h.streams['10s'] if b.timestamp<confirm]
+        h.streams['10s'][-1]=replace(execution,timestamp=h.streams['10s'][-1].timestamp)
     elif market_fault.startswith('nan_'):
         h.streams[stream][-2]=replace(h.streams[stream][-2],low=float('nan'))
     elif market_fault.startswith('malformed_'):
@@ -107,6 +123,8 @@ def test_joined_first_pullback_real_owners(reassessment,monkeypatch,tmp_path,cap
     assert payload['canonical_result_index']==index
     assert payload['trigger_level']==intent.entry_price and payload['stop_level']==intent.stop_loss_price
     assert payload['invalidation_level']==intent.invalidation_level
+    completed=source.candles[-2].timestamp+timedelta(minutes=1)
+    assert payload['setup_metadata']['structure_completed_at']==completed.isoformat()
     assert trigger['trigger_ready_now'] and execution['candles'][-1].close>10.42
     assert source.observed_at_utc==h.life.clock.current
     assert all(b.timestamp+timedelta(minutes=1)<=source.observed_at_utc for b in source.candles)
@@ -228,6 +246,39 @@ def test_first_structural_completion_equality_is_accepted(reassessment,monkeypat
     source=h.registry_batches[-1][0]
     assert source.candles[-2].timestamp+timedelta(minutes=1)==source.observed_at_utc
     assert source.candles[-1].timestamp==source.observed_at_utc
+    _,execution,trigger=h.first_triggers[-1]
+    assert execution['candles'][-1].timestamp==source.observed_at_utc
+    assert trigger['trigger_ready_now']
+    no_effects(h)
+
+
+def test_first_primary_reclaim_begins_after_structure_completes(reassessment,monkeypatch,tmp_path,capsys):
+    h=first_joined(reassessment,monkeypatch,tmp_path,market_fault='overlapping_reclaim_source')
+    cycles(h,capsys)
+    source,results=h.registry_batches[-1]
+    result=next(r for r in results if r.setup_id=='P_FIRST_PULLBACK')
+    completed=source.candles[-2].timestamp+timedelta(minutes=1)
+    assert source.candles[-1].timestamp==completed-timedelta(seconds=10)
+    assert completed<=source.observed_at_utc
+    assert not result.detected and result.rejection_reason=='FIRST_PULLBACK_RECLAIM_PRECEDES_COMPLETED_STRUCTURE'
+    assert not [i for batch in h.batches for i in batch if i.setup_family_id=='FIRST_PULLBACK']
+    no_effects(h)
+
+
+def test_first_execution_reclaim_begins_after_structure_completes(reassessment,monkeypatch,tmp_path,capsys):
+    h=first_joined(reassessment,monkeypatch,tmp_path,market_fault='overlapping_reclaim_execution')
+    cycles(h,capsys)
+    source,results=h.registry_batches[-1]
+    result=next(r for r in results if r.setup_id=='P_FIRST_PULLBACK')
+    assert result.detected,result.rejection_reason
+    completed=source.candles[-2].timestamp+timedelta(minutes=1)
+    payload,inputs,trigger=h.first_triggers[-1]
+    assert payload['canonical_result_index']==results.index(result)
+    assert inputs['candles'][-1].timestamp==completed-timedelta(seconds=10)
+    assert inputs['candles'][-1].close>result.trigger_level
+    assert trigger['trigger_state']=='BLOCKED'
+    assert trigger['trigger_reason']=='first_pullback_execution_precedes_completed_structure'
+    assert not [i for batch in h.batches for i in batch if i.setup_family_id=='FIRST_PULLBACK']
     no_effects(h)
 
 
