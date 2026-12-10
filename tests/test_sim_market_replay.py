@@ -9,6 +9,7 @@ from ibapi.client import EClient
 from src.core.position_lifecycle_engine import PositionState
 from src.core.replay_engine import ReplayEngine
 from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimReplayExitBar
+from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from test_next_session_catalyst import receipt
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
@@ -54,6 +55,23 @@ def test_zero_fill_waits_for_cutoff_and_retires_without_protection(measured_open
     assert rejected.expired_entry_quantity == 4 and rejected.working_protection == 0
     assert rejected.exit_fill_price is None and rejected.exit_filled_at is None
     assert rejected.gross_realised_pnl is None
+
+
+@pytest.mark.parametrize("expiry", [None, "2026-11-13T15:00:00", "2026-11-13T15:30:01+00:00", "already_expired"])
+def test_invalid_or_window_extending_entry_expiry_cannot_create_a_position(measured_opening, monkeypatch, expiry):
+    _, entry = _opening_order(measured_opening, fill=2)
+    if expiry == "already_expired":
+        expiry = entry.assessed_at.isoformat()
+    process = StrategyRunner.process
+
+    def with_invalid_expiry(self, **kwargs):
+        intents = process(self, **kwargs)
+        for intent in intents:
+            intent.setup_metadata["replay_entry_expires_at_utc"] = expiry
+        return intents
+
+    monkeypatch.setattr(StrategyRunner, "process", with_invalid_expiry)
+    assert _run([entry]) == ()
 
 
 @pytest.mark.parametrize("filled", [1, 2, 4])

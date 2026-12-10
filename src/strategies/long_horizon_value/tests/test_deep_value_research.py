@@ -83,6 +83,35 @@ def test_deep_value_rejects_incoherent_evidence(packet, changes, reason):
     assert result["trade_intents"] == []
 
 
+def test_deep_value_cohort_counts_one_copy_of_identical_issuer_evidence(packet):
+    result = preview(packet, watchlist=[packet, replace(packet)])
+    observations = [row for row in result["reports"] if row["status"] == "SIM_DEEP_VALUE_OBSERVED"]
+    assert [row["symbol"] for row in observations] == ["ACME"]
+    assert result["trade_intents"] == []
+
+
+@pytest.mark.parametrize("conflict", ["assessment", "symbol", "contract"])
+def test_deep_value_cohort_refuses_conflicting_copies_before_reporting_a_discount(packet, conflict):
+    if conflict == "assessment":
+        duplicate = replace(packet, price=81)
+    elif conflict == "symbol":
+        duplicate = replace(packet, identity=replace(packet.identity, symbol="ACME2"), filing_symbol="ACME2")
+    else:
+        duplicate = replace(packet, identity=replace(packet.identity, con_id=789), price_con_id=789)
+    independent = replace(packet, identity=CandidateIdentity("NEXT", 345, currency="USD"),
+                          price_con_id=345, filing_symbol="NEXT", issuer_cik=3456789,
+                          filing_accession="0003456789-26-000001")
+
+    result = preview(packet, watchlist=[packet, independent, duplicate])
+
+    observations = [row for row in result["reports"] if row["status"] == "SIM_DEEP_VALUE_OBSERVED"]
+    refusals = [row for row in result["reports"] if row["status"] == "SIM_DEEP_VALUE_REJECTED"]
+    assert [row["symbol"] for row in observations] == ["NEXT"]
+    assert {row["symbol"] for row in refusals} == {"ACME", duplicate.symbol}
+    assert {row["reason"] for row in refusals} == {"CONFLICTING_ISSUER_RESEARCH"}
+    assert result["trade_intents"] == []
+
+
 @pytest.mark.parametrize("context", [
     {"mode": RunMode.PAPER}, {"mode": RunMode.READ_ONLY}, {"mode": RunMode.LIVE},
     {"session_label": "RTH"}, {"timestamp_utc": "2026-12-10T16:30:00+00:00"},

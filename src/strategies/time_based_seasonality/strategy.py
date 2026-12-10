@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from math import isfinite
 from typing import List
 
@@ -39,6 +39,13 @@ class FirstSessionOfMonthReplayCandidate(_SeasonalReplayCandidate):
 
 
 @dataclass(frozen=True)
+class HolidayReopeningReplayCandidate(_SeasonalReplayCandidate):
+    """Adjacent completed sessions spanning a selected exchange holiday."""
+
+    holiday: date
+
+
+@dataclass(frozen=True)
 class TurnOfMonthObservation:
     symbol: str
     con_id: int
@@ -50,7 +57,7 @@ class TurnOfMonthObservation:
 
 
 @dataclass(frozen=True)
-class FirstSessionOfMonthObservation:
+class _SessionReturnObservation:
     symbol: str
     con_id: int
     session: str
@@ -58,6 +65,15 @@ class FirstSessionOfMonthObservation:
     opened_at: datetime
     closed_at: datetime
     adjusted_return: float
+
+
+class FirstSessionOfMonthObservation(_SessionReturnObservation):
+    """Adjusted measurement for the month's first regular session."""
+
+
+@dataclass(frozen=True)
+class HolidayReopeningObservation(_SessionReturnObservation):
+    holiday: date
 
 
 def _completed_sessions(replay: _SeasonalReplayCandidate, *, assessed_at: datetime, bars: int):
@@ -121,6 +137,29 @@ def measure_first_session_of_month(
     )
 
 
+def measure_holiday_reopening(
+        replay: HolidayReopeningReplayCandidate, *, assessed_at: datetime,
+) -> HolidayReopeningObservation | None:
+    """Observe the reopening session's adjusted open-to-close move."""
+    holiday = replay.holiday
+    if type(holiday) is not date or holiday.weekday() >= 5:
+        return None
+    completed_sessions = _completed_sessions(replay, assessed_at=assessed_at, bars=2)
+    if completed_sessions is None:
+        return None
+    completed, (session,) = completed_sessions
+    if not any(day == holiday.isoformat() and status == "CLOSED" for day, status, *_ in session.covered_days):
+        return None
+    reopened = replay.history[-1]
+    adjusted_return = reopened.close / reopened.open - 1
+    if not isfinite(adjusted_return):
+        return None
+    return HolidayReopeningObservation(
+        replay.symbol, replay.candidate.con_id, session.target_session, completed,
+        session.current_open, session.current_close, adjusted_return, holiday,
+    )
+
+
 class TimeBasedSeasonalityStrategy(BaseStrategy):
     name = "TimeBasedSeasonalityStrategy"
     trader_type = "QUANT"
@@ -159,6 +198,12 @@ class TimeBasedSeasonalityStrategy(BaseStrategy):
                             print(f"[SEASONALITY][SIM_OBSERVATION] symbol={first.symbol} con_id={first.con_id} "
                                   f"setup=FIRST_SESSION_OF_MONTH session={first.session} "
                                   f"adjusted_return={first.adjusted_return:.8f}")
+                    elif isinstance(replay, HolidayReopeningReplayCandidate):
+                        reopening = measure_holiday_reopening(replay, assessed_at=assessed)
+                        if reopening is not None:
+                            print(f"[SEASONALITY][SIM_OBSERVATION] symbol={reopening.symbol} con_id={reopening.con_id} "
+                                  f"setup=POST_HOLIDAY_REOPENING holiday={reopening.holiday.isoformat()} "
+                                  f"session={reopening.session} adjusted_return={reopening.adjusted_return:.8f}")
                     elif isinstance(replay, TurnOfMonthReplayCandidate):
                         result = measure_turn_of_month(replay, assessed_at=assessed)
                         if result is not None:

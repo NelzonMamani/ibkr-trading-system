@@ -453,6 +453,31 @@ def test_flat_paper_requires_position_receipt_from_current_scope(
     assert not gate.attempted
 
 
+def test_flat_paper_position_receipt_can_expire_during_current_client_orders(engine, monkeypatch):
+    from src.execution import position_truth
+
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    now = datetime.now(timezone.utc)
+    clock = SimpleNamespace(now=lambda _: now)
+    monkeypatch.setattr(paper_release, "datetime", clock)
+    monkeypatch.setattr(position_truth, "datetime", clock)
+    monkeypatch.setattr(client, "position_snapshot", lambda: BrokerPositionResult(
+        (), "COMPLETE", "DU100", now, (7, 1, 0)))
+
+    def slow_open_orders(*, require_complete):
+        nonlocal now
+        assert require_complete
+        now += timedelta(seconds=paper_release.get_ibkr_snapshot_max_age_seconds() + 1)
+        return []
+
+    monkeypatch.setattr(client, "openOrders", slow_open_orders)
+
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE"):
+        gate.check_start(client, engine, now)
+    assert not gate.attempted
+
+
 @pytest.fixture
 def external_release(tmp_path, monkeypatch):
     path = tmp_path / "external-positions.json"
@@ -532,6 +557,24 @@ def test_external_paper_inventory_is_private_and_exact_account_only(external_rel
         path.write_text(json.dumps(receipt), encoding="utf-8")
         with pytest.raises(RuntimeError, match="PAPER_RELEASE_EXTERNAL_INVENTORY_INVALID"):
             paper_release.ExternalPaperInventory.load(path, expected_account="DU100")
+
+
+@pytest.mark.parametrize("boundary", ["terminal-approval", "disconnect"])
+def test_flat_paper_shutdown_requires_fresh_positions(engine, monkeypatch, boundary):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    positions = gate.check_start(client, engine, datetime.now(timezone.utc))
+    gate.attempted = True
+    fresh = positions.completed_at
+    expired = fresh + timedelta(seconds=paper_release.get_ibkr_snapshot_max_age_seconds() + 1)
+    now = fresh if boundary == "disconnect" else expired
+    monkeypatch.setattr(paper_release, "datetime", SimpleNamespace(now=lambda _: now))
+
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE"):
+        finalize = gate.shutdown_inventory_guard(client, positions, matches=True, revision=None)
+        now = expired
+        if finalize is not None:
+            finalize()
 
 
 def test_external_paper_shutdown_refuses_residual_drift_or_foreign_order(engine, external_release):
@@ -645,6 +688,32 @@ def test_flat_paper_requires_fresh_account_orders_at_dispatch(engine, clean_acco
         seconds=paper_release.get_ibkr_snapshot_max_age_seconds() + 1)
     monkeypatch.setattr(paper_release, "datetime", SimpleNamespace(now=lambda _: future))
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE"):
+        consume()
+    assert not gate.attempted
+
+
+def test_flat_paper_requires_fresh_position_receipt_at_dispatch(engine, monkeypatch):
+    from src.execution import position_truth
+
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    now = datetime.now(timezone.utc)
+    clock = SimpleNamespace(now=lambda _: now)
+    monkeypatch.setattr(paper_release, "datetime", clock)
+    monkeypatch.setattr(position_truth, "datetime", clock)
+    max_age = paper_release.get_ibkr_snapshot_max_age_seconds()
+    monkeypatch.setattr(gate, "observe_account_orders",
+                        lambda _: SimpleNamespace(rows=(), completed_at=now))
+    # The position source remains admissible at preparation and expires first.
+    monkeypatch.setattr(client, "position_snapshot", lambda: BrokerPositionResult(
+        (), "COMPLETE", "DU100", now - timedelta(seconds=max_age), (7, 1, 0)))
+    request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
+                              quantity=1, stop_loss_price=10, take_profit_price=None)
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
+    consume = gate.authorize(request, client, SimpleNamespace(secType="STK"), order, now, engine)
+    now += timedelta(seconds=1)
+
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE"):
         consume()
     assert not gate.attempted
 

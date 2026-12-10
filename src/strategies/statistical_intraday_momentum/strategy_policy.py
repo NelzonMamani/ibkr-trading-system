@@ -223,7 +223,22 @@ def decide_trade_intent(
         )
         if not (omitted_feed or confirmed_live_snapshot_feed(snapshot)):
             return None, ["UNVERIFIED_SNAPSHOT_MARKET_DATA_TYPE"]
-        if snapshot.market_timestamp_utc is not None or snapshot.timestamp_source != "UNKNOWN":
+        # Older fixtures omit acquisition and market metadata. As soon as a
+        # snapshot supplies acquisition evidence, its own last trade must be
+        # timed. A request end or type callback is not that trade's timestamp.
+        has_acquisition_evidence = (
+            not omitted_feed
+            or snapshot.requested_market_data_type != "UNKNOWN"
+            or snapshot.completion_reason != "NOT_REQUESTED"
+            or bool(snapshot.field_received_at_utc)
+            or any(value is not None for value in (
+                snapshot.request_id, snapshot.request_started_at_utc, snapshot.request_completed_at_utc,
+                snapshot.snapshot_completed_at_utc, snapshot.received_at_utc,
+                snapshot.market_data_type_received_at_utc,
+            ))
+        )
+        if (has_acquisition_evidence or snapshot.market_timestamp_utc is not None
+                or snapshot.timestamp_source != "UNKNOWN"):
             rejection = quote_time_rejection(
                 snapshot.market_timestamp_utc, snapshot.timestamp_source, now=assessed_at,
             )

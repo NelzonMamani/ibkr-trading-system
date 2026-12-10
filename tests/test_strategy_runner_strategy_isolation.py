@@ -467,6 +467,41 @@ def test_p02_runner_honors_snapshot_feed_provenance(feed, returned, confirmed, a
         assert "UNVERIFIED_SNAPSHOT_MARKET_DATA_TYPE" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("native_evidence", [
+    pytest.param({"market_data_type": "LIVE", "returned_market_data_type": "LIVE",
+                  "market_data_type_confirmed": True}, id="confirmed-live"),
+    pytest.param({"requested_market_data_type": "LIVE"}, id="requested-feed"),
+    pytest.param({"snapshot_complete": True, "completion_reason": "snapshot_end",
+                  "snapshot_completed_at_utc": "2026-11-13T16:30:00+00:00"}, id="completed-snapshot"),
+    pytest.param({"request_id": 81}, id="native-request"),
+    pytest.param({"completion_reason": "required_fields"}, id="early-required-fields"),
+    pytest.param({"field_received_at_utc": {"last": "2026-11-13T16:30:00+00:00"}}, id="field-receipt"),
+])
+def test_p02_runner_cannot_substitute_native_receipts_for_the_last_trade_clock(native_evidence, capsys):
+    configure("statistical_intraday_momentum")
+    assessed = datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc)
+    receipt = {"symbol": "TEST", "con_id": 42, "last": 110., "bid": 109.99, "ask": 110.01,
+               "asof_utc": assessed, **native_evidence}
+    runner = StrategyRunner()
+
+    def observe(snapshot):
+        return runner.process(
+            strategy_key="statistical_intraday_momentum",
+            watchlist=[eligible_candidate(con_id=42), eligible_candidate(symbol="NEXT")],
+            snapshots={"TEST": snapshot}, session_label="RTH", timestamp_utc=assessed.isoformat(),
+            mode=RunMode.SIM, session_phase="RTH_MID",
+        )
+
+    without_market_time = observe(MarketSnapshot(**receipt))
+    assert [intent.symbol for intent in without_market_time] == ["NEXT"]
+    assert "QUOTE_EVIDENCE_BLOCKED:MD_TIMESTAMP_UNKNOWN" in capsys.readouterr().out
+
+    with_market_time = observe(MarketSnapshot(
+        **receipt, market_timestamp_utc=assessed, timestamp_source="LAST_TRADE",
+    ))
+    assert [intent.symbol for intent in with_market_time] == ["TEST", "NEXT"]
+
+
 @pytest.mark.parametrize("row_type", [dict, SimpleNamespace])
 @pytest.mark.parametrize("flags", [["MD_STALE"], ["QUOTE_UNAVAILABLE"], True, ["MD_STALE", []]])
 def test_p02_runner_retains_scanner_quote_integrity_refusal(row_type, flags, capsys):

@@ -22,12 +22,13 @@ def benchmark_input(facts):
     cfg.set_config_overrides(dict(cfg._CONFIG_OVERRIDES,
                                  MARKET_SESSION_COVERAGE=json.dumps(receipt('2026-11-12', '2026-11-16'))))
 
-    def build_input(symbol, con_id, *, drop_last=False, following_session=False, classification="SYNTHETIC"):
+    def build_input(symbol, con_id, *, drop_last=False, following_session=False, classification="SYNTHETIC",
+                    listing_facts=None):
         date_shift = timedelta(days=3) if following_session else timedelta()
         clock_shift = date_shift - (timedelta(minutes=1) if drop_last else timedelta())
         asof = NOW + clock_shift
         quote_time = END + clock_shift
-        identity = replace(facts.identity, symbol=symbol, con_id=con_id)
+        identity = replace(facts.identity, symbol=symbol, con_id=con_id, **dict.fromkeys(listing_facts or {}))
         history = facts.history
         count = len(history) - int(drop_last)
         bars = tuple(replace(bar, timestamp=bar.timestamp + date_shift) for bar in history.bars[:count])
@@ -46,6 +47,8 @@ def benchmark_input(facts):
                         field_received_at_utc={"last": quote_time.isoformat()})
         reference = replace(facts.reference, symbol=symbol, identity_key=f"conid:{con_id}", qualified_identity=identity,
                             reference_trading_date="2026-11-13" if following_session else "2026-11-12")
+        if listing_facts:
+            history = replace(history, dispatched_contract_identity=replace(identity, **listing_facts))
         context = build(facts, history=history, identity=identity, quote=quote, reference=reference, assessed_at=asof)
         bundle = bundle_for(context, assessed_at=asof)
         bundle["classification"] = classification
@@ -135,3 +138,21 @@ def test_p02_multisession_alignment_requires_stable_benchmark_identities(
     else:
         with pytest.raises(CompletedContextError, match="BENCHMARK_ALIGNMENT_SECURITY_CONFLICT"):
             _align(*inputs)
+
+
+@pytest.mark.parametrize("later_listing", ["ARCA", "NASDAQ", None])
+def test_p02_multisession_alignment_checks_each_retained_listing_witness(benchmark_input, later_listing):
+    bundles = []
+    for symbol, con_id in (("SPY", 123), ("QQQ", 456)):
+        first_listing = {"primary_exchange": "ARCA"} if symbol == "SPY" else None
+        second_listing = {"primary_exchange": later_listing} if symbol == "SPY" else None
+        first = json.loads(benchmark_input(symbol, con_id, listing_facts=first_listing))
+        later = json.loads(benchmark_input(symbol, con_id, following_session=True, listing_facts=second_listing))
+        first["sessions"].extend(later["sessions"])
+        bundles.append(encoded(first))
+
+    if later_listing == "NASDAQ":
+        with pytest.raises(CompletedContextError, match="BENCHMARK_ALIGNMENT_LISTING_CONFLICT"):
+            _align(*bundles)
+    else:
+        assert len(_align(*bundles)["sessions"]) == 2

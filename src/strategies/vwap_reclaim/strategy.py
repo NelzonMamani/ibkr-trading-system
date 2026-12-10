@@ -33,6 +33,11 @@ class VwapReclaimHoldReplayCandidate(VwapReclaimReplayCandidate):
     """Wait for a completed hold above the frozen reclaim level in SIM."""
 
 
+@dataclass(frozen=True)
+class VwapReclaimRetestReplayCandidate(VwapReclaimReplayCandidate):
+    """Wait for a completed VWAP retest and higher-low rebound in SIM."""
+
+
 class VwapReclaimStrategy(BaseStrategy):
     name = "VwapReclaimStrategy"
     trader_type = "VWAP_RECLAIM"
@@ -103,11 +108,14 @@ class VwapReclaimStrategy(BaseStrategy):
             return None
         bars = contiguous_regular_bars(replay.history, window.current_open)
         require_hold = isinstance(replay, VwapReclaimHoldReplayCandidate)
-        reclaim_bars = bars[:-1] if require_hold else bars
+        require_retest = isinstance(replay, VwapReclaimRetestReplayCandidate)
+        confirmation_bars = 2 if require_retest else int(require_hold)
+        reclaim_bars = bars[:-confirmation_bars] if confirmation_bars else bars
         if len(reclaim_bars) < 3:
             return None
         previous, current = reclaim_bars[-2:]
-        trigger_completed = fresh_trigger_bar_end(bars[-1], evidence, assessed_at)
+        confirmation = bars[-1]
+        trigger_completed = fresh_trigger_bar_end(confirmation, evidence, assessed_at)
         if trigger_completed is None:
             return None
         prior_bars = reclaim_bars[:-1]
@@ -119,12 +127,26 @@ class VwapReclaimStrategy(BaseStrategy):
         anchor = levels["vwap"]
         if anchor is None or snapshot.bid <= anchor:
             return None
-        hold_metadata = {}
-        if require_hold:
-            hold = bars[-1]
-            if hold.volume <= 0 or hold.low < anchor or hold.close <= anchor or snapshot.bid <= hold.high:
+        confirmation_metadata = {}
+        pattern_name = "VWAP Reclaim"
+        stop = previous.low
+        if confirmation_bars:
+            if (confirmation.volume <= 0 or confirmation.low < anchor
+                    or confirmation.close <= anchor or snapshot.bid <= confirmation.high):
                 return None
-            hold_metadata = {"reclaim_completed_at_utc": hold.timestamp.isoformat(), "hold_high": hold.high}
+            confirmation_metadata = {
+                "reclaim_completed_at_utc": (current.timestamp + timedelta(minutes=1)).isoformat(),
+                "hold_high": confirmation.high,
+            }
+            pattern_name = "VWAP Reclaim Hold"
+        if require_retest:
+            retest = bars[-2]
+            if (retest.volume <= 0 or retest.open < anchor or not previous.low < retest.low <= anchor < retest.close
+                    or confirmation.low <= retest.low or confirmation.close <= retest.high):
+                return None
+            stop = retest.low
+            confirmation_metadata.update(retest_completed_at_utc=confirmation.timestamp.isoformat(), retest_low=stop)
+            pattern_name = "VWAP Reclaim Retest"
         setup = {
             "setup_family_id": "SF_VWAP_RECLAIM", "trigger_level": anchor,
             "stop_level": previous.low, "invalidation_level": previous.low,
@@ -137,12 +159,10 @@ class VwapReclaimStrategy(BaseStrategy):
         )
         if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "XL_VWAP_RECLAIM":
             return None
-        stop = previous.low
         target = snapshot.ask + replay.target_r * (snapshot.ask - stop)
         if not isfinite(target) or target <= snapshot.ask:
             return None
         self._replay_entries.add(row.con_id)
-        pattern_name = "VWAP Reclaim Hold" if require_hold else "VWAP Reclaim"
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.70,
             rationale=f"Measured SIM {pattern_name}. Target and holding time are replay hypotheses.",
@@ -152,7 +172,7 @@ class VwapReclaimStrategy(BaseStrategy):
             stop_loss_price=stop, take_profit_price=target, invalidation_level=stop,
             setup_metadata={"con_id": row.con_id, "vwap": anchor, "vwap_anchor_at_utc": window.current_open.isoformat(),
                             "vwap_completed_at_utc": current.timestamp.isoformat(),
-                            **hold_metadata,
+                            **confirmation_metadata,
                             "trigger_completed_at_utc": trigger_completed.isoformat(),
                             "opening_cutoff_utc": window.opening_end.isoformat(),
                             "replay_target_r": replay.target_r,
@@ -165,10 +185,11 @@ class VwapReclaimStrategy(BaseStrategy):
                            filled_at: datetime) -> str | None:
         if intent.strategy_name != self.name or intent.trigger_id != "XL_VWAP_RECLAIM":
             return None
+        stop_reason = "REPLAY_RETEST_LOW_STOP" if intent.pattern_name == "VWAP Reclaim Retest" else "REPLAY_SWEEP_LOW_STOP"
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
             failure_level=(intent.setup_metadata or {}).get("vwap"),
-            stop_reason="REPLAY_SWEEP_LOW_STOP", failure_reason="REPLAY_VWAP_LOSS",
+            stop_reason=stop_reason, failure_reason="REPLAY_VWAP_LOSS",
         )
 
     def _qualifies(self, *, symbol: str, timestamp_utc: str, session_phase: str) -> bool:

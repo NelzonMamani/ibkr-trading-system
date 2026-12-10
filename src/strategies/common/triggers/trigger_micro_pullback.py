@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from math import isfinite
 
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
@@ -31,9 +32,11 @@ def evaluate_micro_pullback_trigger(pattern_result, inputs):
         return payload
 
     result_payload = pattern_result if isinstance(pattern_result, dict) else {}
+    canonical_micro = (result_payload.get("source") == "canonical_pattern_result"
+                       and result_payload.get("setup_family_id") == "MICRO_PULLBACK")
     # Unbound component projections historically supply high/close only. Actual
     # V1 binds a full execution stream and original clock before dispatch.
-    if "execution_stream" in result_payload:
+    if canonical_micro or "execution_stream" in result_payload:
         stream = result_payload.get("execution_stream")
         rejection = abcd_candle_rejection(candles,
             observed_at_utc=stream.get("observed_at_utc") if isinstance(stream, dict) else None,
@@ -41,6 +44,23 @@ def evaluate_micro_pullback_trigger(pattern_result, inputs):
         if rejection:
             return {"trigger_type": "PULLBACK_HIGH_BREAK", "trigger_state": "BLOCKED",
                     "trigger_ready_now": False, "trigger_reason": "micro_pullback_" + rejection.lower()}
+        if canonical_micro:
+            metadata = result_payload.get("setup_metadata")
+            completed_stamp = metadata.get("pullback_completed_at") if isinstance(metadata, dict) else None
+            try:
+                completed = datetime.fromisoformat(completed_stamp)
+            except (TypeError, ValueError):
+                completed = None
+            if completed is None or completed.tzinfo is None:
+                return {"trigger_type": "PULLBACK_HIGH_BREAK", "trigger_state": "BLOCKED",
+                        "trigger_ready_now": False, "trigger_reason": "micro_pullback_completion_missing"}
+            last = candles[-1]
+            start = last["timestamp"] if isinstance(last, dict) else last.timestamp
+            # A bar opened during the pause cannot locate its breakout high
+            # after the pause. A later forming bar can still confirm intrabar.
+            if start < completed:
+                return {"trigger_type": "PULLBACK_HIGH_BREAK", "trigger_state": "BLOCKED",
+                        "trigger_ready_now": False, "trigger_reason": "micro_execution_precedes_completed_pullback"}
         for field in ("spread", "rvol"):
             value = levels.get(field)
             numeric = _safe_float(value)

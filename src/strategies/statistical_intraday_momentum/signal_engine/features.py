@@ -657,6 +657,7 @@ def offline_benchmark_alignment(
     for symbol, raw, expected in (("SPY", spy_input, spy_sha256), ("QQQ", qqq_input, qqq_sha256)):
         report = json.loads(offline_atr_report(raw, expected_sha256=expected))
         indexed = {}
+        listing = {field: set() for field in ("primary_exchange", "trading_class", "local_symbol")}
         for session in report["sessions"]:
             if session["identity"]["symbol"] != symbol:
                 raise CompletedContextError("BENCHMARK_ALIGNMENT_SYMBOL_CONFLICT")
@@ -664,8 +665,19 @@ def offline_benchmark_alignment(
             if day in indexed:
                 raise CompletedContextError("BENCHMARK_ALIGNMENT_DUPLICATE_SESSION")
             indexed[day] = session
+            source = session["source_facts"]
+            history = source["history"]
+            for identity in (source["identity"], history["contract_identity"],
+                             history["dispatched_contract_identity"], source["reference"]["qualified_identity"]):
+                for field, retained in listing.items():
+                    if identity[field] is not None:
+                        retained.add(identity[field])
         if len({session["identity"]["con_id"] for session in indexed.values()}) != 1:
             raise CompletedContextError("BENCHMARK_ALIGNMENT_SECURITY_CONFLICT")
+        # A broker route can legitimately vary. Conflicting retained listing
+        # descriptors cannot prove a stable security solely from the con_id.
+        if any(len(retained) > 1 for retained in listing.values()):
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_LISTING_CONFLICT")
         reports[symbol] = report
         sessions[symbol] = indexed
 

@@ -15,6 +15,7 @@ from src.strategies.common.patterns.pullback_utils import (
     compute_impulse_range,
     compute_pullback_depth,
     has_contiguous_candle_history,
+    qualified_pullback_rvol,
     reclaim_confirmed,
     validate_pullback_depth,
     validate_volume_contraction,
@@ -73,11 +74,9 @@ def detect_vwap_pullback(inputs: PatternInputs) -> PatternResult:
     if vwap is None:
         return reject("missing_vwap")
 
-    rvol = _safe_float(inputs.liquidity_context.rvol)
-    spread = _safe_float(inputs.liquidity_context.spread)
-    if rvol is None or rvol < MIN_RVOL_CONTINUATION:
-        return reject("invalid_inputs")
-    if spread is None or spread > _MAX_SPREAD:
+    rvol = qualified_pullback_rvol(inputs.liquidity_context.rvol, inputs.liquidity_context.spread,
+                                 minimum_rvol=MIN_RVOL_CONTINUATION, maximum_spread=_MAX_SPREAD)
+    if rvol is None:
         return reject("invalid_inputs")
 
     highs = [_safe_float(_read(c, "high")) for c in candles]

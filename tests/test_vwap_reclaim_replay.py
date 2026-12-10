@@ -11,7 +11,9 @@ from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
 from src.risk.risk_engine import RiskEngine
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
-from src.strategies.vwap_reclaim.strategy import VwapReclaimHoldReplayCandidate, VwapReclaimReplayCandidate
+from src.strategies.vwap_reclaim.strategy import (
+    VwapReclaimHoldReplayCandidate, VwapReclaimReplayCandidate, VwapReclaimRetestReplayCandidate,
+)
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 
 
@@ -357,3 +359,77 @@ def test_vwap_reclaim_hold_does_not_duplicate_same_session_entry(measured_reclai
     runner = StrategyRunner()
     assert len(_dispatch(runner, ordinary, quote, now)) == 1
     assert _dispatch(runner, hold, hold_quote, hold_at) == []
+
+
+@pytest.fixture
+def measured_reclaim_retest(measured_reclaim_hold):
+    hold, quote, observed = measured_reclaim_hold
+    before_hold, confirmation = hold.history.bars[:-1], hold.history.bars[-1]
+    retest = Candle(10.38, 10.41, 10.29, 10.37, 1200, confirmation.timestamp)
+    confirmation = replace(confirmation, timestamp=confirmation.timestamp + timedelta(minutes=1))
+    now = observed + timedelta(minutes=1)
+    history = replace(hold.history, bars=(*before_hold, retest, confirmation),
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=now.isoformat())
+    candidate = VwapReclaimRetestReplayCandidate(hold.candidate, history, hold.target_r, hold.maximum_hold)
+    quote = replace(quote, asof_utc=now, market_timestamp_utc=now - timedelta(seconds=1))
+    return candidate, quote, now
+
+
+def test_vwap_reclaim_retest_uses_confirmed_retest_low_for_sim_protection(
+    measured_reclaim, measured_reclaim_hold, measured_reclaim_retest,
+):
+    entry, quote, now = measured_reclaim_retest
+    ordinary, first_quote, first_at = measured_reclaim
+    hold, hold_quote, hold_at = measured_reclaim_hold
+    runner = StrategyRunner()
+    assert _dispatch(runner, replace(entry, history=ordinary.history), first_quote, first_at) == []
+    assert _dispatch(runner, replace(entry, history=hold.history), hold_quote, hold_at) == []
+    intent, = _dispatch(runner, entry, quote, now)
+    assert intent.synthetic and (intent.setup_family_id, intent.trigger_id) == ("SF_VWAP_RECLAIM", "XL_VWAP_RECLAIM")
+    assert intent.pattern_name == "VWAP Reclaim Retest"
+    assert intent.stop_loss_price == intent.invalidation_level == 10.29
+    assert intent.take_profit_price == pytest.approx(10.89)
+    assert intent.setup_metadata["vwap"] == pytest.approx(10.311667)
+    assert intent.setup_metadata["retest_completed_at_utc"] == entry.history.bars[-1].timestamp.isoformat()
+    assert _dispatch(runner, entry, quote, now) == []
+
+    cycle = SimMarketCycle(now, "RTH", "RTH_OPEN", (entry,), {entry.symbol: quote}, {intent.decision_id: 2})
+    exit_bar = Candle(10.36, 10.41, 10.28, 10.34, 1000, now + timedelta(minutes=1))
+    exit_cycle = SimMarketCycle(
+        exit_bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+        exit_bars={intent.decision_id: SimReplayExitBar(entry.candidate.con_id, exit_bar)},
+    )
+    trade, = ReplayEngine().replay_market_cycles(
+        strategy_key="vwap_reclaim", cycles=[cycle, exit_cycle], requested_quantity=4,
+    )
+    assert trade.state == PositionState.CLOSED and trade.remaining == trade.working_protection == 0
+    assert trade.initial_protection == trade.entry_filled == 2
+    assert trade.exit_reason == "REPLAY_RETEST_LOW_STOP"
+
+
+@pytest.mark.parametrize("fault", ["missed_vwap", "retest_closed_below", "old_stop_lost", "not_higher",
+                                   "wick_only", "quote_before_confirmation", "bid_at_confirmation_high"])
+def test_vwap_reclaim_retest_refuses_weak_setup_and_keeps_valid_follow_up(measured_reclaim_retest, fault):
+    entry, quote, now = measured_reclaim_retest
+    previous = entry.history.bars[:-2]
+    retest, confirmation = entry.history.bars[-2:]
+    invalid_quote = quote
+    if fault == "missed_vwap":
+        retest = replace(retest, low=10.32)
+    elif fault == "retest_closed_below":
+        retest = replace(retest, close=10.31)
+    elif fault == "old_stop_lost":
+        retest = replace(retest, low=10.20)
+    elif fault == "not_higher":
+        confirmation = replace(confirmation, low=retest.low)
+    elif fault == "wick_only":
+        confirmation = replace(confirmation, close=retest.high)
+    elif fault == "quote_before_confirmation":
+        invalid_quote = replace(quote, market_timestamp_utc=confirmation.timestamp + timedelta(seconds=59))
+    else:
+        invalid_quote = replace(quote, bid=confirmation.high)
+    invalid = replace(entry, history=replace(entry.history, bars=(*previous, retest, confirmation)))
+    runner = StrategyRunner()
+    assert _dispatch(runner, invalid, invalid_quote, now) == []
+    assert len(_dispatch(runner, entry, quote, now)) == 1

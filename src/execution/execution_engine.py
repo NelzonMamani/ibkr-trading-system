@@ -5859,8 +5859,7 @@ class ExecutionEngine:
                     recheck_entry_callbacks()
                     if self._provider.cached_open_orders(client):
                         raise RuntimeError("PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED")
-                    if inventory_guard is not None:
-                        inventory_guard()
+                    inventory_guard()
 
                 self._paper_shutdown_finalize = (client, finalize_closed)
                 return True, "PAPER_RELEASE_SHUTDOWN_FILL_CLOSED"
@@ -5895,8 +5894,7 @@ class ExecutionEngine:
                                     or client.cached_native_executions(stop_id)
                                     or self._provider.cached_open_orders(client) != inventory):
                                 raise RuntimeError("PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED")
-                            if inventory_guard is not None:
-                                inventory_guard()
+                            inventory_guard()
 
                     self._paper_shutdown_finalize = (client, finalize_protected)
                     return True, "PAPER_RELEASE_SHUTDOWN_FILL_PROTECTED"
@@ -5929,8 +5927,7 @@ class ExecutionEngine:
                             or client.cached_order_status(native_id) != facts or client.cached_native_executions(native_id)
                             or self._provider.cached_open_orders(client)):
                         raise RuntimeError("PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY")
-                    if inventory_guard is not None:
-                        inventory_guard()
+                    inventory_guard()
                     self.collect_relationship_updates(result_processor=result_processor,
                         shutdown_entry=(root_id, {**facts, "status": "CANCELLED"}))
 

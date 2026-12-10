@@ -83,6 +83,7 @@ def observe_deep_value(candidate: DeepValueReplayCandidate, *, assessed_at: date
     return dict(
         report,
         status="SIM_DEEP_VALUE_OBSERVED",
+        con_id=identity.con_id,
         issuer_cik=candidate.issuer_cik,
         filing_accession=candidate.filing_accession,
         filing_released_at=released.isoformat(),
@@ -94,3 +95,40 @@ def observe_deep_value(candidate: DeepValueReplayCandidate, *, assessed_at: date
         margin_of_safety=reported_discount,
         meets_discount_threshold=discount >= Fraction(str(STRONG_BUY_MOS_THRESHOLD)),
     )
+
+
+def observe_deep_value_cohort(
+        candidates: list[DeepValueReplayCandidate], *, assessed_at: datetime,
+) -> list[dict]:
+    """Report one coherent observation per security in the current research cycle."""
+    reports = []
+    known_packets = {}
+    known_contracts = {}
+    known_symbols = {}
+    conflicts = set()
+    for candidate in candidates:
+        report = observe_deep_value(candidate, assessed_at=assessed_at)
+        if report["status"] != "SIM_DEEP_VALUE_OBSERVED":
+            reports.append((None, report))
+            continue
+
+        symbol, con_id = report["symbol"], report["con_id"]
+        identity = (symbol, con_id)
+        if identity in known_packets:
+            if known_packets[identity] != candidate:
+                conflicts.add(identity)
+            continue
+        known_packets[identity] = candidate
+        reports.append((identity, report))
+
+        for lookup, key in ((known_contracts, con_id), (known_symbols, symbol)):
+            previous = lookup.setdefault(key, identity)
+            if previous != identity:
+                conflicts.update((previous, identity))
+
+    return [
+        {"symbol": report["symbol"], "con_id": report["con_id"], "setup_family_id": report["setup_family_id"],
+         "status": "SIM_DEEP_VALUE_REJECTED", "reason": "CONFLICTING_ISSUER_RESEARCH", "executable": False}
+        if identity in conflicts else report
+        for identity, report in reports
+    ]

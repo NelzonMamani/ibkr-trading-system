@@ -8,8 +8,8 @@ from src.config.runtime_config import RunMode
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.time_based_seasonality.strategy import (
-    FirstSessionOfMonthReplayCandidate, TurnOfMonthReplayCandidate, measure_first_session_of_month,
-    measure_turn_of_month,
+    FirstSessionOfMonthReplayCandidate, HolidayReopeningReplayCandidate, TurnOfMonthReplayCandidate,
+    measure_first_session_of_month, measure_holiday_reopening, measure_turn_of_month,
 )
 from test_next_session_catalyst import receipt
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
@@ -149,5 +149,59 @@ def test_p17_first_session_refuses_unqualified_data_without_scaffold_fallback(
 @pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE, RunMode.READ_ONLY])
 def test_p17_first_session_observations_are_sim_only(first_session_of_month, capsys, mode):
     replay, now = first_session_of_month
+    assert _process(replay, now, mode) == []
+    assert "[SEASONALITY][SIM_OBSERVATION]" not in capsys.readouterr().out
+
+
+@pytest.fixture
+def holiday_reopening(turn_of_month):
+    replay, now = turn_of_month
+    reopened = replace(replay.history[0], open=100.25)
+    preceding_close = replace(replay.history[0], timestamp=datetime(2026, 11, 25, 21, tzinfo=timezone.utc))
+    history = replace(replay.history, bars=(preceding_close, reopened),
+                      request_dispatched_at_utc=reopened.timestamp.isoformat(),
+                      completed_at_utc=(reopened.timestamp + timedelta(seconds=1)).isoformat())
+    return HolidayReopeningReplayCandidate(replay.candidate, history, date(2026, 11, 26)), now
+
+
+def test_p17_post_holiday_reopening_records_the_reviewed_half_day(holiday_reopening, capsys):
+    replay, now = holiday_reopening
+    observation = measure_holiday_reopening(replay, assessed_at=now)
+    assert observation.holiday == date(2026, 11, 26)
+    assert observation.session == "2026-11-27"
+    assert observation.opened_at == datetime(2026, 11, 27, 14, 30, tzinfo=timezone.utc)
+    assert observation.closed_at == datetime(2026, 11, 27, 18, tzinfo=timezone.utc)
+    assert observation.adjusted_return == pytest.approx(100 / 100.25 - 1)
+    assert _process(replay, now) == []
+    assert "setup=POST_HOLIDAY_REOPENING holiday=2026-11-26 session=2026-11-27" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault", ["wrong_holiday", "weekend", "full_close_instead_of_half_day", "skipped_reopen"])
+def test_p17_post_holiday_reopening_refuses_an_unproven_calendar_window(
+        holiday_reopening, turn_of_month, capsys, fault,
+):
+    replay, now = holiday_reopening
+    history = replay.history
+    if fault == "wrong_holiday":
+        replay = replace(replay, holiday=date(2026, 11, 25))
+    elif fault == "weekend":
+        original, _ = turn_of_month
+        replay = replace(replay, holiday=date(2026, 11, 28), history=replace(original.history, bars=original.history.bars[:2]))
+    elif fault == "full_close_instead_of_half_day":
+        bar = replace(history[-1], timestamp=history[-1].timestamp + timedelta(hours=3))
+        replay = replace(replay, history=replace(history, bars=(history[0], bar),
+                         request_dispatched_at_utc=bar.timestamp.isoformat(),
+                         completed_at_utc=(bar.timestamp + timedelta(seconds=1)).isoformat()))
+    else:
+        original, _ = turn_of_month
+        replay = replace(replay, history=replace(original.history, bars=(history[0], original.history[1])))
+    assert measure_holiday_reopening(replay, assessed_at=now) is None
+    assert _process(replay, now) == []
+    assert "[SEASONALITY][SIM_OBSERVATION]" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE, RunMode.READ_ONLY])
+def test_p17_post_holiday_reopening_is_only_available_to_sim(holiday_reopening, capsys, mode):
+    replay, now = holiday_reopening
     assert _process(replay, now, mode) == []
     assert "[SEASONALITY][SIM_OBSERVATION]" not in capsys.readouterr().out

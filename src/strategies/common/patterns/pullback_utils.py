@@ -3,6 +3,21 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from math import isfinite
+
+
+def qualified_pullback_rvol(rvol, spread, *, minimum_rvol: float, maximum_spread: float) -> float | None:
+    """Return the measured RVOL when both required liquidity fields qualify."""
+    if isinstance(rvol, bool) or isinstance(spread, bool):
+        return None
+    try:
+        rvol = float(rvol)
+        spread = float(spread)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if isfinite(rvol) and rvol >= minimum_rvol and 0 <= spread <= maximum_spread:
+        return rvol
+    return None
 
 
 def has_contiguous_candle_history(candles, bar_seconds: int) -> bool:
