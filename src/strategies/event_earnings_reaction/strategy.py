@@ -15,6 +15,7 @@ from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.candles.functional import average_range, range_expansion
 from src.strategies.common.intraday_replay import (
     SIM_RECTANGLE_MEASUREMENT,
     IntradayReplayCandidate,
@@ -22,6 +23,7 @@ from src.strategies.common.intraday_replay import (
     confirmed_opening_replay_break,
     confirmed_rectangle_break,
     contiguous_regular_bars,
+    covered_regular_session_window,
     fresh_trigger_bar_end,
     long_replay_exit_reason,
     opening_replay_window,
@@ -59,6 +61,19 @@ class EarningsReactionReplayCandidate(IntradayReplayCandidate):
 
 
 @dataclass(frozen=True)
+class EarningsResearchCandidate(EarningsReactionReplayCandidate):
+    """Combine release evidence, an independent price trigger and optional multi-day context."""
+    fundamental_method: str
+    facts: object
+    price_method: str
+    drift_method: str | None = None
+    drift: object = None
+    holding_plan: object = None
+    straddle: object = None
+    resumption: object = None
+
+
+@dataclass(frozen=True)
 class EarningsOpeningRangeRetestReplayCandidate(EarningsReactionReplayCandidate):
     """Wait for a separately completed retest of the earnings opening break."""
 
@@ -66,6 +81,26 @@ class EarningsOpeningRangeRetestReplayCandidate(EarningsReactionReplayCandidate)
 @dataclass(frozen=True)
 class EarningsGapBaseReplayCandidate(EarningsReactionReplayCandidate):
     """Wait for a separate, completed post-opening base while the earnings gap holds."""
+
+
+@dataclass(frozen=True)
+class EarningsOpeningBreakReplayCandidate(EarningsReactionReplayCandidate):
+    """Require the opening range to finish strong before its confirmed upside break."""
+
+
+@dataclass(frozen=True)
+class EarningsContinuationReplayCandidate(EarningsGapBaseReplayCandidate):
+    """Require an opening breakout followed by a separate base holding above that breakout."""
+
+
+@dataclass(frozen=True)
+class EarningsRangeExpansionReplayCandidate(EarningsGapBaseReplayCandidate):
+    """Measure an expanding bullish breakout against a completed post-opening base."""
+
+
+@dataclass(frozen=True)
+class EarningsDownsideReversalReplayCandidate(EarningsReactionReplayCandidate):
+    """Buy a confirmed opening-range recovery following an EPS miss and downside gap."""
 
 
 class EventEarningsReactionStrategy(BaseStrategy):
@@ -153,19 +188,44 @@ class EventEarningsReactionStrategy(BaseStrategy):
 
     def _evaluate_replay(self, watchlist, snapshots, session_label, timestamp_utc):
         assessed_at = aware_time(timestamp_utc)
-        window = opening_replay_window(assessed_at, session_label)
+        opening = opening_replay_window(assessed_at, session_label)
+        window = opening or (covered_regular_session_window(assessed_at)
+                             if session_label in ("RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE") else None)
         if window is None or (self._replay_session is not None and window.target_session < self._replay_session):
             return []
         if window.target_session != self._replay_session:
             self._replay_session = window.target_session
             self._replay_ranges.clear()
             self._replay_entries.clear()
-        intents = []
+        from .research_entry import measured_entry
+        grouped = {}
         for replay in watchlist:
             if isinstance(replay, EarningsReactionReplayCandidate):
-                intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
+                con_id = getattr(replay.candidate, "con_id", None)
+                if type(con_id) is int and con_id > 0 and con_id not in self._replay_entries:
+                    grouped.setdefault(con_id, []).append(replay)
+        intents = []
+        for con_id, rows in grouped.items():
+            release = rows[0].release
+            if (not isinstance(release, EarningsReplayRelease)
+                    or any(row.release != release for row in rows)):
+                continue
+            proposals = []
+            for row in rows:
+                if isinstance(row, EarningsResearchCandidate):
+                    intent = measured_entry(row, snapshots.get(row.symbol), assessed_at, window)
+                elif opening is not None:
+                    intent = self._replay_entry(row, snapshots.get(row.symbol), assessed_at, window)
+                    self._replay_entries.discard(con_id)
+                else:
+                    continue
                 if intent is not None:
-                    intents.append(intent)
+                    proposals.append(intent)
+            if proposals and len({intent.direction for intent in proposals}) == 1:
+                # A security gets one exposure. Use a stable rule when multiple setups qualify.
+                winner = min(proposals, key=lambda idea: (idea.pattern_name or "", idea.decision_id or ""))
+                self._replay_entries.add(con_id)
+                intents.append(winner)
         return intents
 
     def _replay_entry(self, replay, quote, assessed_at, window):
@@ -194,7 +254,11 @@ class EventEarningsReactionStrategy(BaseStrategy):
             return None
         actual = Decimal(str(float(event.actual_eps)))
         consensus = Decimal(str(float(event.consensus_eps)))
-        if actual < consensus * (1 + _MIN_SURPRISE):
+        reversal = isinstance(replay, EarningsDownsideReversalReplayCandidate)
+        if reversal:
+            if actual > consensus * (1 - _MIN_SURPRISE):
+                return None
+        elif actual < consensus * (1 + _MIN_SURPRISE):
             return None
 
         opening = completed_opening_range_candles(replay.history, evidence.history_completed_at)
@@ -203,12 +267,18 @@ class EventEarningsReactionStrategy(BaseStrategy):
         prior_close = Decimal(str(float(row.prev_close)))
         opening_price = Decimal(str(float(opening[0].open)))
         gap_pct = (opening_price - prior_close) / prior_close * 100
-        if gap_pct < _MIN_GAP_PCT or not isfinite(float(gap_pct)):
+        if reversal:
+            if gap_pct > -_MIN_GAP_PCT or opening[0].close >= opening[0].open:
+                return None
+        elif gap_pct < _MIN_GAP_PCT:
+            return None
+        if not isfinite(float(gap_pct)):
             return None
         frozen = self._replay_ranges.setdefault(row.con_id, opening)
         if opening != frozen:
             return None
 
+        family = "SF_EARNINGS_REACTION"
         if isinstance(replay, EarningsGapBaseReplayCandidate):
             base = self._confirmed_gap_base(replay, quote, assessed_at, window, evidence, len(frozen))
             if base is None:
@@ -217,6 +287,24 @@ class EventEarningsReactionStrategy(BaseStrategy):
             structure_name = "gap-base break"
             trigger_id = "XL_RANGE_BREAK"
             extra_structure = {"gap_reference_close": float(prior_close)}
+            if isinstance(replay, (EarningsContinuationReplayCandidate, EarningsRangeExpansionReplayCandidate)):
+                bars = contiguous_regular_bars(replay.history, window.current_open)
+                length = SIM_RECTANGLE_MEASUREMENT.formation_bars
+                formation = bars[-(length + 1):-1]
+                if isinstance(replay, EarningsContinuationReplayCandidate):
+                    opening_high = max(bar.high for bar in frozen)
+                    first_leg = bars[len(frozen):-(length + 1)]
+                    if (not first_leg or first_leg[-1].close <= opening_high
+                            or min(bar.low for bar in formation) <= opening_high):
+                        return None
+                    family, structure_name = "SF_EVENT_CONTINUATION", "second leg after opening breakout"
+                    extra_structure["opening_high"] = opening_high
+                else:
+                    baseline_range = average_range(formation)
+                    if bars[-1].close <= bars[-1].open or not range_expansion(bars[-1], baseline_range).detected:
+                        return None
+                    family, structure_name = "SF_RANGE_EXPANSION", "post-earnings range expansion"
+                    extra_structure["base_average_range"] = baseline_range
         else:
             retest = isinstance(replay, EarningsOpeningRangeRetestReplayCandidate)
             opening_break = confirmed_opening_replay_break(
@@ -229,7 +317,17 @@ class EventEarningsReactionStrategy(BaseStrategy):
             structure_name = "opening-range retest" if retest else "opening-range break"
             trigger_id = opening_break.trigger_id
             extra_structure = {"breakout_completed_at_utc": opening_break.breakout_end.isoformat()} if retest else {}
+            if isinstance(replay, EarningsOpeningBreakReplayCandidate):
+                opening_midpoint = stop + (resistance - stop) / 2
+                if frozen[-1].close <= max(frozen[0].open, opening_midpoint):
+                    return None
+                family, structure_name = "SF_OPENING_RANGE_BREAKOUT", "strong opening-range breakout"
 
+        if reversal:
+            if opening_break.trigger_bar.close <= opening_break.trigger_bar.open:
+                return None
+            family, structure_name = "SF_EVENT_REVERSAL", "downside earnings reversal"
+            extra_structure["initial_reaction_close"] = opening[0].close
         target = quote.ask + replay.target_r * (quote.ask - stop)
         if not isfinite(target) or target <= quote.ask:
             return None
@@ -239,7 +337,7 @@ class EventEarningsReactionStrategy(BaseStrategy):
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.74,
             rationale=f"Measured SIM earnings {structure_name} with replay target and holding time.",
             trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=f"Earnings {structure_name}",
-            setup_family_id="SF_EARNINGS_REACTION", trigger_id=trigger_id,
+            setup_family_id=family, trigger_id=trigger_id,
             decision_id=f"P11:{row.con_id}:{end}", stop_loss_price=stop,
             take_profit_price=target, invalidation_level=stop,
             setup_metadata={
@@ -276,8 +374,19 @@ class EventEarningsReactionStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if (intent.strategy_name != self.name or intent.setup_family_id != "SF_EARNINGS_REACTION"
-                or intent.trigger_id not in {"XL_ORB_BREAK", "XL_ORB_RETEST", "XL_RANGE_BREAK"}):
+        if intent.strategy_name == self.name and (intent.setup_family_id, intent.trigger_id) == ("SF_EVENT_REVERSAL", "XL_ORB_BREAK"):
+            return long_replay_exit_reason(
+                intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
+                failure_level=(intent.setup_metadata or {}).get("range_high"),
+                stop_reason="REPLAY_EARNINGS_FLUSH_LOW_STOP", failure_reason="REPLAY_EARNINGS_REVERSAL_FAILED",
+            )
+        allowed_triggers = {
+            "SF_EARNINGS_REACTION": {"XL_ORB_BREAK", "XL_ORB_RETEST", "XL_RANGE_BREAK"},
+            "SF_OPENING_RANGE_BREAKOUT": {"XL_ORB_BREAK"},
+            "SF_EVENT_CONTINUATION": {"XL_RANGE_BREAK"},
+            "SF_RANGE_EXPANSION": {"XL_RANGE_BREAK"},
+        }
+        if intent.strategy_name != self.name or intent.trigger_id not in allowed_triggers.get(intent.setup_family_id, ()):
             return None
         gap_base = intent.trigger_id == "XL_RANGE_BREAK"
         return long_replay_exit_reason(
