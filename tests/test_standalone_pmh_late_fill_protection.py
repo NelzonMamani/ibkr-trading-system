@@ -2,6 +2,7 @@
 from copy import deepcopy
 from contextlib import contextmanager
 from datetime import time, timedelta, timezone
+from importlib.metadata import version
 from types import SimpleNamespace as NS
 
 import pytest
@@ -19,6 +20,7 @@ from src.execution.execution_engine import ExecutionEngine
 from src.execution.execution_providers import IbkrExecutionProvider
 from src.ibkr.position_snapshot import BrokerPositionResult
 from src.ibkr.mutation_audit import snapshot as mutations
+from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
 from src.models.execution_result import ExecutionResult
 from test_joined_core_pmh_paper_assessment import (
     paper_pmh, reassessment, lifecycle, _reset_config, forbid_io, no_external_activity,
@@ -28,13 +30,16 @@ from test_ibkr_cached_client_access import native_commission_decoder_source
 
 def late_pmh(reassessment,monkeypatch,tmp_path,*,paper_factory=paper_pmh,position_case='complete_empty',
              fill_price=10.31,stop_price=10.3-max(.01,10.3*.001),expected_stop_quantity=1,unit_stops=False,unit_fault=None,
-             native_client_initializer=None):
+             native_client_initializer=None, legacy_unit_scope=False):
     facts={};reads=[];sent=[];stops=[];open_orders=[];quantity=[0]
+    scoped_units = unit_stops and not legacy_unit_scope and version("ibapi") == OFFICIAL_SDK_VERSION
+    host, port = ("127.0.0.1", 7497) if scoped_units else ("offline", 0)
+    account = "DU10001" if scoped_units else "SYNTHETIC_TEST"
     def cached(order_id):
         reads.append(order_id)
         return deepcopy(facts.get(order_id,{}))
     def positions():
-        return [NS(symbol='JPM',position=quantity[0],con_id=123,avgCost=fill_price,account='SYNTHETIC_TEST')] if quantity[0] else []
+        return [NS(symbol='JPM',position=quantity[0],con_id=123,avgCost=fill_price,account=account)] if quantity[0] else []
     def place_stop(**kw):
         broker_id=72+len(stops) if unit_stops else 72
         if unit_stops and 'before_submit' in kw:
@@ -49,20 +54,32 @@ def late_pmh(reassessment,monkeypatch,tmp_path,*,paper_factory=paper_pmh,positio
         return dict(broker_order_id=str(broker_id),status='Submitted',order_type='STP')
     from src.adapters.brokers.ibkr.ibkr_connection_manager import IbkrConnectionManager, IbkrConnectionConfig
     from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
-    native_client=IbkrClient('offline',0,999,5,'LIVE',not unit_stops)
-    # Optional SDK decoder source owns a real synthetic connection/worker.
-    # Preserve its connection state so production shutdown can stop that worker.
-    if native_client_initializer is not None:native_client_initializer(native_client)
-    else:monkeypatch.setattr(native_client,'isConnected',lambda:True)
-    # External callback facts only; manager/provider/internal decisions stay real.
-    monkeypatch.setattr(native_client,'cached_order_status',cached)
-    connection=IbkrConnectionManager(IbkrConnectionConfig('offline',0,999,5,'LIVE',True,'PAPER'))
-    connection._client=native_client
-    for method in ('connect','ensure_connected','get_client','_connect_locked'):
-        monkeypatch.setattr(connection,method,lambda *a,**k:pytest.fail('Implicit provider connection forbidden'))
+    def native_boundary():
+        client = IbkrClient(host, port, 999, 5, 'LIVE', not unit_stops)
+        # The optional decoder source owns its worker and shutdown state.
+        if native_client_initializer is not None:
+            native_client_initializer(client)
+        else:
+            monkeypatch.setattr(client, 'isConnected', lambda: True)
+        if scoped_units:
+            client.managedAccounts(account)
+            client.error(-1, 1102, "Synthetic position transport restored")
+        monkeypatch.setattr(client, 'cached_order_status', cached)
+        manager = IbkrConnectionManager(IbkrConnectionConfig(host, port, 999, 5, 'LIVE', True, 'PAPER'))
+        manager._client = client
+        for method in ('connect','ensure_connected','get_client','_connect_locked'):
+            monkeypatch.setattr(manager, method, lambda *a, **k: pytest.fail('Implicit provider connection forbidden'))
+        return client, manager
+
+    native_client, connection = (None, None) if scoped_units else native_boundary()
     broker=NS(positions=positions,open_orders=lambda **kw:list(open_orders),
         connection_manager=connection,place_stop_order=place_stop)
     def provider_factory(**kw):
+        nonlocal native_client, connection
+        if native_client is None:
+            # The real Core owns the PAPER configuration before construction.
+            native_client, connection = native_boundary()
+            broker.connection_manager = connection
         return IbkrExecutionProvider(broker=broker,trade_registry=kw['trade_registry'],run_mode=kw['run_mode'])
     h=paper_factory(reassessment,monkeypatch,tmp_path,position_case,provider_factory=provider_factory)
     engine=h.core.execution_engine
@@ -80,10 +97,10 @@ def late_pmh(reassessment,monkeypatch,tmp_path,*,paper_factory=paper_pmh,positio
             client_order_id=request.client_order_id,ibkr_order_id=71,acknowledged_at=h.life.clock.current.isoformat())
     broker.place_order=transport
     def snapshot():
-        return BrokerPositionResult(tuple(positions()),'COMPLETE','SYNTHETIC_TEST',h.life.clock.now(timezone.utc))
+        return BrokerPositionResult(tuple(positions()),'COMPLETE',account,h.life.clock.now(timezone.utc))
     native_client.position_snapshot=snapshot
     h.core.connection_manager._ibkr_connection_manager.existing_client=native_client
-    h.native_manager=connection;h.native_client=native_client
+    h.native_manager=connection;h.native_client=native_client;h.native_account=account
     h.facts=facts;h.reads_native=reads;h.sent_native=sent;h.stop_requests=stops
     h.native_open_orders=open_orders;h.native_quantity=quantity
     h.collect_calls=[];collect=engine.collect_relationship_updates
@@ -1360,13 +1377,33 @@ def late_pullback_variant(reassessment,monkeypatch,tmp_path,*,family):
     return late_pmh(reassessment,monkeypatch,tmp_path,paper_factory=paper_variant,fill_price=fill,stop_price=stop)
 
 
-@pytest.mark.parametrize('family',['THREE_BAR_PULLBACK','SECOND_PULLBACK'])
+@pytest.mark.parametrize(('family', 'confidence_fault', 'reason'), [
+    ('THREE_BAR_PULLBACK', None, 'CONFIDENCE_BELOW_ORDERABLE_THRESHOLD'),
+    ('SECOND_PULLBACK', None, 'CONFIDENCE_BELOW_ORDERABLE_THRESHOLD'),
+    ('THREE_BAR_PULLBACK', float('nan'), 'INVALID_PATTERN_CONFIDENCE'),
+    ('THREE_BAR_PULLBACK', float('inf'), 'INVALID_PATTERN_CONFIDENCE'),
+    ('THREE_BAR_PULLBACK', 1.01, 'INVALID_PATTERN_CONFIDENCE'),
+    ('THREE_BAR_PULLBACK', True, 'INVALID_PATTERN_CONFIDENCE'),
+    ('THREE_BAR_PULLBACK', '0.99', 'INVALID_PATTERN_CONFIDENCE'),
+])
 def test_pullback_variant_native_paper_preserves_confidence_admission_veto(reassessment,monkeypatch,
-        tmp_path,capsys,no_external_activity,family):
+        tmp_path,capsys,no_external_activity,family,confidence_fault,reason):
+    from dataclasses import replace
     from src.strategies.ross_momentum.decision_policy import validate_entry_contract
     from src.strategies.ross_momentum.strategy_policy import (
         THREE_BAR_PULLBACK_DESCRIPTIVE_OBJECTIVE,SECOND_PULLBACK_DESCRIPTIVE_OBJECTIVE)
     h=late_pullback_variant(reassessment,monkeypatch,tmp_path,family=family)
+    if confidence_fault is not None:
+        run_registry = h.strategy._pattern_registry.run
+
+        def corrupt_detected_confidence(*args, **kwargs):
+            return [
+                replace(result, confidence=confidence_fault)
+                if result.detected and result.setup_family_id == family else result
+                for result in run_registry(*args, **kwargs)
+            ]
+
+        monkeypatch.setattr(h.strategy._pattern_registry, 'run', corrupt_detected_confidence)
     try:
         assert h.core.run_once();capsys.readouterr()
         h.life.clock.current+=timedelta(seconds=11)
@@ -1378,7 +1415,7 @@ def test_pullback_variant_native_paper_preserves_confidence_admission_veto(reass
         assert native.target_suggestion==objective and validate_entry_contract(native)[0]
         assert h.pullback_triggers[-1][2]['trigger_ready_now']
         terminal=h.strategy.last_symbol_terminal_outcomes['JPM']
-        assert terminal['reason']=='CONFIDENCE_BELOW_ORDERABLE_THRESHOLD'
+        assert terminal['reason']==reason
         assert h.sent_native==h.stop_requests==h.artifacts==h.evaluated==[]
         engine=h.core.execution_engine
         assert not engine.position_records and not h.manager.snapshot_positions() and not h.core.trade_registry.snapshot()
@@ -2539,7 +2576,7 @@ def test_central_failure_later_bar_and_missing_timestamp_or_relationship_hold(re
         assert evaluate(row) is None,change
 
 
-def small_central_owned(reassessment,monkeypatch,tmp_path,capsys,family,*,partial=False,requested_base=8,risk_cap=2,synthetic_capital=400,fill=True,expected_admitted=None,quantity_fault=None,unit_stops=False,unit_fault=None,micro_fault=None,micro_clock=None,bull_clock=None,fill_price_override=None):
+def small_central_owned(reassessment,monkeypatch,tmp_path,capsys,family,*,partial=False,requested_base=8,risk_cap=2,synthetic_capital=400,fill=True,expected_admitted=None,quantity_fault=None,unit_stops=False,unit_fault=None,micro_fault=None,micro_clock=None,bull_clock=None,fill_price_override=None,legacy_unit_scope=False):
     from test_joined_core_pmh_readonly import pmh_joined,standalone_bull_joined,micro_joined,key_joined,consolidation_joined,flat_top_joined,orb_joined,hod_joined,momentum_joined,cup_joined,opening_drive_joined,indicator_pullback_joined,vwap_pullback_joined,stair_step_joined
     from test_abcd_production_handoff import abcd_joined
     from test_joined_core_first_pullback import first_joined
@@ -2562,7 +2599,7 @@ def small_central_owned(reassessment,monkeypatch,tmp_path,capsys,family,*,partia
             gap=(row['last_price']/row['prev_close']-1)*100;row.update(gap_pct=gap,pct_change=gap)
         return h
     def paper_small(*args,**kwargs):return paper_pmh(*args,joined_factory=small_joined,**kwargs)
-    h=late_pmh(reassessment,monkeypatch,tmp_path,paper_factory=paper_small,fill_price=price,stop_price=stop,expected_stop_quantity=None,unit_stops=unit_stops,unit_fault=unit_fault)
+    h=late_pmh(reassessment,monkeypatch,tmp_path,paper_factory=paper_small,fill_price=price,stop_price=stop,expected_stop_quantity=None,unit_stops=unit_stops,unit_fault=unit_fault,legacy_unit_scope=legacy_unit_scope)
     if quantity_fault is not None:
         evaluate=h.core.risk_engine.evaluate_trade_intent
         def malformed(intent,**kwargs):
@@ -2746,7 +2783,7 @@ def one_share_profit_case(reassessment,monkeypatch,tmp_path,capsys,*,family='BUL
     # No completed close is revised. Forming/future facts stay non-actionable;
     # the new observation completes by actual bounded Core cycles/scope refresh.
     h.profit_precommit_delay=2 if fault in {'quote_aging','bar_aging'} else 11 if fault=='phase_at_commit' else 0
-    if fault in {'quote_aging','bar_aging','phase_at_commit','real_final_valid'}:install_real_profit_amendment(h,monkeypatch)
+    if fault in {'quote_aging','bar_aging','phase_at_commit','real_final_valid'}:install_real_selected_stop_conversion(h,monkeypatch)
     end=start+timedelta(seconds=seconds)
     h.profit_observations=[]
     while h.life.clock.current<end:
@@ -3043,7 +3080,7 @@ def test_standalone_profit_phase_expires_during_final_inventory_no_dispatch(reas
     assert life.filled_qty==1 and h.core.execution_engine.post_fill_lifecycle.assess_trade_stop_protection(life.trade_id)['protected']
 
 
-def install_real_profit_amendment(h,monkeypatch):
+def install_real_selected_stop_conversion(h,monkeypatch):
     """Real amendment adapter; only SDK inventory/write transport is synthetic."""
     from src.brokers import ibkr_live_broker as broker_module
     from src.config import config_resolver
@@ -3058,7 +3095,7 @@ def install_real_profit_amendment(h,monkeypatch):
         return h.native_open_orders
     def dispatch(native_id,contract,order):
         assert native_id==72 and contract.symbol=='JPM' and contract.conId==123
-        assert order.action=='SELL' and order.orderType=='MKT' and order.totalQuantity==1
+        assert order.action=='SELL' and order.orderType=='MKT' and order.totalQuantity==h.failure_owner['requested']
         assert order.parentId==71 and order.orderRef=='PROTECT|'+h.failure_owner['request']['client_order_id']
         h.failure_conversions.append((native_id,deepcopy(contract),deepcopy(order)))
         assert len(h.failure_conversions)==1
@@ -3066,6 +3103,170 @@ def install_real_profit_amendment(h,monkeypatch):
     monkeypatch.setattr(h.native_client,'openOrders',inventory)
     monkeypatch.setattr(h.native_client,'placeOrder',dispatch)
     monkeypatch.setattr(h.core.execution_engine._provider.broker,'convert_selected_stop_to_market',broker.convert_selected_stop_to_market)
+
+
+@pytest.mark.parametrize('family',['PREMARKET_HIGH_BREAK','ABCD'])
+@pytest.mark.parametrize('phase_changes',[False,True])
+def test_standalone_failure_revalidates_phase_at_final_inventory(reassessment,monkeypatch,tmp_path,capsys,no_external_activity,family,phase_changes):
+    if family=='PREMARKET_HIGH_BREAK':
+        h,request,life=pmh_failure_case(reassessment,monkeypatch,tmp_path,capsys)
+    else:
+        h,request,life=central_failure_case(reassessment,monkeypatch,tmp_path,capsys,family)
+    install_real_selected_stop_conversion(h,monkeypatch)
+    inventory=h.native_client.openOrders
+    inventory_read=[]
+    def inventory_after_phase_change(**kwargs):
+        rows=inventory(**kwargs)
+        inventory_read.append(True)
+        if phase_changes:
+            monkeypatch.setenv('FORCE_SESSION','RTH_LATE')
+        return rows
+    monkeypatch.setattr(h.native_client,'openOrders',inventory_after_phase_change)
+
+    assert h.core.run_once();capsys.readouterr()
+    assert inventory_read
+    if not phase_changes:
+        assert len(h.failure_conversions)==1 and h.failure_owner['pmh_failure_exit']['status']=='MKT'
+        finish_failure_fill(h,life,capsys)
+        assert life.filled_qty==0 and life.exited_qty==1
+        return
+    assert not h.failure_conversions
+    assert h.failure_owner['pmh_management_expired']
+    assert h.failure_owner['pmh_failure_exit']['status']=='STP'
+    assert life.filled_qty==1 and life.stop.trigger_price==request.stop_loss_price
+    assert h.core.execution_engine.post_fill_lifecycle.assess_trade_stop_protection(life.trade_id)['protected']
+
+
+@pytest.mark.parametrize("callback", [
+    {"status": "Filled", "filled": 1, "remaining": 0, "avgFillPrice": 10.28},
+    {"status": "Cancelled", "filled": 0, "remaining": 1},
+    {"status": "Submitted", "filled": 1, "remaining": 0},
+    {"broker_error_code": "201"},
+    {"status": "Submitted", "status_client_id": 17},
+    {"status": "Submitted", "status_parent_id": 70},
+], ids=["filled", "cancelled", "new-quantity", "broker-error", "wrong-client", "wrong-parent"])
+def test_standalone_failure_blocks_conflicting_stop_callback_after_inventory(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity, callback):
+    h, _, life = pmh_failure_case(reassessment, monkeypatch, tmp_path, capsys)
+    install_real_selected_stop_conversion(h, monkeypatch)
+    inventory = h.native_client.openOrders
+
+    def inventory_with_new_callback(**kwargs):
+        rows = inventory(**kwargs)
+        assert rows[0].orderState.status == "Submitted"
+        h.facts[72] = callback
+        return rows
+
+    monkeypatch.setattr(h.native_client, "openOrders", inventory_with_new_callback)
+    assert h.core.run_once()
+    assert not h.failure_conversions
+    assert h.failure_owner["pmh_failure_exit"]["dispatch_error"] == "RuntimeError"
+    assert life.filled_qty == 1
+    assert no_external_activity == []
+
+
+@pytest.mark.parametrize("execution_account", [None, "owned", "foreign"])
+def test_standalone_failure_checks_native_execution_before_amending_stop(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity, execution_account):
+    h, _, life = pmh_failure_case(reassessment, monkeypatch, tmp_path, capsys)
+    install_real_selected_stop_conversion(h, monkeypatch)
+    inventory = h.native_client.openOrders
+    native_write = h.native_client.placeOrder
+    execution_arrives = execution_account is not None
+
+    def inventory_with_latest_execution(**kwargs):
+        assert not h.native_client._lock._is_owned()
+        rows = inventory(**kwargs)
+        assert rows[0].orderState.status == "Submitted"
+        if execution_arrives:
+            if execution_account == "owned":
+                h.native_quantity[0] = 0
+            deliver_native_execution(h, native_id=72, execution_id="stop-filled-before-amendment",
+                side="SLD", quantity=1, cumulative=1, price=10.28, average=10.28,
+                timestamp=h.life.clock.current, account="FOREIGN" if execution_account == "foreign" else None)
+            assert h.native_client.cached_native_executions(72)[0]["cumQty"] == 1
+        return rows
+
+    def write_under_callback_lock(*args):
+        assert h.native_client._lock._is_owned()
+        native_write(*args)
+
+    h.facts[72] = {"status": "Submitted", "filled": 0, "remaining": 1}
+    monkeypatch.setattr(h.native_client, "openOrders", inventory_with_latest_execution)
+    monkeypatch.setattr(h.native_client, "placeOrder", write_under_callback_lock)
+    assert h.core.run_once()
+    assert len(h.failure_conversions) == (0 if execution_arrives else 1)
+    if execution_arrives:
+        assert h.failure_owner["pmh_failure_exit"]["dispatch_error"] == "RuntimeError"
+        assert life.filled_qty == 1
+    assert no_external_activity == []
+
+
+def test_standalone_failure_waits_for_registered_stop_execution_callback(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    h, _, life = pmh_failure_case(reassessment, monkeypatch, tmp_path, capsys)
+    install_real_selected_stop_conversion(h, monkeypatch)
+    inventory = h.native_client.openOrders
+    begin_intake = h.native_client.begin_local_intake
+    registered, release = Event(), Event()
+
+    def pause_execution_intake(kind):
+        if kind == "execDetails":
+            registered.set()
+            assert release.wait(5)
+        return begin_intake(kind)
+
+    monkeypatch.setattr(h.native_client, "begin_local_intake", pause_execution_intake)
+    h.facts[72] = {"status": "Submitted", "filled": 0, "remaining": 1}
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        callbacks = []
+
+        def inventory_with_paused_execution(**kwargs):
+            rows = inventory(**kwargs)
+            callbacks.append(worker.submit(deliver_native_execution, h, native_id=72,
+                execution_id="stop-execution-in-flight", side="SLD", quantity=1, cumulative=1,
+                price=10.28, average=10.28, timestamp=h.life.clock.current))
+            assert registered.wait(2)
+            assert not h.native_client.cached_native_executions(72)
+            return rows
+
+        monkeypatch.setattr(h.native_client, "openOrders", inventory_with_paused_execution)
+        try:
+            assert h.core.run_once()
+            assert not h.failure_conversions
+            assert h.failure_owner["pmh_failure_exit"]["dispatch_error"] == "RuntimeError"
+            assert life.filled_qty == 1
+        finally:
+            release.set()
+        assert len(callbacks) == 1
+        callbacks[0].result(timeout=2)
+    assert h.native_client.cached_native_executions(72)[0]["cumQty"] == 1
+    assert no_external_activity == []
+
+
+def test_standalone_failure_retains_accounted_partial_stop_quantity_at_write(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity):
+    h, request, life = small_pmh_owned(reassessment, monkeypatch, tmp_path, capsys)
+    h.facts[72] = {"status": "Submitted", "filled": 1, "remaining": 1, "avgFillPrice": 10.28}
+    h.native_quantity[0] = 1
+    h.life.clock.current += timedelta(seconds=1)
+    assert h.core.run_once()
+    assert life.filled_qty == 1 and life.exited_qty == 1
+    deliver_native_execution(h, native_id=72, execution_id="accounted-partial-stop",
+        side="SLD", quantity=1, cumulative=1, price=10.28, average=10.28, timestamp=h.life.clock.current)
+
+    h, _, life = pmh_failure_case(reassessment, monkeypatch, tmp_path, capsys, prepared=(h, request, life))
+    install_real_selected_stop_conversion(h, monkeypatch)
+    assert h.core.run_once()
+    assert len(h.failure_conversions) == 1
+    native_id, _, amended = h.failure_conversions[0]
+    assert native_id == 72 and amended.totalQuantity == 2
+    assert h.failure_owner["pmh_failure_exit"]["owned_remainder"] == 1
+    assert life.filled_qty == 1 and life.exited_qty == 1
+    assert no_external_activity == []
 
 
 def test_standalone_profit_real_adapter_final_guard_valid_writes_same_id(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
@@ -3330,7 +3531,9 @@ def test_native_unit_stop_real_adapter_client_binds_before_sdk_write(reassessmen
     assert getattr(actual_sdk,'_mutation_audited',False)
     wire=[]
     monkeypatch.setattr(client,'serverVersion_',180)
-    monkeypatch.setattr(client,'sendMsg',lambda message:wire.append(message))
+    def capture_wire(message_or_id, payload=None):
+        wire.append((message_or_id, payload))
+    monkeypatch.setattr(client,'sendMsg',capture_wire)
     def sdk_boundary(self,broker_id,contract,native):
         actual_sdk(self,broker_id,contract,native)
         sdk_write(broker_id,contract,native)
@@ -3357,7 +3560,12 @@ def test_native_unit_stop_real_adapter_client_binds_before_sdk_write(reassessmen
         assert delayed[0]
         if commit_change=='time':assert 'NATIVE_ORDER_SCOPE_STALE_OR_CHANGED' in observed
         elif commit_change=='execution':assert 'IBKR read-only enabled' in observed
-        elif commit_change=='instance_readonly':assert 'IBKR instance read-only' in observed
+        elif commit_change=='instance_readonly':
+            # The official Paper profile rejects a read-only connection before
+            # reaching the shared mutation guard. Both must leave transport idle.
+            expected = ('IBKR_OFFICIAL_SDK_PAPER_SCOPE_UNVERIFIED' if version("ibapi") == OFFICIAL_SDK_VERSION
+                        else 'IBKR instance read-only')
+            assert expected in observed
         else:assert 'IBKR read-only enabled' in observed
         assert not h.core.run_once();capsys.readouterr()
         assert not writes
@@ -3501,7 +3709,8 @@ def test_native_unit_stop_prewrite_truth_or_overlap_veto_sends_no_stop(reassessm
     assert not h.stop_requests
 
 
-def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, price_revision=False):
+def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, price_revision=False,
+                           account=None):
     """Real adapter + audited SDK encoder; synthetic external inventory/wire only."""
     from src.config import config_resolver
     from src.brokers import ibkr_live_broker as bm
@@ -3514,12 +3723,13 @@ def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, 
     monkeypatch.setattr(bm, 'datetime', h.life.clock)
     broker=object.__new__(bm.IbkrLiveBroker);broker.run_mode=RunMode.PAPER;broker.connection_manager=h.native_manager
     client=h.native_client;engine=h.core.execution_engine
+    account = getattr(h, 'native_account', 'SYNTHETIC_TEST') if account is None else account
     monkeypatch.setattr(client,'serverVersion_',180)
     h.unit_wires=getattr(h,'unit_wires',[]);h.unit_writes=getattr(h,'unit_writes',[])
     for row in h.native_open_orders:
         native=Order()
         for key,value in vars(row.order).items():setattr(native,key,value)
-        native.account='SYNTHETIC_TEST';native.clientId=999
+        native.account=account;native.clientId=999
         row.order=native
         contract=Contract();contract.symbol='JPM';contract.conId=123
         contract.secType='STK';contract.currency='USD';contract.exchange='SMART'
@@ -3538,7 +3748,9 @@ def enroll_unit_management(h, monkeypatch, *, fault='none', relationship=False, 
             for row in result:row.order.account='UNRELATED_ACCOUNT'
         return result
     monkeypatch.setattr(client,'openOrders',inventory)
-    monkeypatch.setattr(client,'sendMsg',h.unit_wires.append)
+    def record_wire(opcode_or_message, message=None):
+        h.unit_wires.append(opcode_or_message if message is None else f"{opcode_or_message}\0{message}")
+    monkeypatch.setattr(client,'sendMsg',record_wire)
     def sdk(self,broker_id,contract,native):
         plan=engine._selected_order_plan(h.failure_owner['request']['client_order_id']) if relationship else None
         if plan is not None:
@@ -4431,7 +4643,7 @@ def test_micro_post_partial_cost_failure_authoritative_partial_clock_and_entry_t
 
 
 def deliver_native_execution(h, *, native_id, execution_id, side, quantity, cumulative, price, average, timestamp,
-        account='SYNTHETIC_TEST', client_id=None, con_id=123, contract_currency=None):
+        account=None, client_id=None, con_id=123, contract_currency=None):
     """Independent synthetic broker execution, delivered to the real callback/cache."""
     from decimal import Decimal
     from ibapi.contract import Contract
@@ -4439,7 +4651,8 @@ def deliver_native_execution(h, *, native_id, execution_id, side, quantity, cumu
     contract=Contract();contract.symbol='JPM';contract.conId=con_id;contract.secType='STK'
     contract.exchange='SMART';contract.currency='USD' if contract_currency is None else contract_currency
     execution=Execution();execution.orderId=native_id;execution.execId=execution_id
-    execution.acctNumber=account;execution.clientId=h.native_client.client_id if client_id is None else client_id
+    execution.acctNumber=h.native_account if account is None else account
+    execution.clientId=h.native_client.client_id if client_id is None else client_id
     execution.side=side;execution.shares=Decimal(str(quantity));execution.cumQty=Decimal(str(cumulative))
     execution.price=price;execution.avgPrice=average;execution.time=timestamp.isoformat()
     h.native_client.execDetails(-1,contract,execution)
@@ -5312,23 +5525,45 @@ def positive_fee_native_source(h,monkeypatch,*,currency='USD',connected_native_s
         client.nextValidId(71)
         client.managedAccounts('SYNTHETIC_TEST')
     else:
-        assert client.serverVersion()==151 and client.isConnected()
+        assert client.isConnected() and client.decoder.serverVersion == client.serverVersion()
         assert client._managed_accounts==['SYNTHETIC_TEST']
     facts=NS(requests=[],cancels=[],currency=currency,on_request=None,on_cancel=None)
-    def send(message):
-        fields=message.split('\0')
+    def requested(request_id, group, tags):
+        facts.requests.append((request_id, group, tags))
+        assert group == 'All' and tags == '$LEDGER'
+        if facts.on_request is not None:
+            facts.on_request(request_id)
+        else:
+            client.accountSummary(request_id,'SYNTHETIC_TEST','CashBalance','123.45',facts.currency)
+            client.accountSummary(request_id,'SYNTHETIC_TEST','AccruedCash','0',facts.currency)
+            client.accountSummaryEnd(request_id)
+    def cancelled(request_id):
+        facts.cancels.append(request_id)
+        if facts.on_cancel is not None:
+            facts.on_cancel(request_id)
+    def send(opcode_or_message, message=None):
+        wire = opcode_or_message if message is None else f"{opcode_or_message}\0{message}"
+        fields=wire.split('\0')
         if fields[0]=='62':
-            request_id=int(fields[2]);facts.requests.append((request_id,fields[3],fields[4]))
-            assert fields[3:] == ['All','$LEDGER','']
-            if facts.on_request is not None:facts.on_request(request_id)
-            else:
-                client.accountSummary(request_id,'SYNTHETIC_TEST','CashBalance','123.45',facts.currency)
-                client.accountSummary(request_id,'SYNTHETIC_TEST','AccruedCash','0',facts.currency)
-                client.accountSummaryEnd(request_id)
+            assert fields[5:] == ['']
+            requested(int(fields[2]), fields[3], fields[4])
         elif fields[0]=='63':
-            request_id=int(fields[2]);facts.cancels.append(request_id)
-            if facts.on_cancel is not None:facts.on_cancel(request_id)
+            cancelled(int(fields[2]))
         else:pytest.fail('Unexpected native SDK message '+fields[0])
+    if hasattr(client, 'sendMsgProtoBuf'):
+        from ibapi.common import PROTOBUF_MSG_ID
+        from ibapi.message import OUT
+        from ibapi.protobuf.AccountSummaryRequest_pb2 import AccountSummaryRequest
+        from ibapi.protobuf.CancelAccountSummary_pb2 import CancelAccountSummary
+
+        def send_protobuf(opcode, payload):
+            if opcode == OUT.REQ_ACCOUNT_SUMMARY + PROTOBUF_MSG_ID:
+                request = AccountSummaryRequest.FromString(payload)
+                requested(request.reqId, request.group, request.tags)
+            else:
+                assert opcode == OUT.CANCEL_ACCOUNT_SUMMARY + PROTOBUF_MSG_ID
+                cancelled(CancelAccountSummary.FromString(payload).reqId)
+        monkeypatch.setattr(client, 'sendMsgProtoBuf', send_protobuf)
     monkeypatch.setattr(client,'sendMsg',send)
     monkeypatch.setattr(client,'reqAccountSummary',lambda *args:_AUDITED_SDK_REQ_ACCOUNT_SUMMARY(client,*args))
     monkeypatch.setattr(client,'cancelAccountSummary',lambda *args:_AUDITED_SDK_CANCEL_ACCOUNT_SUMMARY(client,*args))
@@ -5336,10 +5571,9 @@ def positive_fee_native_source(h,monkeypatch,*,currency='USD',connected_native_s
 
 
 def positive_fee_callback(h,*,execution_id,amount,currency='USD'):
-    from ibapi.commission_report import CommissionReport
-    report=CommissionReport();report.execId=execution_id;report.commission=amount;report.currency=currency
-    h.native_client.commissionReport(report)
-    return report
+    from test_trade_lifecycle_engine import _deliver_native_fee_report
+
+    _deliver_native_fee_report(h.native_client, execution_id, amount, currency)
 
 
 def positive_fee_roundtrip_case(reassessment,monkeypatch,tmp_path,capsys,*,report_case='positive',currency='USD',account_currency='USD',
@@ -5641,7 +5875,7 @@ def test_native_positive_fee_reports_do_not_enroll_partial_roundtrip_or_unfinish
         quantity=1 if temporary_flat_partial_entry else 2
         h.life.clock.current+=timedelta(seconds=1)
         deliver_native_execution(h,native_id=71,execution_id='partial-fee-entry',side='BOT',quantity=quantity,
-            cumulative=quantity,price=10.53,average=10.53,contract_currency='USD',
+            cumulative=quantity,price=10.53,average=10.53,contract_currency='USD',account=h.native_account,
             timestamp=datetime(2026,10,20,13,35,42,tzinfo=timezone.utc))
         positive_fee_callback(h,execution_id='partial-fee-entry',amount=.01)
         h.facts[71]=dict(status='Submitted' if temporary_flat_partial_entry else 'Filled',
@@ -5655,7 +5889,7 @@ def test_native_positive_fee_reports_do_not_enroll_partial_roundtrip_or_unfinish
             DAILY_RISK_GOVERNOR_ENABLED=True,DAILY_RISK_INCLUDE_UNREALIZED=False,DAILY_RISK_MAX_LOSS_AMOUNT=.26))
         h.life.clock.current+=timedelta(seconds=1)
         deliver_native_execution(h,native_id=72,execution_id='partial-fee-stop',side='SLD',quantity=1,
-            cumulative=1,price=10.28,average=10.28,contract_currency='USD',
+            cumulative=1,price=10.28,average=10.28,contract_currency='USD',account=h.native_account,
             timestamp=datetime(2026,10,20,13,35,43,tzinfo=timezone.utc))
         positive_fee_callback(h,execution_id='partial-fee-stop',amount=.02)
         h.facts[72]=dict(status='Filled',filled=1,remaining=0,avgFillPrice=10.28,

@@ -1,11 +1,13 @@
 """Labelled offline acquisition contracts, not observed trading evidence."""
+from concurrent.futures import wait
 from dataclasses import replace
 from types import SimpleNamespace
 import threading
+import time
 import pytest
 
 from test_ross_operational_issuer_news import offline, CANDIDATE, entry, service
-from src.news import news_fetcher
+from src.news import batch_rss_adapter, news_fetcher, rss_batch_runtime
 from src.news.news_intelligence_contract import NewsCandidate
 from src.scanner import scanner_runner as ross
 from src.strategies.ross_momentum.policy.catalyst_policy import assess_catalyst
@@ -77,24 +79,63 @@ def test_successful_peer_query_does_not_certify_failed_issuer_route(monkeypatch,
 
 
 @pytest.mark.parametrize('late_query',[False,True])
-def test_deadline_keeps_completed_evidence_and_excludes_late_evidence(monkeypatch,tmp_path,late_query):
-    gate=threading.Event();calls=[]
-    def feed(url,timeout):
-        calls.append(url)
-        query='news.google.com' in url
-        if not query or late_query:gate.wait(2)
-        return SimpleNamespace(version="rss20", bozo=False, feed={},entries=[entry('JPM reports earnings beat',60)] if query else [])
-    monkeypatch.setattr(news_fetcher,'_fetch_feed',feed);monkeypatch.setattr(news_fetcher,'feedparser',object())
-    svc=service(tmp_path);policy=replace(ross._ross_retrieval_policy(refresh_mode='bounded_refresh',network_allowed=True),total_budget_seconds=.2,tier_budgets={'fast':.13,'extended':.07})
+def test_deadline_keeps_completed_evidence_and_excludes_late_evidence(monkeypatch, tmp_path, late_query):
+    gate = threading.Event()
+    query_started = threading.Event()
+    peer_started = threading.Event()
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    for module in (batch_rss_adapter, news_fetcher, rss_batch_runtime):
+        monkeypatch.setattr(module, 'time', clock)
+
+    def feed(url, timeout):
+        query = 'news.google.com' in url
+        (query_started if query else peer_started).set()
+        if not query or late_query:
+            gate.wait()
+        return SimpleNamespace(version='rss20', bozo=False, feed={},
+                               entries=[entry('JPM reports earnings beat', 60)] if query else [])
+
+    svc = service(tmp_path)
+    lifecycle = svc.retrieval_provider._lifecycle
+    register = lifecycle.register_future
+    query_future = None
+
+    def register_future(index, future):
+        nonlocal query_future
+        register(index, future)
+        if 'news.google.com' in lifecycle.snapshot()['sources'][index]['source_id']:
+            query_future = future
+
+    def advance_on_blocked_workers(futures, *, timeout, return_when):
+        nonlocal now
+        if not late_query and query_future in futures:
+            query_future.result(timeout=5)
+        else:
+            # Expire the production deadline only after a blocked worker starts.
+            # The early query has already been processed when it leaves pending.
+            started = query_started if late_query else peer_started
+            assert started.wait(5)
+            now += 0.15
+        return wait(futures, timeout=0, return_when=return_when)
+
+    monkeypatch.setattr(lifecycle, 'register_future', register_future)
+    monkeypatch.setattr(news_fetcher, 'wait', advance_on_blocked_workers)
+    monkeypatch.setattr(news_fetcher, '_fetch_feed', feed)
+    monkeypatch.setattr(news_fetcher, 'feedparser', object())
+    policy = replace(ross._ross_retrieval_policy(refresh_mode='bounded_refresh', network_allowed=True),
+                     total_budget_seconds=.2, tier_budgets={'fast': .13, 'extended': .07})
     try:
-        result=svc.get_news((CANDIDATE,),ross._ross_news_request(),policy);ctx=context(result)
+        result = svc.get_news((CANDIDATE,), ross._ross_news_request(), policy)
+        ctx = context(result)
         assert ctx['ross_catalyst_valid'] is (not late_query)
         assert ctx['acquisition_available'] is (not late_query)
         assert ctx['coverage_deadline_exhausted'] and result.diagnostics.budget_exhausted
         assert not ctx['source_coverage_complete']
-        assert not svc.retrieval_provider._lifecycle.snapshot()['cleanup_complete']
+        assert not lifecycle.snapshot()['cleanup_complete']
     finally:
-        gate.set();assert svc.retrieval_provider._lifecycle.wait_for_cleanup(2)['cleanup_complete']
+        gate.set()
+        assert lifecycle.wait_for_cleanup(5)['cleanup_complete']
     assert context(result)['ross_catalyst_valid'] is (not late_query)
 
 

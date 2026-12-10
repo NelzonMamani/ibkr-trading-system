@@ -280,12 +280,20 @@ def abcd_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=False
         h.streams[stream][-3]=replace(h.streams[stream][-3],low=float('nan'))
     elif market_fault.startswith('malformed_'):
         h.streams[stream][-3]=replace(h.streams[stream][-3],low=12.)
+    elif market_fault=='gapped_swing_source':
+        del h.streams['1m'][-6]
+    elif market_fault=='older_gap_source':
+        del h.streams['1m'][-30]
     elif market_fault in {'touch_execution','below_execution','invalidated_execution'}:
         close={'touch_execution':11.,'below_execution':10.99,'invalidated_execution':10.35}[market_fault]
         h.streams['10s'][-1]=replace(h.streams['10s'][-1],low=min(10.9,close),close=close)
-    elif market_fault in {'forming_witness_source','delayed_witness_source','witness_boundary_source'}:
-        seconds=49 if market_fault=='witness_boundary_source' else 9
-        h.streams['1m'][-2]=replace(h.streams['1m'][-2],timestamp=h.life.clock.current-timedelta(seconds=seconds))
+    elif market_fault=='witness_boundary_source':
+        # The second cycle observes the C witness just as its minute closes.
+        data=h.streams['1m']
+        delta=h.life.clock.current-timedelta(seconds=49)-data[-2].timestamp
+        h.streams['1m']=[replace(bar,timestamp=bar.timestamp+delta) for bar in data]
+    elif market_fault in {'forming_witness_source','delayed_witness_source'}:
+        h.streams['1m'][-2]=replace(h.streams['1m'][-2],timestamp=h.life.clock.current-timedelta(seconds=9))
         h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=h.life.clock.current+timedelta(seconds=1))
     for row in h.rows.values():
         gap=(11.02/9.8-1)*100
@@ -309,11 +317,12 @@ def abcd_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=False
     return h
 
 
-@pytest.mark.parametrize('position_case',['complete_empty','complete_matched'])
-def test_joined_abcd_real_news_focus_artifact_and_risk(reassessment,monkeypatch,tmp_path,capsys,position_case):
+@pytest.mark.parametrize(('position_case','market_fault'),[
+    ('complete_empty','none'),('complete_matched','none'),('complete_empty','older_gap_source')])
+def test_joined_abcd_real_news_focus_artifact_and_risk(reassessment,monkeypatch,tmp_path,capsys,position_case,market_fault):
     from copy import deepcopy
     from src.scanner import scanner_runner as ross
-    h=abcd_joined(reassessment,monkeypatch,tmp_path,position_case=position_case)
+    h=abcd_joined(reassessment,monkeypatch,tmp_path,position_case=position_case,market_fault=market_fault)
     out=cycles(h,capsys)
     raw=[i for batch in h.batches for i in batch]
     assert len(raw)==len(h.artifacts)==len(h.evaluated)==1,out
@@ -328,7 +337,8 @@ def test_joined_abcd_real_news_focus_artifact_and_risk(reassessment,monkeypatch,
     assert selected.setup_id=='P_ABCD' and selected.detected and index>0
     assert (intent.entry_price,intent.stop_loss_price,intent.invalidation_level)==(11.,10.35,10.35)
     assert (selected.anchor_a_price,selected.anchor_b_price,selected.anchor_c_price)==(9.9,11.,10.35)
-    assert (selected.anchor_a_index,selected.anchor_b_index,selected.anchor_c_index)==(43,45,47)
+    offset=1 if market_fault=='older_gap_source' else 0
+    assert (selected.anchor_a_index,selected.anchor_b_index,selected.anchor_c_index)==(43-offset,45-offset,47-offset)
     for key in FACTS:assert intent.setup_metadata[key]==getattr(selected,key)
     assert intent.setup_metadata['d_projection']==pytest.approx(11.45)
     assert intent.take_profit_price is None and intent.target_model==selected.target_suggestion
@@ -374,7 +384,8 @@ def test_joined_abcd_news_isolation(reassessment,monkeypatch,tmp_path,capsys,new
 
 @pytest.mark.parametrize('market_fault',['touch_execution','below_execution','invalidated_execution',
     'missing_source','stale_source','future_source','nan_source','malformed_source','forming_witness_source',
-    'missing_execution','stale_execution','future_execution','nan_execution','malformed_execution'])
+    'missing_execution','stale_execution','future_execution','nan_execution','malformed_execution',
+    'gapped_swing_source'])
 def test_joined_abcd_market_authority_rejects(reassessment,monkeypatch,tmp_path,capsys,market_fault):
     h=abcd_joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
     out=cycles(h,capsys)
@@ -401,6 +412,9 @@ def test_joined_abcd_market_authority_rejects(reassessment,monkeypatch,tmp_path,
     if market_fault=='forming_witness_source':
         result=next(r for r in h.registry_batches[-1][1] if r.setup_id=='P_ABCD')
         assert not result.detected and result.rejection_reason=='NO_COMPLETED_SWING_SEQUENCE'
+    if market_fault=='gapped_swing_source':
+        result=next(r for r in h.registry_batches[-1][1] if r.setup_id=='P_ABCD')
+        assert not result.detected and result.rejection_reason=='GAPPED_SWING_STRUCTURE'
     no_effects(h)
 
 

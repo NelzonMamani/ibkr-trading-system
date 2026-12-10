@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from math import isfinite
 
+from src.strategies.common.patterns.pullback_utils import has_contiguous_candle_history
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs, _timeframe_provenance
 from src.strategies.ross_momentum.patterns.pattern_types import Direction, PatternFamily, PatternResult
@@ -62,6 +63,8 @@ def detect_flat_top_breakout(inputs: PatternInputs) -> PatternResult:
             PatternInputPolicy.from_policy_v2(), symbol=inputs.symbol, now_utc=clock)
         if status != "PRESENT":
             return reject("completed_source_" + status.lower())
+        if not has_contiguous_candle_history(candles[-5:-1], seconds):
+            return reject("gapped_flat_top_structure")
 
     spread = _safe_float(inputs.liquidity_context.spread)
     if spread is not None and spread < 0:

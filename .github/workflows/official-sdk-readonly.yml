@@ -9,7 +9,9 @@ on:
       - 'src/adapters/data/historical_data_provider.py'
       - 'src/core/engines/trade_lifecycle_engine.py'
       - 'src/execution/execution_engine.py'
+      - 'src/domain/quote_freshness.py'
       - 'src/domain/volume_evidence.py'
+      - 'src/strategies/ross_momentum_strategy_v1.py'
       - 'src/strategies/statistical_intraday_momentum/signal_engine/features.py'
       - 'scripts/certification/*official_sdk*'
       - 'scripts/certification/*quote_transport*'
@@ -24,13 +26,15 @@ on:
       - 'tests/test_completed_daily_volume.py'
       - 'tests/test_benchmark_capture_profile.py'
       - 'tests/test_benchmark_completed_opening_history.py'
+      - 'tests/test_quote_future_admission.py'
       - 'tests/strategies/statistical_intraday_momentum/test_benchmark_volume_companion_context.py'
       - 'tests/test_official_sdk*'
 
 jobs:
   official-sdk-readonly-windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    # Windows setup plus the full native suite can exceed twenty minutes.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -62,8 +66,41 @@ jobs:
           & $receipt.python -m pytest -q tests\test_official_sdk_environment.py `
               tests\test_official_sdk_profile_and_guards.py tests\test_official_sdk_native_compat.py `
               tests\test_official_sdk_transport_compat.py tests\test_official_sdk_paper_orders.py `
+              tests\test_quote_future_admission.py `
               tests\test_quote_transport_operator.py::test_exact_live_volume_retries_only_a_stale_completed_quote `
               tests\test_official_sdk_commission_presence.py tests\test_official_sdk_paper_lifecycle.py `
+              tests\test_native_stop_price_prerequisite.py::test_official_sdk_refuses_legacy_joined_stop_fixture_before_transport `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_bootstrap_packet_certificate_denies_unprovided_bytes `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_bootstrap_rejects_unproved_initial_state `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_bootstrap_closes_retained_connection_after_sdk_reset `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_cleanup_attempts_both_retained_joins_after_one_failure `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_temporary_wrappers_deny_foreign_reentry_and_mutation `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_startup_failure_releases_workers_and_restores_denies `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_bootstrap_preserves_real_scope_and_retained_reset_cleanup `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_observed_scope_loss_cannot_rearm `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_151_history_preserves_original_packet_and_owning_source `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_151_ledger_uses_real_request_end_and_cleanup `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_first_sdk_fee_delivery_keeps_actual_raw_zero_support_boundary `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_currency_read_requires_exact_owned_sdk_packet `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_currency_cancel_requires_retired_end_complete_owner `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_callback_requires_exact_cached_execution `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledger_owner `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_paper_history_boundary_uses_owned_sdk_request_and_original_bars `
+              tests\test_native_stop_price_prerequisite.py::test_controlled_paper_cash_spend_and_final_limit_refuse_without_native_entry `
+              tests\test_native_stop_price_prerequisite.py::test_actual_core_cold_restart_inspects_committed_accounting_without_native_adoption `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_pmh_first_sdk_zero_and_positive_fees_reach_real_consumption `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_pmh_protective_fill_reaches_canonical_daily_loss_veto `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_pmh_positive_fees_reach_actual_core_net_veto `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_gate `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reservations `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_native_paper_graceful_shutdown_preserves_accounted_owned_position `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fill `
+              tests\test_native_stop_price_prerequisite.py::test_ordinary_paper_micro_abcd_native_lifecycle `
+              tests\test_native_stop_price_prerequisite.py::test_pristine_fresh_process_first_cycle_reaches_actual_readonly_risk `
+              tests\test_native_stop_price_prerequisite.py::test_full_core_no_retained_native_state_preserves_real_startup_control `
+              tests\test_native_stop_price_prerequisite.py::test_full_core_child_failure_and_timeout_are_owned_and_reaped `
+              tests\test_native_stop_price_prerequisite.py::test_native_canonical_commit_progress_interruption_retains_cold_quarantine `
+              tests\test_native_stop_price_prerequisite.py::test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_evidence `
               tests\test_official_sdk_local_fee_settlement.py `
               tests\test_completed_daily_volume.py `
               tests\test_benchmark_capture_profile.py tests\test_benchmark_completed_opening_history.py `

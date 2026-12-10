@@ -3094,7 +3094,9 @@ class ExecutionEngine:
             self.paper_entry_capital_required
             and request.setup_family_id in (
                 "ABCD", "MICRO_PULLBACK", "HOD_BREAK", "FIRST_PULLBACK", "KEY_LEVEL_BREAK",
-                "OPENING_RANGE_BREAKOUT",
+                "OPENING_RANGE_BREAKOUT", "OPENING_DRIVE", "CONSOLIDATION_BREAKOUT", "FLAT_TOP_BREAKOUT",
+                "CUP_HANDLE", "EMA_PULLBACK", "VWAP_PULLBACK", "TREND_CONTINUATION_STAIR_STEP",
+                "PREMARKET_HIGH_BREAK", "BULL_FLAG", "VWAP_RECLAIM_CONTINUATION",
             )
             and request.quantity == 1
             and not request.relationship_context
@@ -4285,7 +4287,7 @@ class ExecutionEngine:
             return self._request_selected_unit_exit(order_id, failure, decision=decision,
                 authorization_guard=authorization_guard)
         profit = failure.get("profile") == STANDALONE_ONE_SHARE_PROFIT_PROFILE
-        if profit and (self.run_mode != RunMode.PAPER or not callable(authorization_guard)):
+        if self.run_mode != RunMode.PAPER or not callable(authorization_guard):
             return False
         expected_profile = (selected_one_share_profit_profile(parent["request"]) if profit
             else selected_completed_failure_profile(parent["request"]))
@@ -4299,6 +4301,8 @@ class ExecutionEngine:
         life = self.post_fill_lifecycle.get_trade(order_id)
         if life is None or life.filled_qty != decision.max_position_size or life.filled_qty <= 0:
             return False
+        retained_quantity = life.filled_qty
+        retained_fill_price, retained_stop_price = life.avg_fill_price, life.selected_stop_price
         if profit:
             basis = standalone_one_share_profit_basis(parent, life.avg_fill_price)
             if (life.filled_qty != 1 or not basis
@@ -4321,6 +4325,8 @@ class ExecutionEngine:
         if (self._pmh_working_close(parent, child, life, inventory) != "STP"
                 or not self.post_fill_lifecycle.assess_trade_stop_protection(order_id)["protected"]):
             return False
+        retained_stop_filled = child["filled"]
+        retained_stop_remaining = child["requested"] - retained_stop_filled
         self._validate_native_binding(order_id, parent, {})
         self._validate_native_binding(child_id, child, {})
         # Persist the exact selected occurrence, authorization and native total
@@ -4335,26 +4341,63 @@ class ExecutionEngine:
         try:
             self._validate_native_binding(order_id, parent, {})
             self._validate_native_binding(child_id, child, {})
-            final_binding = {}
-            if profit:
-                retained_latch = deepcopy(parent["pmh_failure_exit"])
-                retained_request = deepcopy(parent["request"])
-                def final_guard(now):
-                    self._validate_native_binding(order_id, parent, {})
-                    self._validate_native_binding(child_id, child, {})
-                    return bool(self.run_mode == RunMode.PAPER and life.filled_qty == 1
-                        and life.avg_fill_price == basis[0] and life.selected_stop_price == basis[1]
+            retained_latch = deepcopy(parent["pmh_failure_exit"])
+            retained_request = deepcopy(parent["request"])
+
+            def final_guard(now):
+                self._validate_native_binding(order_id, parent, {})
+                if not (self.run_mode == RunMode.PAPER and life.filled_qty == retained_quantity
+                        and life.avg_fill_price == retained_fill_price and life.selected_stop_price == retained_stop_price
                         and life.preserve_selected_protection and life.target is None
                         and parent["request"] == retained_request and not child.get("terminal")
+                        and child["filled"] == retained_stop_filled
                         and not parent.get("quarantine") and not parent.get("cached_update_in_progress")
                         and not child.get("cached_update_in_progress")
-                        and parent.get("pmh_failure_exit") == retained_latch and authorization_guard(now))
-                final_binding["authorization_guard"] = final_guard
+                        and parent.get("pmh_failure_exit") == retained_latch and authorization_guard(now)):
+                    return False
+                # A callback can contradict the working inventory before it reaches accounting.
+                client = self._native_callback_client()
+                stop_id = int(child["broker_order_id"])
+                facts = client.cached_order_status(stop_id)
+                self._validate_native_binding(child_id, child, facts)
+                if "native_account_scope_generation" in parent:
+                    epoch = parent["native_connection_epoch"]
+                    generation = parent["native_account_scope_generation"]
+                    if (facts.get("status_connection_epoch", epoch) != epoch
+                            or facts.get("status_account_generation", generation) != generation):
+                        return False
+                # Execution callbacks and order status can arrive independently.
+                executions = client.cached_native_executions(stop_id)
+                self._require_execution_permanent_id_match(child, executions)
+                self._require_execution_account_scope_match(parent, client, executions)
+                expected_execution = (stop_id, parent["account"], client.client_id,
+                    client._position_connection_epoch, parent["security_id"], parent["symbol"], "SLD")
+                accounted = 0
+                for execution in executions:
+                    shares, cumulative = execution["shares"], execution["cumQty"]
+                    if ((execution["orderId"], execution["account"], execution["clientId"],
+                         execution["connection_epoch"], execution["conId"], execution["symbol"], execution["side"])
+                            != expected_execution or execution["timestamp_utc"] > now
+                            or cumulative != int(cumulative) or cumulative - shares != accounted
+                            or cumulative > retained_stop_filled):
+                        return False
+                    accounted = int(cumulative)
+                status = facts.get("status")
+                return (
+                    not facts.get("broker_error_code")
+                    and (not status or str(status).upper() in {"SUBMITTED", "PRESUBMITTED"})
+                    and ("filled" not in facts or self._unit_quantity_matches(facts["filled"], retained_stop_filled))
+                    and ("remaining" not in facts or self._unit_quantity_matches(facts["remaining"], retained_stop_remaining))
+                    and facts.get("clientId", client.client_id) == client.client_id
+                    and facts.get("status_client_id", client.client_id) == client.client_id
+                    and str(facts.get("status_parent_id", parent["broker_order_id"])) == str(parent["broker_order_id"])
+                )
+
             self._provider.convert_selected_stop_to_market(broker_order_id=child["broker_order_id"],
                 parent_order_id=parent["broker_order_id"], symbol=parent["symbol"],
                 con_id=parent["security_id"], total_quantity=child["requested"],
                 trade_id=life.trade_id, stop_price=life.selected_stop_price, expected_client=self._native_scope[1],
-                scope_as_of=self._native_scope[2], **final_binding)
+                scope_as_of=self._native_scope[2], authorization_guard=final_guard)
         except Exception as exc:
             parent["pmh_failure_exit"]["dispatch_error"] = type(exc).__name__
         # Return values are never broker confirmation. Independently read the
@@ -5759,7 +5802,17 @@ class ExecutionEngine:
             return False, "PAPER_RELEASE_SHUTDOWN_ENTRY_ID_UNAVAILABLE"
         native_id = int(native_id)
         client = self._native_callback_client()
-        positions = read_positions()
+        external_inventory = release.external_inventory
+
+        def read_managed_positions():
+            revision = release.position_revision if external_inventory is not None else None
+            observed = read_positions()
+            if external_inventory is None:
+                return observed, True, revision
+            managed, matches = external_inventory.partition(observed)
+            return managed, matches, revision
+
+        positions, external_matches, revision = read_managed_positions()
         if positions.status != "COMPLETE" or positions.account != entry["account"]:
             return False, "PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE"
         self._validate_native_binding(root_id, entry, {})
@@ -5806,13 +5859,24 @@ class ExecutionEngine:
             canonical = self._trade_lifecycle_engine.get_trade(root_id)
             inventory = self._pmh_complete_inventory()
             self._validate_native_binding(root_id, entry, {})
+
+            def recheck_entry_callbacks():
+                current = client.cached_order_status(native_id)
+                if (current != facts or isinstance(current.get("filled"), bool)
+                        or client.cached_native_executions(native_id) != executions):
+                    raise RuntimeError("PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY")
+
             if (life is not None and life.filled_qty == 0 and canonical is not None
                     and canonical.quantity_open == 0 and canonical.quantity_closed == 1
                     and not positions and not inventory and not self.trade_registry.snapshot()):
+                inventory_guard = release.shutdown_inventory_guard(client, positions, external_matches, revision)
+
                 def finalize_closed():
                     self._validate_native_binding(root_id, entry, {})
+                    recheck_entry_callbacks()
                     if self._provider.cached_open_orders(client):
                         raise RuntimeError("PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED")
+                    inventory_guard()
 
                 self._paper_shutdown_finalize = (client, finalize_closed)
                 return True, "PAPER_RELEASE_SHUTDOWN_FILL_CLOSED"
@@ -5825,22 +5889,29 @@ class ExecutionEngine:
                         and row.metadata.get("client_id") == entry["native_client_id"]):
                     stop_id = int(child["broker_order_id"])
                     observed_status = client.cached_order_status(stop_id)
+                    observed_quantities = (observed_status.get("filled"), observed_status.get("remaining"))
                     if (client.cached_native_executions(stop_id) or (observed_status
                             and (str(observed_status.get("status") or "").upper() not in {"SUBMITTED", "PRESUBMITTED"}
-                                 or observed_status.get("filled") != 0
+                                 or any(isinstance(quantity, bool) for quantity in observed_quantities)
+                                 or observed_quantities != (0, 1)
                                  or observed_status.get("status_client_id") != entry["native_client_id"]
                                  or observed_status.get("status_parent_id") != native_id
                                  or observed_status.get("status_connection_epoch") != entry["native_connection_epoch"]
                                  or observed_status.get("status_account_generation") != entry["native_account_scope_generation"]))):
                         return False, "PAPER_RELEASE_SHUTDOWN_PROTECTION_UNCONFIRMED"
 
+                    inventory_guard = release.shutdown_inventory_guard(
+                        client, positions, external_matches, revision, owned_stop=row)
+
                     def finalize_protected():
                         with client._lock:
                             self._validate_native_binding(root_id, entry, {})
+                            recheck_entry_callbacks()
                             if (client.cached_order_status(stop_id) != observed_status
                                     or client.cached_native_executions(stop_id)
                                     or self._provider.cached_open_orders(client) != inventory):
                                 raise RuntimeError("PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED")
+                            inventory_guard()
 
                     self._paper_shutdown_finalize = (client, finalize_protected)
                     return True, "PAPER_RELEASE_SHUTDOWN_FILL_PROTECTED"
@@ -5852,7 +5923,7 @@ class ExecutionEngine:
         if status in {"CANCELLED", "CANCELED", "APICANCELLED"}:
             history = client.execution_snapshot(account=entry["account"], order_id=native_id,
                 con_id=entry["security_id"], symbol=entry["symbol"], side="BUY")
-            positions = read_positions()
+            positions, external_matches, revision = read_managed_positions()
             if (history.status != "COMPLETE" or history.rows or inventory or positions
                     or history.account != entry["account"] or history.con_id != entry["security_id"]
                     or history.order_id != native_id or history.symbol != entry["symbol"] or history.side != "BUY"
@@ -5862,6 +5933,8 @@ class ExecutionEngine:
                     or positions.status != "COMPLETE" or positions.account != entry["account"]
                     or self._pmh_complete_inventory()):
                 return False, "PAPER_RELEASE_SHUTDOWN_CANCELLATION_UNCONFIRMED"
+            inventory_guard = release.shutdown_inventory_guard(client, positions, external_matches, revision)
+
             def finalize_cancelled():
                 with client._lock:
                     self._validate_native_binding(root_id, entry, facts)
@@ -5871,6 +5944,7 @@ class ExecutionEngine:
                             or client.cached_order_status(native_id) != facts or client.cached_native_executions(native_id)
                             or self._provider.cached_open_orders(client)):
                         raise RuntimeError("PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY")
+                    inventory_guard()
                     self.collect_relationship_updates(result_processor=result_processor,
                         shutdown_entry=(root_id, {**facts, "status": "CANCELLED"}))
 

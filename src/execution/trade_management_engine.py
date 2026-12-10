@@ -186,16 +186,20 @@ class TradeManagementEngine:
         """Compose a relationship; active registry may also admit native standalone proof."""
         from dataclasses import replace
         from src.setup_engine.setup_families.micro_pullback import MicroPullbackPattern
+        from src.strategies.common.patterns.pullback_utils import has_contiguous_candle_history
         from src.strategies.ross_momentum.patterns.setup_fidelity import blocking_input_reason
         from src.strategies.ross_momentum.strategy_policy import BULL_FLAG_MICRO_MANAGEMENT_PROFILE
         if not security_id:
             return pattern._rejected("relationship_security_unavailable", inputs)
         from src.core.engines.execution_mode_engine import ExecutionModeEngine
-        block = ExecutionModeEngine().ross_exposure_block_reason(session_label=inputs.session_label,
+        session = str(inputs.session_label or "").upper()
+        # Core reports these phases separately, but they share Ross's early-session scope.
+        if session in {"OPENING_0_30", "MORNING"}:
+            session = "RTH_OPEN"
+        block = ExecutionModeEngine().ross_exposure_block_reason(session_label=session,
             rvol=inputs.liquidity_context.rvol, spread=inputs.liquidity_context.spread)
         if block:
             return pattern._rejected(block, inputs)
-        session = str(inputs.session_label or "").upper()
         key = f"RossMomentumStrategyV1:{security_id}"
         primary = inputs.primary_timeframe
         refinement = inputs.execution_refinement_timeframe
@@ -219,15 +223,27 @@ class TradeManagementEngine:
             if not width or any(not isinstance(c.timestamp, datetime) or not c.timestamp.tzinfo for c in candles):
                 return []
             return [c for c in candles if c.timestamp.timestamp() + width <= clock.timestamp()]
+
         native_inputs = inputs
         streams = {tf: closed_stream(list(rows), tf) for tf, rows in inputs.timeframe_candles.items()}
         inputs = replace(inputs, candles=closed_stream(inputs.candles, primary), timeframe_candles=streams)
+
+        def contiguous_parent_structure(origin, completed):
+            retained = [c for c in inputs.candles if origin <= c.timestamp.isoformat() <= completed]
+            return (bool(retained) and retained[0].timestamp.isoformat() == origin
+                    and retained[-1].timestamp.isoformat() == completed
+                    and has_contiguous_candle_history(retained, seconds[primary]))
+
         parent = self._parents.get(key)
         if (session not in {"PRE", "RTH_OPEN", "RTH_MID", "RTH_LATE"}
                 or inputs.timeframe_provenance.get(primary) != "PRESENT"
                 or not closed(inputs.candles, primary)):
             return pattern._rejected("parent_input_unavailable", inputs)
         formation = pattern.evaluate_formation(inputs)
+        if formation.detected and not contiguous_parent_structure(
+                formation.setup_metadata["origin_timestamp"].isoformat(),
+                formation.setup_metadata["structure_completed_timestamp"].isoformat()):
+            formation = pattern._rejected("gapped_flag_structure", inputs)
         if parent:
             timestamps = {c.timestamp.isoformat() for c in inputs.candles}
             if (parent["symbol"] != inputs.symbol or parent["origin_timestamp"] not in timestamps or parent["session"] != session
@@ -239,6 +255,9 @@ class TradeManagementEngine:
                     parent = None
                 else:
                     return pattern._rejected("parent_invalidated_or_expired", inputs)
+            elif (parent["structure_timeframe"] != primary or not contiguous_parent_structure(
+                    parent["origin_timestamp"], parent["completed_timestamp"])):
+                return pattern._rejected("parent_structure_gap", inputs)
         if parent is None and formation.detected:
             metadata = formation.setup_metadata
             origin = metadata["origin_timestamp"].isoformat()

@@ -39,7 +39,7 @@ def local_component(isolated_runtime_schema, native_execution_client, monkeypatc
         PERSISTENCE_SQLITE_PATH=str(isolated_runtime_schema), PERSIST_FLUSH_EACH_CYCLE=True))
     opened = []
 
-    def create(*, enrolled=True, client=None):
+    def create(*, enrolled=True, client=None, account=ACCOUNT):
         client = client or native_execution_client
         storage = StorageEngine(**({"local_cooldown_mode": "PAPER"} if enrolled else {}))
         opened.append(storage)
@@ -61,9 +61,9 @@ def local_component(isolated_runtime_schema, native_execution_client, monkeypatc
         engine.daily_risk_governor = DailyRiskGovernor(storage_engine=storage,
             trade_lifecycle_engine=lifecycle, provider=provider)
         if enrolled:
-            engine.enable_p02_local_cooldown(account=ACCOUNT, client=client)
+            engine.enable_p02_local_cooldown(account=account, client=client)
         return NS(engine=engine, lifecycle=lifecycle, storage=storage,
-            client=client, manager=manager, identity=_p02_cooldown_identity())
+            client=client, manager=manager, identity=_p02_cooldown_identity(), account=account)
 
     def close(h):
         h.storage.shutdown()

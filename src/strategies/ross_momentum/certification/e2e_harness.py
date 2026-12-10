@@ -557,7 +557,8 @@ def _build_inputs(case: RossE2ECase) -> PatternInputs:
         "1m": _candles(rows, start=fresh_start),
         "5m": _candles(rows, start=fresh_start),
     }
-    if any(isinstance(pattern, (FlatTopBreakoutPattern, MicroPullbackPattern)) for pattern in case.patterns):
+    native_patterns = (FlatTopBreakoutPattern, MicroPullbackPattern, ParabolicExhaustionPattern)
+    if any(isinstance(pattern, native_patterns) for pattern in case.patterns):
         # These native detectors require complete underlying source structure.
         # The old fixtures labelled 10s-spaced bars as 1m/5m. Correct synthetic
         # timestamps, not production validation or downstream assertions.

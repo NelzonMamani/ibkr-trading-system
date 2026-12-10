@@ -275,6 +275,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 
 database_path, facts_path, report_path, fault = sys.argv[1:]
+progress_path = Path(report_path).with_name('child-progress.json')
 facts = json.loads(Path(facts_path).read_text(encoding='utf-8'))
 observe_pristine_cycle = bool(facts.get('observe_pristine_readonly_cycle')
                               or facts.get('observe_pristine_paper_cycle'))
@@ -290,9 +291,28 @@ report = {'pid': os.getpid(), 'parent_pid': os.getppid(), 'fault': fault,
           'external_provider_calls': [], 'external_history_calls': [],
           'availability_witness_calls': [],
           'stage': 'BOOTSTRAP'}
-# Establish the child/supervisor binding before importing the application.  A
-# killed child cannot write terminal evidence, so timeout evidence stays partial.
-Path(report_path).write_text(json.dumps(report), encoding='utf-8')
+def write_child_json(destination, payload):
+    destination = Path(destination)
+    staged = destination.with_suffix('.partial')
+    staged.write_text(json.dumps(payload, sort_keys=True, default=str), encoding='utf-8')
+    staged.replace(destination)
+
+def record_phase(stage, *, progress_only=False):
+    if not progress_only:
+        report['stage'] = stage
+    try:
+        write_child_json(progress_path, {
+            'pid': report['pid'], 'parent_pid': report['parent_pid'], 'stage': stage,
+        })
+    except OSError:
+        # Progress is diagnostic. The same constructor, cleanup and evidence
+        # assertions must run if the optional checkpoint cannot be saved.
+        pass
+
+# Publish a bounded checkpoint separately from the evidence that assertions use.
+# If supervision interrupts the child, the last completed write stays readable.
+write_child_json(report_path, report)
+record_phase('BOOTSTRAP')
 core = None
 client = None
 manager = None
@@ -853,11 +873,24 @@ def deliver_pristine_paper_fee_fact(*, client, core, plan, dispatches, raw, deli
         expected_client=client,core=core,plan=plan,dispatches=dispatches,
         raw=raw,delivered=delivered,now=now,first_sdk_source=first_sdk_source)
     if first_sdk_source is None:
-        from ibapi.commission_report import CommissionReport
-        commission = CommissionReport()
-        commission.execId,commission.commission,commission.currency = raw['execId'],raw['commission'],raw['currency']
+        from src.ibkr.sdk_profile import LEGACY_SDK_VERSION, require_supported_sdk
+
+        if require_supported_sdk() == LEGACY_SDK_VERSION:
+            from ibapi.commission_report import CommissionReport
+
+            report = CommissionReport()
+            report.commission = raw['commission']
+            callback = client.commissionReport
+        else:
+            from ibapi.commission_and_fees_report import CommissionAndFeesReport
+
+            report = CommissionAndFeesReport()
+            report.commissionAndFees = raw['commission']
+            callback = client.commissionAndFeesReport
+        report.execId = raw['execId']
+        report.currency = raw['currency']
         delivered.add(raw['execId'])
-        client.commissionReport(commission)
+        callback(report)
     else:
         delivered.add(raw['execId'])
         first_sdk_source.deliver_commission_frame(raw['execId'],raw['commission'],raw['currency'])
@@ -896,7 +929,8 @@ def validate_pristine_first_sdk_packet(payload, *, client_id, seen):
     if not seen:
         sdk = _FIRST_SDK_CONNECT.__globals__
         version = 'v%d..%d' % (sdk['MIN_CLIENT_VER'],sdk['MAX_CLIENT_VER'])
-        require(payload == b'API\0' + comm.make_msg(version), 'NEGOTIATION')
+        frame_initial = getattr(comm, 'make_initial_msg', comm.make_msg)
+        require(payload == b'API\0' + frame_initial(version), 'NEGOTIATION')
         opcode = 'API'
     else:
         size,body,rest = comm.read_msg(payload)
@@ -967,7 +1001,9 @@ def bootstrap_pristine_first_sdk(client, patcher, *, account, clock=None):
         and client._position_transport_available is False
         and client.msg_queue is client._commission_constructor_queue and client.msg_queue.empty()
         and not any(name in vars(client) for name in ('isConnected','serverVersion'))
-        and not client.connectionOptions and not client.optCapab
+        and ('connectionOptions' in vars(client) or 'connectOptions' in vars(client))
+        and not getattr(client, 'connectionOptions', None)
+        and not getattr(client, 'connectOptions', None) and not client.optCapab
         and client.market_data_type == 'LIVE', 'PRISTINE')
     owner_thread = threading.get_ident()
     original_queue = client.msg_queue
@@ -1253,6 +1289,7 @@ try:
     # This check runs before application imports/cache setup/constructor. The
     # startup guard also blocks native curl transfers, which socket patches do
     # not observe. Missing guard inheritance must fail before any acquisition.
+    record_phase('OFFLINE_GUARD')
     startup_guard = sys.modules.get('sitecustomize')
     guard_path = Path(getattr(startup_guard, '__file__', '')).resolve()
     if str(guard_path) != os.environ.get('COLD_CORE_EXPECTED_OFFLINE_GUARD'):
@@ -1297,6 +1334,7 @@ try:
                 or AsyncCurl.add_handle is not startup_guard._deny_native_transfer):
             raise ForbiddenExternalIO('COLD_CORE_NATIVE_CURL_GUARD_MISSING')
         report['offline_guard']['native_curl_checked'] = True
+    record_phase('APPLICATION_IMPORTS')
     from ibapi.client import EClient
     from ibapi.contract import Contract, ContractDetails
     from ibapi.order import Order
@@ -1317,6 +1355,7 @@ try:
     from src.strategies.common.candles.candle_types import Candle
     from src.strategies.ross_momentum.patterns import pattern_trace
 
+    record_phase('FIXTURE_PREPARATION')
     overrides = dict(RUN_MODE='PAPER', RUN_MODE_EFFECTIVE='PAPER',
         EXECUTION_ENABLED=True, RISK_PROFILE='SMALL',
         IBKR_READONLY_ENABLED=False, IBKR_ORDER_SUBMISSION_ENABLED=True,
@@ -1454,6 +1493,48 @@ try:
         client._managed_accounts = [account]
         client._managed_accounts_event.set()
         client.nextValidId(int(facts.get('next_order_id', 1000)))
+    if os.environ.get('ROSS_PAPER_RELEASE_ENABLED') == '1':
+        from decimal import Decimal
+        from ibapi.client import OUT
+        from ibapi.order_state import OrderState
+        from src.adapters.brokers.ibkr import open_order_observer
+
+        client.host = '127.0.0.1'
+        if observe_pristine_cycle:
+            open_order_observer.datetime = Clock
+        report['account_order_reads'] = []
+
+        def connect_observer(observer):
+            if (observer.host, observer.port, observer.client_id, observer.readonly_enabled) != ('127.0.0.1', 7497, 72, True):
+                raise ForbiddenExternalIO('UNSUPPLIED_DEDICATED_OBSERVER')
+            observer.setConnState(EClient.CONNECTED)
+            observer.conn = NS(isConnected=lambda: True)
+            observer.clientId, observer.serverVersion_ = observer.client_id, 180
+            observer._thread = NS(is_alive=lambda: True)
+            observer._position_transport_available = True
+            observer.managedAccounts(account)
+
+            def reply(code, *args):
+                if isinstance(code, str):
+                    code = int(code.split('\0', 1)[0])
+                if code != OUT.REQ_ALL_OPEN_ORDERS:
+                    raise ForbiddenExternalIO('UNSUPPLIED_DEDICATED_ORDER_REQUEST')
+                report['account_order_reads'].append(int(code))
+                if len(report['account_order_reads']) == facts.get('foreign_order_on_read'):
+                    contract = Contract()
+                    contract.symbol, contract.conId, contract.secType = 'TESTA', 71001, 'STK'
+                    order = Order()
+                    order.account, order.clientId, order.permId = account, 18, 91009
+                    order.action, order.orderType, order.totalQuantity = 'BUY', 'LMT', Decimal('1')
+                    state = OrderState()
+                    state.status = 'Submitted'
+                    observer.openOrder(19, contract, order, state)
+                observer.openOrderEnd()
+
+            observer.sendMsg = reply
+
+        open_order_observer.AccountOpenOrderObserver.connect = connect_observer
+        open_order_observer.AccountOpenOrderObserver.disconnect = lambda observer: observer.reset()
     positions = [NS(**row) for row in facts.get('positions', [])]
     def native_inventory(rows):
         result = []
@@ -2127,10 +2208,10 @@ try:
     if fault == 'timeout':
         # Supervision-only adversity at a controlled external setup boundary.
         # No startup/recovery/admission owner or constructor outcome is replaced.
-        report['stage'] = 'SUPERVISION_TIMEOUT_BEFORE_CORE_CONSTRUCTION'
-        Path(report_path).write_text(json.dumps(plain(report), default=str), encoding='utf-8')
+        record_phase('SUPERVISION_TIMEOUT_BEFORE_CORE_CONSTRUCTION')
+        write_child_json(report_path, plain(report))
         threading.Event().wait(30)
-    report['stage'] = 'CORE_CONSTRUCTION'
+    record_phase('CORE_CONSTRUCTION')
     # Invoke the ordinary constructor, including every actual startup owner.
     # If construction fails, process exit closes otherwise unreachable handles.
     try:
@@ -2232,7 +2313,7 @@ try:
             if index > 26:
                 raise ValueError('COLD_CORE_TOTAL_CYCLE_LIMIT_IS_TWENTY_SIX')
             active_cycle[0] = index
-            report['stage'] = 'CORE_CYCLE_' + str(index)
+            record_phase('CORE_CYCLE_' + str(index))
             cycle = {'index': index, 'scenario': scenario_name,
                      'scenario_cycle': scenario_cycle,
                      'cached_reads_before': len(report['cached_order_status_reads'])}
@@ -2375,7 +2456,7 @@ try:
         from decimal import Decimal
         from ibapi.execution import Execution
 
-        report['stage'] = 'CONTROLLED_PENDING_ENTRY_SHUTDOWN'
+        record_phase('CONTROLLED_PENDING_ENTRY_SHUTDOWN')
         case = facts['paper_pending_shutdown']
         entry, = report['synthetic_memory_dispatches']
         entry_id = entry['native_id']
@@ -2397,21 +2478,25 @@ try:
             orders.clear()
             client.orderStatus(entry_id, 'Cancelled', 0, 1, 0., entry_id, 0, 0., callback_client_id, '', 0.)
 
+        def entry_fill_status(avg_price):
+            client.orderStatus(entry_id, 'Filled', 1, 0, avg_price,
+                entry_id, 0, raw['execution']['price'], client_id, '', 0.)
+
         def deliver_fill(*, fill_status):
             orders.clear()
             positions[:] = [NS(symbol=raw['contract']['symbol'],position=1,
                 con_id=raw['contract']['conId'],avgCost=raw['execution']['price'],account=account)]
             client.execDetails(-1,fill_contract,execution)
             if fill_status:
-                client.orderStatus(entry_id,'Filled',1,0,raw['execution']['price'],
-                    entry_id,0,raw['execution']['price'],client_id,'',0.)
+                entry_fill_status(raw['execution']['price'])
 
         def memory_cancel(order_id):
             if (order_id != entry_id or shutdown['cancel_calls']
                     or not native_namespace(database_snapshot())['orders'][root]['shutdown_cancel_sent']):
                 raise ForbiddenExternalIO('UNOWNED_OR_REPEATED_SYNTHETIC_SHUTDOWN_CANCEL')
             shutdown['cancel_calls'].append(order_id)
-            if case in {'fill_during_cancel', 'amended_stop_at_disconnect'}:
+            if case in {'fill_during_cancel', 'amended_stop_at_disconnect', 'stop_remaining_conflict',
+                        'entry_fill_status_changed_at_disconnect'}:
                 deliver_fill(fill_status=True)
             elif case == 'wrong_client_cancel':
                 cancelled(callback_client_id=client_id + 1)
@@ -2423,6 +2508,26 @@ try:
                     pending_shutdown_history.append((fill_contract,execution))
 
         client.cancelOrder = memory_cancel
+        if case == 'stop_remaining_conflict':
+            actual_inventory = core.execution_engine._pmh_complete_inventory
+            shutdown['stop_remaining_callbacks'] = []
+
+            def working_stop_status(remaining):
+                working_stop, = orders
+                assert working_stop.order.parentId == entry_id and working_stop.order.orderType == 'STP'
+                shutdown['stop_remaining_callbacks'].append(remaining)
+                client.orderStatus(working_stop.orderId, 'Submitted', 0, remaining, 0.,
+                    working_stop.order.permId, entry_id, 0., client_id, '', 0.)
+
+            def observe_stop_remaining():
+                inventory = actual_inventory()
+                retained = core.execution_engine._native_orders[root]
+                if (len(inventory) == 1 and inventory[0].order_type == 'STP'
+                        and retained.get('protection_confirmed') and not shutdown['stop_remaining_callbacks']):
+                    working_stop_status(0)
+                return inventory
+
+            core.execution_engine._pmh_complete_inventory = observe_stop_remaining
         if case == 'amended_entry_before_cancel':
             actual_inventory = core.execution_engine._pmh_complete_inventory
             entry_amended = []
@@ -2459,7 +2564,10 @@ try:
                         raise ForbiddenExternalIO('SYNTHETIC_CALLBACK_PUBLICATION_TIMEOUT')
                 return ensure_registry()
             client._ensure_order_state_registry = pause_execution_publication
-        if case in {'late_fill_at_disconnect', 'callback_inflight_at_disconnect', 'amended_stop_at_disconnect'}:
+        if case == 'entry_fill_status_changed_at_disconnect':
+            shutdown['entry_fill_status_updates'] = []
+        if case in {'late_fill_at_disconnect', 'callback_inflight_at_disconnect', 'amended_stop_at_disconnect',
+                    'entry_fill_status_changed_at_disconnect'}:
             actual_disconnect = client.disconnect
             late_delivered = []
             def observe_final_shutdown(**kwargs):
@@ -2475,11 +2583,35 @@ try:
                         amended = copy.deepcopy(working_stop.order)
                         amended.auxPrice += 0.01
                         client.openOrder(working_stop.orderId, working_stop.contract, amended, working_stop.orderState)
+                    elif case == 'entry_fill_status_changed_at_disconnect':
+                        entry_fill_status(raw['execution']['price'] + 0.01)
+                        shutdown['entry_fill_status_updates'].append('contradictory')
                     else:
                         deliver_fill(fill_status=False)
                     late_delivered.append(True)
                 return actual_disconnect(**kwargs)
             client.disconnect = observe_final_shutdown
+        if case == 'stale_positions_at_disconnect':
+            from datetime import timedelta
+            from src.core import paper_release as release_owner
+
+            actual_disconnect = client.disconnect
+            release_clock = release_owner.datetime
+            shutdown['position_receipt_expired'] = False
+
+            def expire_position_receipt(**kwargs):
+                if kwargs.get('final_authorization') is None or shutdown['position_receipt_expired']:
+                    return actual_disconnect(**kwargs)
+                expiry = release_clock.now(timezone.utc) + timedelta(
+                    seconds=release_owner.get_ibkr_snapshot_max_age_seconds() + 1)
+                shutdown['position_receipt_expired'] = True
+                release_owner.datetime = NS(now=lambda _: expiry)
+                try:
+                    return actual_disconnect(**kwargs)
+                finally:
+                    release_owner.datetime = release_clock
+
+            client.disconnect = expire_position_receipt
         os.environ['PR1090_EVIDENCE_DIR'] = str(Path(report_path).parent)
         def observe_shutdown_hold(seconds):
             handoff_path = Path(report_path).parent / 'pending-entry-handoff.json'
@@ -2500,6 +2632,8 @@ try:
                 cancelled()
             if case == 'wrong_client_cancel' and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_CALLBACK_SCOPE_CONFLICT':
                 cancelled()
+            if case == 'stop_remaining_conflict' and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_PROTECTION_UNCONFIRMED':
+                working_stop_status(1)
             if case == 'inactive_before_cancel' and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_CANCELLATION_STATUS_CONFLICT':
                 if shutdown['cancel_calls']:
                     raise ForbiddenExternalIO('SYNTHETIC_CONTRADICTORY_ENTRY_CANCELLED')
@@ -2507,6 +2641,10 @@ try:
             if case == 'amended_entry_before_cancel' and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY':
                 if shutdown['cancel_calls']:
                     raise ForbiddenExternalIO('SYNTHETIC_AMENDED_ENTRY_CANCELLED')
+            if (case == 'entry_fill_status_changed_at_disconnect'
+                    and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY'):
+                entry_fill_status(raw['execution']['price'])
+                shutdown['entry_fill_status_updates'].append('corrected')
             if case == 'callback_inflight_at_disconnect' and hold['gate'] == 'PAPER_RELEASE_SHUTDOWN_CALLBACK_IN_FLIGHT':
                 resume_callback.set()
                 callback_threads[0].join(timeout=5)
@@ -2530,12 +2668,13 @@ try:
         shutdown['disconnected'] = manager.existing_client is None
     if (facts.get('observe_pristine_native_graceful_shutdown')
             or facts.get('observe_pristine_native_ack_graceful_shutdown')):
-        report['stage'] = 'NATIVE_PAPER_GRACEFUL_SHUTDOWN'
+        record_phase('NATIVE_PAPER_GRACEFUL_SHUTDOWN')
         observe_pristine_native_graceful_shutdown(core,positions,orders)
     report['stage'] = 'COMPLETE'
 except BaseException as exc:
     report['harness_exception'] = exception_record(exc)
 finally:
+    record_phase('CLEANUP', progress_only=True)
     sys.setprofile(globals().get('previous_profile'))
     threading.setprofile(globals().get('previous_thread_profile'))
     if core is not None and facts.get('observe_pristine_readonly_cycle'):
@@ -2610,8 +2749,57 @@ finally:
         report['database_final'] = database_snapshot()
     except BaseException as exc:
         report['snapshot_exception'] = exception_record(exc)
-    Path(report_path).write_text(json.dumps(plain(report), sort_keys=True, default=str), encoding='utf-8')
+    write_child_json(report_path, plain(report))
 '''
+
+
+def native_child_supervisor_summary(report):
+    supervisor = report.get("supervisor", {})
+    return {
+        "returncode": supervisor.get("returncode"),
+        "timed_out": supervisor.get("timed_out"),
+        "reaped": supervisor.get("reaped"),
+        "timeout_seconds": supervisor.get("timeout_seconds"),
+        "last_checkpoint": supervisor.get("last_checkpoint"),
+        "errors": [(error["stage"], error["type"]) for error in supervisor.get("errors", ())],
+    }
+
+
+def require_native_child_section(report, section):
+    failures = {key: report[key].get("type") for key in (
+        "constructor_exception", "harness_exception", "cycle_exception") if report.get(key)}
+    payload = report.get(section)
+    if failures or not report.get("constructor_complete") or not isinstance(payload, dict):
+        summary = {
+            "required_section": section,
+            "constructor_complete": report.get("constructor_complete"),
+            "stage": report.get("stage"),
+            "failure_types": failures,
+            "supervisor": native_child_supervisor_summary(report),
+        }
+        pytest.fail(repr(summary), pytrace=False)
+    return payload
+
+
+@pytest.mark.parametrize("timed_out,returncode", [(True, 1), (False, 3)])
+def test_native_shutdown_missing_receipt_reports_only_bounded_supervisor_facts(timed_out, returncode):
+    report = {
+        "stage": "BOOTSTRAP",
+        "stderr": "PRIVATE_CHILD_STDERR",
+        "supervisor": {
+            "timed_out": timed_out, "returncode": returncode, "reaped": True,
+            "errors": [{"stage": "communicate", "type": "OSError", "message": "PRIVATE_CHILD_TEXT"}],
+        },
+    }
+    with pytest.raises(pytest.fail.Exception) as failure:
+        require_native_child_section(report, "pending_shutdown")
+    message = str(failure.value)
+    assert all(str(value) in message for value in (
+        "pending_shutdown", "BOOTSTRAP", f"'timed_out': {timed_out}",
+        f"'returncode': {returncode}", "communicate", "OSError"))
+    assert "PRIVATE_CHILD" not in message
+    report.update(constructor_complete=True, pending_shutdown={"entry_id": 1})
+    assert require_native_child_section(report, "pending_shutdown") == {"entry_id": 1}
 
 
 def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,
@@ -2640,6 +2828,8 @@ def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,
     prep.write_text(json.dumps({'symbols': [], 'source': 'OFFLINE_EMPTY_FIXTURE'}), encoding='utf-8')
     report_path = evidence_dir / 'child-report.json'
     report_path.unlink(missing_ok=True)
+    progress_path = evidence_dir / 'child-progress.json'
+    progress_path.unlink(missing_ok=True)
     repository_root = Path(__file__).resolve().parents[1]
     offline_root = repository_root / 'tests' / 'offline'
     env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(offline_root), str(repository_root))),
@@ -2659,10 +2849,16 @@ def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,
     # Retain the exact launched source alongside its existing private evidence.
     child_source = evidence_dir / 'native-core-child.py'
     child_source.write_text(_NATIVE_CORE_COLD_START_CHILD, encoding='utf-8')
+    launch_options = {}
+    if os.name == 'nt' and sys.prefix != sys.base_prefix:
+        # The Windows venv executable starts the actual interpreter as a child.
+        # Use the same venv metadata with the interpreter as the process we own.
+        env['__PYVENV_LAUNCHER__'] = sys.executable
+        launch_options['executable'] = sys._base_executable
     process = subprocess.Popen([sys.executable, str(child_source),
         str(database_path), str(facts_path), str(report_path), str(fault)],
         cwd=sandbox, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding='utf-8')
+        text=True, encoding='utf-8', **launch_options)
     timed_out = False
     supervisor_errors = []
     stdout = stderr = ''
@@ -2690,9 +2886,18 @@ def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,
                 if pipe is not None:
                     pipe.close()
     report = json.loads(report_path.read_text(encoding='utf-8')) if report_path.exists() else {}
+    checkpoint = None
+    try:
+        progress = json.loads(progress_path.read_text(encoding='utf-8'))
+        if (isinstance(progress, dict) and progress.get('pid') == process.pid
+                and progress.get('parent_pid') == os.getpid()):
+            checkpoint = progress.get('stage')
+    except (OSError, ValueError):
+        pass
     report['evidence_dir'] = str(evidence_dir)
     report['supervisor'] = {'pid': process.pid, 'returncode': process.returncode,
         'timed_out': timed_out, 'reaped': process.poll() is not None,
+        'timeout_seconds': timeout, 'last_checkpoint': checkpoint,
         'distinct_process': process.pid != os.getpid(),
         'child_pid_matched': report.get('pid') == process.pid,
         'child_parent_matched': report.get('parent_pid') == os.getpid(),
@@ -2723,6 +2928,7 @@ def test_native_core_child_absolute_offline_guard_blocks_fake_backends(monkeypat
         captured_argv.extend(argv)
         captured.update(kwargs['env'])
         captured_stdio['encoding'] = kwargs.get('encoding')
+        captured_stdio['executable'] = kwargs.get('executable')
         raise CapturedEnvironment()
     facts = tmp_path / 'guard-facts.json'
     facts.write_text('{}')
@@ -2739,6 +2945,11 @@ def test_native_core_child_absolute_offline_guard_blocks_fake_backends(monkeypat
         str((tmp_path / 'capture-env' / 'child-report.json').resolve()), 'none']
     assert child_source.read_text(encoding='utf-8') == _NATIVE_CORE_COLD_START_CHILD
     assert len(subprocess.list2cmdline(captured_argv)) < 32767
+    if os.name == 'nt' and sys.prefix != sys.base_prefix:
+        assert captured_stdio['executable'] == sys._base_executable
+        assert captured['__PYVENV_LAUNCHER__'] == sys.executable
+    else:
+        assert captured_stdio['executable'] is None
     backends = tmp_path / 'fake-backends'
     backends.mkdir()
     (backends / 'socket.py').write_text("""import sys
@@ -2803,3 +3014,33 @@ sys.stderr.write('stderr \u2192 \u2014 \u00e9')
     root = Path(__file__).resolve().parents[1]
     assert Path(result['guard_file']).resolve() == root / 'tests' / 'offline' / 'sitecustomize.py'
     assert captured['PYTHONPATH'].split(os.pathsep)[0] == str(root / 'tests' / 'offline')
+
+
+@pytest.mark.parametrize("timed_out,returncode", [(True, 1), (False, 3)])
+def test_official_tape_failure_reports_child_supervisor(monkeypatch, tmp_path, timed_out, returncode):
+    from test_official_sdk_paper_lifecycle import _run_modern_tape
+
+    # The supervisor always returns these fields, even if the killed child
+    # only managed to write its initial BOOTSTRAP packet.
+    def interrupted(*args):
+        return {
+            "constructor_complete": False,
+            "stage": "BOOTSTRAP",
+            "supervisor": {
+                "timed_out": timed_out, "returncode": returncode, "reaped": True,
+                "errors": [{"stage": "communicate", "type": "OSError", "message": "PRIVATE_CHILD_TEXT"}],
+            },
+            "stderr": "PRIVATE_CHILD_STDERR",
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "run_native_core_cold_start", interrupted)
+    template = tmp_path / "source.sqlite3"
+    template.touch()
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _run_modern_tape(monkeypatch, tmp_path, template, {})
+    message = str(failure.value)
+    assert f"'timed_out': {timed_out}" in message
+    assert f"'returncode': {returncode}" in message
+    assert "'reaped': True" in message
+    assert "communicate" in message and "OSError" in message
+    assert "PRIVATE_CHILD" not in message

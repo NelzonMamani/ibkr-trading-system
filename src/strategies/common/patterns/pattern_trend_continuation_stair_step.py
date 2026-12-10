@@ -14,6 +14,7 @@ from src.config.setup_thresholds import MIN_RVOL_CONTINUATION, STAIR_STEP_MAX_DE
 from src.strategies.common.patterns.pullback_utils import (
     compute_impulse_range,
     compute_pullback_depth,
+    has_contiguous_candle_history,
     is_shallow_pullback,
     validate_volume_contraction,
 )
@@ -21,6 +22,7 @@ from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs
 from src.strategies.ross_momentum.patterns.pattern_types import Direction, PatternFamily, PatternResult, SetupSemantic
 
 _MIN_LOOKBACK = 5
+_VOLUME_CONTEXT_BARS = 8
 _MAX_SPREAD_PCT = 0.08
 _MIN_IMPULSE_RANGE = 0.15
 
@@ -85,6 +87,8 @@ def detect_trend_continuation_stair_step(inputs: PatternInputs) -> PatternResult
             return reject("INVALID_STRUCTURE_TIMEFRAME")
         if any(c.timestamp + timedelta(seconds=request.bar_seconds) > inputs.observed_at_utc for c in candles):
             return reject("incomplete_stair_step_structure")
+        if not has_contiguous_candle_history(candles[-_VOLUME_CONTEXT_BARS:], request.bar_seconds):
+            return reject("gapped_stair_step_structure")
 
     rvol = _safe_float(inputs.liquidity_context.rvol)
     spread = _safe_float(inputs.liquidity_context.spread)
@@ -130,7 +134,7 @@ def detect_trend_continuation_stair_step(inputs: PatternInputs) -> PatternResult
     if pullback_depth >= STAIR_STEP_MAX_DEPTH:
         return reject("pullback_too_deep")
 
-    impulse_volumes = [_safe_float(_read(c, "volume")) or 0.0 for c in candles[-8:-2]]
+    impulse_volumes = [_safe_float(_read(c, "volume")) or 0.0 for c in candles[-_VOLUME_CONTEXT_BARS:-2]]
     pullback_volumes = [_safe_float(_read(c, "volume")) or 0.0 for c in pullback_slice]
     impulse_volume = mean(impulse_volumes)
     pullback_volume = pullback_volumes[0] if pullback_volumes else 0.0

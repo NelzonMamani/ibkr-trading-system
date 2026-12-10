@@ -6,7 +6,14 @@ Consumes SignalEvent(s) and emits TradeIntent(s) using teaching-safe rules.
 
 from __future__ import annotations
 
-from src.domain.quote_freshness import evidence_rejection, quote_evidence, selection_quote_evidence
+from src.domain.quote_freshness import (
+    evidence_rejection,
+    quote_row_contract_ids,
+    quote_row_symbol,
+    selection_quote_evidence,
+    snapshot_quote_evidence,
+    snapshot_quote_security_rejection,
+)
 
 import json
 from math import isfinite
@@ -543,7 +550,7 @@ class RossMomentumStrategyV1(BaseStrategy):
         print(f"[ROSS][PROCESS_START] symbols={len(watchlist)}")
         if not watchlist:
             print("[ROSS][CRITICAL] EMPTY_WATCHLIST_NO_TRADING_POSSIBLE")
-        symbols = list(watchlist)
+        symbols = [row for row in watchlist if quote_row_symbol(row) is not None]
         print(f"[ROSS][EVALUATE_START] symbols_received={len(symbols)}")
         if not symbols:
             print("[ROSS][ERROR] EMPTY_SYMBOL_LIST")
@@ -689,8 +696,8 @@ class RossMomentumStrategyV1(BaseStrategy):
         def _actionability(symbol: str, classification: str, reason: str) -> None:
             print(f"[ROSS][ACTIONABILITY] symbol={symbol} classification={classification} reason={reason}")
         for row in symbols:
-            symbol = row.get("symbol") if isinstance(row, dict) else getattr(row, "symbol", None)
-            if not symbol:
+            symbol = quote_row_symbol(row)
+            if symbol is None:
                 continue
             # Production runner entrypoints require canonical authority. Recheck
             # each handed-off row here too: earlier symbols can cross its expiry
@@ -719,14 +726,15 @@ class RossMomentumStrategyV1(BaseStrategy):
             snapshot = snapshots.get(symbol) if isinstance(snapshots, dict) else None
             production_mode = str(getattr(mode, "value", mode)).upper() in {"READ_ONLY", "PAPER", "LIVE"}
             row_quote = selection_quote_evidence(row, snapshot)
-            snapshot_quote = (quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source, snapshot.data_quality_flags)
-                              if isinstance(snapshot, MarketSnapshot) else None)
+            snapshot_quote = snapshot_quote_evidence(snapshot) if isinstance(snapshot, MarketSnapshot) else None
             if production_mode:
                 # A new snapshot is independently required to be usable if supplied;
                 # it cannot legitimize an invalid retained selection timestamp.
                 reason = evidence_rejection(row_quote)
                 if reason is None and snapshot is not None:
                     reason = evidence_rejection(snapshot_quote)
+                if reason is None:
+                    reason = snapshot_quote_security_rejection(row, snapshot)
                 if reason:
                     _terminal(str(symbol), "DATA_BLOCKED", reason, stage="quote")
                     classification_counts["DATA_BLOCKED"] += 1
@@ -1044,9 +1052,9 @@ class RossMomentumStrategyV1(BaseStrategy):
             relationship_manager = getattr(self, "relationship_manager", None)
             if relationship_manager is not None:
                 from src.strategies.ross_momentum.patterns import pattern_trace as runtime_trace
-                raw_conid = (row.get("conId", row.get("con_id")) if isinstance(row, dict)
-                             else getattr(row, "conId", getattr(row, "con_id", None)))
-                security_id = f"conId:{raw_conid}" if isinstance(raw_conid, int) and not isinstance(raw_conid, bool) and raw_conid > 0 else ""
+                camel_con_id, snake_con_id = quote_row_contract_ids(row)
+                row_con_id = camel_con_id if camel_con_id is not None else snake_con_id
+                security_id = f"conId:{row_con_id}" if type(row_con_id) is int and row_con_id > 0 else ""
                 registry_context["bull_flag_composer"] = lambda pattern, pattern_inputs: relationship_manager.compose_bull_flag(
                     pattern, pattern_inputs, security_id=security_id, now=runtime_trace.datetime.now(timezone.utc),
                     allow_standalone=True)
@@ -1155,7 +1163,7 @@ class RossMomentumStrategyV1(BaseStrategy):
             detected_competing = [
                 {
                     "pattern_id": trace.pattern_id,
-                    "confidence": float(getattr(trace, "confidence", 0.0) or 0.0),
+                    "confidence": self._validated_confidence(getattr(trace, "confidence", 0.0)),
                 }
                 for trace in pattern_traces
                 if bool(getattr(trace, "detected", False))
@@ -1173,7 +1181,7 @@ class RossMomentumStrategyV1(BaseStrategy):
                     pattern_traces=pattern_traces, selected_candidate_index=result_index,
                     pattern_results=results)
                 if trace is not None:
-                    trace.confidence = float(getattr(result, "confidence", 0.0) or 0.0)
+                    trace.confidence = self._validated_confidence(self._pattern_result_value(result, "confidence"))
             for trace in pattern_traces:
                 if self._is_inactive_pattern(trace.pattern_id):
                     print(
@@ -1637,11 +1645,12 @@ class RossMomentumStrategyV1(BaseStrategy):
             setup_family = self._normalize_setup_family_id(
                 selected_trigger.get("setup_family_id") if selected_trigger else self._setup_family_from_pattern_id(best_pattern.pattern_id)
             )
+            # Admission validates the original confidence on the bound native contract.
             tradeable_eval = self.evaluate_tradeable_entry(
                 symbol=symbol,
                 mode=mode,
                 setup_family=setup_family,
-                pattern_confidence=float(getattr(best_pattern, "confidence", 0.0) or 0.0),
+                pattern_confidence=self._pattern_result_value(selected_contract, "confidence"),
                 entry_price=float(entry),
                 input_summary=input_summary,
                 selected_trigger=selected_trigger,
@@ -2379,7 +2388,7 @@ class RossMomentumStrategyV1(BaseStrategy):
             quality_flags = [str(flag) for flag in list(tags_raw) if str(flag)]
             risk_flags_raw = self._pattern_result_value(result, "risk_flags") or []
             blocking_flags = [str(flag) for flag in list(risk_flags_raw) if str(flag)]
-            confidence = float(self._safe_float(self._pattern_result_value(result, "confidence")) or 0.0)
+            confidence = self._validated_confidence(self._pattern_result_value(result, "confidence")) or 0.0
             pattern_name = str(self._pattern_result_value(result, "pattern_name", "name") or pattern_id or family)
             candidate = {
                 "setup_family_id": family,
@@ -2593,13 +2602,19 @@ class RossMomentumStrategyV1(BaseStrategy):
             return None  # Trace/result correspondence is unknown, never guess.
         return matches[indices.index(selected_candidate_index)]
 
+    @staticmethod
+    def _validated_confidence(value: object) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+            return None
+        return float(value)
+
     def evaluate_tradeable_entry(
         self,
         *,
         symbol: str,
         mode: RunMode,
         setup_family: str,
-        pattern_confidence: float,
+        pattern_confidence: object,
         entry_price: float,
         input_summary,
         selected_trigger: dict | None,
@@ -2632,7 +2647,13 @@ class RossMomentumStrategyV1(BaseStrategy):
                 "extension_pct": extension_pct,
                 "spread_pct": spread_pct,
             }
-        if pattern_confidence < self._tradeable_min_confidence:
+        confidence = self._validated_confidence(pattern_confidence)
+        threshold = self._validated_confidence(self._tradeable_min_confidence)
+        if confidence is None:
+            blocking_reasons.append("INVALID_PATTERN_CONFIDENCE")
+        if threshold is None:
+            blocking_reasons.append("INVALID_ORDERABLE_CONFIDENCE_THRESHOLD")
+        elif confidence is not None and confidence < threshold:
             blocking_reasons.append("CONFIDENCE_BELOW_ORDERABLE_THRESHOLD")
         if reference is None:
             blocking_reasons.append("MISSING_TRIGGER_REFERENCE")
@@ -2664,9 +2685,10 @@ class RossMomentumStrategyV1(BaseStrategy):
             blocking_reasons.append("MOMENTUM_CONTEXT_INVALID")
         tradeable = len(blocking_reasons) == 0
         log_type = "PASS" if tradeable else "BLOCK"
+        confidence_log = f"{confidence:.4f}" if confidence is not None else "invalid"
         print(
             f"[TRADEABLE][{log_type}] "
-            f"symbol={symbol} chosen_setup={setup_family} confidence={pattern_confidence:.4f} "
+            f"symbol={symbol} chosen_setup={setup_family} confidence={confidence_log} "
             f"reference={reference} extension_pct={extension_pct} spread_pct={spread_pct} reasons={blocking_reasons}"
         )
         return {
@@ -2913,9 +2935,9 @@ class RossMomentumStrategyV1(BaseStrategy):
     def _session_guard_passed(self, *, symbol: str, pattern: str, session_label: str) -> bool:
         allowed_sessions = self._session_allowlist_by_pattern.get(pattern)
         regular = session_label in {"REG", "RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE", "REGULAR"}
-        if pattern == "P_ORB":
-            regular = regular or session_label in {"OPENING_0_30", "MORNING"}
-        actual_session = "REGULAR" if regular else session_label
+        core_open = session_label == "OPENING_0_30" and pattern in {"P_ORB", "P_OPENING_DRIVE"}
+        orb_morning = session_label == "MORNING" and pattern == "P_ORB"
+        actual_session = "REGULAR" if regular or core_open or orb_morning else session_label
         if not allowed_sessions:
             passed = True
         else:

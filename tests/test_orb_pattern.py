@@ -118,6 +118,40 @@ def test_orb_trigger_fires_correctly() -> None:
     assert trigger["trigger_state"] == "FIRED"
 
 
+@pytest.mark.parametrize(("timeframe", "bar_seconds"), [("10s", 10), ("1m", 60)])
+@pytest.mark.parametrize(("previous_close", "current_low", "gap", "forming", "expected"), [
+    (10.39, 10.30, 0, False, "XL_ORB_RETEST"),
+    (10.30, 10.30, 0, False, "XL_ORB_BREAK"),
+    (10.39, 10.31, 0, False, "XL_ORB_BREAK"),
+    (10.39, 10.30, 1, False, "XL_ORB_BREAK"),
+    (10.39, 10.30, 0, True, "XL_ORB_BREAK"),
+])
+def test_orb_retest_classification_uses_completed_break_and_test(
+        timeframe, bar_seconds, previous_close, current_low, gap, forming, expected):
+    from src.core.engines.trigger_engine import TriggerEngine
+
+    start = datetime(2026, 3, 30, 13, 35, tzinfo=timezone.utc)
+    candles = [
+        Candle(open=10.29, high=10.41, low=10.28, close=previous_close, volume=2000, timestamp=start),
+        Candle(open=10.39, high=10.45, low=current_low, close=10.42, volume=2100,
+               timestamp=start + timedelta(seconds=(1 + gap) * bar_seconds)),
+    ]
+    observed_at = candles[-1].timestamp + timedelta(seconds=bar_seconds - int(forming))
+    trigger, = TriggerEngine().evaluate_triggers(
+        symbol="ORB", candles=candles, levels={}, structure={},
+        setups=[{
+            "setup_family_id": "OPENING_RANGE_BREAKOUT", "trigger_level": 10.30,
+            "stop_level": 10.10, "invalidation_level": 10.10, "source": "canonical_pattern_result",
+            "execution_stream": {"observed_at_utc": observed_at.isoformat(),
+                                 "execution_trigger_timeframe": timeframe, "stream_provenance": "PRESENT"},
+        }],
+    )
+    assert trigger["trigger_ready_now"]
+    assert trigger["trigger_type"] == expected
+    assert trigger["trigger_price_reference"] == 10.30
+    assert trigger["stop_price_reference"] == 10.10
+
+
 def test_orb_trigger_armed_uses_pattern_trigger_level_only() -> None:
     inputs = _base_inputs()
     rows = [(c.open, c.high, c.low, c.close, c.volume) for c in inputs.candles]
@@ -150,14 +184,74 @@ def test_orb_trigger_blocked_when_missing_orh() -> None:
 def test_orb_range_lock_prevents_late_mutation() -> None:
     _ORB_RANGE_LOCK.clear()
     inputs = _base_inputs()
+    opening = datetime(2026, 3, 30, 13, 30, tzinfo=timezone.utc)
+    candles = [replace(bar, timestamp=opening + timedelta(minutes=index))
+        for index, bar in enumerate(inputs.candles)]
+    inputs = replace(inputs, candles=candles, levels=replace(inputs.levels, key_levels={}),
+        observed_at_utc=opening + timedelta(minutes=6))
     first = detect_orb(inputs)
     assert first.detected is True
-    rows = [(c.open, c.high, c.low, c.close, c.volume) for c in inputs.candles]
-    rows[4] = (10.20, 11.50, 9.50, 10.23, 1400)
-    second = detect_orb(replace(inputs, candles=_candles(rows)))
+    candles[4] = replace(candles[4], high=11.50, low=9.50)
+    second = detect_orb(inputs)
     assert second.detected is True
     assert second.trigger_level == first.trigger_level
     assert second.stop_level == first.stop_level
+
+
+def test_orb_opening_range_lock_is_scoped_to_the_current_new_york_session():
+    _ORB_RANGE_LOCK.clear()
+    inputs = _base_inputs()
+    opening = datetime(2026, 3, 30, 13, 30, tzinfo=timezone.utc)
+    session = [replace(bar, timestamp=opening + timedelta(minutes=index))
+        for index, bar in enumerate(inputs.candles)]
+    inputs = replace(inputs, candles=session, levels=replace(inputs.levels, key_levels={}),
+        observed_at_utc=opening + timedelta(minutes=6))
+    assert detect_orb(inputs).detected
+    next_opening = opening + timedelta(days=1)
+    next_session = [replace(bar, timestamp=next_opening + timedelta(minutes=index),
+        high=bar.high + .1, volume=5000)
+        for index, bar in enumerate(session)]
+    next_inputs = replace(inputs, candles=[*session, *next_session],
+        observed_at_utc=next_opening + timedelta(minutes=6))
+    result = detect_orb(next_inputs)
+    assert not result.detected
+    assert result.rejection_reason == "breakout_volume_below_opening_average"
+    result = detect_orb(replace(next_inputs,
+        candles=[*next_inputs.candles[:-1], replace(next_session[-1], volume=5100)]))
+    assert result.detected
+    assert result.trigger_level == pytest.approx(10.40)
+
+
+def test_orb_opening_range_lock_is_scoped_to_the_verified_contract():
+    _ORB_RANGE_LOCK.clear()
+    inputs = _base_inputs()
+    opening = datetime(2026, 3, 30, 13, 30, tzinfo=timezone.utc)
+    candles = [replace(bar, timestamp=opening + timedelta(minutes=i))
+               for i, bar in enumerate(inputs.candles)]
+    levels = replace(inputs.levels, opening_range_candles=tuple(candles[:5]), opening_range_con_id=123)
+    source = replace(inputs, candles=candles, levels=levels, observed_at_utc=opening + timedelta(minutes=6))
+    assert detect_orb(source).trigger_level == pytest.approx(10.30)
+
+    revised = [replace(bar, high=bar.high + .10) for bar in candles]
+    revised_levels = replace(levels, opening_range_candles=tuple(revised[:5]))
+    assert detect_orb(replace(source, candles=revised, levels=revised_levels)).trigger_level == pytest.approx(10.30)
+
+    different_contract = replace(revised_levels, opening_range_con_id=789)
+    result = detect_orb(replace(source, candles=revised, levels=different_contract))
+    assert result.detected and result.trigger_level == pytest.approx(10.40)
+
+
+def test_orb_requires_a_complete_current_day_opening_window():
+    _ORB_RANGE_LOCK.clear()
+    inputs = _base_inputs()
+    opening = datetime(2026, 3, 30, 13, 30, tzinfo=timezone.utc)
+    session = [replace(bar, timestamp=opening + timedelta(minutes=index))
+        for index, bar in enumerate(inputs.candles)]
+    prior = replace(session[0], timestamp=opening - timedelta(days=3))
+    result = detect_orb(replace(inputs, candles=[prior, *session[1:]],
+        levels=replace(inputs.levels, key_levels={}), observed_at_utc=opening + timedelta(minutes=6)))
+    assert not result.detected
+    assert result.rejection_reason == "missing_opening_range_timestamps"
 
 
 def test_orb_rejects_when_not_near_orh() -> None:

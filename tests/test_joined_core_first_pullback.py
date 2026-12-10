@@ -35,6 +35,9 @@ def first_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=Fals
     flat=(10.22,10.22,10.22,10.22,0)
     _coherent_profile_streams(h,[flat]*4+[(10.22,10.35,10.2,10.22,300),
         (10.22,10.6,10.2,10.55,2100 if market_fault=='parabolic_volume' else 1400)])
+    if market_fault=='competing_opening_drive':
+        # A fresh touch of the completed minute's 10.60 high.
+        h.streams['10s'].extend(_candles([(10.55,10.60,10.52,10.55,1400)],step_seconds=10,end=end))
     stream='1m' if market_fault.endswith('source') else '10s'
     if market_fault.startswith('missing_'):h.streams[stream]=[]
     elif market_fault.startswith('stale_'):
@@ -47,8 +50,10 @@ def first_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=Fals
     elif market_fault=='forming_confirmation_source':
         h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=h.life.clock.current-timedelta(seconds=9))
     elif market_fault=='structural_boundary_source':
-        h.streams['1m'][-2]=replace(h.streams['1m'][-2],timestamp=h.life.clock.current-timedelta(seconds=49))
-        h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=h.life.clock.current+timedelta(seconds=11))
+        confirm=h.life.clock.current+timedelta(seconds=11)
+        minutes=h.streams['1m']
+        shift=confirm-minutes[-1].timestamp
+        minutes[:]=[replace(bar,timestamp=bar.timestamp+shift) for bar in minutes]
     elif market_fault=='source_boundary':
         h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=h.life.clock.current-timedelta(seconds=49))
     elif market_fault.startswith('nan_'):

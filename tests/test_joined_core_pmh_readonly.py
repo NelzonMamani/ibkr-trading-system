@@ -330,7 +330,11 @@ def key_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=False,
     flat=(10.9,10.9,10.9,10.9,0)
     _coherent_profile_streams(h,[flat]*(1 if market_fault=='forming_source' else 4)+[
         (10.9,10.95,10.88,10.9,1300),(10.9,11.05,10.88,11.02,1500)])
-    if market_fault=='forming_execution':
+    if market_fault=='competing_opening_drive':
+        # A fresh level cross and Opening Drive touch after the structure closes.
+        h.streams['10s'].extend(_candles([(11.02,11.02,10.88,10.9,1300),
+            (10.9,11.05,10.88,11.02,1500)],step_seconds=10,end=end+timedelta(seconds=10)))
+    elif market_fault=='forming_execution':
         last=h.streams['10s'][-1]
         h.streams['10s'].extend([replace(last,timestamp=end+timedelta(seconds=30),
             open=11.02,high=11.02,low=10.9,close=10.9,volume=1300),
@@ -1011,6 +1015,23 @@ def test_joined_flat_top_preserves_own_completion_and_confirmation(reassessment,
     no_effects(h)
 
 
+@pytest.mark.parametrize('fixture,pattern_id,family', [
+    (consolidation_joined, 'P_CONSOLIDATION_BREAK', 'CONSOLIDATION_BREAKOUT'),
+    (flat_top_joined, 'P_FLAT_TOP_BREAKOUT', 'FLAT_TOP_BREAKOUT'),
+])
+def test_range_formation_cannot_bridge_missing_primary_bar(reassessment, monkeypatch, tmp_path, capsys,
+                                                         fixture, pattern_id, family):
+    h = fixture(reassessment, monkeypatch, tmp_path)
+    bars = h.streams['1m']
+    bars[:-2] = [replace(bar, timestamp=bar.timestamp-timedelta(minutes=1)) for bar in bars[:-2]]
+    cycles(h, capsys)
+
+    pattern = next(result for result in h.registry_batches[-1][1] if result.setup_id == pattern_id)
+    assert not pattern.detected
+    assert all(intent.setup_family_id != family for intent, _, _ in h.evaluated)
+    no_effects(h)
+
+
 def test_joined_flat_top_keeps_genuine_key_competition(reassessment,monkeypatch,tmp_path,capsys):
     h=flat_top_joined(reassessment,monkeypatch,tmp_path,market_fault='competing_key')
     out=cycles(h,capsys)
@@ -1033,14 +1054,19 @@ def orb_joined(reassessment,monkeypatch,tmp_path,*,position_case='complete_empty
     from src.utils.time_utils import to_ny_time
     # Use the exchange opening window; external clock precedes news/cache
     # acquisition too. No prepared range, MACD, PatternResult or selected family.
+    cold_source = market_fault in {'cold_opening_history','cold_gapped_opening_history','cold_prior_opening_history'}
     observed = to_ny_time(reassessment.life.clock.current).replace(
-        hour=9, minute=36, second=30, microsecond=0).astimezone(timezone.utc)
+        hour=10 if cold_source else 9, minute=25 if cold_source else 36,
+        second=30, microsecond=0).astimezone(timezone.utc)
     h=pmh_joined(reassessment,monkeypatch,tmp_path,position_case=position_case,
         news_fault=news_fault,peer=peer,clock_time=(observed.hour, observed.minute, observed.second),
         runtime_options=runtime_options)
     monkeypatch.setattr('src.strategies.common.patterns.pattern_orb._ORB_RANGE_LOCK',{})
-    rows=[(10.,10.05,9.98,10.,900)]*44+[
-        (b.open,b.high,b.low,b.close,b.volume) for b in _base_inputs().candles]
+    native=[(b.open,b.high,b.low,b.close,b.volume) for b in _base_inputs().candles]
+    if cold_source:
+        rows=native[:5]+[(10.23,10.30,10.21,10.24,900)]*49+native[5:]
+    else:
+        rows=[(10.,10.05,9.98,10.,900)]*44+native
     end=h.life.clock.current.replace(second=0,microsecond=0)
     h.streams.clear()
     for tf,step in (('1m',60),('5m',300)):
@@ -1059,7 +1085,7 @@ def orb_joined(reassessment,monkeypatch,tmp_path,*,position_case='complete_empty
                 replace(b,timestamp=b.timestamp-timedelta(hours=1)) for b in h.streams[tf]]
     elif market_fault in {'touch_source','equal_volume_source'}:
         bar=h.streams['1m'][-1]
-        h.streams['1m'][-1]=replace(bar,**({'close':10.3} if market_fault=='touch_source' else {'volume':900}))
+        h.streams['1m'][-1]=replace(bar,**({'close':10.3} if market_fault=='touch_source' else {'volume':1200}))
     elif market_fault in {'missing_execution','stale_execution'}:
         h.streams['10s']=[] if market_fault=='missing_execution' else [
             replace(b,timestamp=b.timestamp-timedelta(hours=1)) for b in h.streams['10s']]
@@ -1070,6 +1096,13 @@ def orb_joined(reassessment,monkeypatch,tmp_path,*,position_case='complete_empty
         h.streams['10s'][-1]=replace(h.streams['10s'][-1],timestamp=end+timedelta(seconds=40))
     elif market_fault=='zero_volume_execution':
         h.streams['10s'][-1]=replace(h.streams['10s'][-1],volume=0.)
+    elif market_fault=='malformed_orb_execution':
+        h.streams['10s'][-1]=replace(h.streams['10s'][-1],high=float('inf'))
+    elif market_fault=='cold_gapped_opening_history':
+        del h.streams['1m'][1]
+    elif market_fault=='cold_prior_opening_history':
+        first=h.streams['1m'][0]
+        h.streams['1m'][0]=replace(first,timestamp=first.timestamp-timedelta(days=1))
     for row in h.rows.values():
         row.update(premarket_high=12.,premarket_low=9.8,last_price=10.42,bid=10.4175,ask=10.4225,
             prev_close=9.3,ref_close_rth=9.3,reference_price=9.3,
@@ -1091,6 +1124,62 @@ def orb_joined(reassessment,monkeypatch,tmp_path,*,position_case='complete_empty
         return out
     monkeypatch.setattr(TriggerEngine,'evaluate_triggers',observed_engine)
     return h
+
+
+@pytest.mark.parametrize('market_fault,qualified',[
+    ('cold_opening_history',True), ('cold_gapped_opening_history',False), ('cold_prior_opening_history',False)])
+def test_joined_orb_cold_start_uses_existing_same_day_rth_reference(reassessment,monkeypatch,tmp_path,capsys,
+        market_fault,qualified):
+    from src.utils.time_utils import to_ny_time
+
+    h=orb_joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
+    cycles(h,capsys)
+    source,results=h.registry_batches[-1]
+    orb=next(result for result in results if result.setup_id=='P_ORB')
+    assert ('JPM','1m',57) in h.pre_history_queries
+    assert len(source.candles)==50
+    assert to_ny_time(source.candles[0].timestamp).time() >= time(9,35)
+    assert orb.detected is qualified
+    if qualified:
+        opening=source.levels.opening_range_candles
+        assert [to_ny_time(bar.timestamp).time() for bar in opening]==[time(9,30+i) for i in range(5)]
+        assert (orb.trigger_level,orb.stop_level)==(10.3,9.95)
+        canonical=[trigger for trigger in h.orb_engine_outputs if trigger.get('canonical_result_index') is not None]
+        assert canonical and all(trigger['trigger_ready_now'] for trigger in canonical)
+    else:
+        assert source.levels.opening_range_candles==()
+        assert orb.rejection_reason=='missing_opening_range_timestamps'
+    no_effects(h)
+
+
+@pytest.mark.parametrize('bad_history', ['missing_identity', 'wrong_contract'])
+def test_joined_orb_rejects_unscoped_history_even_with_a_warm_range(reassessment, monkeypatch, tmp_path, capsys,
+                                                               bad_history):
+    from src.strategies.ross_momentum.patterns import pattern_trace
+    from src.utils.time_utils import to_ny_time
+
+    h = orb_joined(reassessment, monkeypatch, tmp_path)
+    cycles(h, capsys)
+    first = next(result for result in h.registry_batches[-1][1] if result.setup_id == 'P_ORB')
+    assert first.detected
+
+    read_history = pattern_trace.get_intraday_bars
+
+    def unscoped_history(*, symbol, timeframe, limit):
+        result = read_history(symbol=symbol, timeframe=timeframe, limit=limit)
+        if symbol == 'JPM' and timeframe == '1m' and limit == 50:
+            identity = None if bad_history == 'missing_identity' else replace(result.contract_identity, con_id=789)
+            return replace(result, contract_identity=identity)
+        return result
+
+    monkeypatch.setattr(pattern_trace, 'get_intraday_bars', unscoped_history)
+    cycles(h, capsys)
+    source, results = h.registry_batches[-1]
+    assert any(to_ny_time(bar.timestamp).time() == time(9, 30) for bar in source.candles)
+    assert source.levels.opening_range_candles == ()
+    orb = next(result for result in results if result.setup_id == 'P_ORB')
+    assert not orb.detected and orb.rejection_reason == 'missing_opening_range_timestamps'
+    no_effects(h)
 
 
 @pytest.mark.parametrize('position_case',['complete_empty','complete_matched'])
@@ -1126,7 +1215,7 @@ def test_joined_orb_native_selected_handoff(reassessment,monkeypatch,tmp_path,ca
     opening=[b for b in source.candles if time(9,30)<=to_ny_time(b.timestamp).time()<time(9,35)]
     assert len(opening)==5 and all(b.timestamp+timedelta(minutes=1)<=source.observed_at_utc for b in opening)
     assert (max(b.high for b in opening),min(b.low for b in opening))==(10.3,9.95)
-    assert source.candles[-1].close>orb.trigger_level and source.candles[-1].volume>sum(b.volume for b in source.candles[:5])/5
+    assert source.candles[-1].close>orb.trigger_level and source.candles[-1].volume>sum(b.volume for b in opening)/5
     assert source.indicators.macd_line>0 and 'macd' not in source.news_context and 'macd_hist' not in source.news_context
     assert orb.target_suggestion==intent.target_model
     assert not intent.relationship_context
@@ -1162,7 +1251,7 @@ def test_joined_orb_native_selected_handoff(reassessment,monkeypatch,tmp_path,ca
 
 
 @pytest.mark.parametrize('market_fault',['missing_source','stale_source','touch_source','equal_volume_source',
-    'missing_execution','stale_execution','touch_execution','invalidated_execution'])
+    'missing_execution','stale_execution','touch_execution','invalidated_execution','malformed_orb_execution'])
 def test_joined_orb_existing_gates_still_block(reassessment,monkeypatch,tmp_path,capsys,market_fault):
     h=orb_joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
     out=cycles(h,capsys)
@@ -1178,7 +1267,8 @@ def test_joined_orb_existing_gates_still_block(reassessment,monkeypatch,tmp_path
         blocked=h.orb_engine_outputs[-1]
         assert not blocked['trigger_ready_now']
         expected={'missing_execution':'execution_stream_missing','stale_execution':'execution_stream_stale',
-            'touch_execution':'orb_trigger_armed','invalidated_execution':'at_or_below_invalidation'}
+            'touch_execution':'orb_trigger_armed','invalidated_execution':'at_or_below_invalidation',
+            'malformed_orb_execution':'orb_invalid_candle_data'}
         assert blocked['trigger_reason']==expected[market_fault]
         if market_fault in {'missing_execution','stale_execution'}:
             assert h.orb_triggers==[]
@@ -1232,7 +1322,11 @@ def hod_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=False,
     elif fault=='invalidated_execution':
         h.streams['10s'][-1]=replace(h.streams['10s'][-1],close=10.2,low=10.19)
     elif fault=='forming_execution':
-        h.streams['10s'][-1]=replace(h.streams['10s'][-1],timestamp=end+timedelta(seconds=40))
+        previous, breakout = h.streams['10s'][-2:]
+        h.streams['10s'][-1:] = [replace(previous, timestamp=breakout.timestamp),
+                               replace(breakout, timestamp=end+timedelta(seconds=40))]
+    elif fault=='missing_cross_execution':
+        del h.streams['10s'][-2]
     elif fault=='zero_volume_execution':
         h.streams['10s'][-1]=replace(h.streams['10s'][-1],volume=0.)
     last,previous,premarket=10.34,9.2,12.
@@ -1354,7 +1448,7 @@ def test_joined_hod_native_selected_handoff(reassessment,monkeypatch,tmp_path,ca
 @pytest.mark.parametrize('market_fault',['missing_source','stale_source','late_window_source','opening_gap_source',
     'previous_day_source','future_source','nan_source','malformed_source','missing_execution','stale_execution',
     'future_execution','nan_execution','malformed_execution','at_threshold_execution','previous_above_execution',
-    'invalidated_execution','delayed_future_source','delayed_future_execution'])
+    'invalidated_execution','missing_cross_execution','delayed_future_source','delayed_future_execution'])
 def test_joined_hod_existing_guards_and_reference_limits(reassessment,monkeypatch,tmp_path,capsys,market_fault):
     h=hod_joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
     out=cycles(h,capsys)
@@ -1384,7 +1478,8 @@ def test_joined_hod_existing_guards_and_reference_limits(reassessment,monkeypatc
         reason={'missing_execution':'execution_stream_missing','stale_execution':'execution_stream_stale',
             'future_execution':'hod_future_candle_data','nan_execution':'hod_invalid_candle_data',
             'malformed_execution':'hod_invalid_candle_data','at_threshold_execution':'breakout_shape_invalid',
-            'previous_above_execution':'awaiting_hod_break','invalidated_execution':'at_or_below_invalidation'}[fault]
+            'previous_above_execution':'awaiting_hod_break','invalidated_execution':'at_or_below_invalidation',
+            'missing_cross_execution':'hod_execution_cross_history_missing'}[fault]
         assert outputs[0]['trigger_reason']==reason
     if market_fault.startswith('delayed_'):
         source=h.registry_batches[-1][0]
@@ -1614,7 +1709,8 @@ def test_joined_micro_keeps_ready_key_competition(reassessment,monkeypatch,tmp_p
     no_effects(h)
 
 
-def _install_variant_market(h,rows,current,*,pmh,early=None,completed_source=False,execution_history_minutes=5):
+def _install_variant_market(h,rows,current,*,pmh,early=None,completed_source=False,
+        execution_history_minutes=5,execution_last_start_seconds=20):
     end=h.life.clock.current.replace(second=0,microsecond=0)
     h.streams.clear();h.streams['1m']=_candles(rows,step_seconds=60,
         end=end-timedelta(minutes=1) if completed_source else end)
@@ -1631,7 +1727,7 @@ def _install_variant_market(h,rows,current,*,pmh,early=None,completed_source=Fal
     h.streams['5m']=_candles([early]*40+grouped,
         step_seconds=300,end=end-timedelta(minutes=4))
     h.streams['10s']=_closed_minutes_and_execution(h.streams['1m'] if completed_source else h.streams['1m'][:-1],current,
-        end=end-timedelta(seconds=10),source_minutes=execution_history_minutes)
+        end=end+timedelta(seconds=execution_last_start_seconds-30),source_minutes=execution_history_minutes)
     last=rows[-1][3];previous=9.4
     for row in h.rows.values():row.update(premarket_high=pmh,last_price=last,bid=last-.01,ask=last+.01,
         prev_close=previous,ref_close_rth=previous,reference_price=previous,
@@ -1676,6 +1772,11 @@ def pullback_variant_joined(reassessment,monkeypatch,tmp_path,*,family,
         bar=current[0];current[0]=(bar[0],bar[1],stop-.01,bar[3],bar[4])
         bar=rows[-1];rows[-1]=(bar[0],bar[1],stop-.01,bar[3],bar[4])
     _install_variant_market(h,rows,current,pmh=pmh)
+    if market_fault == 'gapped_source':
+        # Keep the independent 10s evidence intact while leaving one missing
+        # primary bar before the retained pullback.
+        h.streams['1m'][:-2] = [replace(bar, timestamp=bar.timestamp-timedelta(minutes=1))
+                               for bar in h.streams['1m'][:-2]]
     evaluator=TRIGGER_EVALUATOR_REGISTRY[family];h.pullback_triggers=[]
     def observed(payload,inputs):
         result=evaluator(payload,inputs)
@@ -1728,7 +1829,7 @@ def test_joined_three_bar_preserves_genuine_first_pullback_winner(reassessment,m
 
 
 @pytest.mark.parametrize('family',['THREE_BAR_PULLBACK','SECOND_PULLBACK'])
-@pytest.mark.parametrize('market_fault',['waiting_execution','touch_execution','low_volume','invalidated_source'])
+@pytest.mark.parametrize('market_fault',['waiting_execution','touch_execution','low_volume','invalidated_source','gapped_source'])
 def test_joined_pullback_objective_preserves_native_source_and_trigger_gates(reassessment,monkeypatch,
         tmp_path,capsys,family,market_fault):
     h=pullback_variant_joined(reassessment,monkeypatch,tmp_path,family=family,market_fault=market_fault)
@@ -1737,8 +1838,10 @@ def test_joined_pullback_objective_preserves_native_source_and_trigger_gates(rea
     native=next(r for r in results if r.setup_family_id==family)
     assert len(results)==33
     assert not [i for batch in h.batches for i in batch if i.setup_family_id==family]
-    if market_fault=='invalidated_source':
+    if market_fault in {'invalidated_source','gapped_source'}:
         assert not native.detected and native.target_suggestion is None
+        if market_fault=='gapped_source':
+            assert native.rejection_reason=='gapped_pullback_source'
     else:
         assert native.detected and native.target_suggestion
         canonical=[result for payload,_,result in h.pullback_triggers
@@ -1773,6 +1876,10 @@ def cup_joined(reassessment,monkeypatch,tmp_path,*,position_case='complete_empty
         rows[-1]=(*rows[-1][:3],value,rows[-1][4])
     _install_variant_market(h,rows[1:],current,pmh=10.75,early=(10.3,10.32,10.27,10.3,7500),
         completed_source=True)
+    if market_fault=='gapped_cup_source':
+        del h.streams['1m'][-8]
+    elif market_fault=='older_gap_source':
+        del h.streams['1m'][-45]
     if market_fault=='forming_handle_low':
         h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=h.life.clock.current.replace(second=0))
     if market_fault=='future_source':
@@ -1796,9 +1903,10 @@ def cup_joined(reassessment,monkeypatch,tmp_path,*,position_case='complete_empty
     return h
 
 
-def test_joined_cup_authorized_objective_real_registry_readonly(reassessment,monkeypatch,tmp_path,capsys):
+@pytest.mark.parametrize('market_fault',['none','older_gap_source'])
+def test_joined_cup_authorized_objective_real_registry_readonly(reassessment,monkeypatch,tmp_path,capsys,market_fault):
     from src.strategies.ross_momentum.strategy_policy import CUP_HANDLE_DESCRIPTIVE_OBJECTIVE
-    h=cup_joined(reassessment,monkeypatch,tmp_path)
+    h=cup_joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
     out=cycles(h,capsys)
     assert len(h.evaluated)==1,out
     intent,received,decision=h.evaluated[0]
@@ -1830,7 +1938,7 @@ def test_joined_cup_preserves_genuine_competing_key(reassessment,monkeypatch,tmp
 
 
 @pytest.mark.parametrize('market_fault',['waiting_execution','touch_execution','future_source','nan_source',
-    'malformed_source','future_execution','infinite_execution','incomplete_handle_source'])
+    'malformed_source','future_execution','infinite_execution','incomplete_handle_source','gapped_cup_source'])
 def test_joined_cup_existing_contract_cannot_authorize_invalid_or_unconfirmed_inputs(reassessment,
         monkeypatch,tmp_path,capsys,market_fault):
     h=cup_joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
@@ -1839,7 +1947,8 @@ def test_joined_cup_existing_contract_cannot_authorize_invalid_or_unconfirmed_in
     _,results=h.registry_batches[-1]
     native=next(r for r in results if r.setup_id=='P_CUP_HANDLE')
     source_reasons={'future_source':'FUTURE_CANDLE_DATA','nan_source':'INVALID_CANDLE_DATA',
-        'malformed_source':'INVALID_CANDLE_DATA','incomplete_handle_source':'incomplete_cup_handle_structure'}
+        'malformed_source':'INVALID_CANDLE_DATA','incomplete_handle_source':'incomplete_cup_handle_structure',
+        'gapped_cup_source':'gapped_cup_handle_structure'}
     if market_fault in source_reasons:
         assert not native.detected and native.rejection_reason==source_reasons[market_fault]
         assert native.target_suggestion is None
@@ -1885,18 +1994,30 @@ def test_joined_cup_retains_genuine_completed_abcd_competition(reassessment,monk
 
 def opening_drive_joined(reassessment,monkeypatch,tmp_path,*,position_case='complete_empty',runtime_options=None,
         peer=False,news_fault='none',market_fault='none'):
+    early_execution=market_fault in {'execution_inside_structure','forming_touch_execution'}
+    clock_time={'execution_inside_structure':(13,40,1),'forming_touch_execution':(13,39,56)}.get(
+        market_fault,(13,40,30))
     h=pmh_joined(reassessment,monkeypatch,tmp_path,position_case=position_case,
-        runtime_options=runtime_options,clock_time=(13,40,30),peer=peer,news_fault=news_fault)
+        runtime_options=runtime_options,clock_time=clock_time,peer=peer,news_fault=news_fault)
     rows=[(10.,10.02,9.98,10.,1500)]*5+[(10.,10.18,9.99,10.16,1600),
         (10.16,10.32,10.15,10.30,1750),(10.30,10.46,10.28,10.42,1900),
         (10.42,10.52,10.40,10.50,1650),(10.50,10.60,10.47,10.58,1800)]
     if market_fault!='competing_stair':
         bar=rows[-2];rows[-2]=(bar[0],bar[1],10.14,bar[3],bar[4])
     end=h.life.clock.current.replace(second=0,microsecond=0)
+    if market_fault=='forming_touch_execution':
+        end+=timedelta(minutes=1)  # Focus's second cycle sees the first post-structure bar forming.
     h.streams.clear();h.streams['1m']=_candles(rows,step_seconds=60,end=end-timedelta(minutes=1))
     current=[(10.58,10.60,10.57,10.59,300),(10.59,10.60,10.58,10.60,300),
         (10.60,10.63,10.59,10.62,1200)]
-    h.streams['10s']=_closed_minutes_and_execution(h.streams['1m'],current,end=end-timedelta(seconds=10))
+    if early_execution:
+        after_structure=[] if market_fault=='execution_inside_structure' else current[:1]
+        h.streams['10s']=_closed_minutes_and_execution(h.streams['1m'],after_structure,end=end-timedelta(seconds=30))
+    else:
+        h.streams['10s']=_closed_minutes_and_execution(h.streams['1m'],current,end=end-timedelta(seconds=10))
+    if market_fault=='execution_inside_structure':
+        bar=h.streams['10s'][-1]
+        h.streams['10s'][-1]=replace(bar,high=rows[-1][1])
     groups=[]
     for start in range(0,len(rows),5):
         chunk=rows[start:start+5]
@@ -1908,6 +2029,7 @@ def opening_drive_joined(reassessment,monkeypatch,tmp_path,*,position_case='comp
         high=10.59 if market_fault=='waiting_execution' else 10.60
         h.streams['10s'][-1]=replace(bar,open=10.58,high=high,low=10.57,close=10.59)
     if market_fault=='missing_opening_origin':h.streams['1m']=h.streams['1m'][1:]
+    elif market_fault=='gapped_opening_source':del h.streams['1m'][1]
     elif market_fault=='premarket_reference':
         first=h.streams['1m'][0]
         h.streams['1m'].insert(0,replace(first,timestamp=first.timestamp-timedelta(minutes=1),
@@ -1924,7 +2046,7 @@ def opening_drive_joined(reassessment,monkeypatch,tmp_path,*,position_case='comp
     elif market_fault=='future_execution':
         h.streams['10s'][-1]=replace(h.streams['10s'][-1],timestamp=h.life.clock.current+timedelta(seconds=12))
     elif market_fault=='infinite_execution':h.streams['10s'][-1]=replace(h.streams['10s'][-1],close=-float('inf'))
-    last=10.59 if market_fault in {'waiting_execution','touch_execution'} else 10.62
+    last=10.59 if early_execution or market_fault in {'waiting_execution','touch_execution'} else 10.62
     for row in h.rows.values():row.update(premarket_high=10.75,last_price=last,bid=last-.01,ask=last+.01,
         prev_close=9.4,ref_close_rth=9.4,reference_price=9.4,gap_pct=(last/9.4-1)*100,
         pct_change=(last/9.4-1)*100,spread_pct=100*.02/last,dollar_volume=last*1_800_000)
@@ -1955,13 +2077,16 @@ def test_joined_opening_drive_native_authorized_objective_readonly(reassessment,
     assert intent.setup_family_id=='OPENING_DRIVE'
     assert results[intent.setup_metadata['canonical_result_index']].setup_id=='P_OPENING_DRIVE'
     assert (intent.entry_price,intent.stop_loss_price,intent.invalidation_level)==(10.60,10.47,10.47)
+    completed=source.candles[-1].timestamp+timedelta(minutes=1)
+    assert native.setup_metadata['structure_completed_at']==completed.isoformat()
+    assert received['setup_metadata']['source_metadata']==native.setup_metadata
     assert intent.target_model==native.target_suggestion and intent.take_profit_price is None
     assert received==vars(intent) and decision.reason_code=='LIVE_READ_ONLY_BLOCK'
     no_effects(h)
 
 
 @pytest.mark.parametrize('market_fault',['future_source','incomplete_source','nan_source','malformed_source',
-    'future_execution','infinite_execution','missing_opening_origin'])
+    'future_execution','infinite_execution','missing_opening_origin','gapped_opening_source'])
 def test_opening_drive_rejects_invalid_source_and_execution_facts(reassessment,monkeypatch,tmp_path,capsys,market_fault):
     h=opening_drive_joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
     cycles(h,capsys)
@@ -1970,7 +2095,7 @@ def test_opening_drive_rejects_invalid_source_and_execution_facts(reassessment,m
     native=next(r for r in results if r.setup_id=='P_OPENING_DRIVE')
     reasons={'future_source':'FUTURE_CANDLE_DATA','incomplete_source':'incomplete_opening_drive_structure',
         'nan_source':'INVALID_CANDLE_DATA','malformed_source':'INVALID_CANDLE_DATA',
-        'missing_opening_origin':'missing_opening_drive_origin'}
+        'missing_opening_origin':'missing_opening_drive_origin', 'gapped_opening_source':'gapped_opening_drive_structure'}
     if market_fault in reasons:
         assert not native.detected and native.rejection_reason==reasons[market_fault]
         assert native.target_suggestion is None
@@ -1982,20 +2107,47 @@ def test_opening_drive_rejects_invalid_source_and_execution_facts(reassessment,m
     no_effects(h)
 
 
-@pytest.mark.parametrize('market_fault,ready',[('waiting_execution',False),('touch_execution',True)])
+@pytest.mark.parametrize('market_fault,ready',[('waiting_execution',False),('touch_execution',True),
+    ('forming_touch_execution',True)])
 def test_opening_drive_retains_native_touch_confirmation(reassessment,monkeypatch,tmp_path,capsys,market_fault,ready):
     h=opening_drive_joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
     cycles(h,capsys)
-    _,results=h.registry_batches[-1]
+    source,results=h.registry_batches[-1]
     native=next(r for r in results if r.setup_id=='P_OPENING_DRIVE')
     assert len(results)==33 and native.detected and native.trigger_level==10.60
-    canonical=[r for p,_,r in h.opening_drive_triggers if p.get('canonical_result_index')==results.index(native)]
-    assert canonical and all(r['trigger_ready_now']==ready for r in canonical)
+    canonical=[(p,inputs,r) for p,inputs,r in h.opening_drive_triggers
+        if p.get('canonical_result_index')==results.index(native)]
+    assert canonical and all(r['trigger_ready_now']==ready for _,_,r in canonical)
+    if market_fault=='forming_touch_execution':
+        completed=source.candles[-1].timestamp+timedelta(minutes=1)
+        assert all(inputs['candles'][-1].timestamp==completed for _,inputs,_ in canonical)
+        clocks=[datetime.fromisoformat(p['execution_stream']['observed_at_utc']) for p,_,_ in canonical]
+        assert any(completed <= clock < completed+timedelta(seconds=10) for clock in clocks)
     own=[i for batch in h.batches for i in batch if i.setup_family_id=='OPENING_DRIVE']
     if ready:
         assert len(own)==1 and own[0].entry_price==10.60
         assert h.evaluated[-1][2].reason_code=='LIVE_READ_ONLY_BLOCK'
     else:assert own==[]
+    no_effects(h)
+
+
+def test_opening_drive_cannot_use_its_own_structure_high_as_a_later_confirmation(reassessment,monkeypatch,tmp_path,capsys):
+    h=opening_drive_joined(reassessment,monkeypatch,tmp_path,market_fault='execution_inside_structure')
+    cycles(h,capsys)
+    source,results=h.registry_batches[-1]
+    native=next(r for r in results if r.setup_id=='P_OPENING_DRIVE')
+    assert native.detected and native.trigger_level==10.60
+    canonical=[(inputs,r) for p,inputs,r in h.opening_drive_triggers
+        if p.get('canonical_result_index')==results.index(native)]
+    completed=source.candles[-1].timestamp+timedelta(minutes=1)
+    assert canonical
+    for inputs,result in canonical:
+        witness=inputs['candles'][-1]
+        assert witness.timestamp==completed-timedelta(seconds=10)
+        assert witness.high==native.trigger_level
+        assert result['trigger_state']=='BLOCKED'
+        assert result['trigger_reason']=='opening_drive_execution_precedes_completed_structure'
+    assert not [i for batch in h.batches for i in batch if i.setup_family_id=='OPENING_DRIVE']
     no_effects(h)
 
 
@@ -2444,9 +2596,15 @@ def measured_structure_joined(reassessment,monkeypatch,tmp_path,*,family='RANGE_
     if market_fault in {'touch_execution','low_volume'}:
         if market_fault=='touch_execution':current[-1]=(*current[-1][:3],entry,current[-1][4])
         else:current[-1]=(*current[-1][:4],1)
-        rows[-1]=(current[0][0],max(b[1] for b in current),min(b[2] for b in current),
-            current[-1][3],sum(b[4] for b in current))
-    _install_variant_market(h,rows,current,pmh=pmh,execution_history_minutes={'RANGE_BREAK':6,'ASCENDING_TRIANGLE':7,'PENNANT':5}[family])
+    # The first cycle warms news at :30 and the decision cycle starts at :41.
+    # Supply the completed :30–:40 breakout rather than the older :20–:30 bar.
+    if market_fault != 'missing_latest_execution':
+        current.insert(-1, current[-2])
+    rows[-1]=(current[0][0],max(b[1] for b in current),min(b[2] for b in current),
+        current[-1][3],sum(b[4] for b in current))
+    _install_variant_market(h,rows,current,pmh=pmh,
+        execution_history_minutes={'RANGE_BREAK':6,'ASCENDING_TRIANGLE':7,'PENNANT':5}[family],
+        execution_last_start_seconds=20 if market_fault=='missing_latest_execution' else 30)
     if market_fault=='future_source':
         h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=h.life.clock.current+timedelta(seconds=12))
     elif market_fault=='nan_source':h.streams['1m'][-3]=replace(h.streams['1m'][-3],low=float('nan'))
@@ -2504,7 +2662,7 @@ def test_native_measured_range_joined_full_registry_readonly(reassessment,monkey
 
 
 @pytest.mark.parametrize('market_fault',['touch_execution','low_volume','future_source','nan_source',
-    'incomplete_geometry','future_execution','nan_execution','forming_execution'])
+    'incomplete_geometry','future_execution','nan_execution','forming_execution','missing_latest_execution'])
 def test_native_range_joined_geometry_and_own_confirmation_rejections(reassessment,monkeypatch,
         tmp_path,capsys,market_fault):
     h=range_joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
@@ -2523,7 +2681,8 @@ def test_native_range_joined_geometry_and_own_confirmation_rejections(reassessme
         canonical=[r for p,_,r in h.range_triggers if p.get('canonical_result_index')==results.index(own)]
         reasons={'touch_execution':'awaiting_range_break','low_volume':'breakout_volume_confirmation_failed',
             'future_execution':'range_future_candle_data','nan_execution':'range_invalid_candle_data',
-            'forming_execution':'range_incomplete_execution_confirmation'}
+            'forming_execution':'range_incomplete_execution_confirmation',
+            'missing_latest_execution':'range_latest_completed_execution_bar_missing'}
         assert canonical and all(not r['trigger_ready_now'] and r['trigger_reason']==reasons[market_fault]
             for r in canonical)
     no_effects(h)
@@ -2741,4 +2900,90 @@ def test_standalone_bull_active_optin_preserves_native_and_relationship_guards(r
         assert manager.compose_bull_flag(pattern,prior,security_id=security,now=prior_now).detected
     result=manager.compose_bull_flag(pattern,source,security_id=security,now=now,allow_standalone=True)
     assert not result.detected,(fault,result)
+    no_effects(h)
+
+
+@pytest.mark.parametrize(('pattern_id','family','split','reason'),[
+    ('P_BULL_FLAG','BULL_FLAG',-2,'relationship_parent_unavailable'),
+    ('P_FIRST_PULLBACK','FIRST_PULLBACK',-3,'FIRST_PULLBACK_GAPPED_STRUCTURE'),
+    ('P_MICRO_PULLBACK','MICRO_PULLBACK',-2,'gapped_pullback_structure'),
+    ('P_MOMENTUM_RECLAIM','VWAP_RECLAIM_CONTINUATION',-2,'MOMENTUM_RECLAIM_GAPPED_STRUCTURE'),
+    ('P_EMA_PULLBACK','EMA_PULLBACK',-2,'gapped_ema_pullback_structure'),
+    ('P_VWAP_PULLBACK','VWAP_PULLBACK',-2,'gapped_vwap_pullback_structure'),
+    ('P_TREND_CONTINUATION_STAIR_STEP','TREND_CONTINUATION_STAIR_STEP',-2,'gapped_stair_step_structure'),
+])
+@pytest.mark.parametrize('gap_location',['formation','older_context'])
+def test_joined_continuation_checks_continuity_of_retained_primary_bars(reassessment,monkeypatch,tmp_path,capsys,
+        pattern_id,family,split,reason,gap_location):
+    from test_joined_core_first_pullback import first_joined
+
+    factory={
+        'BULL_FLAG':standalone_bull_joined,'FIRST_PULLBACK':first_joined,'MICRO_PULLBACK':micro_joined,
+        'VWAP_RECLAIM_CONTINUATION':momentum_joined,'EMA_PULLBACK':indicator_pullback_joined,
+        'VWAP_PULLBACK':vwap_pullback_joined,'TREND_CONTINUATION_STAIR_STEP':stair_step_joined,
+    }[family]
+    h=factory(reassessment,monkeypatch,tmp_path)
+    primary=h.streams['1m']
+    if gap_location=='older_context':split=-12
+    primary[:split]=[replace(bar,timestamp=bar.timestamp-timedelta(minutes=1)) for bar in primary[:split]]
+    cycles(h,capsys)
+    source,results=h.registry_batches[-1]
+    assert len(results)==33 and source.timeframe_provenance['10s']=='PRESENT'
+    native=next(r for r in results if r.setup_id==pattern_id)
+    if gap_location=='formation':
+        assert not [i for batch in h.batches for i in batch if i.setup_family_id==family]
+        assert not native.detected and native.rejection_reason==reason
+        if family=='BULL_FLAG':
+            from src.setup_engine.setup_families.bull_flag import BullFlagPattern
+            assert BullFlagPattern().evaluate(source).rejection_reason=='gapped_flag_structure'
+    else:
+        assert native.detected and native.target_suggestion
+    no_effects(h)
+
+
+@pytest.mark.parametrize(('family','pattern_id','reason'),[
+    ('BULL_FLAG','P_BULL_FLAG','bull_flag_execution_cross_history_missing'),
+    ('EMA_PULLBACK','P_EMA_PULLBACK','ema_pullback_execution_cross_history_missing'),
+    ('VWAP_PULLBACK','P_VWAP_PULLBACK','vwap_pullback_execution_cross_history_missing'),
+    ('VWAP_RECLAIM_CONTINUATION','P_MOMENTUM_RECLAIM','momentum_reclaim_execution_cross_history_missing'),
+    ('TREND_CONTINUATION_STAIR_STEP','P_TREND_CONTINUATION_STAIR_STEP','stair_step_execution_cross_history_missing'),
+    ('THREE_BAR_PULLBACK','P_THREE_BAR_PULLBACK','execution_stream_insufficient'),
+    ('SECOND_PULLBACK','P_SECOND_PULLBACK','execution_stream_insufficient'),
+    ('FIRST_PULLBACK','P_FIRST_PULLBACK',None),
+    ('MICRO_PULLBACK','P_MICRO_PULLBACK',None),
+])
+def test_joined_continuation_execution_gap_respects_registered_trigger(reassessment,monkeypatch,tmp_path,capsys,
+        family,pattern_id,reason):
+    from functools import partial
+    from test_joined_core_first_pullback import first_joined
+
+    factory,trigger_evidence={
+        'BULL_FLAG':(standalone_bull_joined,'bull_triggers'),
+        'EMA_PULLBACK':(indicator_pullback_joined,'indicator_triggers'),
+        'VWAP_PULLBACK':(vwap_pullback_joined,'indicator_triggers'),
+        'VWAP_RECLAIM_CONTINUATION':(momentum_joined,'momentum_triggers'),
+        'TREND_CONTINUATION_STAIR_STEP':(stair_step_joined,'indicator_triggers'),
+        'THREE_BAR_PULLBACK':(partial(pullback_variant_joined,family='THREE_BAR_PULLBACK'),'pullback_triggers'),
+        'SECOND_PULLBACK':(partial(pullback_variant_joined,family='SECOND_PULLBACK'),'pullback_triggers'),
+        'FIRST_PULLBACK':(first_joined,'first_triggers'),
+        'MICRO_PULLBACK':(micro_joined,'micro_triggers'),
+    }[family]
+    h=factory(reassessment,monkeypatch,tmp_path)
+    del h.streams['10s'][-2]
+    out=cycles(h,capsys)
+    source,results=h.registry_batches[-1]
+    native=next(r for r in results if r.setup_id==pattern_id)
+    assert len(results)==33 and native.detected and source.timeframe_provenance['10s']=='PRESENT',out
+    intents=[intent for batch in h.batches for intent in batch if intent.setup_family_id==family]
+    canonical=[(inputs,trigger) for payload,inputs,trigger in getattr(h,trigger_evidence)
+        if payload.get('canonical_result_index')==results.index(native)]
+    assert canonical,out
+    assert all(inputs['candles'][-1].timestamp-inputs['candles'][-2].timestamp==timedelta(seconds=20)
+        for inputs,_ in canonical)
+    if reason is None:
+        assert intents and all(trigger['trigger_ready_now'] for _,trigger in canonical),out
+    else:
+        assert not intents,out
+        assert all(not trigger['trigger_ready_now'] and trigger['trigger_reason']==reason
+            for _,trigger in canonical),out
     no_effects(h)

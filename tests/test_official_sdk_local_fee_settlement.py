@@ -5,9 +5,7 @@ The retained external ACK harness never grants P02 admission or sends orders.
 from importlib.metadata import version
 from pathlib import Path
 import queue
-import sys
 import threading
-from types import ModuleType
 
 import pytest
 
@@ -25,33 +23,15 @@ pytestmark = pytest.mark.skipif(version("ibapi") != "10.50.2", reason="Official 
 @pytest.fixture
 def modern_local_financial(local_component, monkeypatch, request):
     """Reuse the actual retained-owner fixture, adapting only its SDK test seams."""
-    from ibapi.commission_and_fees_report import CommissionAndFeesReport
     from ibapi.connection import Connection
     from ibapi.decoder import Decoder
     from ibapi.reader import EReader
     from src.adapters.brokers.ibkr import ibkr_client as native_module
 
-    # The legacy fixture imports the former class name at module scope. Bind
-    # that test dependency to the real current class only while loading it;
-    # production receives the original modern object from the actual decoder.
-    legacy_name = ModuleType("ibapi.commission_report")
-    legacy_name.CommissionReport = CommissionAndFeesReport
     path = Path(__file__).with_name("test_p02_financial_callback_settlement.py")
     harness = {"__name__": "official_local_fee_harness", "__file__": str(path)}
-    with monkeypatch.context() as importing:
-        importing.setitem(sys.modules, "ibapi.commission_report", legacy_name)
-        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), harness)
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), harness)
 
-    original_request_encoder = harness["_source_request_encoder"]
-    def request_encoder(h, patch, requested, cancelled):
-        requests, cancels = original_request_encoder(h, patch, requested, cancelled)
-        legacy_send = h.client.sendMsg
-        # Official legacy-wire encoder supplies opcode separately. Keep its
-        # actual encoder and the same no-network external request/cancel ACKs.
-        patch.setattr(h.client, "sendMsg", lambda opcode, message:
-            legacy_send(str(opcode) + "\0" + message))
-        return requests, cancels
-    harness["_source_request_encoder"] = request_encoder
     fixture = harness["financial_component"].__wrapped__(local_component, monkeypatch, request)
     h = next(fixture)
     client = h.client

@@ -1,6 +1,22 @@
+from types import SimpleNamespace
+
+import pytest
+
 from src.config.runtime_config import RunMode
 from src.models.data_models import TradeIntent
 from src.strategies.long_horizon_value.runner import LongHorizonValueRunner
+
+
+@pytest.mark.parametrize("context_type", [dict, SimpleNamespace])
+@pytest.mark.parametrize("approval", ["false", "true", 1, {"approved": False}])
+def test_watchlist_preview_does_not_treat_truthy_values_as_manual_approval(context_type, approval):
+    reports = LongHorizonValueRunner().run(context_type(
+        mode=RunMode.SIM, watchlist=[{"symbol": "AAPL"}], manual_approval=approval,
+    ))
+
+    assert reports["trade_intents"] == []
+    assert any(report["status"] == "MANUAL_APPROVAL_REQUIRED" and report["action"] == "BUY"
+               for report in reports["reports"])
 
 
 def _intent(direction: str = "LONG") -> TradeIntent:

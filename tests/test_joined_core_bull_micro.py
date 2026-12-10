@@ -168,6 +168,8 @@ def joined(reassessment, monkeypatch, tmp_path, *, news_fault="none", peer=False
     micro=[tuple(v+.55 if i<4 else v for i,v in enumerate(row)) for row in _micro_rows()]
     fast=_candles([(10.55,10.57,10.53,10.55,500)]*25+micro,step_seconds=10,end=end+timedelta(seconds=10))
     streams={"1m":primary,"5m":_candles(parent_rows,step_seconds=300,end=end-timedelta(minutes=5)),"10s":fast}
+    if market_fault=="gapped_parent":
+        primary[:-2]=[replace(bar,timestamp=bar.timestamp-timedelta(minutes=1)) for bar in primary[:-2]]
     if market_fault=='mid_relationship':
         # One-minute MID structure/trigger: observe the completed genuine Bull
         # parent BEFORE delivering its later Micro child. Earlier RTH high is a
@@ -379,7 +381,8 @@ def test_news_rejection_cannot_borrow_a_peer_catalyst(reassessment,monkeypatch,t
     assert h.manager._relationship_plans=={} and h.core.execution_engine.capital_authority.active_reservations=={}
 
 
-@pytest.mark.parametrize("market_fault", ["stale_child","missing_identity","forming_child","future_child","delayed_forming_child"])
+@pytest.mark.parametrize("market_fault", ["stale_child","missing_identity","forming_child","future_child",
+    "delayed_forming_child","gapped_parent"])
 def test_qualified_news_is_not_structure_or_identity_permission(reassessment,monkeypatch,tmp_path,capsys,market_fault):
     h=joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
     assert h.core.run_once()
@@ -392,16 +395,45 @@ def test_qualified_news_is_not_structure_or_identity_permission(reassessment,mon
     assert [i for batch in h.batches for i in batch]==[]
     reason={"missing_identity":"relationship_security_unavailable","stale_child":"pr4_input_block",
             "forming_child":"parent_armed_no_eligible_child","future_child":"parent_armed_no_eligible_child",
-            "delayed_forming_child":"parent_armed_no_eligible_child"}[market_fault]
+            "delayed_forming_child":"parent_armed_no_eligible_child",
+            "gapped_parent":"relationship_parent_unavailable"}[market_fault]
     assert reason in out
     assert "[PIPELINE][STRATEGY_OUTPUT] count=0" in out
     assert h.manager._relationship_plans=={} and h.core.execution_engine.capital_authority.active_reservations=={}
     assert not any(p["consumed_children"] for p in h.manager._parents.values())
+    if market_fault=="gapped_parent":
+        assert not h.manager._parents and not h.children
     assert all(b.timestamp+timedelta(seconds=10)<=child.observed_at_utc for child,_ in h.children for b in child.candles)
     if market_fault=="delayed_forming_child":
         source,kwargs,_=h.compositions[-1]
         final=h.streams["10s"][-1]
         assert source.observed_at_utc < final.timestamp+timedelta(seconds=10) <= kwargs["now"]
+
+
+def test_armed_parent_waits_for_complete_retained_structure(reassessment,monkeypatch,tmp_path,capsys):
+    h=joined(reassessment,monkeypatch,tmp_path,market_fault="delayed_forming_child")
+    assert h.core.run_once()
+    h.life.clock.current+=timedelta(seconds=11)
+    assert h.core.run_once()
+    assert not [intent for batch in h.batches for intent in batch]
+    parent,=h.manager._parents.values()
+    assert parent["state"]=="ARMED"
+    capsys.readouterr()
+
+    withheld=h.streams["1m"].pop(-3)
+    h.life.clock.current+=timedelta(seconds=5)
+    assert h.core.run_once()
+    out=capsys.readouterr().out
+    assert not [intent for batch in h.batches for intent in batch]
+    assert "parent_structure_gap" in out
+    assert parent["state"]=="ARMED" and not parent["consumed_children"]
+
+    h.streams["1m"].insert(len(h.streams["1m"])-2,withheld)
+    h.life.clock.current+=timedelta(seconds=1)
+    assert h.core.run_once()
+    intent,=[intent for batch in h.batches for intent in batch]
+    assert intent.relationship_context["parent_id"]==parent["parent_id"]
+    _assert_no_admission_effects(h)
 
 
 def test_canonical_news_does_not_bypass_the_real_focus_market_gate(reassessment,monkeypatch,tmp_path,capsys):

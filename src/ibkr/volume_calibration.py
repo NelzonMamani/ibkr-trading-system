@@ -3,7 +3,7 @@
 IBKR's watchlist tick and its filtered historical bars are distinct data series.
 Each needs its own independent TWS display comparison in explicit shares.
 """
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -20,6 +20,12 @@ _NY = ZoneInfo("America/New_York")
 
 
 def _read(path):
+    def unique_object(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("Duplicate volume receipt key")
+        return value
+
     try:
         path = Path(path)
         if not path.is_file():
@@ -28,8 +34,8 @@ def _read(path):
             data = handle.read(_MAX_BYTES + 1)
         if len(data) > _MAX_BYTES:
             raise RuntimeError("PAPER_RELEASE_VOLUME_CALIBRATION_FORMAT")
-        return json.loads(data), hashlib.sha256(data).hexdigest()
-    except (OSError, ValueError, TypeError) as exc:
+        return json.loads(data, object_pairs_hook=unique_object), hashlib.sha256(data).hexdigest()
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         raise RuntimeError("PAPER_RELEASE_VOLUME_CALIBRATION_FORMAT") from exc
 
 
@@ -70,8 +76,14 @@ def validate_paper_volume_calibration(record, *, now=None):
     _require(type(watch) is dict and type(history) is dict, "NATIVE_PROBE_REQUIRED")
     observed = _time(comparison["watchlist_observed_at"])
     received = _time(watch.get("received_at_utc"))
-    captured = max(observed, received, _time(watch.get("market_timestamp_utc")))
-    _require(native_stock_volume_rejection(watch, now=captured) is None
+    market_timestamp = _time(watch.get("market_timestamp_utc"))
+    captured = max(observed, received)
+    symbol = watch.get("symbol")
+    _require(isinstance(symbol, str) and symbol and symbol == symbol.strip().upper()
+             and isinstance(watch.get("sdk_distribution"), str)
+             and isinstance(watch.get("primary_exchange"), str)
+             and market_timestamp <= received
+             and native_stock_volume_rejection(watch, now=captured) is None
              and type(comparison["con_id"]) is int and comparison["con_id"] == watch["con_id"]
              and quote_time_rejection(observed, "LAST_TRADE", now=captured) is None
              and _same_number(watch.get("raw_value"), comparison["watchlist_shares"]), "WATCHLIST_COMPARISON_MISMATCH")
@@ -79,22 +91,24 @@ def validate_paper_volume_calibration(record, *, now=None):
              "CALIBRATION_TRADING_DATE_CHANGED")
     completed = _time(history.get("completed_at_utc"))
     _require(history.get("basis") == HISTORICAL_BASIS and history.get("end_received") is True
-             and history.get("con_id") == watch["con_id"]
-             and history.get("connection_epoch") == watch["connection_epoch"]
-             and history.get("client_id") == watch["client_id"]
-             and history.get("server_version") == watch["server_version"]
+             and all(type(history.get(field)) is int and history[field] == watch[field]
+                     for field in ("con_id", "connection_epoch", "client_id", "server_version"))
              and received <= completed <= now
              and completed.astimezone(_NY).date() == captured.astimezone(_NY).date()
              and isinstance(history.get("bars"), list), "HISTORICAL_PROBE_UNVERIFIED")
     bar_date = comparison["historical_bar_date"]
-    _require(isinstance(bar_date, str) and re.fullmatch(r"[0-9]{8}", bar_date)
-             and bar_date < captured.astimezone(_NY).strftime("%Y%m%d"), "HISTORICAL_COMPARISON_DATE")
+    _require(isinstance(bar_date, str) and re.fullmatch(r"[0-9]{8}", bar_date), "HISTORICAL_COMPARISON_DATE")
+    try:
+        historical_date = date.fromisoformat(bar_date)
+    except ValueError:
+        raise RuntimeError("PAPER_RELEASE_VOLUME_HISTORICAL_COMPARISON_DATE") from None
+    _require(historical_date < captured.astimezone(_NY).date(), "HISTORICAL_COMPARISON_DATE")
     matches = [row for row in history["bars"] if isinstance(row, list)
                and len(row) == 2 and row[0] == bar_date]
     _require(len(matches) == 1 and _same_number(matches[0][1], comparison["historical_bar_shares"]),
              "HISTORICAL_COMPARISON_MISMATCH")
     return {
-        "con_id": watch["con_id"], "symbol": watch["symbol"],
+        "con_id": watch["con_id"], "symbol": symbol,
         "primary_exchange": watch["primary_exchange"],
         "server_version": watch["server_version"], "sdk_distribution": watch["sdk_distribution"],
         "trading_date": captured.astimezone(_NY).date(),

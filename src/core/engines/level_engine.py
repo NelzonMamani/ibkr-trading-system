@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from math import isfinite
 from typing import Any
 
 
@@ -188,16 +189,23 @@ class LevelEngine:
         total_pv = 0.0
         total_volume = 0.0
         for candle in candles:
-            high = self._safe_float(self._read(candle, "high"))
-            low = self._safe_float(self._read(candle, "low"))
-            close = self._safe_float(self._read(candle, "close"))
-            volume = self._safe_float(self._read(candle, "volume")) or 0.0
+            raw_prices = tuple(self._read(candle, field) for field in ("high", "low", "close"))
+            raw_volume = self._read(candle, "volume")
+            if any(isinstance(value, bool) for value in (*raw_prices, raw_volume)):
+                return None
+            high, low, close = (self._safe_float(value) for value in raw_prices)
             if high is None or low is None or close is None:
+                continue
+            volume = 0.0 if raw_volume is None else self._safe_float(raw_volume)
+            if (volume is None or not all(isfinite(value) for value in (high, low, close, volume))
+                    or not 0 < low <= close <= high or volume < 0):
+                return None
+            if volume == 0:
                 continue
             typical_price = (high + low + close) / 3.0
             total_pv += typical_price * volume
             total_volume += volume
-        if total_volume <= 0:
+        if total_volume <= 0 or not isfinite(total_volume) or not isfinite(total_pv):
             return None
         return round(total_pv / total_volume, self._ROUNDING)
 

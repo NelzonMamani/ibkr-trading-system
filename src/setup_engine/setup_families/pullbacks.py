@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from math import isclose
 
+from src.adapters.data.historical_bar_timeframes import resolve_intraday_timeframe_request
 from src.strategies.ross_momentum.strategy_policy import (
     THREE_BAR_PULLBACK_DESCRIPTIVE_OBJECTIVE,
     SECOND_PULLBACK_DESCRIPTIVE_OBJECTIVE,
@@ -31,7 +32,9 @@ from src.strategies.common.patterns.pattern_vwap_pullback import detect_vwap_pul
 from src.strategies.common.patterns.pattern_trend_continuation_stair_step import (
     detect_trend_continuation_stair_step,
 )
-from src.strategies.common.patterns.pullback_utils import validate_volume_contraction
+from src.strategies.common.patterns.pullback_utils import (
+    has_contiguous_candle_history, validate_volume_contraction,
+)
 from src.utils.time_utils import to_ny_time
 from src.strategies.ross_momentum.patterns.pattern_base import PatternBase
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs, _timeframe_provenance
@@ -422,6 +425,23 @@ def _evaluate_armed_pullback(pattern, inputs: PatternInputs) -> PatternResult:
     candles = list(inputs.candles or [])
     if len(candles) < 5:
         return pattern._evaluate_window(inputs)
+
+    def reject(reason):
+        return _reject_pullback(
+            inputs=inputs, pattern_id=pattern.pattern_id, pattern_name=pattern.name,
+            family=pattern.pattern_id.removeprefix("P_"), reason=reason,
+        )
+
+    timeframe = None
+    if inputs.observed_at_utc is not None or inputs.timeframe_provenance:
+        rejection = abcd_candle_rejection(candles, observed_at_utc=inputs.observed_at_utc, require_clock=True)
+        if rejection:
+            return reject(rejection)
+        try:
+            timeframe = resolve_intraday_timeframe_request(
+                timeframe=inputs.primary_timeframe, requested_bars=len(candles))
+        except ValueError:
+            return reject("INVALID_STRUCTURE_TIMEFRAME")
     latest_result = None
     for start in range(len(candles) - 5, -1, -1):
         origin = candles[start:start + 5]
@@ -433,18 +453,19 @@ def _evaluate_armed_pullback(pattern, inputs: PatternInputs) -> PatternResult:
                 return result
             continue
 
+        # A complete execution stream cannot fill a gap in the independently
+        # observed primary structure or prove that it remained armed through it.
+        if timeframe is not None and not has_contiguous_candle_history(candles[start:], timeframe.bar_seconds):
+            return reject("gapped_pullback_source")
+
         evaluator = (
             evaluate_three_bar_pullback_trigger
             if result.setup_family_id == "THREE_BAR_PULLBACK"
             else evaluate_second_pullback_trigger
         )
         for index in range(start + 4, len(candles)):
-            if _bar_values(candles[index - 1:index + 1]) is None:
-                return _reject_pullback(
-                    inputs=inputs, pattern_id=pattern.pattern_id,
-                    pattern_name=pattern.name, family=result.setup_family_id,
-                    reason="invalid_candle_fields",
-                )
+            if timeframe is None and _bar_values(candles[index - 1:index + 1]) is None:
+                return reject("invalid_candle_fields")
             if index > start + 4:
                 result = pattern._evaluate_window(
                     replace(inputs, candles=[*origin[:4], candles[index]])

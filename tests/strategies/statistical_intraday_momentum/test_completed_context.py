@@ -124,6 +124,74 @@ def test_actual_wire_end_provider_context_and_native_component(facts):
     assert 'setup_family_id' not in context and 'atr' not in context
 
 
+@pytest.mark.parametrize("contradiction", [
+    pytest.param({"error_code": 162}, id="historical-request-error"),
+    pytest.param({"partial_count": 2}, id="partial-bars"),
+    pytest.param({"partial_count": False}, id="noninteger-partial-count"),
+])
+def test_completed_context_refuses_conflicting_history_receipts(facts, contradiction):
+    assert build(facts)["symbol"] == "SYNTH"
+    invalid = replace(facts.history, **contradiction)
+    with pytest.raises(CompletedContextError, match="HISTORY_REQUEST_UNVERIFIED"):
+        build(facts, history=invalid)
+
+
+@pytest.mark.parametrize("fault", [
+    "request_completion_before_start",
+    "snapshot_end_before_start",
+    "last_receipt_before_start",
+    "type_receipt_before_start",
+    "field_receipt_before_start",
+    "snapshot_end_after_return",
+    "field_receipt_after_return",
+    "market_trade_after_return",
+    "market_trade_after_snapshot_end",
+    "price_callback_after_snapshot_end",
+])
+def test_completed_quote_requires_a_coherent_request_interval(facts, fault):
+    before = END - timedelta(seconds=2)
+    started = END - timedelta(seconds=1)
+    returned = END - timedelta(milliseconds=100)
+    late = END - timedelta(milliseconds=50)
+    quote = replace(facts.quote, request_started_at_utc=started.isoformat(),
+                    request_completed_at_utc=returned.isoformat(),
+                    snapshot_completed_at_utc=returned.isoformat(), received_at_utc=returned,
+                    market_timestamp_utc=returned,
+                    market_data_type_received_at_utc=started,
+                    field_received_at_utc={"last": returned.isoformat()})
+    assert build(facts, quote=quote)
+    changes = {
+        "request_completion_before_start": {"request_completed_at_utc": before.isoformat()},
+        "snapshot_end_before_start": {"snapshot_completed_at_utc": before.isoformat()},
+        "last_receipt_before_start": {"received_at_utc": before},
+        "type_receipt_before_start": {"market_data_type_received_at_utc": before},
+        "field_receipt_before_start": {"field_received_at_utc": {"last": before.isoformat()}},
+        "snapshot_end_after_return": {"snapshot_completed_at_utc": late.isoformat()},
+        "field_receipt_after_return": {"field_received_at_utc": {"last": late.isoformat()}},
+        "market_trade_after_return": {"market_timestamp_utc": late},
+        "market_trade_after_snapshot_end": {
+            "snapshot_completed_at_utc": started.isoformat(),
+            "field_received_at_utc": {"last": started.isoformat()},
+        },
+        "price_callback_after_snapshot_end": {
+            "snapshot_completed_at_utc": started.isoformat(), "market_timestamp_utc": started,
+            "field_received_at_utc": {"ask": returned.isoformat()},
+        },
+    }
+    with pytest.raises(CompletedContextError, match="QUOTE_ACQUISITION_CLOCK_CONFLICT"):
+        build(facts, quote=replace(quote, **changes[fault]))
+
+
+@pytest.mark.parametrize("changes", [
+    pytest.param({"snapshot_completed_at_utc": None}, id="missing-end"),
+    pytest.param({"completion_reason": "timeout"}, id="reported-timeout"),
+    pytest.param({"broker_errors": [{"code": 10197}]}, id="broker-error"),
+])
+def test_completed_context_rejects_an_unverified_snapshot_completion(facts, changes):
+    with pytest.raises(CompletedContextError, match="QUOTE_UNVERIFIED"):
+        build(facts, quote=replace(facts.quote, **changes))
+
+
 @pytest.mark.parametrize('fault', ['unknown_spec', 'custom_size', 'midpoint', 'format1', 'streaming',
     'missing_end', 'missing_request', 'foreign', 'wrong_symbol', 'missing_identity', 'quote_foreign',
     'reference_foreign', 'reference_old', 'reference_degraded', 'naive', 'bool_price', 'nan',
@@ -172,6 +240,21 @@ def test_missing_conflicting_or_unusable_sources_refuse(facts, fault):
     with pytest.raises(CompletedContextError): build(facts, history=h, quote=q, reference=r)
 
 
+@pytest.mark.parametrize("field", ["received_at_utc", "market_data_type_received_at_utc",
+                                     "request_started_at_utc", "request_completed_at_utc",
+                                     "snapshot_completed_at_utc", "field_received_at_utc"])
+def test_completed_context_refuses_quote_evidence_observed_after_its_snapshot(facts, field):
+    # A fresh market timestamp cannot make a later callback part of an earlier snapshot.
+    later = END + timedelta(seconds=1)
+    assert END < later < NOW
+    value = later if field in {"received_at_utc", "market_data_type_received_at_utc"} else later.isoformat()
+    if field == "field_received_at_utc":
+        value = {"last": value}
+
+    with pytest.raises(CompletedContextError, match="QUOTE_ACQUISITION_CLOCK_CONFLICT"):
+        build(facts, quote=replace(facts.quote, **{field: value}))
+
+
 @pytest.mark.parametrize('target', ['raw', 'derived', 'calendar', 'clock', 'expiry', 'config'])
 def test_consumer_revalidates_detached_raw_derived_and_current_authority(facts, target):
     context = build(facts)
@@ -207,7 +290,10 @@ def test_open_aligned_incomplete_five_minute_block_is_not_aggregated(facts):
     # New external request through the same real owner; no manually completed result.
     facts.chain.owner.client._synthetic_history_end = now
     h = provider_module.get_intraday_bars(symbol='SYNTH', timeframe='1m', limit=40)
-    context = build(facts, history=h, quote=replace(facts.quote, market_timestamp_utc=now, asof_utc=now), assessed_at=now)
+    quote = replace(facts.quote, market_timestamp_utc=now, asof_utc=now, received_at_utc=now,
+                    request_completed_at_utc=now.isoformat(), snapshot_completed_at_utc=now.isoformat(),
+                    field_received_at_utc={"last": now.isoformat()})
+    context = build(facts, history=h, quote=quote, assessed_at=now)
     assert len(context['bars_1m']) == 36 and len(context['bars_5m']) == 7
 
 
@@ -256,7 +342,9 @@ def test_original_completed_bar_freshness_interval_boundaries(facts,age,eligible
     facts.chain.owner.client._synthetic_history_end=completion
     history=provider_module.get_intraday_bars(symbol='SYNTH',timeframe='1m',limit=40)
     when=completion+timedelta(seconds=age)
-    quote=replace(facts.quote,asof_utc=when,market_timestamp_utc=when)
+    quote = replace(facts.quote, asof_utc=when, market_timestamp_utc=when, received_at_utc=when,
+                    request_completed_at_utc=when.isoformat(), snapshot_completed_at_utc=when.isoformat(),
+                    field_received_at_utc={"last": when.isoformat()})
     if eligible:
         assert build(facts,history=history,quote=quote,assessed_at=when)['bars_1m'][-1]['end_timestamp']==completion
     else:
@@ -289,6 +377,31 @@ def test_dispatch_routing_identity_is_retained_and_conflicts_refuse(facts,monkey
     with pytest.raises(CompletedContextError):build(facts,history=h)
 
 
+@pytest.mark.parametrize('routing_source, field, conflict', [
+    ('reference', 'primary_exchange', 'NYSE'),
+    ('dispatched_contract_identity', 'trading_class', 'NMS'),
+    ('contract_identity', 'local_symbol', 'SYNTH.B'),
+])
+def test_missing_candidate_route_cannot_hide_conflict_between_retained_owners(facts, routing_source, field, conflict):
+    candidate = replace(facts.identity, **{field: None})
+    history, reference = facts.history, facts.reference
+    if routing_source == 'reference':
+        reference = replace(reference, qualified_identity=replace(reference.qualified_identity, **{field: conflict}))
+    else:
+        identity = replace(getattr(history, routing_source), **{field: conflict})
+        history = replace(history, **{routing_source: identity})
+
+    with pytest.raises(CompletedContextError, match='SECURITY_ROUTING_CONFLICT'):
+        build(facts, identity=candidate, history=history, reference=reference)
+
+
+def test_matching_retained_routes_allow_a_missing_candidate_route(facts):
+    candidate = replace(facts.identity, primary_exchange=None)
+    context = build(facts, identity=candidate)
+    assert context.source_facts['identity']['primary_exchange'] is None
+    assert decide_completed_intent(context, activated(), assessed_at=NOW).signal_intent == SignalIntent.ENTER_LONG
+
+
 # ATR tests use the same genuine SDK->provider->completed-context fixture above.
 from fractions import Fraction
 import hashlib
@@ -311,6 +424,25 @@ def bundle_for(context, *, assessed_at=NOW):
 def report(bundle):
     raw = encoded(bundle)
     return offline_atr_report(raw, expected_sha256=hashlib.sha256(raw).hexdigest())
+
+
+@pytest.mark.parametrize("con_id, symbol, duplicate", [(123, "ALT", True), (456, "SYNTH", False)])
+def test_offline_atr_uses_canonical_security_for_session_uniqueness(facts, con_id, symbol, duplicate):
+    first = build(facts)
+    identity = replace(facts.identity, con_id=con_id, symbol=symbol)
+    second = build(
+        facts, identity=identity,
+        history=replace(facts.history, contract_identity=identity, dispatched_contract_identity=identity),
+        quote=replace(facts.quote, con_id=con_id, symbol=symbol),
+        reference=replace(facts.reference, qualified_identity=identity, identity_key=f"conid:{con_id}", symbol=symbol),
+    )
+    bundle = bundle_for(first)
+    bundle["sessions"].extend(bundle_for(second)["sessions"])
+    if duplicate:
+        with pytest.raises(CompletedContextError, match="OFFLINE_DUPLICATE_SESSION"):
+            report(bundle)
+    else:
+        assert [row["identity"]["con_id"] for row in json.loads(report(bundle))["sessions"]] == [123, 456]
 
 
 def arithmetic_context(facts, *, value=100.):

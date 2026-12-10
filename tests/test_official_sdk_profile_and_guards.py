@@ -50,6 +50,9 @@ def test_official_profile_all_public_mutation_entries_refuse_even_with_execution
     from ibapi.protobuf.GlobalCancelRequest_pb2 import GlobalCancelRequest
     from src.ibkr import mutation_audit, read_only_guard
     assert profile.require_supported_sdk() == profile.OFFICIAL_SDK_VERSION
+    # The SDK decoder discovers callbacks by their original EWrapper identity.
+    # Restore the class instrumentation before later tests exercise its wire.
+    monkeypatch.setattr(mutation_audit, "setattr", monkeypatch.setattr, raising=False)
     mutation_audit.install_sdk(EClient, EWrapper)
     client = EClient(EWrapper())
     client.readonly_enabled = False

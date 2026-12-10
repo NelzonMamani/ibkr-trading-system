@@ -1,16 +1,81 @@
-"""Regime Adaptive Meta Allocator strategy adapter."""
+"""Regime Adaptive Meta Allocator runner and SIM settlement research."""
 
 from __future__ import annotations
 
-import hashlib
-import random
-import statistics
-from typing import List
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from typing import List, TYPE_CHECKING
 
 from src.config.runtime_config import RunMode
+from src.core.position_lifecycle_engine import PositionState
 from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
+from src.strategies.common.intraday_replay import aware_time
+from src.utils.time_utils import to_ny_time
+
+if TYPE_CHECKING:
+    from src.core.sim_market_replay import SimReplayTrade
+
+
+@dataclass(frozen=True)
+class SimSettlementCohort:
+    trades: tuple[SimReplayTrade, ...]
+
+
+@dataclass(frozen=True)
+class SimSleeveSettlementObservation:
+    strategy_owner: str
+    settled_trades: int
+    gross_realised_pnl: Decimal
+
+
+def measure_sim_sleeve_settlements(
+        cohort: SimSettlementCohort, *, assessed_at: datetime,
+) -> tuple[SimSleeveSettlementObservation, ...]:
+    """Summarize closed SIM receipts at a timestamp, without estimating allocation."""
+    # The replay engine owns lifecycle receipts and itself invokes StrategyRunner.
+    from src.core.sim_market_replay import SimReplayTrade
+
+    assessed = aware_time(assessed_at)
+    if assessed is None or not isinstance(cohort.trades, tuple) or not cohort.trades:
+        return ()
+
+    seen: set[str] = set()
+    counts: dict[str, int] = {}
+    gross: dict[str, Decimal] = {}
+    for trade in cohort.trades:
+        if (not isinstance(trade, SimReplayTrade) or trade.state is not PositionState.CLOSED
+                or not isinstance(trade.decision_id, str) or not trade.decision_id.strip()
+                or trade.decision_id in seen
+                or not isinstance(trade.strategy_owner, str) or not trade.strategy_owner.strip()
+                or type(trade.contract_id) is not int or trade.contract_id <= 0
+                or type(trade.entry_filled) is not int or trade.entry_filled <= 0
+                or type(trade.remaining) is not int or trade.remaining != 0
+                or type(trade.working_protection) is not int or trade.working_protection != 0):
+            return ()
+        entry_at, exit_at = aware_time(trade.entry_filled_at), aware_time(trade.exit_filled_at)
+        if (entry_at is None or exit_at is None or not entry_at < exit_at <= assessed
+                or to_ny_time(entry_at).date() != to_ny_time(exit_at).date()):
+            return ()
+        entry_price, exit_price, pnl = trade.entry_fill_price, trade.exit_fill_price, trade.gross_realised_pnl
+        if (not all(isinstance(value, Decimal) and value.is_finite() for value in (entry_price, exit_price, pnl))
+                or entry_price <= 0 or exit_price <= 0):
+            return ()
+        # Match the replay owner's long fill arithmetic and cent rounding.
+        try:
+            realised = round(Decimal(str((float(exit_price) - float(entry_price)) * trade.entry_filled)), 2)
+        except (OverflowError, InvalidOperation):
+            return ()
+        if pnl != realised:
+            return ()
+
+        seen.add(trade.decision_id)
+        owner = trade.strategy_owner
+        counts[owner] = counts.get(owner, 0) + 1
+        gross[owner] = gross.get(owner, Decimal(0)) + pnl
+    return tuple(SimSleeveSettlementObservation(owner, counts[owner], gross[owner]) for owner in sorted(gross))
 
 
 class RegimeAdaptiveMetaAllocatorStrategy(BaseStrategy):
@@ -23,58 +88,16 @@ class RegimeAdaptiveMetaAllocatorStrategy(BaseStrategy):
     def evaluate_exit_signals(self, active_trades: List, current_tick: int) -> List[ExitSignal]:
         return []
 
-    @staticmethod
-    def _extract_symbols(watchlist: List[object]) -> List[str]:
-        symbols: List[str] = []
-        for entry in watchlist:
-            symbol = entry.get("symbol") if isinstance(entry, dict) else getattr(entry, "symbol", None)
-            if symbol:
-                symbols.append(str(symbol).upper())
-        return sorted(set(symbols))
-
-    @staticmethod
-    def _stable_seed(text: str) -> int:
-        return int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], 16)
-
-    def _series(self, symbol: str) -> List[float]:
-        rng = random.Random(self._stable_seed(f"{self.name}:{symbol}"))
-        return [rng.uniform(-0.025, 0.025) for _ in range(20)]
-
-    def _strength(self, symbol: str) -> float:
-        series = self._series(symbol)
-        return statistics.fmean(series) / (statistics.pstdev(series) + 1e-6)
-
-    def _volatility(self, symbol: str) -> float:
-        return statistics.pstdev(self._series(symbol))
-
-    def _regime(self, cycle_key: str) -> str:
-        regime_idx = self._stable_seed(cycle_key) % 3
-        return ["RISK_ON", "RISK_OFF", "NEUTRAL"][regime_idx]
-
-    def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
-        symbols = self._extract_symbols(watchlist)
-        if not symbols:
-            return []
-        if mode in {RunMode.READ_ONLY, RunMode.LIVE}:
-            return []
-
-        regime = self._regime(f"{session_label}|{timestamp_utc}|{session_phase}")
-        if regime == "NEUTRAL":
-            return []
-        if regime == "RISK_ON":
-            symbol = max(symbols, key=self._strength)
-            reason = "reason_code=META_ALLOCATOR_RISK_ON"
-        else:
-            symbol = min(symbols, key=self._volatility)
-            reason = "reason_code=META_ALLOCATOR_RISK_OFF"
-
-        return [
-            TradeIntent(
-                symbol=symbol,
-                direction="LONG",
-                strategy_name=self.name,
-                confidence=0.57,
-                rationale=f"{reason}; regime={regime}; mode={mode.value}",
-                trader_type=self.trader_type,
-            )
-        ]
+    def process_watchlist(
+        self, *, watchlist: List[object], snapshots: dict, session_label: str,
+        timestamp_utc: str, mode: RunMode, session_phase: str,
+    ) -> List[TradeIntent]:
+        assessed = aware_time(timestamp_utc)
+        if mode == RunMode.SIM and assessed is not None:
+            cohorts = [entry for entry in watchlist if isinstance(entry, SimSettlementCohort)]
+            if len(cohorts) == 1:
+                for result in measure_sim_sleeve_settlements(cohorts[0], assessed_at=assessed):
+                    print(f"[META_ALLOCATOR][SIM_OBSERVATION] owner={result.strategy_owner} "
+                          f"settled_trades={result.settled_trades} gross_realised_pnl={result.gross_realised_pnl}")
+        print("[META_ALLOCATOR][BLOCK] reason=VALIDATED_STRATEGY_ALLOCATIONS_UNAVAILABLE")
+        return []

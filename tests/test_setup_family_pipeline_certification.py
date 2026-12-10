@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from quote_fixtures import current_broker_quote
 
 from src.core.engines.decision_engine import DecisionEngine
@@ -396,6 +398,64 @@ def test_triangle_and_pennant_use_own_registered_occurrence_and_baseline():
         assert not evaluate(setup,{'candles':execution[:-1]+[replace(execution[-1],volume=1)]})['trigger_ready_now']
         assert not evaluate({**setup,'setup_family_id':'FIRST_PULLBACK'},{'candles':execution})['trigger_ready_now']
 
+
+
+@pytest.mark.parametrize("family", ["RANGE_BREAK", "ASCENDING_TRIANGLE", "PENNANT"])
+def test_measured_ross_structure_requires_latest_completed_execution_bar(family):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from src.core.engines.trigger_engine import TriggerEngine
+    from src.setup_engine.setup_families.pullbacks import (
+        AscendingTriangleBreakoutPattern,
+        PennantBreakPattern,
+        RangeBreakoutPattern,
+    )
+    from src.strategies.ross_momentum.patterns.pattern_inputs import _timeframe_provenance
+    from src.strategies.ross_momentum.policy.pattern_input_policy import PatternInputPolicy
+    from src.strategies.ross_momentum_strategy_v1 import RossMomentumStrategyV1
+
+    pattern = {
+        "RANGE_BREAK": RangeBreakoutPattern(),
+        "ASCENDING_TRIANGLE": AscendingTriangleBreakoutPattern(),
+        "PENNANT": PennantBreakPattern(),
+    }[family]
+    inputs, execution = (_measured_range_case() if family == "RANGE_BREAK"
+                         else _measured_triangle_pennant_case(family))
+    assert inputs.observed_at_utc == execution[-1].timestamp + timedelta(seconds=10)
+
+    def evaluate(clock, candles):
+        result = pattern.evaluate(replace(inputs, observed_at_utc=clock))
+        assert result.detected
+        setup, = RossMomentumStrategyV1()._canonical_pattern_trigger_candidates(
+            [result], symbol="BOX", existing_triggers=[])
+        provenance = _timeframe_provenance(
+            candles, "10s", PatternInputPolicy.from_policy_v2(), now_utc=clock)
+        assert provenance == "PRESENT"
+        setup["execution_stream"] = {
+            "execution_trigger_timeframe": "10s", "stream_provenance": provenance,
+            "policy_action": "ALLOW", "observed_at_utc": clock.isoformat(),
+        }
+        trigger, = TriggerEngine().evaluate_triggers(
+            symbol="BOX", candles=candles, setups=[setup], levels={}, structure={})
+        return trigger
+
+    completion = inputs.observed_at_utc
+    just_before_next = completion + timedelta(seconds=10) - timedelta(microseconds=1)
+    assert evaluate(completion, execution)["trigger_ready_now"]
+    assert evaluate(just_before_next, execution)["trigger_ready_now"]
+
+    missing = evaluate(completion + timedelta(seconds=10), execution)
+    assert missing["trigger_state"] == "BLOCKED"
+    assert not missing["trigger_ready_now"]
+    assert missing["trigger_reason"].endswith("_latest_completed_execution_bar_missing")
+
+    # A subsequently observed completed bar restores continuity, but the
+    # old occurrence already fired and cannot be used a second time.
+    newer_bar = replace(execution[-1], timestamp=completion, volume=200)
+    caught_up = evaluate(completion + timedelta(seconds=10), [*execution, newer_bar])
+    assert not caught_up["trigger_ready_now"]
+    assert caught_up["trigger_reason"].endswith("_breakout_already_consumed")
 
 
 def test_shared_measured_geometry_accepts_explicit_strategy_policies_without_mutation():

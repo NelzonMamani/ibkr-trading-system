@@ -1,6 +1,7 @@
 """Explicit mechanism proof; no automatic BE/trailing policy is enrolled."""
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from importlib.metadata import version
 from types import SimpleNamespace as NS
 from dataclasses import replace
 import pytest
@@ -28,8 +29,21 @@ _FIRST_SDK_CONNECT_CODE = _FIRST_SDK_CONNECT.__code__
 _FIRST_NATIVE_CONNECT_CODE = _FIRST_NATIVE_CONNECT.__code__
 
 
-def prepare_revision(reassessment,monkeypatch,tmp_path,capsys):
-    h,request,life=small_central_owned(reassessment,monkeypatch,tmp_path,capsys,'BULL_FLAG',requested_base=8,risk_cap=4,synthetic_capital=800,unit_stops=True)
+def test_standalone_bull_flag_uses_the_scoped_initial_stop_verifier():
+    from src.execution.execution_engine import ExecutionEngine
+
+    paper = NS(paper_entry_capital_required=True)
+    request = dict(setup_family_id='BULL_FLAG', quantity=1, relationship_context=None,
+                   selected_stop_units=False)
+    assert ExecutionEngine._qualified_initial_stop(paper, NS(**request))
+    for changed in (dict(quantity=2), dict(relationship_context={'relationship_id': 'parent'}),
+                    dict(selected_stop_units=True)):
+        assert not ExecutionEngine._qualified_initial_stop(paper, NS(**(request | changed)))
+    assert not ExecutionEngine._qualified_initial_stop(NS(paper_entry_capital_required=False), NS(**request))
+
+
+def prepare_revision(reassessment,monkeypatch,tmp_path,capsys,*,legacy_unit_scope=False):
+    h,request,life=small_central_owned(reassessment,monkeypatch,tmp_path,capsys,'BULL_FLAG',requested_base=8,risk_cap=4,synthetic_capital=800,unit_stops=True,legacy_unit_scope=legacy_unit_scope)
     # Existing adopted management stays opt-in, and unconfirmed external quote
     # prevents its profit rule while preparing a fresh completed bar below.
     h,request,life=one_share_profit_case(reassessment,monkeypatch,tmp_path,capsys,prepared=(h,request,life),fault='quote_unconfirmed')
@@ -72,6 +86,17 @@ def test_joined_core_native_stop_revision_retains_original_basis(reassessment,mo
     fill_unit_ids(h,life,capsys,[row.orderId for row in list(h.native_open_orders)],price=10.70)
     assert life.filled_qty==0 and not h.manager.snapshot_positions() and not h.core.trade_registry.snapshot()
     assert no_external_activity==[]
+
+
+@pytest.mark.skipif(version("ibapi") != "10.50.2", reason="official SDK Paper scope")
+def test_official_sdk_refuses_legacy_joined_stop_fixture_before_transport(
+    reassessment, monkeypatch, tmp_path, capsys, no_external_activity,
+):
+    # The supported official tape proves ordinary one-share Paper separately.
+    # This synthetic multi-unit fixture creates a writable offline:0 client.
+    with pytest.raises(RuntimeError, match="^IBKR_OFFICIAL_SDK_PAPER_SCOPE_UNVERIFIED$"):
+        prepare_revision(reassessment, monkeypatch, tmp_path, capsys, legacy_unit_scope=True)
+    assert no_external_activity == []
 
 
 @pytest.mark.parametrize('fault',['same','widen','cross_bid','wrong_route','conflicting_rule','stale_rule','old_price','unknown','rejected','stale_final','incomplete','epoch','fill_before_write','fill_during_write','persistence'])
@@ -158,12 +183,13 @@ def bind_native_price_rule(h,monkeypatch,*,query=True,bands=((0,.01),)):
     monkeypatch.setattr(client,'reqContractDetails',qualify)
     client.qualifyContracts(contract)
     old_send=client.sendMsg
-    def rule_wire(message):
+    def rule_wire(*wire_args):
         from ibapi.message import OUT
+        message = _legacy_wire_message(*wire_args)
         if message.split('\0')[0] == str(OUT.REQ_MARKET_RULE):
             h.price_rule_dispatches=getattr(h,'price_rule_dispatches',[])+[message]
             client.marketRule(26,[NS(lowEdge=edge,increment=tick) for edge,tick in bands])
-        else:old_send(message)
+        else:old_send(*wire_args)
     monkeypatch.setattr(client,'sendMsg',rule_wire)
     rule=client.price_rule_snapshot(contract,route='SMART') if query else None
     if query:
@@ -513,9 +539,10 @@ def test_micro_tightening_qualified_grid_and_executable_boundary(reassessment,mo
     h,request,life,bar,contract=prepare_micro_tightening(reassessment,monkeypatch,tmp_path,capsys)
     from ibapi.message import OUT
     old_send=h.native_client.sendMsg
-    def wire(message):
+    def wire(*wire_args):
+        message = _legacy_wire_message(*wire_args)
         if message.split('\0')[0]==str(OUT.REQ_MARKET_RULE):h.native_client.marketRule(26,[NS(lowEdge=0,increment=tick)])
-        else:old_send(message)
+        else:old_send(*wire_args)
     monkeypatch.setattr(h.native_client,'sendMsg',wire)
     h.core.run_once();capsys.readouterr()
     assert bool(h.failure_owner.get('stop_price_revision')) is admitted
@@ -569,9 +596,10 @@ def test_micro_missing_native_price_authority_has_no_fallback(reassessment,monke
     else:
         from ibapi.message import OUT
         old_send=h.native_client.sendMsg
-        def wire(message):
+        def wire(*wire_args):
+            message = _legacy_wire_message(*wire_args)
             if message.split('\0')[0]==str(OUT.REQ_MARKET_RULE):h.native_client.marketRule(26,[NS(lowEdge=0,increment=0)])
-            else:old_send(message)
+            else:old_send(*wire_args)
         monkeypatch.setattr(h.native_client,'sendMsg',wire)
     h.core.run_once();capsys.readouterr()
     assert not h.failure_owner.get('stop_price_revision') and len(h.unit_writes)==1
@@ -851,9 +879,10 @@ def test_bull_cost_tightening_qualified_grid_market_boundary(reassessment,monkey
     from ibapi.message import OUT
     h,request,life,bar,contract=prepare_bull_tightening(reassessment,monkeypatch,tmp_path,capsys)
     send=h.native_client.sendMsg
-    def wire(message):
+    def wire(*wire_args):
+        message = _legacy_wire_message(*wire_args)
         if message.split('\0')[0]==str(OUT.REQ_MARKET_RULE):h.native_client.marketRule(26,[NS(lowEdge=0,increment=tick)])
-        else:send(message)
+        else:send(*wire_args)
     monkeypatch.setattr(h.native_client,'sendMsg',wire)
     h.core.run_once();capsys.readouterr()
     assert bool(h.failure_owner.get('stop_price_revision')) is admitted
@@ -1097,15 +1126,17 @@ def retained_native_cold_start_case(reassessment,monkeypatch,tmp_path,capsys,*,f
     assert len(h.registry_batches[0][1])==33 and not request.relationship_context
     database=tmp_path/'cold-retained.sqlite3'
     with sqlite3.connect(database) as target:engine._storage_engine._store.connection.backup(target)
+    account = h.native_account
+    client_id = h.native_client.client_id if version("ibapi") == "10.50.2" else 71
     rows=[]
     for row in h.native_open_orders:
         rows.append(dict(orderId=row.orderId,
             contract=dict(symbol=row.contract.symbol,conId=row.contract.conId,exchange='SMART',currency='USD',secType='STK'),
-            order={key:getattr(row.order,key,default) for key,default in dict(orderType='',parentId=71,orderRef='',action='SELL',totalQuantity=1,auxPrice=0.,tif='GTC',account='SYNTHETIC_TEST',clientId=71).items()},
+            order={key:getattr(row.order,key,default) for key,default in dict(orderType='',parentId=71,orderRef='',action='SELL',totalQuantity=1,auxPrice=0.,tif='GTC',account=account,clientId=client_id).items()},
             orderState=dict(status=row.orderState.status)))
-    facts=dict(now=h.life.clock.current.isoformat(),account='SYNTHETIC_TEST',client_id=71,
+    facts=dict(now=h.life.clock.current.isoformat(),account=account,client_id=client_id,
         epoch=h.failure_owner['unit_connection_epoch'],root_id=request.client_order_id,
-        positions=[dict(symbol='JPM',position=h.native_quantity[0],con_id=123,avgCost=life.avg_fill_price,account='SYNTHETIC_TEST')],
+        positions=[dict(symbol='JPM',position=h.native_quantity[0],con_id=123,avgCost=life.avg_fill_price,account=account)],
         open_orders=rows,callbacks=h.facts,cycles=2,
         candidate_observations=h.rows,source_timeframe_bars={key:[vars(bar) for bar in value] for key,value in h.streams.items()})
     path=tmp_path/'cold-external-facts.json';path.write_text(json.dumps(facts,default=str))
@@ -1157,7 +1188,8 @@ def assert_full_core_cold_refusal(report,*,expected_cycles=2):
 
 @pytest.mark.parametrize('progress_failure',['before_write','lost_write_ack'])
 def test_native_canonical_commit_progress_interruption_retains_cold_quarantine(
-        reassessment,monkeypatch,tmp_path,capsys,no_external_activity,progress_failure):
+        reassessment,monkeypatch,tmp_path,capsys,no_external_activity,progress_failure,
+        official_cold_start_transport):
     """Canonical commit does not imply cross-owner native progress committed."""
     import json,sqlite3
     from datetime import timedelta
@@ -1247,6 +1279,7 @@ def test_native_canonical_commit_progress_interruption_retains_cold_quarantine(
 
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 def test_real_core_cold_start_cannot_rewrite_retained_bull_protection(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
     h,request,life,database,facts=retained_native_cold_start_case(reassessment,monkeypatch,tmp_path,capsys)
@@ -1258,6 +1291,7 @@ def test_real_core_cold_start_cannot_rewrite_retained_bull_protection(reassessme
     assert report['supervisor']['reaped'] and not report['supervisor']['timed_out'],report
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 def test_real_core_cold_start_conflicting_flat_facts_cannot_clear_uncertainty(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     import json
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
@@ -1270,6 +1304,7 @@ def test_real_core_cold_start_conflicting_flat_facts_cannot_clear_uncertainty(re
     assert not report['sdk_attempts'] and not report['wire_attempts']
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 @pytest.mark.parametrize('family,state',[
     ('BULL_FLAG','confirmed'),('MICRO_PULLBACK','confirmed'),
     ('BULL_FLAG','mixed'),('BULL_FLAG','rejected'),('MICRO_PULLBACK','mixed'),
@@ -1287,6 +1322,7 @@ def test_full_core_cold_start_retained_transition_matrix(reassessment,monkeypatc
 
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 def test_real_core_corrupt_null_native_state_is_not_absent(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     import json,sqlite3
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
@@ -1301,6 +1337,7 @@ def test_real_core_corrupt_null_native_state_is_not_absent(reassessment,monkeypa
     assert report['supervisor']['reaped'] and not report['supervisor']['timed_out']
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 def test_full_core_cold_start_external_disagreements_and_repeated_startup(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
     import json
     from datetime import timedelta
@@ -1319,8 +1356,8 @@ def test_full_core_cold_start_external_disagreements_and_repeated_startup(reasse
         if fault=='stale':facts['now']=(datetime.fromisoformat(facts['now'])+timedelta(days=1)).isoformat()
         if fault=='callbacks':
             identity=str(facts['open_orders'][0]['orderId'])
-            filled={identity:dict(status='Filled',filled=1,remaining=0,avgFillPrice=10.88,parentId=71,clientId=71)}
-            older={identity:dict(status='Submitted',filled=0,remaining=1,avgFillPrice=0,parentId=71,clientId=71)}
+            filled={identity:dict(status='Filled',filled=1,remaining=0,avgFillPrice=10.88,parentId=71,clientId=baseline['client_id'])}
+            older={identity:dict(status='Submitted',filled=0,remaining=1,avgFillPrice=0,parentId=71,clientId=baseline['client_id'])}
             facts['callback_frames']=[filled,older,filled]
         if fault=='reenrollment':facts['config']=dict(ROSS_SYNTHETIC_REQUESTED_BASE_SIZE=8,ROSS_SYNTHETIC_UNIT_STOPS=True,
             ROSS_SYNTHETIC_UNIT_MANAGEMENT=True,ROSS_SYNTHETIC_BULL_COST_TIGHTENING=True,
@@ -1375,6 +1412,7 @@ def cold_corrupt_seed_paths(tmp_path_factory):
     return root/'genuine.sqlite3',root/'external-facts.json'
 
 
+@pytest.mark.usefixtures("official_cold_start_transport")
 @pytest.mark.parametrize('raw',['{not-json','null','[]','42','{}'])
 def test_full_core_cold_start_corrupt_records_remain_unresolved(reassessment,monkeypatch,tmp_path,capsys,no_external_activity,cold_corrupt_seed_paths,raw):
     import shutil,sqlite3
@@ -1401,28 +1439,73 @@ def test_full_core_cold_start_corrupt_records_remain_unresolved(reassessment,mon
     assert report['supervisor']['reaped'] and not report['supervisor']['timed_out']
 
 
-def test_full_core_no_retained_native_state_preserves_real_startup_control(runtime_schema_template,tmp_path):
-    import json,shutil
+def _empty_cold_start_inputs(runtime_schema_template, tmp_path):
+    import json
+    import shutil
+
+    database = tmp_path / "empty-core.sqlite3"
+    shutil.copyfile(runtime_schema_template, database)
+    path = tmp_path / "empty-facts.json"
+    path.write_text(json.dumps(dict(positions=[], open_orders=[], cycles=0)), encoding="utf-8")
+    return database, path
+
+
+@pytest.fixture
+def official_cold_start_transport(monkeypatch):
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+    import test_startup_recovery_and_stop_protection as joined
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _official_child_source
+
+        monkeypatch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD",
+                            _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD))
+    return official
+
+
+def test_full_core_no_retained_native_state_preserves_real_startup_control(
+        runtime_schema_template, tmp_path, official_cold_start_transport):
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    database=tmp_path/'empty-core.sqlite3';shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'empty-facts.json';path.write_text(json.dumps(dict(positions=[],open_orders=[],cycles=0)))
+
+    database, path = _empty_cold_start_inputs(runtime_schema_template, tmp_path)
     report=run_native_core_cold_start(database,path,tmp_path/'empty-child')
     assert report['constructor_complete'],report.get('constructor_exception') or report.get('harness_exception')
     state=report['after_constructor']
     assert state['startup_recovery_state']=='RECOVERY_COMPLETE' and not state['native_quarantined']
     assert state['native_state'] is None and not report['sdk_attempts'] and not report['network_attempts']
+    assert not report['wire_attempts']
+    assert report['supervisor']['returncode'] == 0 and not report['supervisor']['timed_out']
     assert not report['cycle_attempted']  # Constructor control, NOT a new admission proof.
     assert report['supervisor']['reaped'] and report['cleanup']['live_threads']==[]
 
 
-def test_full_core_child_failure_and_timeout_are_owned_and_reaped(reassessment,monkeypatch,tmp_path,capsys,no_external_activity):
+def test_full_core_child_failure_and_timeout_are_owned_and_reaped(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity,
+        runtime_schema_template, official_cold_start_transport):
     import sqlite3
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    h,request,life,database,path=retained_native_cold_start_case(reassessment,monkeypatch,tmp_path,capsys)
+
+    if official_cold_start_transport:
+        # Reaching the supervisor fault needs a valid native endpoint and a DB,
+        # but does not require dispatching a multi-unit seed order.
+        database, path = _empty_cold_start_inputs(runtime_schema_template, tmp_path)
+    else:
+        _, _, _, database, path = retained_native_cold_start_case(reassessment, monkeypatch, tmp_path, capsys)
     failed=run_native_core_cold_start(database,path,tmp_path/'failed-child',fault='constructor_failure')
     assert not failed['constructor_complete'] and 'SYNTHETIC_EXTERNAL_MANAGER_FACTORY_FAILURE' in str(failed['constructor_exception'])
     assert failed['supervisor']['reaped'] and failed['supervisor']['pipes_closed']
-    timed=run_native_core_cold_start(database,path,tmp_path/'timed-child',fault='timeout',timeout=3)
+    assert failed['supervisor']['last_checkpoint'] == 'CLEANUP'
+    # The official SDK may take longer to import on the Windows runner. The
+    # child's deliberate 30-second timeout still exceeds either budget.
+    timeout = 12 if official_cold_start_transport else 3
+    timed = run_native_core_cold_start(database, path, tmp_path / "timed-child", fault="timeout", timeout=timeout)
+    if official_cold_start_transport:
+        assert timed["stage"] == "SUPERVISION_TIMEOUT_BEFORE_CORE_CONSTRUCTION"
+        assert timed["supervisor"]["last_checkpoint"] == timed["stage"]
+    assert timed["supervisor"]["timeout_seconds"] == timeout
+    assert not timed["network_attempts"] and not failed["network_attempts"]
+    assert not failed["sdk_attempts"] and not failed["wire_attempts"]
     assert timed['supervisor']['timed_out'] and timed['supervisor']['reaped'] and timed['supervisor']['pipes_closed']
     assert timed['supervisor']['child_pid_matched'] and timed['supervisor']['child_parent_matched']
     assert not timed.get('sdk_attempts') and not timed.get('wire_attempts')
@@ -1490,6 +1573,10 @@ def _pristine_native_quote_facts(h, monkeypatch, row):
         currency=supplied.contract.currency,instrument_type=supplied.contract.secType,
         local_symbol=supplied.contract.localSymbol), transport
 
+_CONTINUATION_SOURCE_FAMILIES = {'CUP_HANDLE', 'EMA_PULLBACK', 'VWAP_PULLBACK', 'TREND_CONTINUATION_STAIR_STEP',
+                                'VWAP_RECLAIM_CONTINUATION'}
+
+
 def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candidate='PMH'):
     """Reuse raw source observations; child owners determine selection and admission."""
     import json
@@ -1518,6 +1605,29 @@ def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candida
         from test_joined_core_pmh_readonly import orb_joined
         raw_facts = orb_joined
         last, previous, bid, ask = 10.42, 9.3, 10.4175, 10.4225
+    elif candidate == 'OPENING_DRIVE':
+        from test_joined_core_pmh_readonly import opening_drive_joined
+        raw_facts = opening_drive_joined
+        last, previous, bid, ask = 10.62, 9.4, 10.61, 10.63
+    elif candidate == 'CONSOLIDATION_BREAKOUT':
+        from test_joined_core_pmh_readonly import consolidation_joined
+        raw_facts = consolidation_joined
+        last, previous, bid, ask = 10.43, 9.3, 10.42, 10.44
+    elif candidate == 'FLAT_TOP_BREAKOUT':
+        from test_joined_core_pmh_readonly import flat_top_joined
+        raw_facts = flat_top_joined
+        last, previous, bid, ask = 10.27, 9.2, 10.26, 10.28
+    elif candidate == 'BULL_FLAG':
+        from test_joined_core_pmh_readonly import standalone_bull_joined
+        raw_facts = standalone_bull_joined
+        last, previous, bid, ask = 10.88, 9.4, 10.87, 10.89
+    elif candidate in _CONTINUATION_SOURCE_FAMILIES:
+        from test_joined_core_pmh_readonly import (cup_joined, indicator_pullback_joined,
+            momentum_joined, stair_step_joined, vwap_pullback_joined)
+        raw_facts = {'CUP_HANDLE': cup_joined, 'EMA_PULLBACK': indicator_pullback_joined,
+            'VWAP_PULLBACK': vwap_pullback_joined, 'TREND_CONTINUATION_STAIR_STEP': stair_step_joined,
+            'VWAP_RECLAIM_CONTINUATION': momentum_joined}[candidate]
+        last = previous = bid = ask = None
     else:
         raw_facts = pmh_joined
         last, previous, bid, ask = 10.53, 9.4, 10.52, 10.54
@@ -1530,10 +1640,12 @@ def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candida
     # from a desired percentage/RVOL score: PMH PAPER's previous9.4 and the
     # PR1051 external provider's explicit ADV200000/window20.
     external_rows = deepcopy(h.rows)
+    row = external_rows['JPM']
+    if candidate in _CONTINUATION_SOURCE_FAMILIES:
+        last, previous, bid, ask = (row[key] for key in ('last_price', 'prev_close', 'bid', 'ask'))
     raw_provider = _RuntimeProvider([dict(symbol='JPM',last=last,prev_close=previous,
         bid=bid,ask=ask,volume=2_000_000,avg_volume=200_000,float_shares=8_000_000)])
     quote = h.c.provider.refresh_quote('JPM')
-    row = external_rows['JPM']
     adv,window = raw_provider.get_average_daily_volume('JPM',20)
     stats = raw_provider.get_intraday_stats('JPM')
     row.update(prev_close=raw_provider.get_previous_rth_close('JPM'),
@@ -1583,13 +1695,20 @@ def test_pristine_fresh_process_first_cycle_reaches_actual_readonly_risk(
         reassessment, monkeypatch, tmp_path, capsys, no_external_activity, runtime_schema_template):
     """New process proof; no retained native permission or prepared decision."""
     import json, shutil
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
     facts = _pristine_native_cycle_facts(reassessment,monkeypatch,tmp_path)
-    database = tmp_path / 'pristine-first-cycle.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path = tmp_path / 'pristine-first-cycle-facts.json'
-    path.write_text(json.dumps(facts, default=str))
-    report = run_native_core_cold_start(database, path, tmp_path / 'pristine-first-cycle-child')
+    if require_supported_sdk() == OFFICIAL_SDK_VERSION:
+        from test_official_sdk_paper_lifecycle import _official_readonly_child_source, _run_modern_tape
+
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts,
+                                  adapt_source=_official_readonly_child_source)
+    else:
+        database = tmp_path / 'pristine-first-cycle.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path = tmp_path / 'pristine-first-cycle-facts.json'
+        path.write_text(json.dumps(facts, default=str))
+        report = run_native_core_cold_start(database, path, tmp_path / 'pristine-first-cycle-child')
     summary = {key: report.get(key) for key in ('constructor_exception', 'harness_exception',
         'cycle_exception', 'stage', 'supervisor', 'evidence_dir')}
     assert report.get('constructor_complete') and report.get('cycle_attempted'), summary
@@ -1683,6 +1802,15 @@ def test_pristine_first_sdk_opt_in_requires_bounded_explicit_paper_scope(fault):
     assert facts==before
 
 
+def _pristine_first_sdk_paper_client(monkeypatch, order_id_path, *, client_id=999):
+    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
+    from src.config import runtime_config
+
+    monkeypatch.setenv("IBKR_ORDER_ID_STATE_PATH", str(order_id_path))
+    monkeypatch.setattr(runtime_config, "_resolve_runtime_authority", lambda: ("PAPER", True))
+    return IbkrClient("127.0.0.1", 7497, client_id, 1, "LIVE", False)
+
+
 def _pristine_first_sdk_observed_patch(monkeypatch, installed):
     """Observe only the temporary pure-memory wrappers, preserving restoration."""
     from contextlib import contextmanager
@@ -1700,10 +1828,11 @@ def test_pristine_first_sdk_bootstrap_closes_retained_connection_after_sdk_reset
     """An actual SDK reset must not hide a still-blocked memory reader."""
     from ibapi import comm
     from ibapi.connection import Connection
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
+    class StartupInterrupted(BaseException):
+        """Simulate an interruption that crosses either SDK's send handler."""
+
     f=_pristine_first_sdk_functions();owned={}
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-reset-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-reset-order-ids.json")
     previous_sdk,previous_connection=EClient.connect,Connection.connect
     def installed(obj,name,value):
         if obj is not Connection or name!='connect':return value
@@ -1715,12 +1844,12 @@ def test_pristine_first_sdk_bootstrap_closes_retained_connection_after_sdk_reset
                 if not payload.startswith(b'API\0') and comm.read_fields(comm.read_msg(payload)[1])[0]==b'71':
                     owned.update(connection=connection,reader=client.reader,socket=connection.socket)
                     client.reset()  # The real SDK reset clears the client's refs.
-                    raise RuntimeError('Synthetic startup interrupted after SDK reset')
+                    raise StartupInterrupted('Synthetic startup interrupted after SDK reset')
                 return result
             connection.socket.send=reset_after_reader
         return connect
     try:
-        with pytest.raises(RuntimeError,match='Synthetic startup interrupted'):
+        with pytest.raises(StartupInterrupted,match='Synthetic startup interrupted'):
             f.bootstrap(client,_pristine_first_sdk_observed_patch(monkeypatch,installed),account='SYNTHETIC_TEST')
         assert client.conn is None and owned['connection'].socket is None
         assert not owned['reader'].is_alive()
@@ -1735,10 +1864,8 @@ def test_pristine_first_sdk_bootstrap_closes_retained_connection_after_sdk_reset
 
 def test_pristine_first_sdk_cleanup_attempts_both_retained_joins_after_one_failure(
         monkeypatch,tmp_path,no_external_activity):
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     f=_pristine_first_sdk_functions();joined=[]
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-join-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-join-order-ids.json")
     source=f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
     reader,worker=source.initial_reader,source.initial_worker
     reader_join,worker_join=reader.join,worker.join
@@ -1765,11 +1892,12 @@ def test_pristine_first_sdk_temporary_wrappers_deny_foreign_reentry_and_mutation
     from ibapi import comm
     from ibapi.connection import Connection
     from threading import Thread
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     f=_pristine_first_sdk_functions();denied=[]
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-exclusive-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
-    foreign=IbkrClient('offline.invalid',7497,998,1,'LIVE',False)
+    frame_text = getattr(comm, 'make_initial_msg', comm.make_msg)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-exclusive-order-ids.json")
+    foreign = _pristine_first_sdk_paper_client(
+        monkeypatch, tmp_path / "first-sdk-peer-order-ids.json", client_id=998,
+    )
     peer=Connection(client.host,client.port)
     previous_sdk,previous_connection=EClient.connect,Connection.connect
     original_ack=client.connectAck
@@ -1791,7 +1919,7 @@ def test_pristine_first_sdk_temporary_wrappers_deny_foreign_reentry_and_mutation
         thread=Thread(target=other_thread);thread.start();thread.join(2)
         assert not thread.is_alive() and cross==['thread']
         for opcode in ('3','4','58','987654'):
-            reject('packet_'+opcode,lambda opcode=opcode:client.conn.sendMsg(comm.make_msg(opcode+'\0')))
+            reject('packet_'+opcode,lambda opcode=opcode:client.conn.sendMsg(frame_text(opcode+'\0')))
         assert peer.socket is None and foreign.conn is None and foreign._commission_connection_attempts==0
     monkeypatch.setattr(client,'connectAck',acknowledgement)
     source=f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
@@ -1808,10 +1936,8 @@ def test_pristine_first_sdk_temporary_wrappers_deny_foreign_reentry_and_mutation
 def test_pristine_first_sdk_startup_failure_releases_workers_and_restores_denies(
         monkeypatch,tmp_path,no_external_activity,stage):
     from ibapi.connection import Connection
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     f=_pristine_first_sdk_functions();owned={}
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-startup-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-startup-order-ids.json")
     previous_sdk,previous_connection=EClient.connect,Connection.connect
     original=client.connectAck if stage=='reader' else client.reqMarketDataType
     def interrupted(*args):
@@ -1835,10 +1961,8 @@ def test_pristine_first_sdk_bootstrap_preserves_real_scope_and_retained_reset_cl
     from decimal import Decimal
     from ibapi.connection import Connection
     from ibapi.execution import Execution
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     f=_pristine_first_sdk_functions()
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-order-ids.json")
     denied_sdk,denied_connection=EClient.connect,Connection.connect
     source=f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
     reader,worker=source.initial_reader,source.initial_worker
@@ -1873,13 +1997,14 @@ def test_pristine_first_sdk_bootstrap_preserves_real_scope_and_retained_reset_cl
 
 
 @pytest.mark.parametrize('fault',['manual_connected','manual_server','manual_account','epoch','boolean_epoch',
-    'boolean_client','attempted','disabled','reader','decoder','worker','connection','queue','queued','optimized'])
-def test_pristine_first_sdk_bootstrap_rejects_unproved_initial_state(monkeypatch,tmp_path,fault):
+    'boolean_client','attempted','disabled','reader','decoder','worker','connection','queue','queued',
+    'connection_options','optional_capabilities','optimized'])
+def test_pristine_first_sdk_bootstrap_rejects_unproved_initial_state(
+    monkeypatch, tmp_path, no_external_activity, fault,
+):
     from queue import Queue
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     f=_pristine_first_sdk_functions()
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-rejected-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-rejected-order-ids.json")
     if fault=='manual_connected':client.isConnected=lambda:True
     elif fault=='manual_server':client.serverVersion_=151
     elif fault=='manual_account':client._managed_accounts=['SYNTHETIC_TEST']
@@ -1894,11 +2019,19 @@ def test_pristine_first_sdk_bootstrap_rejects_unproved_initial_state(monkeypatch
     elif fault=='connection':client.conn=NS()
     elif fault=='queue':client.msg_queue=Queue()
     elif fault=='queued':client.msg_queue.put(b'unprovided')
+    elif fault == 'connection_options':
+        options_field = 'connectOptions' if hasattr(client, 'connectOptions') else 'connectionOptions'
+        setattr(client, options_field, 'unprovided')
+    elif fault == 'optional_capabilities':
+        client.optCapab = 'unprovided'
     elif fault=='optimized':f.namespace['sys']=NS(flags=NS(optimize=1))
     previous=EClient.connect
-    with pytest.raises(f.Denied):f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
+    reason = "OPTIMIZED_FIXTURE_UNSUPPORTED" if fault == "optimized" else "PRISTINE"
+    with pytest.raises(f.Denied, match=f"^PRISTINE_FIRST_SDK_BOOTSTRAP:{reason}$"):
+        f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
     assert EClient.connect is previous
     assert client._commission_connection_attempts==(1 if fault=='attempted' else 0)
+    assert no_external_activity == []
 
 
 @pytest.mark.parametrize('phase',[0,1,2,3])
@@ -1907,13 +2040,20 @@ def test_pristine_first_sdk_bootstrap_packet_certificate_denies_unprovided_bytes
     from ibapi import comm
     from ibapi.message import OUT
     f=_pristine_first_sdk_functions();seen=[]
-    version='v%d..%d'%(_FIRST_SDK_CONNECT.__globals__['MIN_CLIENT_VER'],_FIRST_SDK_CONNECT.__globals__['MAX_CLIENT_VER'])
-    provided=[b'API\0'+comm.make_msg(version),comm.make_msg('71\x002\x00999\x00\x00'),comm.make_msg('59\x001\x001\x00')]
+    frame_initial = getattr(comm, "make_initial_msg", comm.make_msg)
+
+    def packet(opcode, fields=""):
+        if hasattr(comm, "make_initial_msg"):
+            return comm.make_msg(opcode, False, fields)
+        return comm.make_msg(f"{opcode}\0{fields}")
+
+    protocol_version='v%d..%d'%(_FIRST_SDK_CONNECT.__globals__['MIN_CLIENT_VER'],_FIRST_SDK_CONNECT.__globals__['MAX_CLIENT_VER'])
+    provided=[b'API\0'+frame_initial(protocol_version),packet(71,'2\x00999\x00\x00'),packet(59,'1\x001\x00')]
     for payload in provided[:phase]:f.packet(payload,client_id=999,seen=seen)
     opcode={'order':OUT.PLACE_ORDER,'cancel':OUT.CANCEL_ORDER,'global_cancel':OUT.REQ_GLOBAL_CANCEL,'unknown':999}.get(kind)
-    if opcode is not None:payload=comm.make_msg(str(opcode)+'\0')
-    elif kind=='wrong_client':payload=comm.make_msg('71\x002\x001\x00\x00')
-    elif kind=='wrong_mode':payload=comm.make_msg('59\x001\x002\x00')
+    if opcode is not None:payload=packet(opcode)
+    elif kind=='wrong_client':payload=packet(71,'2\x001\x00\x00')
+    elif kind=='wrong_mode':payload=packet(59,'1\x002\x00')
     else:payload=provided[min(phase,2)]+b'unprovided'
     before=list(seen)
     with pytest.raises(f.Denied):f.packet(payload,client_id=999,seen=seen)
@@ -1923,10 +2063,8 @@ def test_pristine_first_sdk_bootstrap_packet_certificate_denies_unprovided_bytes
 @pytest.mark.parametrize('fault',['epoch','account','queue','reader','decoder','connection'])
 def test_pristine_first_sdk_observed_scope_loss_cannot_rearm(monkeypatch,tmp_path,fault,no_external_activity):
     from queue import Queue
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     f=_pristine_first_sdk_functions()
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-scope-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-scope-order-ids.json")
     source=f.bootstrap(client,monkeypatch,account='SYNTHETIC_TEST')
     attribute={'epoch':'_position_connection_epoch','account':'_managed_accounts','queue':'msg_queue',
         'reader':'reader','decoder':'decoder','connection':'conn'}[fault]
@@ -1942,6 +2080,20 @@ def test_pristine_first_sdk_observed_scope_loss_cannot_rearm(monkeypatch,tmp_pat
         source.close()
     assert not source.initial_reader.is_alive() and not source.initial_worker.is_alive()
     assert no_external_activity==[]
+
+
+def _legacy_wire_message(opcode_or_message, message=None):
+    return opcode_or_message if message is None else f"{opcode_or_message}\0{message}"
+
+
+def _legacy_wire_recording_client(packets):
+    """Record actual legacy-wire requests from either SDK without a socket."""
+    sdk = EClient(NS(error=lambda *args: pytest.fail("Unexpected synthetic SDK error")))
+    sdk.isConnected = lambda: True
+    sdk.serverVersion_ = 180
+
+    sdk.sendMsg = lambda *args: packets.append(_legacy_wire_message(*args))
+    return sdk
 
 
 def _pristine_positive_fee_boundary_case(monkeypatch):
@@ -1982,8 +2134,8 @@ def _pristine_positive_fee_boundary_case(monkeypatch):
     context=dict(request_type='ACCOUNT_CURRENCY_STRICT',account_currency_query=query)
     client._request_context_by_req_id={91:context}
     client._request_type_by_req_id={91:'ACCOUNT_CURRENCY_STRICT'}
-    packets=[];sdk=EClient(NS(error=lambda *args:pytest.fail('Unexpected synthetic SDK error')))
-    sdk.isConnected=lambda:True;sdk.serverVersion_=180;sdk.sendMsg=packets.append
+    packets=[]
+    sdk=_legacy_wire_recording_client(packets)
     _NATIVE_LEDGER_READ_ENCODER(sdk,91,'All','$LEDGER');_NATIVE_LEDGER_CANCEL_ENCODER(sdk,91)
     response=dict(account=plan['account'],end_received=True,rows=[
         dict(tag='CashBalance',value='123.45',currency='USD'),dict(tag='AccruedCash',value='0',currency='USD')])
@@ -2008,13 +2160,11 @@ def test_pristine_first_sdk_151_ledger_uses_real_request_end_and_cleanup(
         monkeypatch,tmp_path,no_external_activity):
     import time
     from ibapi.message import OUT
-    from src.adapters.brokers.ibkr import ibkr_client as native_module
     h=_pristine_positive_fee_boundary_case(monkeypatch);f=_pristine_first_sdk_functions()
     class Clock(datetime):
         @classmethod
         def now(cls,tz=None):return cls.fromtimestamp(h.now.timestamp(),tz=tz)
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-ledger-order-ids.json'))
-    client=native_module.IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-ledger-order-ids.json")
     source=f.bootstrap(client,monkeypatch,account=h.plan['account'],clock=Clock)
     try:
         h.client=client;h.engine._native_scope=(h.plan['account'],client,h.now)
@@ -2035,7 +2185,7 @@ def test_pristine_first_sdk_151_ledger_uses_real_request_end_and_cleanup(
             client=client,core=h.core,owned_currency_reads=owned,observed=h.now,real_elapsed_time=time,
             validate_pristine_paper_currency_read=guarded,
             plain=lambda value:value.isoformat() if isinstance(value,datetime) else value))
-        monkeypatch.setattr(client,'sendMsg',boundary)
+        monkeypatch.setattr(client, 'sendMsg', lambda *args: boundary(_legacy_wire_message(*args)))
         monkeypatch.setattr(client,'reqAccountSummary',lambda *args:_NATIVE_LEDGER_READ_ENCODER(client,*args))
         monkeypatch.setattr(client,'cancelAccountSummary',lambda *args:_NATIVE_LEDGER_CANCEL_ENCODER(client,*args))
         result=client.account_currency_snapshot(expected_account=h.plan['account'],timeout_seconds=.5)
@@ -2058,13 +2208,11 @@ def test_pristine_first_sdk_fee_delivery_keeps_actual_raw_zero_support_boundary(
         monkeypatch,tmp_path,no_external_activity,raw_zero):
     from decimal import Decimal
     from ibapi.execution import Execution
-    from src.adapters.brokers.ibkr import ibkr_client as native_module
     h=_pristine_positive_fee_boundary_case(monkeypatch);f=_pristine_first_sdk_functions()
     class Clock(datetime):
         @classmethod
         def now(cls,tz=None):return cls.fromtimestamp(h.now.timestamp(),tz=tz)
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-fee-order-ids.json'))
-    client=native_module.IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-fee-order-ids.json")
     source=f.bootstrap(client,monkeypatch,account=h.plan['account'],clock=Clock)
     try:
         h.engine._native_scope=(h.plan['account'],client,h.now)
@@ -2106,14 +2254,13 @@ def test_pristine_first_sdk_151_history_preserves_original_packet_and_owning_sou
         monkeypatch,tmp_path,no_external_activity):
     import os
     from src.adapters.data.historical_bar_timeframes import resolve_intraday_timeframe_request
-    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
     h=_pristine_positive_fee_boundary_case(monkeypatch);f=_pristine_first_sdk_functions()
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'first-sdk-history-order-ids.json'))
-    client=IbkrClient('offline.invalid',7497,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "first-sdk-history-order-ids.json")
     source=f.bootstrap(client,monkeypatch,account=h.plan['account'])
     try:
         request=resolve_intraday_timeframe_request(timeframe='10s',requested_bars=10)
-        packets=[];monkeypatch.setattr(client,'sendMsg',packets.append)
+        packets = []
+        monkeypatch.setattr(client, 'sendMsg', lambda *args: packets.append(_legacy_wire_message(*args)))
         contract=Contract();contract.symbol='JPM';contract.conId=123;contract.secType='STK'
         contract.exchange='SMART';contract.currency='USD';contract.localSymbol='JPM'
         _NATIVE_HISTORY_READ_ENCODER(client,1007,contract,'',str(request.duration_seconds)+' S',
@@ -2315,7 +2462,9 @@ def test_pristine_positive_fee_read_does_not_open_default_or_nonpaper_wire_route
     assert underlying==[] and report['wire_attempts']==[dict(opcode=opcode,mutation=False)]
 
 
-def test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledger_owner(monkeypatch,tmp_path):
+def test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledger_owner(
+        monkeypatch, tmp_path, no_external_activity,
+):
     """Native source component only: fake Core owners, no Core construction/run."""
     import time
     from decimal import Decimal
@@ -2323,12 +2472,11 @@ def test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledge
     from ibapi.message import OUT
     from src.adapters.brokers.ibkr import ibkr_client as native_module
     h=_pristine_positive_fee_boundary_case(monkeypatch)
-    monkeypatch.setenv('IBKR_ORDER_ID_STATE_PATH',str(tmp_path/'native-fee-order-ids.json'))
     class Clock(datetime):
         @classmethod
         def now(cls,tz=None):return cls.fromtimestamp(h.now.timestamp(),tz=tz)
     monkeypatch.setattr(native_module,'datetime',Clock)
-    client=native_module.IbkrClient('offline.invalid',0,999,1,'LIVE',False)
+    client = _pristine_first_sdk_paper_client(monkeypatch, tmp_path / "native-fee-order-ids.json")
     client.isConnected=lambda:True;client.serverVersion_=180
     client.nextValidId(71);client.managedAccounts('SYNTHETIC_TEST')
     h.client=client;h.engine._native_scope=(h.plan['account'],client,h.now)
@@ -2361,7 +2509,7 @@ def test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledge
         client=client,core=h.core,owned_currency_reads=owned,observed=h.now,real_elapsed_time=time,
         validate_pristine_paper_currency_read=h.currency_guard,
         plain=lambda value:value.isoformat() if isinstance(value,datetime) else value))
-    client.sendMsg=boundary
+    client.sendMsg = lambda *args: boundary(_legacy_wire_message(*args))
     client.reqAccountSummary=lambda *args:_NATIVE_LEDGER_READ_ENCODER(client,*args)
     client.cancelAccountSummary=lambda *args:_NATIVE_LEDGER_CANCEL_ENCODER(client,*args)
     result=client.account_currency_snapshot(expected_account='SYNTHETIC_TEST',timeout_seconds=.5)
@@ -2391,6 +2539,7 @@ def test_pristine_positive_fee_boundary_uses_real_public_callbacks_and_sdk_ledge
     assert all(row['first_report']['currency']=='USD' and row['net_status']=='UNAVAILABLE_FOR_NET'
         for row in serialized)
 
+    assert no_external_activity == []
 
 @pytest.mark.parametrize('fault',['none','other_client','epoch','mode','size','boolean_size','side',
     'type','repeat','durable','target','risk','reservation','capital_order','allocation_order',
@@ -2567,8 +2716,8 @@ def test_pristine_paper_history_boundary_uses_owned_sdk_request_and_original_bar
             RISK_MAX_POSITION_SIZE=2,ROSS_SYNTHETIC_REQUESTED_BASE_SIZE=8))
         supplied.update(observe_pristine_paper_cycle=True,observe_pristine_paper_partial_accounting=True)
     request=resolve_intraday_timeframe_request(timeframe='10s',requested_bars=10)
-    packets=[];sdk=EClient(NS(error=lambda *args:pytest.fail('Unexpected synthetic SDK error')))
-    sdk.isConnected=lambda:True;sdk.serverVersion_=180;sdk.sendMsg=packets.append
+    packets=[]
+    sdk=_legacy_wire_recording_client(packets)
     contract=Contract();contract.symbol='JPM';contract.conId=123;contract.secType='STK'
     contract.exchange='SMART';contract.currency='USD';contract.localSymbol='JPM'
     _NATIVE_HISTORY_READ_ENCODER(sdk,1007,contract,'',str(request.duration_seconds)+' S',
@@ -2818,24 +2967,36 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
     """Synthetic PAPER owns new state in one fresh process; no recovery grant."""
     import json,shutil
     from datetime import timedelta
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_native_cycle_facts(reassessment,monkeypatch,tmp_path)
-    facts.pop('observe_pristine_readonly_cycle')
-    facts['observe_pristine_paper_cycle']=True
-    facts['config'].update(RUN_MODE='PAPER',RUN_MODE_EFFECTIVE='PAPER',EXECUTION_ENABLED=True,
-        RISK_PROFILE='SMALL',IBKR_READONLY_ENABLED=False,IBKR_ORDER_SUBMISSION_ENABLED=True,
-        IBKR_ORDER_TRANSLATION_ENABLED=True,IBKR_API_WRITE_ALLOWED=True,IBKR_KILL_SWITCH=False)
-    facts['paper_memory_plan']=dict(account='SYNTHETIC_TEST',client_id=999,epoch=0,symbol='JPM',
-        con_id=123,currency='USD',exchange='SMART',entry_price=10.3,stop_price=10.2897,fill_price=10.53)
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts.pop("observe_pristine_paper_loss_feedback")
+        facts["config"].pop("DAILY_RISK_MAX_LOSS_AMOUNT")
+        facts["paper_memory_plan"].pop("stop_fill_price")
+    else:
+        facts=_pristine_native_cycle_facts(reassessment,monkeypatch,tmp_path)
+        facts.pop('observe_pristine_readonly_cycle')
+        facts['observe_pristine_paper_cycle']=True
+        facts['config'].update(RUN_MODE='PAPER',RUN_MODE_EFFECTIVE='PAPER',EXECUTION_ENABLED=True,
+            RISK_PROFILE='SMALL',IBKR_READONLY_ENABLED=False,IBKR_ORDER_SUBMISSION_ENABLED=True,
+            IBKR_ORDER_TRANSLATION_ENABLED=True,IBKR_API_WRITE_ALLOWED=True,IBKR_KILL_SWITCH=False)
+        facts['paper_memory_plan']=dict(account='SYNTHETIC_TEST',client_id=999,epoch=0,symbol='JPM',
+            con_id=123,currency='USD',exchange='SMART',entry_price=10.3,stop_price=10.2897,fill_price=10.53)
+    account = facts["account"]
     stamp=datetime.fromisoformat(facts['now'])
     contract=dict(symbol='JPM',conId=123,exchange='SMART',currency='USD',secType='STK')
-    position=dict(symbol='JPM',position=1,con_id=123,avgCost=10.53,account='SYNTHETIC_TEST')
+    position=dict(symbol='JPM',position=1,con_id=123,avgCost=10.53,account=account)
     stop=dict(leg='stop',contract=contract,
         order=dict(orderType='STP',parentId='$ENTRY_NATIVE_ID',orderRef='PROTECT|$RETAINED_ROOT',
-            action='SELL',totalQuantity=1,auxPrice=10.2897,account='SYNTHETIC_TEST',clientId=999),
+            action='SELL',totalQuantity=1,auxPrice=10.2897,account=account,clientId=999),
         orderState=dict(status='Submitted'))
     execution=dict(leg='entry',contract=contract,
-        execution=dict(execId='pristine-paper-entry',acctNumber='SYNTHETIC_TEST',clientId=999,
+        execution=dict(execId='pristine-paper-entry',acctNumber=account,clientId=999,
             side='BOT',shares=1,cumQty=1,price=10.53,avgPrice=10.53,
             time=(stamp+timedelta(seconds=1)).isoformat()),
         status=dict(status='Filled',filled=1,remaining=0,avgFillPrice=10.53))
@@ -2848,10 +3009,13 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
         dict(name='PROTECTED_REPEAT_TWO',now=(stamp+timedelta(seconds=3)).isoformat(),
             positions=[position],open_orders=[stop]),
     ]
-    database=tmp_path/'pristine-paper-first-fill.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-paper-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-paper-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-paper-first-fill.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-paper-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-paper-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception',
         'cycle_exception','stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -2862,7 +3026,12 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations
     assert not report.get('capital_enrollment_attempts'),summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     dispatches=report['synthetic_memory_dispatches']
@@ -2926,7 +3095,7 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
         assert parent['canonical_feedback'][0]['state']=='COMPLETE' and parent['canonical_feedback'][0]['accounting_complete']
         binding=parent['canonical_feedback'][0]['identity']
         assert binding['root_order_id']==root and binding['native_order_id']==str(dispatches[0]['native_id'])
-        assert binding['account']=='SYNTHETIC_TEST' and binding['client_id']==999 and binding['connection_epoch']==0
+        assert binding['account']==account and binding['client_id']==999 and binding['connection_epoch']==0
         assert binding['symbol']=='JPM' and binding['con_id']==123
         assert canonical['lifecycle_trade_id']==life['trade_id']==root
         assert canonical['quantity_open']==1 and canonical['quantity_closed']==0
@@ -2998,15 +3167,38 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
         entry_price, stop_price, fill_price, stop_fill_price = (11.00, 10.88, 11.02, 10.87)
     elif candidate == 'OPENING_RANGE_BREAKOUT':
         entry_price, stop_price, fill_price, stop_fill_price = (10.30, 9.95, 10.42, 9.94)
+    elif candidate == 'OPENING_DRIVE':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.60, 10.47, 10.62, 10.46)
+    elif candidate == 'CONSOLIDATION_BREAKOUT':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.30, 10.21, 10.43, 10.20)
+    elif candidate == 'FLAT_TOP_BREAKOUT':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.20, 9.99, 10.27, 9.98)
+    elif candidate == 'CUP_HANDLE':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.54, 10.30, 10.55, 10.29)
+    elif candidate == 'EMA_PULLBACK':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.50, 10.29, 10.53, 10.28)
+    elif candidate == 'VWAP_PULLBACK':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.76, 10.23, 10.80, 10.22)
+    elif candidate == 'TREND_CONTINUATION_STAIR_STEP':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.64, 10.34, 10.68, 10.33)
+    elif candidate == 'BULL_FLAG':
+        entry_price, stop_price, fill_price, stop_fill_price = (10.79, 10.63, 10.88, 10.62)
+    elif candidate == 'VWAP_RECLAIM_CONTINUATION':
+        # The higher of the fixture's 50-bar EMA9 and VWAP is 10.283666.
+        entry_price, stop_price, fill_price, stop_fill_price = (10.283666, 10.23, 10.34, 10.22)
     else:
         entry_price, stop_price, fill_price, stop_fill_price = (10.3, 10.2897, 10.53, 10.28)
     facts['paper_memory_plan']=dict(account=account,client_id=999,epoch=0,symbol='JPM',
         con_id=123,currency='USD',exchange='SMART',entry_price=entry_price,stop_price=stop_price,
         fill_price=fill_price,stop_fill_price=stop_fill_price)
-    if candidate in {'ABCD', 'MICRO_PULLBACK', 'HOD_BREAK', 'FIRST_PULLBACK', 'OPENING_RANGE_BREAKOUT'}:
+    if candidate in {'ABCD', 'MICRO_PULLBACK', 'HOD_BREAK', 'FIRST_PULLBACK', 'OPENING_RANGE_BREAKOUT',
+                     'OPENING_DRIVE', 'CONSOLIDATION_BREAKOUT', 'FLAT_TOP_BREAKOUT',
+                     'CUP_HANDLE', 'EMA_PULLBACK', 'VWAP_PULLBACK', 'BULL_FLAG', 'VWAP_RECLAIM_CONTINUATION'}:
         facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=stop_price)
     elif candidate == 'KEY_LEVEL_BREAK':
         facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=entry_price)
+    elif candidate == 'TREND_CONTINUATION_STAIR_STEP':
+        facts['paper_memory_plan'].update(setup_family=candidate, invalidation_price=10.24)
     if bounded_entry:
         facts['paper_memory_plan'].update(entry_order_type='LMT', entry_spend=11.50)
     stamp=datetime.fromisoformat(facts['now'])
@@ -3041,6 +3233,10 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
     if candidate == 'OPENING_RANGE_BREAKOUT':
         source = facts['candidate_observations']['JPM']
         facts['paper_cycle_steps'][0]['market_quote'].update(bid=source['bid'], ask=source['ask'])
+    elif candidate in _CONTINUATION_SOURCE_FAMILIES:
+        source = facts['candidate_observations']['JPM']
+        facts['paper_cycle_steps'][0]['market_quote'].update(
+            last_price=source['last_price'], bid=source['bid'], ask=source['ask'])
     return facts
 
 
@@ -3057,6 +3253,7 @@ def supply_paper_release_volume_comparison(facts):
 
 def _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch, *, cash="10000", fee="0.50",
                                        valid_until="2026-10-20T20:01:00Z"):
+    from hashlib import sha256
     import json
 
     fee_file = tmp_path / 'entry-fee-ceiling.json'
@@ -3066,6 +3263,7 @@ def _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch, *, cash="10
         valid_until_utc=valid_until, broker_reference='INERT BROKER REPLY FIXTURE')),
         encoding='utf-8')
     monkeypatch.setenv('ROSS_PAPER_ENTRY_FEE_CEILING_PATH', str(fee_file))
+    monkeypatch.setenv('ROSS_PAPER_ENTRY_FEE_CEILING_SHA256', sha256(fee_file.read_bytes()).hexdigest())
     facts['paper_settled_cash_rows'] = [] if cash is None else [
         dict(tag='SettledCashByDate-S', value='20261020:' + cash, currency='USD')]
 
@@ -3081,21 +3279,12 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
     """Discover ABCD in RTH and account a one-share MICRO round trip."""
     import json
     import shutil
-    from test_next_session_catalyst import receipt
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+    from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
 
-    facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path,
-        candidate='ABCD', account='DU10001', bounded_entry=release_profile)
-    facts['config'].update(RISK_PROFILE='MICRO', FORCE_EXECUTION_ON_TRADE_READY=False,
-        FORCE_RISK_APPROVAL_FOR_TRADE_READY=False,
-        MARKET_SESSION_COVERAGE=json.dumps(receipt('2026-10-19', '2026-10-20')))
-    monkeypatch.setenv('ROSS_PAPER_RELEASE_ENABLED', '1' if release_profile else '0')
-    if release_profile:
-        supply_paper_release_volume_comparison(facts)
-        monkeypatch.setenv('ROSS_PAPER_EXPECTED_ACCOUNT', facts['account'])
-        monkeypatch.setenv('ROSS_PAPER_EXCLUSIVE_START_ATTESTED', '1')
-        _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch)
-    facts['observe_pristine_native_scanner'] = True
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=release_profile)
     facts['force_stdlib_socketpair'] = force_stdlib_socketpair
     if stop_observation != 'working':
         facts['paper_initial_stop_observation'] = stop_observation
@@ -3103,11 +3292,14 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
         unverified.update(name='REPLAY_WITHOUT_VERIFIED_STOP', open_orders=[],
             executions=failed_fill['executions'])
         facts['paper_cycle_steps'] = [ack, failed_fill, unverified]
-    database = tmp_path / 'ordinary-micro.sqlite3'
-    shutil.copyfile(runtime_schema_template, database)
-    path = tmp_path / 'ordinary-micro.json'
-    path.write_text(json.dumps(facts, default=str), encoding='utf-8')
-    report = run_native_core_cold_start(database, path, tmp_path / 'ordinary-micro-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database = tmp_path / 'ordinary-micro.sqlite3'
+        shutil.copyfile(runtime_schema_template, database)
+        path = tmp_path / 'ordinary-micro.json'
+        path.write_text(json.dumps(facts, default=str), encoding='utf-8')
+        report = run_native_core_cold_start(database, path, tmp_path / 'ordinary-micro-child')
     summary = {key: report.get(key) for key in (
         'constructor_exception', 'harness_exception', 'cycle_exception', 'stage', 'evidence_dir',
     )}
@@ -3130,7 +3322,13 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
         stdlib_fallback_forced=force_stdlib_socketpair)
     assert report['cleanup']['native_scanner_loop_closed']
     assert not report['capital_enrollment_attempts']
-    assert not report['network_attempts'] and not report['sdk_attempts'] and not no_external_activity
+    assert not report["network_attempts"] and not no_external_activity
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [row["role"] for row in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations
 
     buy, stop = report['synthetic_memory_dispatches']
     assert (buy['role'], stop['role']) == ('entry', 'stop')
@@ -3163,7 +3361,6 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
             assert not cycle['engine']['protection'][root]['protected']
             assert cycle['engine']['position_records'][root]['filled_qty'] == 1
             assert cycle['engine']['capital_used'] == facts['paper_memory_plan']['fill_price']
-        assert not any(row['mutation'] for row in report['wire_attempts'])
         return
 
     protected, closed, replayed = remaining
@@ -3185,42 +3382,42 @@ def test_ordinary_paper_micro_abcd_native_lifecycle(
     'cancelled', 'fill_during_cancel', 'late_fill', 'missing_terminal',
     'late_fill_at_disconnect', 'wrong_client_cancel',
     'callback_inflight_at_disconnect', 'amended_stop_at_disconnect', 'inactive_before_cancel',
-    'drain_hook_failure',
-    'amended_entry_before_cancel',
+    'drain_hook_failure', 'stop_remaining_conflict',
+    'amended_entry_before_cancel', 'entry_fill_status_changed_at_disconnect', 'stale_positions_at_disconnect',
 ])
 def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_evidence(
         reassessment, monkeypatch, tmp_path, no_external_activity, runtime_schema_template, outcome):
     import json
     import shutil
-    from test_next_session_catalyst import receipt
-    from test_startup_recovery_and_stop_protection import run_native_core_cold_start
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+    from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+    from test_startup_recovery_and_stop_protection import require_native_child_section, run_native_core_cold_start
 
-    facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path,
-        candidate='ABCD', account='DU10001', bounded_entry=True)
-    facts['config'].update(RISK_PROFILE='MICRO', FORCE_EXECUTION_ON_TRADE_READY=False,
-        FORCE_RISK_APPROVAL_FOR_TRADE_READY=False,
-        MARKET_SESSION_COVERAGE=json.dumps(receipt('2026-10-19', '2026-10-20')))
-    monkeypatch.setenv('ROSS_PAPER_RELEASE_ENABLED', '1')
-    monkeypatch.setenv('ROSS_PAPER_EXPECTED_ACCOUNT', facts['account'])
-    monkeypatch.setenv('ROSS_PAPER_EXCLUSIVE_START_ATTESTED', '1')
-    supply_paper_release_volume_comparison(facts)
-    _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch)
-    facts['observe_pristine_native_scanner'] = True
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path)
     facts['paper_pending_shutdown'] = outcome
     facts['paper_shutdown_fill'] = facts['paper_cycle_steps'][1]['executions'][0]
     facts['paper_cycle_steps'] = facts['paper_cycle_steps'][:1]
-    database = tmp_path / 'pending-shutdown.sqlite3'
-    shutil.copyfile(runtime_schema_template, database)
-    path = tmp_path / 'pending-shutdown.json'
-    path.write_text(json.dumps(facts, default=str), encoding='utf-8')
-    report = run_native_core_cold_start(database, path, tmp_path / 'pending-shutdown-child')
-    assert not report.get('harness_exception') and not report.get('cycle_exception'), {
-        key: report.get(key) for key in ('constructor_exception', 'harness_exception',
-            'cycle_exception', 'stage', 'evidence_dir')}
-    shutdown = report['pending_shutdown']
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database = tmp_path / 'pending-shutdown.sqlite3'
+        shutil.copyfile(runtime_schema_template, database)
+        path = tmp_path / 'pending-shutdown.json'
+        path.write_text(json.dumps(facts, default=str), encoding='utf-8')
+        report = run_native_core_cold_start(database, path, tmp_path / 'pending-shutdown-child')
+    shutdown = require_native_child_section(report, 'pending_shutdown')
     entry, *protection = report['synthetic_memory_dispatches']
     assert entry['role'] == 'entry' and shutdown['cancel_calls'] == [entry['native_id']]
-    assert not report['network_attempts'] and not report['sdk_attempts'] and not no_external_activity
+    assert not report["network_attempts"] and not no_external_activity
+    if official:
+        expected_roles = ["entry", "cancel", "stop"] if protection else ["entry", "cancel"]
+        assert [row["role"] for row in report["official_encoded_orders"]] == expected_roles
+        assert report["mutation_attempts"] == dict(place=1, modify=0, cancel=0)
+        assert shutdown["official_mutation_attempts_after"] == dict(
+            place=2 if protection else 1, modify=0, cancel=1)
+    else:
+        assert not report["sdk_attempts"]
     ack = report['cycles'][0]['engine']
     assert not ack['position_records'] and ack['capital_reserved'] == 11.50
     assert shutdown['disconnected']
@@ -3236,7 +3433,8 @@ def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_eviden
     resolved, = [row for row in events if row['event'] == 'PAPER_RELEASE_SHUTDOWN_RESOLVED']
     state = shutdown['after']
     if outcome in {'fill_during_cancel', 'late_fill', 'late_fill_at_disconnect',
-                   'callback_inflight_at_disconnect', 'amended_stop_at_disconnect'}:
+                   'callback_inflight_at_disconnect', 'amended_stop_at_disconnect', 'stop_remaining_conflict',
+                   'entry_fill_status_changed_at_disconnect'}:
         stop, = protection
         assert stop['role'] == 'stop' and stop['order']['auxPrice'] == 10.35
         assert state['protection'][entry['root_id']]['protected']
@@ -3252,9 +3450,20 @@ def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_eviden
             assert any(h['receipt']['gate'] == 'PAPER_RELEASE_SHUTDOWN_CALLBACK_IN_FLIGHT' for h in holds)
         if outcome == 'amended_stop_at_disconnect':
             assert any(h['receipt']['gate'] == 'PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED' for h in holds)
+        if outcome == 'stop_remaining_conflict':
+            assert shutdown['stop_remaining_callbacks'] == [0, 1]
+            assert any(h['receipt']['gate'] == 'PAPER_RELEASE_SHUTDOWN_PROTECTION_UNCONFIRMED' for h in holds)
+        if outcome == 'entry_fill_status_changed_at_disconnect':
+            assert shutdown['entry_fill_status_updates'] == ['contradictory', 'corrected']
+            assert any(h['receipt']['gate'] == 'PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY' for h in holds)
     else:
         assert not protection and not state['registry'] and not state['post_fill']
-        assert shutdown['execution_queries'] == [0]
+        if outcome == 'stale_positions_at_disconnect':
+            assert shutdown['position_receipt_expired']
+            assert any(h['receipt']['gate'] == 'PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE' for h in holds)
+            assert shutdown['execution_queries'] == [0, 0]
+        else:
+            assert shutdown['execution_queries'] == [0]
         assert state['capital_reserved'] == state['capital_used'] == 0
         assert resolved['gate'] == 'PAPER_RELEASE_SHUTDOWN_CANCELLED_UNFILLED'
         if outcome == 'missing_terminal':
@@ -3297,11 +3506,18 @@ def test_controlled_paper_cash_spend_and_final_limit_refuse_without_native_entry
     monkeypatch.setenv('ROSS_PAPER_EXCLUSIVE_START_ATTESTED', '1')
     fee_validity = {"valid_until": "2026-10-20T13:36:00Z"} if early_fee_end else {}
     _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch, cash=cash, **fee_validity)
-    database = tmp_path / 'cash-only.sqlite3'
-    shutil.copyfile(runtime_schema_template, database)
-    path = tmp_path / 'cash-only.json'
-    path.write_text(json.dumps(facts, default=str), encoding='utf-8')
-    report = run_native_core_cold_start(database, path, tmp_path / 'cash-only-child')
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    if require_supported_sdk() == OFFICIAL_SDK_VERSION:
+        from test_official_sdk_paper_lifecycle import _run_modern_tape
+
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database = tmp_path / 'cash-only.sqlite3'
+        shutil.copyfile(runtime_schema_template, database)
+        path = tmp_path / 'cash-only.json'
+        path.write_text(json.dumps(facts, default=str), encoding='utf-8')
+        report = run_native_core_cold_start(database, path, tmp_path / 'cash-only-child')
     assert report['constructor_complete'] and not report.get('harness_exception'), report
     assert not report.get('cycle_exception') and len(report['cycles']) == 1, report
     cycle = report['cycles'][0]
@@ -3331,8 +3547,19 @@ def test_actual_core_cold_restart_inspects_committed_accounting_without_native_a
         reassessment,monkeypatch,tmp_path,capsys,no_external_activity,runtime_schema_template,fees,expected):
     """Generate real journal in one Core process, inspect it in another."""
     import json,shutil
+    import test_startup_recovery_and_stop_protection as joined
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,loss_limit=.26)
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _official_child_source, _ordinary_facts
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts["config"]["DAILY_RISK_MAX_LOSS_AMOUNT"] = .26
+        monkeypatch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD",
+                            _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD))
+    else:
+        facts = _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,loss_limit=.26)
     partial=fees=='partial_gross'
     if partial:
         # Existing synthetic-only producer opt-in, real quality sizing and cap;
@@ -3355,7 +3582,7 @@ def test_actual_core_cold_restart_inspects_committed_accounting_without_native_a
             step['name']='PARTIAL_STOP_FILL' if step is steps[3] else 'PARTIAL_STOP_REPLAY'
     if fees not in {'gross','partial_gross'}:
         facts['observe_pristine_paper_positive_fee_feedback']=True
-        facts['paper_currency_response']=dict(account='SYNTHETIC_TEST',end_received=True,rows=[
+        facts['paper_currency_response']=dict(account=facts['account'],end_received=True,rows=[
             dict(tag='CashBalance',value='123.45',currency='USD'),dict(tag='AccruedCash',value='0',currency='USD')])
         entry_fee=.01
         if fees=='known_zero':
@@ -3368,14 +3595,30 @@ def test_actual_core_cold_restart_inspects_committed_accounting_without_native_a
     database=tmp_path/'committed-accounting.sqlite3';shutil.copyfile(runtime_schema_template,database)
     path=tmp_path/'generation-facts.json';path.write_text(json.dumps(facts,default=str))
     original=run_native_core_cold_start(database,path,tmp_path/'generation-child')
+    if official and partial:
+        assert original["constructor_complete"]
+        assert original["harness_exception"]["message"] == "PRISTINE_PAPER_QUANTITY_CERTIFICATE:ENROLLMENT"
+        assert not original["sdk_attempts"] and not original["official_encoded_orders"]
+        assert not original["synthetic_memory_dispatches"] and not original["network_attempts"]
+        assert original["supervisor"]["reaped"] and original["cleanup"]["live_threads"] == []
+        assert no_external_activity == []
+        return
     assert original.get('constructor_complete') and not original.get('harness_exception'),original
     assert not original.get('cycle_exception') and len(original['cycles'])==5
+    if official:
+        assert [order["role"] for order in original["official_encoded_orders"]] == ["entry", "stop"]
+        if fees == "known_zero":
+            assert original["first_sdk_bootstrap"]["server_version"] == 151
+            assert original["cleanup"]["first_sdk_source"] == {
+                "closed": True, "reader_alive": False, "retained_connection_closed": True,
+                "worker_alive": False,
+            }
     root=original['synthetic_memory_dispatches'][0]['root_id']
     assert original['cycles'][-1]['daily_risk']['decision']['realized_pnl']==pytest.approx(expected)
     assert original['supervisor']['reaped'] and original['cleanup']['live_threads']==[]
     # Separate fresh constructor receives external clock/flat inventory only.
     # Native state remains quarantined; no prepared TradeClosed/PnL/NET fields.
-    cold=dict(now=facts['paper_cycle_steps'][-1]['now'],account='SYNTHETIC_TEST',client_id=999,
+    cold=dict(now=facts['paper_cycle_steps'][-1]['now'],account=facts['account'],client_id=999,
         positions=[],open_orders=[],cycles=2,inspect_committed_accounting=True,
         config=dict(facts['config']))
     if partial:
@@ -3426,12 +3669,24 @@ def test_pristine_fresh_process_pmh_protective_fill_reaches_canonical_daily_loss
     import json,shutil
     from datetime import timedelta
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts["config"]["DAILY_RISK_MAX_LOSS_AMOUNT"] = .20
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path, loss_limit=.20)
     protective=facts['paper_cycle_steps'][3]['executions'][0]
-    database=tmp_path/'pristine-protective-loss.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-protective-loss-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-protective-loss-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-protective-loss.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-protective-loss-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-protective-loss-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception',
         'cycle_exception','stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -3442,7 +3697,12 @@ def test_pristine_fresh_process_pmh_protective_fill_reaches_canonical_daily_loss
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations, summary
     assert not report.get('capital_enrollment_attempts'),summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     dispatches=report['synthetic_memory_dispatches']
@@ -3461,8 +3721,10 @@ def test_pristine_fresh_process_pmh_protective_fill_reaches_canonical_daily_loss
     assert len(report['execution_results'])==1
     admitted=[row for row in report['risk_evaluations'] if row['decision']['allowed']]
     assert len(admitted)==1 and admitted[0]['decision']['max_position_size']==1
-    assert all(row['decision']['reason_code'] in {'ROSS_BLOCK_COOLDOWN_ACTIVE','ROSS_BLOCK_MAX_ATTEMPTS'}
-        for row in report['risk_evaluations'] if not row['decision']['allowed'])
+    refusal_reasons = ({"RISK_PROFILE_SCALING_DISABLED"} if official
+                       else {"ROSS_BLOCK_COOLDOWN_ACTIVE", "ROSS_BLOCK_MAX_ATTEMPTS"})
+    assert all(row["decision"]["reason_code"] in refusal_reasons
+               for row in report["risk_evaluations"] if not row["decision"]["allowed"])
     for cycle in (ack,filled,protected):
         decision=cycle['daily_risk']['decision']
         assert decision is not None and decision['status']=='ALLOW',cycle['daily_risk']
@@ -3540,18 +3802,30 @@ def test_pristine_fresh_process_pmh_positive_fees_reach_actual_core_net_veto(
     """Separate positive-fee proof; shares the actual five-cycle GROSS tape."""
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,loss_limit=.26)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts["config"]["DAILY_RISK_MAX_LOSS_AMOUNT"] = .26
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path, loss_limit=.26)
     facts['observe_pristine_paper_positive_fee_feedback']=True
-    facts['paper_currency_response']=dict(account='SYNTHETIC_TEST',end_received=True,rows=[
+    facts['paper_currency_response']=dict(account=facts['account'],end_received=True,rows=[
         dict(tag='CashBalance',value='123.45',currency='USD'),
         dict(tag='AccruedCash',value='0',currency='USD')])
     steps=facts['paper_cycle_steps']
     steps[1]['commissions']=[dict(leg='entry',execId='pristine-loss-entry',commission=.01,currency='USD')]
     steps[3]['commissions']=[dict(leg='stop',execId='pristine-loss-stop',commission=.02,currency='USD')]
-    database=tmp_path/'pristine-positive-fee-net.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-positive-fee-net-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-positive-fee-net-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-positive-fee-net.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-positive-fee-net-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-positive-fee-net-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception',
         'cycle_exception','stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -3562,7 +3836,12 @@ def test_pristine_fresh_process_pmh_positive_fees_reach_actual_core_net_veto(
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations, summary
     assert not report.get('capital_enrollment_attempts'),summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     dispatches=report['synthetic_memory_dispatches']
@@ -3613,7 +3892,7 @@ def test_pristine_fresh_process_pmh_positive_fees_reach_actual_core_net_veto(
         assert feedback['states'][root]['state']=='COMPLETE'
         assert len(feedback['evidence'])==1 and feedback['evidence'][0]['matched_current_basis'] is True
         evidence=feedback['evidence'][0]
-        assert evidence['root_order_id']==root and evidence['account']=='SYNTHETIC_TEST' and evidence['currency']=='USD'
+        assert evidence['root_order_id']==root and evidence['account']==facts['account'] and evidence['currency']=='USD'
         assert evidence['gross_realized_pnl']==pytest.approx(-.25) and evidence['total_commission']==pytest.approx(.03)
         assert set(evidence['execution_ids'])=={'pristine-loss-entry','pristine-loss-stop'}
         charges=feedback['covered_charges']
@@ -3638,7 +3917,7 @@ def test_pristine_fresh_process_pmh_positive_fees_reach_actual_core_net_veto(
         assert len(rows)==3 and len(financial)==2 and len(auxiliary)==1
         assert {row['execution_id'] for row in financial}==set(evidence['execution_ids'])
         audit=json.loads(auxiliary[0]['payload_json'])['native_roundtrip_fee']
-        assert audit['account']=='SYNTHETIC_TEST' and audit['currency']=='USD'
+        assert audit['account']==facts['account'] and audit['currency']=='USD'
         assert audit['total_commission']==pytest.approx(.03) and set(audit['basis_event_ids'])=={row['event_id'] for row in financial}
         assert audit['account_currency_observation']['source']=='IBKR_ACCOUNT_SUMMARY_LEDGER'
         assert audit['account_currency_observation']['client_id']==999 and audit['account_currency_observation']['connection_epoch']==0
@@ -3675,19 +3954,31 @@ def test_pristine_fresh_process_pmh_first_sdk_zero_and_positive_fees_reach_real_
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
     from src.adapters.brokers.ibkr.ibkr_client import SDK_COMMISSION_PRESENCE_SOURCE,SDK_COMMISSION_SCHEMA
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,loss_limit=.26)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts["config"]["DAILY_RISK_MAX_LOSS_AMOUNT"] = .26
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path, loss_limit=.26)
     facts['observe_pristine_paper_positive_fee_feedback']=True
     facts['observe_pristine_paper_first_sdk_zero_fee_feedback']=True
-    facts['paper_currency_response']=dict(account='SYNTHETIC_TEST',end_received=True,rows=[
+    facts['paper_currency_response']=dict(account=facts['account'],end_received=True,rows=[
         dict(tag='CashBalance',value='123.45',currency='USD'),
         dict(tag='AccruedCash',value='0',currency='USD')])
     steps=facts['paper_cycle_steps']
     steps[1]['commissions']=[dict(leg='entry',execId='pristine-loss-entry',commission=raw_zero,currency='USD')]
     steps[3]['commissions']=[dict(leg='stop',execId='pristine-loss-stop',commission=.02,currency='USD')]
-    database=tmp_path/'pristine-first-sdk-mixed-fee.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-first-sdk-mixed-fee-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-first-sdk-mixed-fee-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-first-sdk-mixed-fee.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-first-sdk-mixed-fee-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-first-sdk-mixed-fee-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception',
         'cycle_exception','stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -3698,11 +3989,16 @@ def test_pristine_fresh_process_pmh_first_sdk_zero_and_positive_fees_reach_real_
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations, summary
     assert not report.get('capital_enrollment_attempts'),summary
     bootstrap=report['first_sdk_bootstrap']
     assert bootstrap['server_version']==151 and bootstrap['client_id']==999 and bootstrap['epoch']==0
-    assert bootstrap['account']==['SYNTHETIC_TEST'] and bootstrap['attempts']==1
+    assert bootstrap['account']==[facts['account']] and bootstrap['attempts']==1
     assert bootstrap['global_denies_restored'] and bootstrap['reader_alive'] and bootstrap['worker_alive']
     assert [row['opcode'] for row in bootstrap['packets']]==['API','71','59']
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
@@ -3766,7 +4062,7 @@ def test_pristine_fresh_process_pmh_first_sdk_zero_and_positive_fees_reach_real_
             assert feedback['required'] and feedback['available'] and feedback['states'][root]['state']=='COMPLETE'
             assert len(feedback['evidence'])==1 and feedback['evidence'][0]['matched_current_basis']
             evidence=feedback['evidence'][0]
-            assert evidence['root_order_id']==root and evidence['account']=='SYNTHETIC_TEST' and evidence['currency']=='USD'
+            assert evidence['root_order_id']==root and evidence['account']==facts['account'] and evidence['currency']=='USD'
             assert evidence['gross_realized_pnl']==pytest.approx(-.25) and evidence['total_commission']==pytest.approx(.02)
             charges=feedback['covered_charges']
             assert len(charges)==2 and sorted(float(row['amount']) for row in charges)==[0,.02]
@@ -3922,9 +4218,17 @@ def test_pristine_native_paper_graceful_shutdown_preserves_accounted_owned_posit
     """Causal invariant: resource shutdown cannot stand in for a native fill."""
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
     # Reuse the existing raw entry/protection tape and stop BEFORE any supplied
     # exit. No target, flat snapshot, cancellation or broker outcome is added.
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path)
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path)
     facts.pop('observe_pristine_paper_loss_feedback')
     facts['config'].pop('DAILY_RISK_MAX_LOSS_AMOUNT')
     facts['paper_memory_plan'].pop('stop_fill_price')
@@ -3932,10 +4236,14 @@ def test_pristine_native_paper_graceful_shutdown_preserves_accounted_owned_posit
     facts['observe_pristine_native_graceful_shutdown']=True
     assert [row['name'] for row in facts['paper_cycle_steps']]==['ACK_ONLY','LATER_ENTRY_FILL','PROTECTED_REPEAT']
     assert all(raw['leg']=='entry' for step in facts['paper_cycle_steps'] for raw in step['executions'])
-    database=tmp_path/'native-graceful-shutdown.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'native-graceful-shutdown-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'native-graceful-shutdown-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database = tmp_path / "native-graceful-shutdown.sqlite3"
+        shutil.copyfile(runtime_schema_template, database)
+        path = tmp_path / "native-graceful-shutdown-facts.json"
+        path.write_text(json.dumps(facts, default=str), encoding="utf-8")
+        report = run_native_core_cold_start(database, path, tmp_path / "native-graceful-shutdown-child")
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception','cycle_exception',
         'stage','supervisor','evidence_dir','native_graceful_shutdown')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -3944,7 +4252,12 @@ def test_pristine_native_paper_graceful_shutdown_preserves_accounted_owned_posit
     assert [row['role'] for row in report['synthetic_memory_dispatches']]==['entry','stop'],summary
     assert [row['leg'] for row in report['paper_execution_callbacks']]==['entry'],summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts'])
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations
     assert not report['network_attempts'] and not report.get('native_curl_denials')
     assert not report.get('capital_enrollment_attempts') and no_external_activity==[]
     assert report['supervisor']['returncode']==0 and report['supervisor']['reaped'] and not report['supervisor']['timed_out']
@@ -3971,9 +4284,8 @@ def test_pristine_native_paper_graceful_shutdown_preserves_accounted_owned_posit
     for table in ('trade_lifecycle_events','trade_lifecycle_trades','trade_records','trades','trade_outcomes','capital_audit_events'):
         assert before['database'][table]==after['database'][table],(table,summary)
     assert not any(event['event_type']=='TRADE_CLOSED' for event in probe['events']),summary
-    # Expected pre-repair failure: legacy shutdown mutates this real registry
-    # before its later hook exception. Do not turn that exception into a pass or
-    # infer a successful synthetic exit/PnL event which never occurred.
+    # Disconnection preserves the owned registry entry until a native exit
+    # confirms closure.
     assert after['engine']['registry']==before['engine']['registry'],summary
     assert len(after['engine']['registry'])==1
     assert len(probe['verify_empty_calls'])==1 and probe['verify_empty_calls'][0]['result'] is False,summary
@@ -3987,7 +4299,15 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     """An empty filled registry does not erase an acknowledged native liability."""
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path)
     facts.pop('observe_pristine_paper_loss_feedback')
     facts['config'].pop('DAILY_RISK_MAX_LOSS_AMOUNT')
     facts['paper_memory_plan'].pop('stop_fill_price')
@@ -3996,10 +4316,13 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     assert [row['name'] for row in facts['paper_cycle_steps']]==['ACK_ONLY']
     assert facts['paper_cycle_steps'][0]['executions']==[]
     assert facts['paper_cycle_steps'][0]['positions']==facts['paper_cycle_steps'][0]['open_orders']==[]
-    database=tmp_path/'native-ack-graceful-shutdown.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'native-ack-graceful-shutdown-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'native-ack-graceful-shutdown-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'native-ack-graceful-shutdown.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'native-ack-graceful-shutdown-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'native-ack-graceful-shutdown-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception','cycle_exception',
         'stage','supervisor','evidence_dir','native_graceful_shutdown')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -4009,7 +4332,12 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     assert report['paper_execution_callbacks']==[],summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     assert report['native_before'] is report['native_after_constructor'] is None
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts'])
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 1
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations
     assert not report['network_attempts'] and not report.get('native_curl_denials')
     assert not report.get('capital_enrollment_attempts') and no_external_activity==[]
     assert report['supervisor']['returncode']==0 and report['supervisor']['reaped'] and not report['supervisor']['timed_out']
@@ -4034,7 +4362,7 @@ def test_pristine_native_paper_ack_shutdown_preserves_pending_request_and_reserv
     assert working['order']['action']=='BUY' and working['order']['orderType']=='MKT'
     assert working['order']['totalQuantity']==1 and working['order']['parentId']==0
     assert working['order']['orderRef']==root
-    assert working['order']['account']=='SYNTHETIC_TEST' and working['order']['clientId']==999
+    assert working['order']['account']==facts['account'] and working['order']['clientId']==999
     assert working['orderState']['status']=='Submitted'
     assert request['quantity']==1 and request['setup_family_id']=='PREMARKET_HIGH_BREAK'
     assert request['invalidation_level']==10.3 and request['stop_loss_price']==10.2897
@@ -4106,7 +4434,16 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
     """A real source LAST marks owned exposure before a later factual stop fill."""
     import json,shutil
     from test_startup_recovery_and_stop_protection import run_native_core_cold_start
-    facts=_pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,loss_limit=loss_limit)
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION, require_supported_sdk
+
+    official = require_supported_sdk() == OFFICIAL_SDK_VERSION
+    if official:
+        from test_official_sdk_paper_lifecycle import _ordinary_facts, _run_modern_tape
+
+        facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+        facts["config"]["DAILY_RISK_MAX_LOSS_AMOUNT"] = loss_limit
+    else:
+        facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path, loss_limit=loss_limit)
     facts['config']['DAILY_RISK_INCLUDE_UNREALIZED']=include_unrealized
     quote=facts['paper_cycle_steps'][2]['market_quote']
     quote.update(bid=10.31,ask=10.33,last_price=10.32)
@@ -4114,10 +4451,13 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
     assert facts['paper_cycle_steps'][2]['executions']==[]
     assert datetime.fromisoformat(quote['quote_timestamp_utc'])>datetime.fromisoformat(
         facts['paper_cycle_steps'][1]['executions'][0]['execution']['time'])
-    database=tmp_path/'pristine-open-valuation.sqlite3'
-    shutil.copyfile(runtime_schema_template,database)
-    path=tmp_path/'pristine-open-valuation-facts.json';path.write_text(json.dumps(facts,default=str))
-    report=run_native_core_cold_start(database,path,tmp_path/'pristine-open-valuation-child')
+    if official:
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    else:
+        database=tmp_path/'pristine-open-valuation.sqlite3'
+        shutil.copyfile(runtime_schema_template,database)
+        path=tmp_path/'pristine-open-valuation-facts.json';path.write_text(json.dumps(facts,default=str))
+        report=run_native_core_cold_start(database,path,tmp_path/'pristine-open-valuation-child')
     summary={key:report.get(key) for key in ('constructor_exception','harness_exception','cycle_exception',
         'stage','supervisor','evidence_dir')}
     assert report.get('constructor_complete') and report['constructor_count']==1,summary
@@ -4128,7 +4468,12 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
     assert report['after_constructor']['startup_recovery_state']=='RECOVERY_COMPLETE'
     assert report['offline_guard']['native_curl_checked']
     assert not report['network_attempts'] and not report.get('native_curl_denials'),summary
-    assert not report['sdk_attempts'] and not any(row['mutation'] for row in report['wire_attempts']),summary
+    wire_mutations = [row for row in report["wire_attempts"] if row["mutation"]]
+    if official:
+        assert [order["role"] for order in report["official_encoded_orders"]] == ["entry", "stop"]
+        assert len(wire_mutations) == len(report["sdk_attempts"]) == 2
+    else:
+        assert not report["sdk_attempts"] and not wire_mutations, summary
     assert not report.get('capital_enrollment_attempts'),summary
     assert report['registry_evaluations'] and all(row['result_count']==33 for row in report['registry_evaluations'])
     dispatches=report['synthetic_memory_dispatches']
@@ -4176,7 +4521,7 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
             assert row['quantity']==0 and row['execution_id'] is None and row['event_type']=='NATIVE_MARK'
             witness=json.loads(row['payload_json'])['native_valuation']
             assert witness['root_order_id']==root and witness['basis_event_ids']==[entry['event_id']]
-            assert witness['account']=='SYNTHETIC_TEST' and witness['con_id']==123 and witness['client_id']==999
+            assert witness['account']==facts['account'] and witness['con_id']==123 and witness['client_id']==999
             assert witness['connection_epoch']==0 and witness['symbol']=='JPM'
             assert witness['quantity']==1 and witness['entry_avg_price']==10.53
             assert witness['market_timestamp']==quote['quote_timestamp_utc']

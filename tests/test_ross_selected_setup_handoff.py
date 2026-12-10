@@ -140,13 +140,15 @@ def test_core_selected_contract_through_production(monkeypatch, tmp_path, family
     from datetime import timedelta
     from test_pr1082_trigger_to_intent_terminal_semantics import _bars
     strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    bar_end = _inputs().observed_at_utc
+    metadata = {"pullback_completed_at": bar_end.isoformat()} if family == "MICRO_PULLBACK" else {}
     contract = replace(_detected_three(), setup_id=pattern_id, setup_family_id=family,
                        pattern_name=family, target_suggestion=target,
                        trigger_level=10.44, stop_level=10.08, invalidation_level=10.08,
-                       setup_metadata={}, rationale_text="Offline selected structure contract")
+                       setup_metadata=metadata, rationale_text="Offline selected structure contract")
     strategy._pattern_registry = FakeRegistry([contract])
     def bars(*, timeframe="1m", **kwargs):
-        rows = _bars(state if state in {"not_ready", "invalidated"} else "ready", timeframe)
+        rows = _bars(state if state in {"not_ready", "invalidated"} else "ready", timeframe, end=bar_end)
         if timeframe == "10s" and state == "missing":
             return []
         if timeframe == "10s" and state == "stale":
@@ -206,9 +208,15 @@ def _forbid_broker_activity(monkeypatch):
 
 def _viable_micro_contract():
     from src.setup_engine.setup_families.micro_pullback import MicroPullbackPattern
-    from test_ross_pr1029_pattern_detection_certification import _inputs, _micro_rows
-    result = MicroPullbackPattern().evaluate(_inputs(symbol='UPC', rows=_micro_rows()))
+    from test_ross_pr1029_pattern_detection_certification import _inputs as certification_inputs, _micro_rows
+
+    rows = _micro_rows()
+    bar_end = _inputs().observed_at_utc
+    source = replace(certification_inputs(symbol='UPC', rows=rows),
+                     candles=_candles(rows, end=bar_end), observed_at_utc=bar_end)
+    result = MicroPullbackPattern().evaluate(source)
     assert result.detected and result.target_suggestion == 'Prior high / HOD'
+    assert result.setup_metadata['pullback_completed_at'] == bar_end.isoformat()
     return result
 
 
@@ -356,6 +364,18 @@ def test_shared_entry_contract_validator_keeps_actual_intrinsic_failure(malforma
     assert validate_entry_contract(contract)==(False,reason)
 
 
+@pytest.mark.parametrize('bad_stop', [float('nan'), float('-inf'), -1.0, True])
+def test_invalid_protective_stop_cannot_displace_a_ready_setup(monkeypatch, tmp_path, bad_stop):
+    malformed = replace(_detected_three(), stop_level=bad_stop, confidence=0.99)
+    valid = _viable_micro_contract()
+    _, intents, decisions = _run_contracts(monkeypatch, tmp_path, [malformed, valid])
+
+    assert [intent.setup_family_id for intent in intents] == ['MICRO_PULLBACK']
+    assert intents[0].stop_loss_price == valid.stop_level
+    assert any(item['pattern_id'] == malformed.setup_id and item['reason'] == 'invalid_risk_geometry'
+               for item in decisions[0]['rejected_candidates'])
+
+
 def test_entry_contract_validator_accepts_existing_mapping_fields_without_exporting_source():
     from dataclasses import asdict
     import json
@@ -385,7 +405,8 @@ def test_entry_validator_fault_fails_closed_without_selecting_another_candidate(
 @pytest.mark.parametrize('reverse', [False, True])
 @pytest.mark.parametrize('failure', ['target', 'not_detected'])
 def test_rejected_same_id_occurrence_cannot_replace_selected_contract(monkeypatch, tmp_path, reverse, failure):
-    selected = replace(_viable_micro_contract(), setup_metadata={'review_binding':'selected'})
+    micro = _viable_micro_contract()
+    selected = replace(micro, setup_metadata={**micro.setup_metadata, 'review_binding':'selected'})
     rejected = replace(selected, target_suggestion=None if failure=='target' else selected.target_suggestion,
                        detected=failure!='not_detected', confidence=.99,
                        trigger_level=10.30,stop_level=10.10,invalidation_level=10.10,
@@ -432,10 +453,11 @@ def test_error_trace_without_result_cannot_shift_selected_confidence(monkeypatch
 
 @pytest.mark.parametrize('reverse',[False,True])
 def test_selected_occurrence_binding_retains_eligible_same_id_source(monkeypatch,tmp_path,reverse):
-    selected=replace(_viable_micro_contract(),confidence=.8,setup_metadata={'review_binding':'selected'})
+    micro = _viable_micro_contract()
+    selected=replace(micro,confidence=.8,setup_metadata={**micro.setup_metadata,'review_binding':'selected'})
     other=replace(selected,confidence=.65,trigger_level=10.30,stop_level=10.10,
                   invalidation_level=10.10,rationale_text='UNSELECTED_ELIGIBLE_CANARY',
-                  setup_metadata={'review_binding':'other'})
+                  setup_metadata={**micro.setup_metadata,'review_binding':'other'})
     contracts=[other,selected] if reverse else [selected,other]
     strategy,intents,decisions=_run_contracts(monkeypatch,tmp_path,contracts)
     assert len(intents)==1,strategy.last_symbol_terminal_outcomes
@@ -445,7 +467,7 @@ def test_selected_occurrence_binding_retains_eligible_same_id_source(monkeypatch
     assert intent.target_model==selected.target_suggestion
     assert selected.rationale_text in intent.rationale and 'UNSELECTED_ELIGIBLE_CANARY' not in intent.rationale
     bound=strategy._resolve_selected_contract(decision=decisions[0],pattern_results=contracts)
-    assert bound is selected and bound.setup_metadata=={'review_binding':'selected'}
+    assert bound is selected and bound.setup_metadata=={**micro.setup_metadata,'review_binding':'selected'}
 
 
 @pytest.mark.parametrize('bad_index',[True,-1,2,'0'])

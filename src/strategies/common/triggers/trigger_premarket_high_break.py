@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 
 
@@ -50,14 +51,13 @@ def evaluate_premarket_high_break_trigger(pattern_result, inputs):
 
     canonical = payload.get("source") == "canonical_pattern_result"
     stream = payload.get("execution_stream")
-    rejection = None
-    if canonical and not isinstance(stream, dict):
-        rejection = "INVALID_EXECUTION_CONTEXT"
+    if canonical:
+        rejection = execution_cross_candle_rejection(candles, stream, canonical=True)
     else:
         rejection = abcd_candle_rejection(candles,
-            observed_at_utc=stream.get("observed_at_utc") if isinstance(stream, dict) else None,
-            require_clock=canonical)
-    if rejection:
+            observed_at_utc=stream.get("observed_at_utc") if isinstance(stream, dict) else None)
+    missing_cross = rejection == "EXECUTION_CROSS_HISTORY_MISSING"
+    if rejection and not missing_cross:
         return {"trigger_type": "XL_PREMARKET_HIGH_BREAK", "trigger_state": "BLOCKED",
                 "trigger_ready_now": False, "trigger_reason": "pmh_" + rejection.lower(),
                 "trigger_price_reference": trigger_level, "invalidation_price_reference": invalidation_level}
@@ -81,10 +81,13 @@ def evaluate_premarket_high_break_trigger(pattern_result, inputs):
         print(f"[TRIGGER][PMH_BREAK] fired=False reason={out['trigger_reason']}")
         return out
 
-    reclaim_detected = (
-        (prev_low is not None and prev_low < trigger_level) or (last_low is not None and last_low < trigger_level)
-    ) and last_close > trigger_level
-    fire_break = last_close > trigger_level and prev_close <= trigger_level
+    current_reclaim = last_low is not None and last_low < trigger_level < last_close
+    if missing_cross and not current_reclaim:
+        return {"trigger_type": "XL_PREMARKET_HIGH_BREAK", "trigger_state": "BLOCKED",
+                "trigger_ready_now": False, "trigger_reason": "pmh_execution_cross_history_missing",
+                "trigger_price_reference": trigger_level, "invalidation_price_reference": invalidation_level}
+    reclaim_detected = current_reclaim or (prev_low is not None and prev_low < trigger_level < last_close)
+    fire_break = not missing_cross and last_close > trigger_level and prev_close <= trigger_level
     hold_above = last_close >= trigger_level and prev_close >= trigger_level
     fired = fire_break or reclaim_detected
     armed = hold_above and not fired

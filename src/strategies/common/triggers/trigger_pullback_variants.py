@@ -367,8 +367,16 @@ def _evaluate_measured_structure_break(family, prefix, pattern_result: Any, inpu
         expiry = _timestamp(metadata.get("confirmation_expiry_timestamp"))
         if not seconds or not expiry or clock >= expiry:
             reason = prefix + "_confirmation_expired_or_missing"
-        elif any(_timestamp(_read(c, "timestamp")) + timedelta(seconds=seconds) > clock for c in candles):
-            reason = prefix + "_incomplete_execution_confirmation"
+        elif candles:
+            step = timedelta(seconds=seconds)
+            # Existing validation puts candles in strictly increasing order.
+            latest_end = _timestamp(_read(candles[-1], "timestamp")) + step
+            if latest_end > clock:
+                reason = prefix + "_incomplete_execution_confirmation"
+            elif latest_end + step <= clock:
+                # The stream can still be within its broad freshness limit
+                # while a newer execution interval is already missing.
+                reason = prefix + "_latest_completed_execution_bar_missing"
     if reason:
         return {"trigger_type": "BREAKOUT_HIGH", "trigger_state": "BLOCKED",
                 "trigger_ready_now": False, "trigger_reason": reason,

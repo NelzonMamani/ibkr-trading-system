@@ -294,16 +294,26 @@ def test_final_audit_always_disconnects_without_real_broker(monkeypatch, query_o
 
 
 def test_counter_nested_submit_does_not_double_count(monkeypatch):
-    from src.ibkr import read_only_guard
+    from src.ibkr import read_only_guard, sdk_profile
     monkeypatch.setattr(read_only_guard, "assert_read_only_allows", lambda *args: None)
+    calls = []
+
     class Client:
         def submit_order(self, contract, order):
             self.placeOrder(1, contract, order)
         def placeOrder(self, orderId, contract, order):
-            pass
+            calls.append(orderId)
+
+    def accept_local_double(client, **_):
+        assert type(client) is Client
+
+    # This counter test uses a memory-only double without SDK order objects
+    # or endpoint facts. The production SDK scope guard has separate tests.
+    monkeypatch.setattr(sdk_profile, "require_sdk_execution_profile", accept_local_double)
     audit.install_sdk(Client, type("Wrapper", (), {}))
     audit.instrument_mutation(Client, "submit_order")
     Client().submit_order(None, None)
+    assert calls == [1]
     assert audit.snapshot() == {"place": 1, "modify": 0, "cancel": 0}
 
 

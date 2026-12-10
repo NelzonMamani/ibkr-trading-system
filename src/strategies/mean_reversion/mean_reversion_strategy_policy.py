@@ -356,6 +356,14 @@ class MeanReversionStrategyPolicy:
             if value is not None and not _finite_number(value):
                 return self._deny(facts, "INVALID_SOURCE_FACTS")
 
+        if (
+            any(value is not None and value <= 0 for value in (facts.hod, facts.lod))
+            or (facts.hod is not None and facts.lod is not None and facts.lod > facts.hod)
+        ):
+            return self._deny(facts, "INVALID_SESSION_RANGE")
+        if self.cfg.require_hod_lod and (facts.hod is None or facts.lod is None):
+            return self._deny(facts, "SESSION_RANGE_REQUIRED")
+
         for value in (facts.volume_deceleration_flag, facts.failed_breakout_up_flag,
                       facts.failed_breakout_down_flag, facts.rejection_wick_up_flag,
                       facts.rejection_wick_down_flag, facts.ssr_flag):
@@ -429,13 +437,15 @@ class MeanReversionStrategyPolicy:
                 tags={"mean": mean_name, "side": side.value, "setup": setup},
             )
 
+        entry_reference = facts.last if entry_price is None else entry_price
+
         # 5) Hard stop (structural invalidation)
         stop_price = self._compute_stop(facts, side, atr, setup)
-        if not math.isfinite(stop_price) or stop_price <= 0:
+        stop_dist = entry_reference - stop_price if side == Side.LONG else stop_price - entry_reference
+        if not math.isfinite(stop_price) or stop_price <= 0 or stop_dist <= 0:
             return self._deny(facts, "INVALID_STOP_PRICE")
 
         # Stop sanity: stop distance must be bounded
-        stop_dist = abs((facts.last if entry_price is None else entry_price) - stop_price)
         stop_atr = stop_dist / atr if atr > 0 else math.inf
         if stop_atr > self.cfg.max_stop_atr:
             return self._deny(
@@ -447,12 +457,12 @@ class MeanReversionStrategyPolicy:
 
         # 6) Predefined target (the mean, with cushion)
         target_price = self._compute_target(mean_price, side, atr)
-        if not math.isfinite(target_price) or target_price <= 0:
+        target_dist = target_price - entry_reference if side == Side.LONG else entry_reference - target_price
+        if not math.isfinite(target_price) or target_price <= 0 or target_dist <= 0:
             return self._deny(facts, "INVALID_TARGET_PRICE")
 
         # 8) Risk asymmetry (R:R)
-        target_dist = abs(target_price - (facts.last if entry_price is None else entry_price))
-        rr = (target_dist / stop_dist) if stop_dist > 0 else 0.0
+        rr = target_dist / stop_dist
         if rr < self.cfg.min_rr:
             return self._deny(
                 facts,
@@ -705,7 +715,8 @@ class MeanReversionStrategyPolicy:
             return SetupName.EMA_STRETCH_REVERSION.value
 
         # Exhaustion spike / time reversion
-        if self.cfg.enable_exhaustion_spike_time_reversion and facts.volume_deceleration_flag:
+        aligned_wick = facts.rejection_wick_up_flag if side == Side.SHORT else facts.rejection_wick_down_flag
+        if self.cfg.enable_exhaustion_spike_time_reversion and facts.volume_deceleration_flag and aligned_wick:
             return SetupName.EXHAUSTION_SPIKE_TIME_REVERSION.value
 
         # Default fallback label (still valid)

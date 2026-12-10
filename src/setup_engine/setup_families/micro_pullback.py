@@ -13,6 +13,7 @@ from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle
 from src.strategies.common.candles.candle_evidence import evidence_tags
 from src.strategies.common.candles.multi_candle import detect_engulfing, detect_three_soldiers_crows
 from src.strategies.common.candles.single_candle import detect_hammer, detect_long_wick
+from src.strategies.common.patterns.pullback_utils import has_contiguous_candle_history
 from src.strategies.ross_momentum.patterns.pattern_base import PatternBase
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs, _timeframe_provenance
 from src.strategies.ross_momentum.policy.pattern_input_policy import PatternInputPolicy
@@ -96,6 +97,7 @@ class MicroPullbackPattern(PatternBase):
         impulse = candles[max(0, cursor - 2) : cursor + 1]
         if len(impulse) < 2:
             return self._rejected("missing initial impulse", inputs)
+        pullback_completed_at = None
         if clock is not None:
             try:
                 # The composed child is evaluated on refinement candles; its
@@ -104,13 +106,19 @@ class MicroPullbackPattern(PatternBase):
                     timeframe=inputs.timeframe, requested_bars=len(candles))
             except ValueError:
                 return self._rejected("INVALID_STRUCTURE_TIMEFRAME", inputs)
-            if any(c.timestamp + timedelta(seconds=request.bar_seconds) > clock
-                   for c in [*impulse, *pullback]):
+            duration = timedelta(seconds=request.bar_seconds)
+            if any(c.timestamp + duration > clock for c in [*impulse, *pullback]):
                 return self._rejected("incomplete_pullback_structure", inputs)
+            if not has_contiguous_candle_history([*impulse, *pullback], request.bar_seconds):
+                return self._rejected("gapped_pullback_structure", inputs)
             status = _timeframe_provenance(pullback, request.logical_timeframe,
                 PatternInputPolicy.from_policy_v2(), symbol=inputs.symbol, now_utc=clock)
             if status != "PRESENT":
                 return self._rejected("completed_source_" + status.lower(), inputs)
+            pullback_end = pullback[-1].timestamp + duration
+            if trigger.timestamp < pullback_end:
+                return self._rejected("breakout_overlaps_pullback_structure", inputs)
+            pullback_completed_at = pullback_end.isoformat()
         impulse_gain = impulse[-1].close - impulse[0].open
         min_impulse = max(abs(impulse[0].open) * 0.003, 0.05)
         if impulse_gain <= min_impulse:
@@ -166,17 +174,17 @@ class MicroPullbackPattern(PatternBase):
             setup_quality_tags=tags,
         )
 
+        metadata = dict(result.setup_metadata)
+        if pullback_completed_at is not None:
+            metadata["pullback_completed_at"] = pullback_completed_at
+        if green_lower_wick_pause:
+            metadata.update(pullback_variant="SINGLE_GREEN_LOWER_WICK", pullback_high=float(pullback_high),
+                            pullback_low=float(pullback_low), pullback_bar_count=1)
         return replace(
             result, setup_family_id="MICRO_PULLBACK",
             trigger_level=float(pullback_high), stop_level=float(pullback_low),
             invalidation_level=float(pullback_low),
-            setup_metadata=({
-                **result.setup_metadata,
-                "pullback_variant": "SINGLE_GREEN_LOWER_WICK",
-                "pullback_high": float(pullback_high),
-                "pullback_low": float(pullback_low),
-                "pullback_bar_count": 1,
-            } if green_lower_wick_pause else result.setup_metadata),
+            setup_metadata=metadata,
         )
 
     def evaluate_readiness(self, inputs: PatternInputs) -> PatternResult:

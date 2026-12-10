@@ -2,18 +2,81 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from math import isfinite
 from types import SimpleNamespace
 from typing import List
 
 from src.config.runtime_config import RunMode
 from src.models.data_models import PatternResult, TradeIntent
+from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
+from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.intraday_replay import (
+    SIM_RECTANGLE_MEASUREMENT,
+    IntradayReplayCandidate,
+    aware_time,
+    confirmed_opening_replay_break,
+    confirmed_rectangle_break,
+    contiguous_regular_bars,
+    fresh_trigger_bar_end,
+    long_replay_exit_reason,
+    opening_replay_window,
+    positive_number,
+    validate_replay_evidence,
+)
+from src.strategies.common.patterns.pattern_orb import completed_opening_range_candles
+from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbol
+from src.strategies.event_earnings_reaction.strategy_policy_v2 import POLICY_V2
+
+
+_MIN_SURPRISE = Decimal("0.05")
+_MIN_GAP_PCT = Decimal("2.0")
+_MIN_RVOL = 1.5
+
+
+@dataclass(frozen=True)
+class EarningsReplayRelease:
+    """Point-in-time replay inputs for one equity's reported and pre-release consensus EPS."""
+
+    symbol: str
+    con_id: int
+    event_id: str
+    source_id: str
+    released_at: datetime
+    observed_at: datetime
+    consensus_observed_at: datetime
+    actual_eps: float
+    consensus_eps: float
+
+
+@dataclass(frozen=True)
+class EarningsReactionReplayCandidate(IntradayReplayCandidate):
+    release: EarningsReplayRelease
+
+
+@dataclass(frozen=True)
+class EarningsOpeningRangeRetestReplayCandidate(EarningsReactionReplayCandidate):
+    """Wait for a separately completed retest of the earnings opening break."""
+
+
+@dataclass(frozen=True)
+class EarningsGapBaseReplayCandidate(EarningsReactionReplayCandidate):
+    """Wait for a separate, completed post-opening base while the earnings gap holds."""
 
 
 class EventEarningsReactionStrategy(BaseStrategy):
     name = "EventEarningsReactionStrategy"
     trader_type = "EVENT"
+
+    def __init__(self) -> None:
+        self._replay_session: str | None = None
+        self._replay_ranges: dict[int, list[Candle]] = {}
+        self._replay_entries: set[int] = set()
+        self._gap_base_pattern = RangeBreakoutPattern(measurement_policy=SIM_RECTANGLE_MEASUREMENT)
 
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
         return []
@@ -25,10 +88,10 @@ class EventEarningsReactionStrategy(BaseStrategy):
     def _candidate(entry: object) -> object:
         if isinstance(entry, dict):
             return SimpleNamespace(
-                symbol=entry.get("symbol"),
                 earnings_surprise=entry.get("earnings_surprise"),
                 gap_pct=entry.get("gap_pct"),
-                relative_volume=entry.get("relative_volume") or entry.get("rvol"),
+                relative_volume=entry.get("relative_volume"),
+                rvol=entry.get("rvol"),
             )
         return entry
 
@@ -42,16 +105,36 @@ class EventEarningsReactionStrategy(BaseStrategy):
         mode: RunMode,
         session_phase: str,
     ) -> List[TradeIntent]:
+        if mode != RunMode.SIM:
+            print("[EVENT][BLOCK] reason=EARNINGS_EVENT_UNVERIFIED")
+            return []
+
+        if any(isinstance(entry, IntradayReplayCandidate) for entry in watchlist):
+            return self._evaluate_replay(watchlist, snapshots, session_label, timestamp_utc)
+
         intents: List[TradeIntent] = []
         for entry in watchlist:
-            candidate = self._candidate(entry)
-            symbol = getattr(candidate, "symbol", None)
+            symbol = synthetic_watchlist_symbol(entry)
             if not symbol:
                 continue
-            surprise = float(getattr(candidate, "earnings_surprise", 0.0) or 0.0)
-            gap_pct = float(getattr(candidate, "gap_pct", 0.0) or 0.0)
-            rvol = float(getattr(candidate, "relative_volume", 0.0) or 0.0)
-            has_signal = surprise >= 0.05 and gap_pct >= 2.0 and rvol >= 1.5
+            candidate = self._candidate(entry)
+            relative_volume = getattr(candidate, "relative_volume", None)
+            if relative_volume is None:
+                relative_volume = getattr(candidate, "rvol", None)
+            measurements = (
+                getattr(candidate, "earnings_surprise", None),
+                getattr(candidate, "gap_pct", None),
+                relative_volume,
+            )
+            if any(isinstance(value, bool) for value in measurements):
+                continue
+            try:
+                surprise, gap_pct, rvol = map(float, measurements)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not all(map(isfinite, (surprise, gap_pct, rvol))):
+                continue
+            has_signal = surprise >= float(_MIN_SURPRISE) and gap_pct >= float(_MIN_GAP_PCT) and rvol >= _MIN_RVOL
             if has_signal:
                 intents.append(
                     TradeIntent(
@@ -59,31 +142,147 @@ class EventEarningsReactionStrategy(BaseStrategy):
                         direction="LONG",
                         strategy_name=self.name,
                         confidence=0.74,
-                        rationale="Post-earnings upside surprise with gap and volume confirmation.",
+                        rationale="Synthetic fixture: Post-earnings upside surprise with gap and volume confirmation.",
                         trader_type=self.trader_type,
+                        synthetic=True,
                     )
                 )
                 break
 
-        if intents:
-            return intents[:1]
-        if mode not in {RunMode.SIM, RunMode.PAPER}:
-            return []
+        return intents
 
-        fallback_symbol = None
-        for entry in watchlist:
-            fallback_symbol = entry.get("symbol") if isinstance(entry, dict) else getattr(entry, "symbol", None)
-            if fallback_symbol:
-                break
-        if not fallback_symbol:
+    def _evaluate_replay(self, watchlist, snapshots, session_label, timestamp_utc):
+        assessed_at = aware_time(timestamp_utc)
+        window = opening_replay_window(assessed_at, session_label)
+        if window is None or (self._replay_session is not None and window.target_session < self._replay_session):
             return []
-        return [
-            TradeIntent(
-                symbol=fallback_symbol,
-                direction="LONG",
-                strategy_name=self.name,
-                confidence=0.51,
-                rationale="Deterministic fallback for event earnings reaction in SIM/PAPER.",
-                trader_type=self.trader_type,
+        if window.target_session != self._replay_session:
+            self._replay_session = window.target_session
+            self._replay_ranges.clear()
+            self._replay_entries.clear()
+        intents = []
+        for replay in watchlist:
+            if isinstance(replay, EarningsReactionReplayCandidate):
+                intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
+                if intent is not None:
+                    intents.append(intent)
+        return intents
+
+    def _replay_entry(self, replay, quote, assessed_at, window):
+        evidence = validate_replay_evidence(
+            replay, quote, assessed_at=assessed_at,
+            spread_max_pct=POLICY_V2.liquidity_sanity_model.spread_max_pct,
+        )
+        row, event = replay.candidate, replay.release
+        if (evidence is None or row.con_id in self._replay_entries
+                or not positive_number(row.prev_close) or row.rvol < _MIN_RVOL
+                or not isinstance(event, EarningsReplayRelease) or type(event.con_id) is not int
+                or (event.symbol, event.con_id) != (row.symbol, row.con_id)
+                or not all(isinstance(value, str) and value.strip() for value in (event.event_id, event.source_id))
+                or not all(positive_number(value) for value in (event.actual_eps, event.consensus_eps))):
+            return None
+
+        released_at = aware_time(event.released_at)
+        observed_at = aware_time(event.observed_at)
+        consensus_at = aware_time(event.consensus_observed_at)
+        if (None in (released_at, observed_at, consensus_at)
+                or not consensus_at < released_at <= observed_at <= window.current_open):
+            return None
+        event_expiry = released_at + timedelta(minutes=POLICY_V2.selection_plan.recency_window_minutes)
+        deadline = min(window.opening_end, event_expiry)
+        if assessed_at >= deadline:
+            return None
+        actual = Decimal(str(float(event.actual_eps)))
+        consensus = Decimal(str(float(event.consensus_eps)))
+        if actual < consensus * (1 + _MIN_SURPRISE):
+            return None
+
+        opening = completed_opening_range_candles(replay.history, evidence.history_completed_at)
+        if not opening:
+            return None
+        prior_close = Decimal(str(float(row.prev_close)))
+        opening_price = Decimal(str(float(opening[0].open)))
+        gap_pct = (opening_price - prior_close) / prior_close * 100
+        if gap_pct < _MIN_GAP_PCT or not isfinite(float(gap_pct)):
+            return None
+        frozen = self._replay_ranges.setdefault(row.con_id, opening)
+        if opening != frozen:
+            return None
+
+        if isinstance(replay, EarningsGapBaseReplayCandidate):
+            base = self._confirmed_gap_base(replay, quote, assessed_at, window, evidence, len(frozen))
+            if base is None:
+                return None
+            resistance, stop, trigger_end = base
+            structure_name = "gap-base break"
+            trigger_id = "XL_RANGE_BREAK"
+            extra_structure = {"gap_reference_close": float(prior_close)}
+        else:
+            retest = isinstance(replay, EarningsOpeningRangeRetestReplayCandidate)
+            opening_break = confirmed_opening_replay_break(
+                opening=frozen, history=replay.history, snapshot=quote, evidence=evidence, assessed_at=assessed_at,
+                retest=retest,
             )
-        ]
+            if opening_break is None:
+                return None
+            resistance, stop, trigger_end = opening_break.high, opening_break.low, opening_break.trigger_end
+            structure_name = "opening-range retest" if retest else "opening-range break"
+            trigger_id = opening_break.trigger_id
+            extra_structure = {"breakout_completed_at_utc": opening_break.breakout_end.isoformat()} if retest else {}
+
+        target = quote.ask + replay.target_r * (quote.ask - stop)
+        if not isfinite(target) or target <= quote.ask:
+            return None
+        self._replay_entries.add(row.con_id)
+        end = trigger_end.isoformat()
+        intent = TradeIntent(
+            symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.74,
+            rationale=f"Measured SIM earnings {structure_name} with replay target and holding time.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=f"Earnings {structure_name}",
+            setup_family_id="SF_EARNINGS_REACTION", trigger_id=trigger_id,
+            decision_id=f"P11:{row.con_id}:{end}", stop_loss_price=stop,
+            take_profit_price=target, invalidation_level=stop,
+            setup_metadata={
+                "con_id": row.con_id, "opening_cutoff_utc": deadline.isoformat(),
+                "range_high": resistance, "range_low": stop,
+                "trigger_completed_at_utc": end, "opening_gap_pct": float(gap_pct),
+                **extra_structure,
+                "earnings_event_id": event.event_id, "earnings_source_id": event.source_id,
+                "released_at_utc": released_at.isoformat(), "event_observed_at_utc": observed_at.isoformat(),
+                "consensus_observed_at_utc": consensus_at.isoformat(),
+                "replay_target_r": replay.target_r,
+                "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds(),
+            },
+        )
+        intent.entry_price = quote.ask
+        return intent
+
+    def _confirmed_gap_base(self, replay, quote, assessed_at, window, evidence, opening_length):
+        bars = contiguous_regular_bars(replay.history, window.current_open)
+        if (len(bars) < opening_length + SIM_RECTANGLE_MEASUREMENT.formation_bars + 1
+                or any(bar.low <= replay.candidate.prev_close for bar in bars)):
+            return None
+        trigger_end = fresh_trigger_bar_end(bars[-1], evidence, assessed_at)
+        if trigger_end is None:
+            return None
+        # Exclude every opening-range bar from the base's source and trigger.
+        base = confirmed_rectangle_break(
+            self._gap_base_pattern, bars=bars[opening_length:], symbol=replay.symbol,
+            spread=quote.ask - quote.bid, assessed_at=assessed_at,
+        )
+        if base is None or quote.bid <= base.trigger_level:
+            return None
+        return base.trigger_level, base.stop_level, trigger_end
+
+    def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
+                           filled_at: datetime) -> str | None:
+        if (intent.strategy_name != self.name or intent.setup_family_id != "SF_EARNINGS_REACTION"
+                or intent.trigger_id not in {"XL_ORB_BREAK", "XL_ORB_RETEST", "XL_RANGE_BREAK"}):
+            return None
+        gap_base = intent.trigger_id == "XL_RANGE_BREAK"
+        return long_replay_exit_reason(
+            intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
+            failure_level=(intent.setup_metadata or {}).get("range_high"),
+            stop_reason="REPLAY_GAP_BASE_LOW_STOP" if gap_base else "REPLAY_RANGE_LOW_STOP",
+            failure_reason="REPLAY_GAP_BASE_FAILURE" if gap_base else "REPLAY_RANGE_FAILURE",
+        )

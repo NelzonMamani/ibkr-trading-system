@@ -3409,41 +3409,39 @@ class CoreOrchestrator:
                 if decision.allowed and not decision.execution_blocked:
                     if self._stop_requested_at_boundary("SELECTED_FAILURE_MANAGEMENT_EXECUTION"):
                         return False
-                    authorization_guard = None
-                    if profit or units:
-                        from copy import deepcopy
-                        frozen_order, frozen_bars = deepcopy(order), deepcopy(bars)
-                        frozen_rule, frozen_quote = deepcopy(failure), deepcopy(quote)
-                        def authorization_guard(now, owner=order, retained_order=frozen_order,
-                                retained_bars=frozen_bars, retained_rule=frozen_rule, retained_quote=frozen_quote,
-                                truth_as_of=snapshot.as_of, authorized_at=evaluation_at, profit=profit, micro_cost=micro_cost):
-                            from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
-                            forced = str(os.getenv("FORCE_SESSION") or "").strip().upper()
-                            plan = normalize_session_label(forced or market_session_phase(now)) or forced
-                            self._expire_selected_failure_enrollment(now, plan)
-                            if (owner.get("pmh_management_expired") or now < authorized_at
-                                    or not 0 <= (now-truth_as_of).total_seconds() <= get_ibkr_snapshot_max_age_seconds()):
-                                return False
-                            if micro_cost and self.trade_management_engine.evaluate_selected_completed_failure(
-                                    retained_order, retained_bars, observed_at=now, session_plan=plan):
-                                return False
-                            current = (self.trade_management_engine.evaluate_selected_micro_cost_failure(
-                                retained_order, retained_bars, observed_at=now, session_plan=plan,
-                                entry_fill_price=retained_rule["entry_fill_price"]) if micro_cost else
-                                self.trade_management_engine.evaluate_selected_completed_profit(
-                                retained_order, retained_bars, observed_at=now, session_plan=plan,
-                                entry_fill_price=retained_rule["entry_fill_price"]) if profit else
-                                self.trade_management_engine.evaluate_selected_completed_failure(
-                                    retained_order, retained_bars, observed_at=now, session_plan=plan))
-                            if not current:
-                                return False
-                            if micro_cost:
-                                current["profit_quote"] = standalone_micro_cost_quote_evidence(retained_quote,
-                                    symbol=retained_order["symbol"], entry_price=current["entry_fill_price"], observed_at=now)
-                            if profit:
-                                current["profit_quote"] = standalone_profit_quote_evidence(retained_quote,
-                                    symbol=retained_order["symbol"], milestone=current["milestone"], observed_at=now)
-                            return current == retained_rule  # No newer bar/quote or timestamp renewal.
+                    from copy import deepcopy
+                    frozen_order, frozen_bars = deepcopy(order), deepcopy(bars)
+                    frozen_rule, frozen_quote = deepcopy(failure), deepcopy(quote)
+                    def authorization_guard(now, owner=order, retained_order=frozen_order,
+                            retained_bars=frozen_bars, retained_rule=frozen_rule, retained_quote=frozen_quote,
+                            truth_as_of=snapshot.as_of, authorized_at=evaluation_at, profit=profit, micro_cost=micro_cost):
+                        from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
+                        forced = str(os.getenv("FORCE_SESSION") or "").strip().upper()
+                        plan = normalize_session_label(forced or market_session_phase(now)) or forced
+                        self._expire_selected_failure_enrollment(now, plan)
+                        if (owner.get("pmh_management_expired") or now < authorized_at
+                                or not 0 <= (now-truth_as_of).total_seconds() <= get_ibkr_snapshot_max_age_seconds()):
+                            return False
+                        if micro_cost and self.trade_management_engine.evaluate_selected_completed_failure(
+                                retained_order, retained_bars, observed_at=now, session_plan=plan):
+                            return False
+                        current = (self.trade_management_engine.evaluate_selected_micro_cost_failure(
+                            retained_order, retained_bars, observed_at=now, session_plan=plan,
+                            entry_fill_price=retained_rule["entry_fill_price"]) if micro_cost else
+                            self.trade_management_engine.evaluate_selected_completed_profit(
+                            retained_order, retained_bars, observed_at=now, session_plan=plan,
+                            entry_fill_price=retained_rule["entry_fill_price"]) if profit else
+                            self.trade_management_engine.evaluate_selected_completed_failure(
+                                retained_order, retained_bars, observed_at=now, session_plan=plan))
+                        if not current:
+                            return False
+                        if micro_cost:
+                            current["profit_quote"] = standalone_micro_cost_quote_evidence(retained_quote,
+                                symbol=retained_order["symbol"], entry_price=current["entry_fill_price"], observed_at=now)
+                        if profit:
+                            current["profit_quote"] = standalone_profit_quote_evidence(retained_quote,
+                                symbol=retained_order["symbol"], milestone=current["milestone"], observed_at=now)
+                        return current == retained_rule  # No newer bar/quote or timestamp renewal.
                     engine.request_selected_failure_exit(order_id, failure, decision=decision,
                         authorization_guard=authorization_guard)
         return True
@@ -3601,12 +3599,29 @@ class CoreOrchestrator:
             self.trade_registry.snapshot(),
             as_of=as_of,
         )
+        release = getattr(self, "_paper_release", None)
+        managed_positions = broker_positions
+        if release is not None and release.external_inventory is not None:
+            managed_positions, baseline_matches = release.external_inventory.partition(broker_positions)
         snapshot, verdict = reconcile_position_truth(
-            broker_positions=broker_positions,
+            broker_positions=managed_positions,
             system_positions=system_positions,
             as_of=as_of,
             live_broker_mode=broker_required,
         )
+        if managed_positions is not broker_positions:
+            # Keep all exposure visible. Only the strategy's owned position
+            # projection participates in the managed match and stop sizing.
+            if managed_positions.status == "COMPLETE":
+                snapshot.broker_positions = broker_positions
+                if not baseline_matches or release.external_activity:
+                    snapshot.snapshot_status = "MISMATCH"
+                    verdict.healthy = False
+                    verdict.block_new_entries = True
+                    verdict.require_reconciliation = True
+                    verdict.critical_mismatch_count += 1
+                    verdict.rationale = "PAPER_RELEASE_EXTERNAL_INVENTORY_MISMATCH"
+                    release.last_gate = verdict.rationale
         if snapshot.snapshot_status == "UNKNOWN":
             previous = getattr(self, "_latest_position_truth_snapshot", None)
             if previous is not None:
@@ -3619,7 +3634,8 @@ class CoreOrchestrator:
             # Reuse prior canonical order query, but only within the current position snapshot.
             from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
             coherent = bool(order_time and 0 <= (snapshot.as_of - order_time).total_seconds() <= get_ibkr_snapshot_max_age_seconds())
-            manager.reconcile_broker_snapshot(positions=snapshot.broker_positions,
+            manager.reconcile_broker_snapshot(positions=(snapshot.broker_positions if managed_positions is broker_positions
+                                                         else managed_positions),
                 open_orders=getattr(self.execution_engine, "_relationship_open_orders", []),
                 complete=verdict.healthy and coherent, as_of=snapshot.as_of, orders_as_of=order_time)
 
@@ -4198,6 +4214,12 @@ class CoreOrchestrator:
             manual_candidates=manual_focus_rows if manual_allowed else [],
             session_phase=session_phase,
         )
+        if paper_release is not None and paper_release.external_inventory is not None:
+            occupied = self._latest_position_truth_snapshot.broker_positions
+            occupied_contracts = {con_id for con_id, _ in paper_release.external_inventory.quantities}
+            selected_focus = [row for row in selected_focus
+                              if str(getattr(row, "symbol", "")).upper() not in occupied
+                              and getattr(row, "con_id", None) not in occupied_contracts]
         final_evaluation_symbols = self._symbols_from_candidates(selected_focus)
         print(f"[PIPELINE][WATCHLIST] count={len(watchlist_symbols)} symbols={watchlist_symbols}")
         print(f"[PIPELINE][FOCUS] count={len(final_evaluation_symbols)} symbols={final_evaluation_symbols}")
@@ -4578,12 +4600,17 @@ class CoreOrchestrator:
             print("[ROSS][TRIGGER_PIPELINE] ACTIVE")
             pipeline_trace("STRUCTURE")
             print("[STRATEGY_RUNNER] invoking RossMomentumStrategyV1")
+            # Both statistical strategies revalidate quote time after acquisition.
+            quote_assessed_at = (
+                datetime.now(timezone.utc) if strategy_key in {"statistical_intraday_momentum", "mean_reversion"}
+                else cycle_started_at
+            )
             strategy_output = self.strategy_runner.process(
                 strategy_key=strategy_key,
                 watchlist=strategy_inputs,
                 snapshots=snapshots_by_symbol,
                 session_label=session_label,
-                timestamp_utc=cycle_started_at.isoformat(),
+                timestamp_utc=quote_assessed_at.isoformat(),
                 mode=self.run_mode,
                 session_phase=session_phase,
                 execution_allowed=session_execution_allowed,
@@ -4876,6 +4903,10 @@ class CoreOrchestrator:
                 if paper_release is not None and (
                         intent.setup_family_id != "ABCD" or intent.relationship_context):
                     reason = "PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE"
+                elif paper_release is not None and paper_release.external_inventory is not None:
+                    truth = self._latest_position_truth_snapshot
+                    if truth is not None and intent.symbol.upper() in truth.broker_positions:
+                        reason = "PAPER_RELEASE_ENTRY_CONTRACT_OCCUPIED"
                 if reason:
                     if paper_release is not None:
                         paper_release.last_gate = reason
@@ -7819,7 +7850,11 @@ class CoreOrchestrator:
                 log(f"unresolved observation: {type(exc).__name__}: {exc}")
                 detail = str(exc)
                 known = {"PAPER_RELEASE_SHUTDOWN_LATE_ENTRY_ACTIVITY", "PAPER_RELEASE_SHUTDOWN_FINAL_SCOPE_CHANGED",
-                         "PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED", "PAPER_RELEASE_SHUTDOWN_CALLBACK_IN_FLIGHT"}
+                         "PAPER_RELEASE_SHUTDOWN_PROTECTION_CHANGED", "PAPER_RELEASE_SHUTDOWN_CALLBACK_IN_FLIGHT",
+                         "PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE",
+                         "PAPER_RELEASE_SHUTDOWN_EXTERNAL_INVENTORY_MISMATCH",
+                         "PAPER_RELEASE_SHUTDOWN_ACCOUNT_ORDERS_CONFLICT",
+                         "PAPER_RELEASE_SHUTDOWN_EXTERNAL_INVENTORY_UNCERTAIN"}
                 ready, gate = False, detail if detail in known else "PAPER_RELEASE_SHUTDOWN_OBSERVATION_UNAVAILABLE"
             if gate != last_gate:
                 status = ("PAPER_RELEASE_SHUTDOWN_RESOLVED" if ready

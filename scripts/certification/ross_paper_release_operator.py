@@ -20,12 +20,18 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.certification.pr1090_terminal_observation_supervisor import runtime_inventory
 from src.config.config_registry import CONFIG_REGISTRY
-from src.ibkr.evidence_safety import write_json
+from src.config.config_resolver import ConfigResolutionError, _cast_env_value
+from src.ibkr.evidence_safety import sanitize, write_json
 from src.runtime.process_identity import WindowsProcessHandle, read_process_identity
 
 _DURATION_SECONDS = 900
 _STATE_FILES = ("ibkr_system.db", "order-id.json", "submission-guard.json")
-_CALENDAR_FIELDS = {"coverage", "holidays", "half_days", "early_close"}
+_CALENDAR_ENVIRONMENT_FIELDS = {
+    "holidays": "MARKET_HOLIDAYS",
+    "half_days": "MARKET_HALF_DAYS",
+    "early_close": "MARKET_EARLY_CLOSE_TIME",
+}
+_CALENDAR_FIELDS = {"coverage", *_CALENDAR_ENVIRONMENT_FIELDS}
 
 
 class _ReleaseInputError(RuntimeError):
@@ -94,17 +100,103 @@ def _load_reviewed_calendar(calendar, calendar_sha256):
     if hashlib.sha256(raw).hexdigest() != calendar_sha256:
         raise _ReleaseInputError("PAPER_RELEASE_CALENDAR_HASH_MISMATCH")
     try:
-        receipt = json.loads(raw)
-    except ValueError:
+        receipt = json.loads(raw, object_pairs_hook=_unique_json_keys)
+        if (type(receipt) is not dict or set(receipt) != _CALENDAR_FIELDS
+                or type(receipt["coverage"]) is not dict):
+            raise ValueError
+        # Parse the exact reviewed overrides before the runtime config can
+        # apply defaults or a malformed field can enter either environment.
+        for field, key in _CALENDAR_ENVIRONMENT_FIELDS.items():
+            value = receipt[field]
+            if not isinstance(value, str):
+                raise ValueError
+            entry = CONFIG_REGISTRY[key]
+            _cast_env_value(key, value, entry["type"], entry)
+    except (ConfigResolutionError, ValueError, RecursionError):
         raise _ReleaseInputError("PAPER_RELEASE_CALENDAR_FORMAT_INVALID") from None
-    if type(receipt) is not dict or set(receipt) != _CALENDAR_FIELDS:
-        raise _ReleaseInputError("PAPER_RELEASE_CALENDAR_FORMAT_INVALID")
     return receipt
 
 
 def _require_state_files(state):
     if state is None or not all((state / name).is_file() for name in _STATE_FILES):
         raise _ReleaseInputError("PAPER_RELEASE_EXISTING_STATE_FILES_REQUIRED")
+    database, order_id, submission_guard = (state / name for name in _STATE_FILES)
+
+    # Read the file header directly. Even SQLite's read-only connection can
+    # create WAL sidecars. Database recovery remains the storage owner's job.
+    database_error = "PAPER_RELEASE_STATE_DATABASE_FORMAT_INVALID"
+    try:
+        with database.open("rb") as handle:
+            header = handle.read(100)
+            size = os.fstat(handle.fileno()).st_size
+    except OSError:
+        raise _ReleaseInputError(database_error) from None
+    page_size = int.from_bytes(header[16:18], "big")
+    if page_size == 1:
+        page_size = 65536
+    if (len(header) != 100 or not header.startswith(b"SQLite format 3\x00")
+            or not 512 <= page_size <= 65536 or page_size & (page_size - 1) or size < page_size
+            or header[18] not in {1, 2} or header[19] not in {1, 2}):
+        raise _ReleaseInputError(database_error)
+
+    order_id_error = "PAPER_RELEASE_ORDER_ID_STATE_INVALID"
+    reserved_id = _read_json_object(order_id, order_id_error).get("last_reserved_order_id")
+    try:
+        # A later reservation advances this value and must fit the native signed 32-bit ID.
+        if type(reserved_id) not in {int, str} or not 0 < int(reserved_id) < 2**31 - 1:
+            raise ValueError
+    except ValueError:
+        raise _ReleaseInputError(order_id_error) from None
+
+    guard_error = "PAPER_RELEASE_SUBMISSION_GUARD_STATE_INVALID"
+    guard = _read_json_object(submission_guard, guard_error)
+    count_key, ids_key = "submitted_count", "client_order_ids"
+    count = guard.get(count_key, 0)
+    ids = guard.get(ids_key, [])
+    if (not ({count_key, ids_key} & guard.keys()) or type(count) is not int or count < 0
+            or not isinstance(ids, list) or any(not isinstance(value, str) or not value.strip() for value in ids)):
+        raise _ReleaseInputError(guard_error)
+
+
+def _unique_json_keys(pairs):
+    payload = dict(pairs)
+    if len(payload) != len(pairs):
+        raise ValueError
+    return payload
+
+
+def _read_json_object(path, reason):
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_keys)
+    except (OSError, ValueError, RecursionError):
+        raise _ReleaseInputError(reason) from None
+    if not isinstance(payload, dict):
+        raise _ReleaseInputError(reason)
+    return payload
+
+
+def _shutdown_committed(core, evidence):
+    from src.ibkr.shutdown_evidence import SHUTDOWN_SCHEMA, ShutdownEvidence
+
+    proof = getattr(core, "shutdown_evidence", None)
+    if not isinstance(proof, ShutdownEvidence) or any(row.get("mode") == "PANIC" for row in proof.events):
+        return False
+    terminal = ("SHUTDOWN_COMPLETE", "TERMINAL_FLUSHED")
+    markers = [row for row in proof.events if row.get("event") in terminal]
+    if (tuple(row["event"] for row in markers) != terminal
+            or any(row.get("completed") is not True for row in markers)):
+        return False
+    try:
+        committed = _read_json_object(evidence / "shutdown_evidence.json", "PAPER_RELEASE_SHUTDOWN_INCOMPLETE")
+    except _ReleaseInputError:
+        return False
+    if (committed.get("schema") != SHUTDOWN_SCHEMA
+            or type(committed.get("pid")) is not int or committed["pid"] != os.getpid()):
+        return False
+    # Keep JSON's distinction between boolean markers and numeric values.
+    published = [committed.get("events"), committed.get("hooks")]
+    expected = sanitize([proof.events, proof.hooks])
+    return json.dumps(published, sort_keys=True) == json.dumps(expected, sort_keys=True, default=str)
 
 
 def _opening_envelope(start_time, read_window):
@@ -117,11 +209,10 @@ def _opening_envelope(start_time, read_window):
 
 
 def _calendar_environment(receipt):
-    return dict(
-        MARKET_SESSION_COVERAGE=json.dumps(receipt["coverage"], separators=(",", ":")),
-        MARKET_HOLIDAYS=receipt["holidays"], MARKET_HALF_DAYS=receipt["half_days"],
-        MARKET_EARLY_CLOSE_TIME=receipt["early_close"],
-    )
+    return {
+        "MARKET_SESSION_COVERAGE": json.dumps(receipt["coverage"], separators=(",", ":")),
+        **{key: receipt[field] for field, key in _CALENDAR_ENVIRONMENT_FIELDS.items()},
+    }
 
 
 def _plan_opening_envelope(stamp, receipt):
@@ -177,6 +268,7 @@ def _planned_start(value, now):
 def _check_only(state, calendar, calendar_sha256, witness, planned_start):
     """Collect all local checks without enabling PAPER or writing any files."""
     from src.core.capital_management_authority import PaperEntryFeeCeiling
+    from src.core.paper_release import ExternalPaperInventory
     from src.ibkr.volume_calibration import load_paper_volume_calibration
 
     checks = {}
@@ -198,7 +290,7 @@ def _check_only(state, calendar, calendar_sha256, witness, planned_start):
     account_valid = re.fullmatch(r"DUK?[0-9]+", account) is not None
     checks["account_format"] = ("PRESENT" if account_valid else "PAPER_RELEASE_EXPECTED_ACCOUNT_REQUIRED")
     check("process_inventory", _require_exclusive_process, "CLEAR_AT_CHECK_TIME")
-    check("state_files", lambda: _require_state_files(state), "PRESENT")
+    check("state_files", lambda: _require_state_files(state), "LOCAL_FORMAT_VERIFIED")
     sdk = check("sdk", _verified_sdk, "VERIFIED")
     receipt = check("calendar", lambda: _load_reviewed_calendar(calendar, calendar_sha256),
                     "HASH_AND_FORMAT_VERIFIED")
@@ -221,6 +313,12 @@ def _check_only(state, calendar, calendar_sha256, witness, planned_start):
             fee.require_rth_close(window.current_close)
 
     check("entry_fee", read_fee, "VALID_THROUGH_PLANNED_CLOSE" if window is not None else "VALID_AT_CHECK_TIME")
+
+    inventory_path = state / "external-positions.json" if state is not None else None
+    external = check("external_positions", lambda: ExternalPaperInventory.load(
+        inventory_path, expected_account=account, optional=True), "REVIEWED_FILE_VALID")
+    if external is None and checks["external_positions"] == "REVIEWED_FILE_VALID":
+        checks["external_positions"] = "FLAT_START_REQUIRED"
 
     def read_volume():
         witness_path = witness if witness is not None else state / "volume-witness.json" if state is not None else None
@@ -246,6 +344,11 @@ def _check_only(state, calendar, calendar_sha256, witness, planned_start):
 
 
 def run(state, evidence, calendar, calendar_sha256, witness=None):
+    from src.core.capital_management_authority import PaperEntryFeeCeiling
+    from src.core.paper_release import ExternalPaperInventory
+    from src.ibkr.volume_calibration import load_paper_volume_calibration
+    from src.market_data.session_pct_change import covered_opening_window
+
     try:
         _require_exclusive_process()
         receipt = _load_reviewed_calendar(calendar, calendar_sha256)
@@ -258,6 +361,13 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
     fee_ceiling = state / "entry-fee-ceiling.json"
     if not fee_ceiling.is_file():
         return "PAPER_RELEASE_ENTRY_COST_AUTHORITY_REQUIRED", 2
+    account = os.environ.get("ROSS_PAPER_EXPECTED_ACCOUNT")
+    inventory_path = state / "external-positions.json"
+    external_inventory = ExternalPaperInventory.load(inventory_path, optional=True, expected_account=account)
+    now = datetime.now(timezone.utc)
+    calibration = load_paper_volume_calibration(witness, now=now)
+    require_calibrated_sdk(calibration)
+    fee_terms = PaperEntryFeeCeiling.load(fee_ceiling, expected_account=account, now=now)
 
     # Apply only the controlled PAPER profile and the explicit calendar receipt.
     env_keys = {name for item in CONFIG_REGISTRY.values() for name in item["env"]}
@@ -275,7 +385,9 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
         IBKR_MARKET_DATA_TYPE="LIVE", IBKR_FALLBACK_ENABLED="false",
         SCANNER_DATA_SOURCE="IBKR", ROSS_PAPER_RELEASE_ENABLED="1",
         ROSS_TWS_VOLUME_COMPARATOR_PATH=str(witness),
+        ROSS_TWS_VOLUME_CALIBRATION_SHA256=calibration["calibration_id"],
         ROSS_PAPER_ENTRY_FEE_CEILING_PATH=str(fee_ceiling),
+        ROSS_PAPER_ENTRY_FEE_CEILING_SHA256=fee_terms.receipt_sha256,
         DECISION_TRACE_PATH=str(evidence / "decision-trace.jsonl"),
         TRACE_LOG_DIR=str(evidence / "trace"),
         STATISTICAL_INTRADAY_MOMENTUM_STRATEGY_ENABLED="false",
@@ -289,16 +401,9 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
         PR1090_EVIDENCE_DIR=str(evidence),
         **_calendar_environment(receipt),
     )
-    from src.core.capital_management_authority import PaperEntryFeeCeiling
-    from src.ibkr.volume_calibration import load_paper_volume_calibration
-    from src.market_data.session_pct_change import covered_opening_window
-
-    now = datetime.now(timezone.utc)
-    calibration = load_paper_volume_calibration(witness, now=now)
-    require_calibrated_sdk(calibration)
-    os.environ["ROSS_TWS_VOLUME_CALIBRATION_SHA256"] = calibration["calibration_id"]
-    fee_terms = PaperEntryFeeCeiling.load(
-        fee_ceiling, expected_account=os.environ.get("ROSS_PAPER_EXPECTED_ACCOUNT"), now=now)
+    if external_inventory is not None:
+        os.environ["ROSS_PAPER_EXTERNAL_INVENTORY_PATH"] = str(inventory_path)
+        os.environ["ROSS_PAPER_EXTERNAL_INVENTORY_SHA256"] = external_inventory.receipt_sha256
     try:
         start = _opening_envelope(now, covered_opening_window)
     except _ReleaseInputError as exc:
@@ -315,16 +420,13 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
     finally:
         stop.cancel()
         stop.join()
-    shutdown = json.loads((evidence / "shutdown_evidence.json").read_text(encoding="utf-8"))
-    complete = any(row.get("event") == "SHUTDOWN_COMPLETE" and row.get("completed") is True
-                   for row in shutdown["events"])
     release = getattr(core, "_paper_release", None)
     if release is None:
         return "PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2
     if core.execution_engine._native_quarantined or (
             core.execution_engine._native_orders and not release.attempted):
         return "PAPER_RELEASE_NATIVE_STATE_REQUIRES_LOCAL_REVIEW", 2
-    if not complete:
+    if not _shutdown_committed(core, evidence):
         return "PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2
     if release.attempted:
         return "PAPER_RELEASE_ENTRY_ATTEMPT_REQUIRES_LOCAL_REVIEW", 0

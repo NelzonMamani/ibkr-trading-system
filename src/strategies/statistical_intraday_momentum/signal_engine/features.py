@@ -13,6 +13,8 @@ import re
 from statistics import pstdev
 from typing import Iterable, Mapping
 
+from src.domain.quote_freshness import snapshot_end_precedes_price
+
 
 @dataclass(frozen=True)
 class FeatureVector:
@@ -142,6 +144,32 @@ def _context_identity(identity):
     return tuple(identity[key] for key in ("con_id", "symbol", "sec_type", "currency"))
 
 
+def validate_quote_acquisition_clock(quote: Mapping, *, assessed_at: datetime) -> None:
+    """Check that the market timestamp and receipts agree with the acquisition and decision clocks."""
+    quote_asof = _context_utc(quote["asof_utc"])
+    if quote_asof > assessed_at:
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    field_receipts = quote["field_received_at_utc"]
+    if not isinstance(field_receipts, Mapping):
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    request_started_at = quote["request_started_at_utc"]
+    request_completed_at = quote["request_completed_at_utc"]
+    started_at = _context_utc(request_started_at) if request_started_at is not None else None
+    completed_at = _context_utc(request_completed_at) if request_completed_at is not None else quote_asof
+    callback_receipts = {name: _context_utc(quote[name]) for name in (
+        "snapshot_completed_at_utc", "received_at_utc", "market_data_type_received_at_utc",
+    ) if quote[name] is not None}
+    field_receipts = {name: _context_utc(value) for name, value in field_receipts.items()}
+    market_time = _context_utc(quote["market_timestamp_utc"])
+    if (not market_time <= completed_at <= quote_asof or (started_at is not None and started_at > completed_at)
+            or any((started_at is not None and stamp < started_at) or stamp > completed_at
+                   for stamp in (*callback_receipts.values(), *field_receipts.values()))):
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    price_receipts = (field_receipts[field] for field in ("bid", "ask", "last") if field in field_receipts)
+    if snapshot_end_precedes_price(callback_receipts.get("snapshot_completed_at_utc"), market_time, price_receipts):
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+
+
 def _benchmark_companion_volume(source, identity, window, assessed_at, history_completed):
     """Validate an independent native day-volume callback against its completed quote."""
     from src.ibkr.sdk_profile import SUPPORTED_DIAGNOSTIC_SDKS
@@ -254,7 +282,7 @@ def _benchmark_companion_volume(source, identity, window, assessed_at, history_c
 
 def _completed_context_values(source, *, assessed_at, benchmark_companion=False):
     from src.market_data.session_pct_change import covered_opening_window
-    from src.domain.quote_freshness import quote_evidence, evidence_rejection
+    from src.domain.quote_freshness import quote_evidence, evidence_rejection, snapshot_completion_consistent
     from src.risk.data_quality_contract import data_quality_blocking_causes
     from src.market_data.reference_resolver import _parse_trading_date
     from src.adapters.data.historical_data_provider import normalize_intraday_bar_timestamp
@@ -277,13 +305,16 @@ def _completed_context_values(source, *, assessed_at, benchmark_companion=False)
             or type(quote["con_id"]) is not int or quote["con_id"] != identity[0]
             or quote["symbol"] != identity[1]):
         raise CompletedContextError("SECURITY_CONFLICT")
-    for source_identity in (history["contract_identity"], history["dispatched_contract_identity"], reference["qualified_identity"]):
-        if any(source_identity[key] is not None and source["identity"][key] is not None
-               and source_identity[key] != source["identity"][key]
-               for key in ("exchange", "primary_exchange", "trading_class", "local_symbol")):
+    source_identities = (source["identity"], history["contract_identity"],
+                         history["dispatched_contract_identity"], reference["qualified_identity"])
+    for key in ("exchange", "primary_exchange", "trading_class", "local_symbol"):
+        retained_values = {owner[key] for owner in source_identities if owner[key] is not None}
+        if len(retained_values) > 1:
             raise CompletedContextError("SECURITY_ROUTING_CONFLICT")
     spec = history["request_spec"]
     if (history["status"] != "COMPLETE_BARS" or history["end_received"] is not True
+            or history.get("error_code") is not None
+            or type(history.get("partial_count")) is not int or history["partial_count"] != 0
             or type(history["request_id"]) is not int or history["request_id"] <= 0
             or not isinstance(spec, dict) or spec.get("bar_size_setting") != "1 min"
             or spec.get("what_to_show") != "TRADES" or type(spec.get("format_date")) is not int
@@ -306,7 +337,11 @@ def _completed_context_values(source, *, assessed_at, benchmark_companion=False)
             or reference["reference_failure_reason"]):
         raise CompletedContextError("REFERENCE_UNVERIFIED")
     _context_number(reference["reference_price"], positive=True)
-    if (quote["snapshot_complete"] is not True or quote["market_data_type_confirmed"] is not True
+    if (quote["snapshot_complete"] is not True or quote["snapshot_completed_at_utc"] is None
+            or not snapshot_completion_consistent(
+                quote["snapshot_complete"], snapshot_end=quote["snapshot_completed_at_utc"],
+                reason=quote["completion_reason"], broker_errors=quote["broker_errors"])
+            or quote["market_data_type_confirmed"] is not True
             or quote["returned_market_data_type"] != "LIVE" or quote["market_data_type"] != "LIVE"
             or quote["requested_market_data_type"] != "LIVE"
             or type(quote["request_id"]) is not int or quote["request_id"] <= 0
@@ -315,8 +350,7 @@ def _completed_context_values(source, *, assessed_at, benchmark_companion=False)
     if evidence_rejection(quote_evidence(quote["market_timestamp_utc"], quote["timestamp_source"],
                                         quote["data_quality_flags"]), now=now):
         raise CompletedContextError("QUOTE_TIME_REJECTED")
-    if not _context_utc(quote["market_timestamp_utc"]) <= _context_utc(quote["asof_utc"]) <= now:
-        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    validate_quote_acquisition_clock(quote, assessed_at=now)
     last, bid, ask = (_context_number(quote[key], positive=True) for key in ("last", "bid", "ask"))
     volume = (_benchmark_companion_volume(source, identity, window, now, completed)
               if benchmark_companion else _context_number(quote["volume"]))
@@ -581,7 +615,7 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
             derived_hash = _context_fingerprint(values)
             if derived_hash != row["expected_derived_sha256"]:
                 refuse("OFFLINE_DERIVED_CONFLICT")
-            key = (_context_identity(source["identity"]), values["completed_context_calendar"]["target_session"])
+            key = (source["reference"]["identity_key"], values["completed_context_calendar"]["target_session"])
             if key in seen:
                 refuse("OFFLINE_DUPLICATE_SESSION")
             seen.add(key)
@@ -612,3 +646,82 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
         if isinstance(exc, CompletedContextError):
             raise
         raise CompletedContextError("OFFLINE_INPUT_MALFORMED") from exc
+
+
+def offline_benchmark_alignment(
+        spy_input: bytes, qqq_input: bytes, *, spy_sha256: str, qqq_sha256: str,
+        expected_report_sha256: Mapping[str, str] | None = None,
+) -> bytes:
+    """Align common completed RTH minutes, optionally reproducing retained ATR reports."""
+    reports = {}
+    sessions = {}
+    for symbol, raw, expected in (("SPY", spy_input, spy_sha256), ("QQQ", qqq_input, qqq_sha256)):
+        replay = offline_atr_report(raw, expected_sha256=expected)
+        if (expected_report_sha256 is not None
+                and hashlib.sha256(replay).hexdigest() != expected_report_sha256.get(symbol)):
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_REPORT_CONFLICT")
+        report = json.loads(replay)
+        indexed = {}
+        listing = {field: set() for field in ("primary_exchange", "trading_class", "local_symbol")}
+        for session in report["sessions"]:
+            if session["identity"]["symbol"] != symbol:
+                raise CompletedContextError("BENCHMARK_ALIGNMENT_SYMBOL_CONFLICT")
+            day = session["calendar"]["target_session"]
+            if day in indexed:
+                raise CompletedContextError("BENCHMARK_ALIGNMENT_DUPLICATE_SESSION")
+            indexed[day] = session
+            source = session["source_facts"]
+            history = source["history"]
+            for identity in (source["identity"], history["contract_identity"],
+                             history["dispatched_contract_identity"], source["reference"]["qualified_identity"]):
+                for field, retained in listing.items():
+                    if identity[field] is not None:
+                        retained.add(identity[field])
+        if len({session["identity"]["con_id"] for session in indexed.values()}) != 1:
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_SECURITY_CONFLICT")
+        # A broker route can legitimately vary. Conflicting retained listing
+        # descriptors cannot prove a stable security solely from the con_id.
+        if any(len(retained) > 1 for retained in listing.values()):
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_LISTING_CONFLICT")
+        reports[symbol] = report
+        sessions[symbol] = indexed
+
+    classification = reports["SPY"]["classification"]
+    if reports["QQQ"]["classification"] != classification:
+        raise CompletedContextError("BENCHMARK_ALIGNMENT_CLASSIFICATION_CONFLICT")
+    if sessions["SPY"].keys() != sessions["QQQ"].keys():
+        raise CompletedContextError("BENCHMARK_ALIGNMENT_SESSIONS_CONFLICT")
+
+    aligned = []
+    for day, spy in sorted(sessions["SPY"].items()):
+        qqq = sessions["QQQ"][day]
+        if spy["identity"]["con_id"] == qqq["identity"]["con_id"]:
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_SECURITY_CONFLICT")
+        if spy["calendar"] != qqq["calendar"]:
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_CALENDAR_CONFLICT")
+        left, right = spy["measurement"], qqq["measurement"]
+        count = min(len(left["member_starts"]), len(right["member_starts"]))
+        minutes = left["member_starts"][:count]
+        if minutes != right["member_starts"][:count]:
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_MINUTES_CONFLICT")
+        covered_until = min(spy["coverage"]["end"], qqq["coverage"]["end"])
+        members = {}
+        for symbol, session in (("SPY", spy), ("QQQ", qqq)):
+            measurement = session["measurement"]
+            members[symbol] = dict(
+                con_id=session["identity"]["con_id"], source_sha256=measurement["source_sha256"],
+                derived_sha256=measurement["derived_sha256"], assessed_at=session["assessed_at"],
+                excluded_later_minutes=len(measurement["member_starts"]) - count,
+                closes=[bar["close"] for bar in session["source_facts"]["history"]["bars"][:count]],
+                atr_pct_by_end={end: value for end, value in zip(measurement["update_at"], measurement["atr_pct"],
+                                                                strict=True) if end <= covered_until},
+            )
+        aligned.append(dict(trading_date=day, covered_until_utc=covered_until,
+                            minute_starts_utc=minutes, members=members))
+
+    return json.dumps(dict(
+        schema="P02_BENCHMARK_ALIGNMENT_V1", classification=classification,
+        input_sha256={symbol: report["input_sha256"] for symbol, report in reports.items()},
+        approved_dataset=False, performance_claims=False, costs_availability="UNAVAILABLE",
+        admission="UNKNOWN", eligible=False, sessions=aligned,
+    ), sort_keys=True, allow_nan=False, separators=(",", ":")).encode("utf-8")

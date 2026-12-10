@@ -31,43 +31,38 @@ class CanonicalStoreOwner:
                 break
             if remaining <= 0:
                 raise TimeoutError('canonical store owner busy')
-        handle = None
-        locked = False
         try:
             checkpoint()
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            handle = open(str(self.path) + '.lock', 'a+b')
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b'0'); handle.flush()
-            while True:
-                checkpoint()
+            with open(str(self.path) + '.lock', 'a+b') as handle:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b'0')
+                    handle.flush()
+                while True:
+                    checkpoint()
+                    try:
+                        handle.seek(0)
+                        if os.name == 'nt':
+                            import msvcrt
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        else:
+                            import fcntl
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('canonical store process owner busy')
+                        time.sleep(.01)
                 try:
+                    yield
+                finally:
                     handle.seek(0)
                     if os.name == 'nt':
-                        import msvcrt
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    locked = True
-                    break
-                except (OSError, BlockingIOError):
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError('canonical store process owner busy')
-                    time.sleep(.01)
-            yield
-        finally:
-            if handle is not None:
-                if locked:
-                    handle.seek(0)
-                    if os.name == 'nt':
-                        import msvcrt
                         msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
                     else:
-                        import fcntl
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                handle.close()
+        finally:
             self.lock.release()
 
     def read_text(self):

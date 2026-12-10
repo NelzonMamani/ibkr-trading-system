@@ -1,4 +1,5 @@
 """Actual official decoders with modeled local ownership; no sockets or orders."""
+from contextlib import contextmanager
 from decimal import Decimal
 from datetime import datetime, timedelta
 from importlib.metadata import version
@@ -15,8 +16,8 @@ from test_post_pr1090_market_data_authority import native
 pytestmark = pytest.mark.skipif(version("ibapi") != "10.50.2", reason="Official fee decoder profile")
 
 
-@pytest.fixture
-def source(native, monkeypatch):
+@contextmanager
+def official_commission_decoder_source(native, monkeypatch):
     from ibapi.connection import Connection
     from ibapi.decoder import Decoder
     from ibapi.reader import EReader
@@ -67,10 +68,18 @@ def source(native, monkeypatch):
         return run(lambda: native.decoder.interpret(tuple(field.encode() for field in fields), 59))
     state = SimpleNamespace(owner=native, run=run, deliver=deliver,
         proxy=native._commission_decoder_proxy, decoder=native.decoder)
-    yield state
-    tasks.put(None)
-    native._thread.join(3)
-    assert not native._thread.is_alive()
+    try:
+        yield state
+    finally:
+        tasks.put(None)
+        native._thread.join(3)
+        assert not native._thread.is_alive()
+
+
+@pytest.fixture
+def source(native, monkeypatch):
+    with official_commission_decoder_source(native, monkeypatch) as owned:
+        yield owned
 
 
 @pytest.mark.parametrize("protobuf", [False, True])

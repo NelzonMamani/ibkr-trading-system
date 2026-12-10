@@ -82,6 +82,9 @@ class LevelSet:
     rth_open_timestamp: Optional[datetime] = None
     # Runtime PMH consumes this validated PRE receipt; legacy levels stay separate.
     premarket_reference: Optional[dict] = None
+    # None denotes an untyped component input. An empty receipt denies the range.
+    opening_range_candles: tuple[Candle, ...] | None = None
+    opening_range_con_id: int | None = None
 
 
 @dataclass(frozen=True)

@@ -16,6 +16,8 @@ from src.strategies.ross_momentum.strategy_policy import (
 
 OBJECTIVES = {"THREE_BAR_PULLBACK": THREE_BAR_PULLBACK_DESCRIPTIVE_OBJECTIVE,
               "SECOND_PULLBACK": SECOND_PULLBACK_DESCRIPTIVE_OBJECTIVE}
+OBSERVED_AT = datetime(2026, 11, 23, 14, 36, 45, tzinfo=timezone.utc)
+PRIMARY_BAR_START = OBSERVED_AT.replace(second=0)
 
 
 @pytest.fixture(autouse=True)
@@ -31,20 +33,30 @@ def no_broker(monkeypatch):
     assert calls == []
 
 
-def streams(family, *, session="RTH_OPEN", primary_fire=False, execution_fire=True):
+@pytest.fixture(autouse=True)
+def pattern_observation_clock(monkeypatch):
+    class ObservationClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return OBSERVED_AT.astimezone(tz) if tz else OBSERVED_AT.replace(tzinfo=None)
+
+    monkeypatch.setattr("src.strategies.ross_momentum.patterns.pattern_trace.datetime", ObservationClock)
+
+
+def streams(family, *, primary_fire=False, execution_fire=True, primary_end=PRIMARY_BAR_START):
     pattern, _, rows, _, fire, _ = _case(family)
-    end = datetime.now(timezone.utc).replace(microsecond=0)
     if primary_fire:
         rows = rows[:-1] + [fire]
-    primary = _candles(rows, end=end)
+    primary = _candles(rows, end=primary_end)
     level = 10.44 if family == "THREE_BAR_PULLBACK" else 10.59
     low = 10.20 if family == "THREE_BAR_PULLBACK" else 10.44
     # Genuine 10s observations, with volumes measured per 10s interval.
     ten_rows = [(level - .05, level - .01, low, level - .04, 100)] * 25
     if execution_fire:
         ten_rows[-1] = (level - .04, level + .06, low, level + .04, 200)
-    ten = _candles(ten_rows, end=end + timedelta(seconds=10), step_seconds=10)
-    return pattern, {"1m": primary, "10s": ten, "5m": _candles(rows, end=end, step_seconds=300)}
+    ten = _candles(ten_rows, end=primary_end + timedelta(seconds=10), step_seconds=10)
+    context_end = primary_end.replace(minute=primary_end.minute // 5 * 5)
+    return pattern, {"1m": primary, "10s": ten, "5m": _candles(rows, end=context_end, step_seconds=300)}
 
 
 def run_strategy(monkeypatch, tmp_path, family, data, *, session="RTH_OPEN", symbol="UPC",
@@ -72,7 +84,9 @@ def run_strategy(monkeypatch, tmp_path, family, data, *, session="RTH_OPEN", sym
 @pytest.mark.parametrize("family", ["THREE_BAR_PULLBACK", "SECOND_PULLBACK"])
 def test_intraminute_execution_break_fires_from_real_strategy(monkeypatch, tmp_path, family):
     pattern, data = streams(family)
-    inputs = build_authoritative_pattern_inputs(symbol="UPC", session_label="RTH_OPEN", timeframe_candles=data)
+    inputs = build_authoritative_pattern_inputs(
+        symbol="UPC", session_label="RTH_OPEN", timeframe_candles=data, now=OBSERVED_AT,
+    )
     result = pattern.evaluate(inputs)
     assert result.detected
     assert result.setup_metadata["breakout_volume_confirmed"] is not True
@@ -132,16 +146,14 @@ def test_execution_evidence_fails_closed(monkeypatch, tmp_path, family, failure)
     assert not any(t["trigger_ready_now"] for t in triggers if t["setup_family_id"] == family)
 
     family_triggers = [t for t in triggers if t["setup_family_id"] == family]
-    if failure == "missing":
-        # The earlier required-input gate must name the unavailable stream;
-        # absence of an entry alone would be a vacuous completeness assertion.
+    if failure in {"missing", "stale"}:
+        # Required-input validation must report why the stream is unavailable.
         assert not family_triggers
         traces = strategy._failure_trace_collector._symbols[-1].pattern_traces
-        assert any("pr4_input_block" in (t.rejection_reason or "")
-                   and "timeframe:10s=MISSING" in (t.rejection_reason or "") for t in traces)
+        expected = f"pr4_input_block:{family}:timeframe:10s={failure.upper()}"
+        assert any(t.rejection_reason == expected for t in traces)
     else:
         expected = {"weak":"breakout_volume_confirmation_failed",
-                    "stale":"execution_volume_history_missing",
                     "insufficient":"execution_stream_insufficient",
                     "nan":"execution_stream_malformed_candle",
                     "bad_ohlc":"execution_stream_malformed_candle",
@@ -211,7 +223,7 @@ def test_missing_execution_stream_preserves_other_symbol(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("family", ["THREE_BAR_PULLBACK", "SECOND_PULLBACK"])
 def test_primary_history_does_not_consume_execution_entry(monkeypatch, tmp_path, family):
-    _, data = streams(family, primary_fire=True)
+    _, data = streams(family, primary_fire=True, primary_end=PRIMARY_BAR_START - timedelta(minutes=1))
     primary = data["1m"]
     # A previous primary breakout is not evidence of an execution-stream firing.
     wait = _case(family)[3]
@@ -238,8 +250,12 @@ def test_primary_history_does_not_consume_execution_entry(monkeypatch, tmp_path,
 def test_registered_engine_preserves_explicit_stream_failure(failure, reason):
     from test_pr1082_trigger_to_intent_terminal_semantics import _trigger_payload
     pattern, data = streams("THREE_BAR_PULLBACK")
-    inputs = build_authoritative_pattern_inputs(symbol="UPC", session_label="RTH_OPEN", timeframe_candles=data)
-    setup = _trigger_payload(pattern.evaluate(inputs))
+    inputs = build_authoritative_pattern_inputs(
+        symbol="UPC", session_label="RTH_OPEN", timeframe_candles=data, now=OBSERVED_AT,
+    )
+    result = pattern.evaluate(inputs)
+    assert result.detected
+    setup = _trigger_payload(result)
     setup["execution_stream"] = {
         "structure_timeframe": "1m", "execution_trigger_timeframe": "10s",
         "volume_confirmation_timeframe": "10s", "candle_stream": "timeframe_candles[10s]",
@@ -266,7 +282,7 @@ def test_registered_engine_preserves_explicit_stream_failure(failure, reason):
 def test_deliberately_incomplete_native_contract_remains_ineligible_before_selection(monkeypatch, tmp_path, capsys, family):
     pattern, data = streams(family)
     result = pattern.evaluate(build_authoritative_pattern_inputs(
-        symbol="UPC", session_label="RTH_OPEN", timeframe_candles=data))
+        symbol="UPC", session_label="RTH_OPEN", timeframe_candles=data, now=OBSERVED_AT))
     assert result.detected and result.target_suggestion
     # Explicit incomplete-result negative only; native positives use their own objective.
     strategy, intents, _ = run_strategy(monkeypatch, tmp_path, family, data, incomplete_target=True)

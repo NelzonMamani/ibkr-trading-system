@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+
+import pytest
 
 from src.setup_engine.registry import build_tradeable_patterns
 from src.setup_engine.setup_families.breakouts import OpeningRangeBreakoutPattern, PremarketHighBreakPattern
@@ -20,6 +23,7 @@ from src.setup_engine.setup_families.ross_families import (
     FirstPullbackPattern,
     GapGoPattern,
     HaltResumePattern,
+    OpeningFakeoutPattern,
     ParabolicExhaustionPattern,
 )
 from src.strategies.common.candles.candle_types import Candle
@@ -472,6 +476,56 @@ def test_pr1029_remaining_continuation_families_have_fixture_evidence() -> None:
     assert low_rvol_stair.rejection_reason == "invalid_inputs"
 
 
+@pytest.mark.parametrize("pattern_cls", [OpeningFakeoutPattern, FailedOrbFakeoutPattern])
+def test_fakeout_warnings_require_the_actual_completed_opening_range(pattern_cls) -> None:
+    opening = datetime(2026, 10, 20, 13, 30, tzinfo=timezone.utc)
+    minute = timedelta(minutes=1)
+    candles = [Candle(10.03, 10.10, 9.95, 10.05, 900, timestamp=opening + i * minute)
+               for i in range(5)]
+    candles.extend([
+        Candle(10.05, 10.35, 10.01, 10.12, 1500, timestamp=opening + 5 * minute),
+        Candle(10.12, 10.40, 10.01, 10.07, 1300, timestamp=opening + 6 * minute),
+    ])
+    premarket = Candle(10.80, 11.00, 10.50, 10.70, 800, timestamp=opening - minute)
+    source = PatternInputs(
+        symbol="ORWARN", timeframe="1m", candles=[premarket, *candles],
+        session_context=SessionContext.REGULAR, levels=_levels(),
+        indicators=_indicators(), liquidity_context=_liquidity(),
+        observed_at_utc=opening + 7 * minute, timeframe_provenance={"1m": "PRESENT"},
+    )
+    pattern = pattern_cls()
+    warning = pattern.evaluate(source)
+    assert warning.detected
+    assert warning.direction == Direction.SHORT
+    assert is_tradeable_entry_candidate(warning) == (False, "non_long_setup")
+    assert _run_single(pattern, source).rejection_reason == "non_long_setup"
+
+    later = timedelta(hours=2)
+    rolling = [replace(candle, timestamp=candle.timestamp + later) for candle in candles]
+    retained = replace(source, candles=rolling, observed_at_utc=rolling[-1].timestamp + minute,
+                       levels=replace(source.levels, opening_range_candles=tuple(candles[:5])))
+    assert pattern.evaluate(retained).detected
+    previous_day = tuple(replace(candle, timestamp=candle.timestamp - timedelta(days=1))
+                         for candle in candles[:5])
+    result = pattern.evaluate(replace(retained, levels=replace(retained.levels, opening_range_candles=previous_day)))
+    assert not result.detected and result.rejection_reason == "missing_completed_opening_range"
+    for missing_range in (
+        rolling,
+        [premarket, *candles[:3], *candles[4:]],
+    ):
+        clock = missing_range[-1].timestamp + minute
+        result = pattern.evaluate(replace(source, candles=missing_range, observed_at_utc=clock))
+        assert not result.detected
+        assert result.rejection_reason == "missing_completed_opening_range"
+    stale = pattern.evaluate(replace(source, observed_at_utc=source.observed_at_utc + later))
+    assert not stale.detected
+    assert stale.rejection_reason == "stale_post_opening_range_candles"
+
+    unfinished = pattern.evaluate(replace(source, candles=source.candles[:-2],
+                                          observed_at_utc=opening + 4 * minute))
+    assert not unfinished.detected
+
+
 def test_pr1029_reversal_halt_and_placeholder_paths_cannot_create_long_trade_authority() -> None:
     exhaustion_inputs = _inputs(
         symbol="PR29EX",
@@ -534,6 +588,33 @@ def test_pr1029_reversal_halt_and_placeholder_paths_cannot_create_long_trade_aut
     assert all(result.detected is False for result in placeholder_results.values())
 
 
+def test_halt_resume_rejects_missing_minutes_and_a_price_jump() -> None:
+    first_minute = datetime(2026, 10, 20, 13, 30, tzinfo=timezone.utc)
+    rows = [
+        (10.00, 10.18, 9.95, 10.14, 1200),
+        (10.14, 10.36, 10.12, 10.32, 1800),
+        (11.05, 11.22, 11.00, 11.20, 2800),
+        (11.20, 11.42, 11.18, 11.40, 3100),
+    ]
+    candles = [
+        Candle(*row, timestamp=first_minute + timedelta(minutes=minute))
+        for minute, row in zip((0, 1, 7, 8), rows, strict=True)
+    ]
+    inputs = replace(
+        _inputs(symbol="PR29HALTGAP", rows=rows),
+        candles=candles,
+        observed_at_utc=first_minute + timedelta(minutes=9),
+    )
+
+    results = RossPatternRegistry().run(inputs)
+    halt = next(result for result in results if result.setup_id == HaltResumePattern.pattern_id)
+    assert halt.detected is False
+    assert halt.direction is Direction.NEUTRAL
+    assert halt.rejection_reason == "disabled_no_halt_tape_in_pattern_inputs"
+    assert halt.trigger_level is halt.stop_level is halt.target_suggestion is None
+    assert is_tradeable_entry_candidate(halt) == (False, "not_detected")
+
+
 def _gap_context_inputs(*, down=False):
     from dataclasses import replace
     start = datetime(2026, 10, 20, 13, 30, tzinfo=timezone.utc)
@@ -550,13 +631,15 @@ def _gap_context_inputs(*, down=False):
         liquidity_context=LiquidityContext(spread=.02,rvol=2.1))
 
 
-def test_native_gap_fill_context_has_no_entry_contract_or_directional_veto():
+def test_native_gap_fill_context_has_no_entry_contract_or_directional_veto(capsys):
     from dataclasses import asdict
     from src.core.engines.decision_engine import DecisionEngine
     from src.setup_engine.setup_families.ross_families import GapFillReversalPattern
     for down in (False, True):
-        result=GapFillReversalPattern().evaluate(_gap_context_inputs(down=down))
+        result=_run_single(GapFillReversalPattern(), _gap_context_inputs(down=down))
         assert result.detected and result.non_entry_signal and result.signal_class=='CONTEXT'
+        assert result.setup_metadata['pr5_disposition']=='CONTEXT_ONLY'
+        assert is_tradeable_entry_candidate(result)==(False,'context_non_entry')
         assert result.direction==(Direction.SHORT if down else Direction.LONG)
         assert result.trigger_level is result.stop_level is result.invalidation_level is result.target_suggestion is None
         assert result.setup_metadata['gap_direction']==('DOWN' if down else 'UP')
@@ -570,6 +653,7 @@ def test_native_gap_fill_context_has_no_entry_contract_or_directional_veto():
         competition=DecisionEngine().compute_decision(symbol='GCTX',levels={},structure={'trend':'UP'},
             setups=[{'setup_family':'HOD_BREAK'}],pattern_results=[asdict(result),entry],session_context='RTH')
         assert competition['selected_pattern_id']=='P_HOD_BREAK'
+    assert '[ROSS][DECISION][RISK_OFF]' not in capsys.readouterr().out
 
 
 def test_native_gap_fill_requires_genuine_opening_gap_and_completed_reversal():

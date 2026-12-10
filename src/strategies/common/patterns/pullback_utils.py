@@ -2,6 +2,30 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+from math import isfinite
+
+
+def qualified_pullback_rvol(rvol, spread, *, minimum_rvol: float, maximum_spread: float) -> float | None:
+    """Return the measured RVOL when both required liquidity fields qualify."""
+    if isinstance(rvol, bool) or isinstance(spread, bool):
+        return None
+    try:
+        rvol = float(rvol)
+        spread = float(spread)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if isfinite(rvol) and rvol >= minimum_rvol and 0 <= spread <= maximum_spread:
+        return rvol
+    return None
+
+
+def has_contiguous_candle_history(candles, bar_seconds: int) -> bool:
+    """Check adjacent timestamps in an already validated source window."""
+    step = timedelta(seconds=bar_seconds)
+    return all(current.timestamp - previous.timestamp == step
+               for previous, current in zip(candles, candles[1:]))
+
 
 def compute_pullback_depth(impulse_high: float, pullback_low: float, impulse_range: float) -> float:
     return (impulse_high - pullback_low) / max(impulse_range, 1e-9)
