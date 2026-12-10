@@ -25,6 +25,7 @@ from src.strategies.common.intraday_replay import (
 )
 from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbols
 from src.strategies.trend_following_classic.strategy_policy_v2 import POLICY_V2
+from src.strategies.trend_following_classic.signal import classic_entry
 from src.utils.time_utils import to_ny_time
 
 
@@ -46,6 +47,14 @@ class DailyPullbackReplayCandidate(IntradayReplayCandidate):
     """Completed daily continuation context for the next regular opening."""
 
     daily_history: HistoricalDataResult
+
+
+@dataclass(frozen=True)
+class ClassicTrendReplayCandidate(DailyPullbackReplayCandidate):
+    """Select a daily trend rule and a governed opening confirmation."""
+    method: str
+    setup_family: str
+    monthly_returns: tuple = ()
 
 
 class TrendFollowingClassicStrategy(BaseStrategy):
@@ -127,7 +136,9 @@ class TrendFollowingClassicStrategy(BaseStrategy):
         intents = []
         # Preserve weekly breakout priority when both hypotheses qualify for the same contract.
         eligible = [row for row in watchlist if isinstance(row, WeeklyBreakoutReplayCandidate) and prior_week_closed]
-        eligible.extend(row for row in watchlist if isinstance(row, DailyPullbackReplayCandidate))
+        eligible.extend(row for row in watchlist if type(row) is DailyPullbackReplayCandidate)
+        classic = (row for row in watchlist if isinstance(row, ClassicTrendReplayCandidate))
+        eligible.extend(sorted(classic, key=lambda row: (row.symbol, str(row.method), str(row.setup_family))))
         for replay in eligible:
             intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window, previous_week_start)
             if intent is not None:
@@ -149,6 +160,11 @@ class TrendFollowingClassicStrategy(BaseStrategy):
         trigger_end = fresh_trigger_bar_end(current, evidence, assessed_at)
         if trigger_end is None or current.volume <= previous.volume:
             return None
+        if isinstance(replay, ClassicTrendReplayCandidate):
+            intent = classic_entry(replay, quote, assessed_at, window, previous, current, trigger_end)
+            if intent is not None:
+                self._replay_entries.add(row.con_id)
+            return intent
         if isinstance(replay, DailyPullbackReplayCandidate):
             return self._daily_pullback_entry(replay, quote, assessed_at, window, bars, trigger_end)
 
