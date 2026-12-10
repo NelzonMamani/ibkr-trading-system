@@ -19,7 +19,7 @@ from test_next_session_catalyst import receipt
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 
 
-def _replay(measured_opening, monkeypatch, *, early_close=False, before_final_hour=False):
+def _replay(measured_opening, monkeypatch, *, early_close=False, before_final_hour=False, minutes_before_close=60):
     opening, quote, _ = measured_opening
     day = date(2026, 11, 27 if early_close else 13)
     holidays = {date(2026, 11, 26)} if early_close else set()
@@ -32,7 +32,7 @@ def _replay(measured_opening, monkeypatch, *, early_close=False, before_final_ho
     )
     opened = datetime.combine(day, time(14, 30), timezone.utc)
     close = datetime.combine(day, time(18 if early_close else 21), timezone.utc)
-    trigger_start = close - timedelta(hours=1, minutes=int(before_final_hour))
+    trigger_start = close - timedelta(minutes=minutes_before_close + int(before_final_hour))
     bars = tuple(
         Candle(10.20, 10.30, 10.10, 10.24, 1000, opened + timedelta(minutes=index))
         for index in range((trigger_start - opened) // timedelta(minutes=1))
@@ -269,3 +269,29 @@ def test_power_hour_hod_break_refuses_a_trigger_that_has_lost_its_stop(measured_
     assert not _run(runner, invalidated, quote, now)
     intent, = _run(runner, entry, quote, now)
     assert intent.trigger_id == "XL_HOD_BREAK" and intent.stop_loss_price == 10.10
+
+
+@pytest.mark.parametrize("early_close", [False, True])
+def test_power_hour_requires_a_full_post_entry_minute_before_actual_close(measured_opening, monkeypatch, early_close):
+    entry, quote, too_late, close = _replay(
+        measured_opening, monkeypatch, early_close=early_close, minutes_before_close=2,
+    )
+    assert _run(StrategyRunner(), entry, quote, too_late) == []
+
+    last_start = close - timedelta(minutes=1)
+    history = replace(entry.history, request_dispatched_at_utc=(last_start - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=last_start.isoformat())
+    entry = replace(entry, history=history)
+    quote = replace(quote, asof_utc=last_start, market_timestamp_utc=last_start)
+    intent, = _run(StrategyRunner(), entry, quote, last_start)
+    cycle = SimMarketCycle(last_start, "RTH", "RTH_LATE", (entry,), {entry.symbol: quote}, {intent.decision_id: 1})
+    last_bar = Candle(10.38, 10.45, 10.31, 10.35, 1300, last_start)
+    exit_cycle = SimMarketCycle(
+        close, "RTH", "RTH_LATE",
+        exit_bars={intent.decision_id: SimReplayExitBar(entry.candidate.con_id, last_bar)},
+    )
+    settled, = ReplayEngine().replay_market_cycles(
+        strategy_key="power_hour", cycles=[cycle, exit_cycle], requested_quantity=1,
+    )
+    assert settled.state == PositionState.CLOSED and settled.remaining == 0
+    assert settled.exit_reason == "REPLAY_SESSION_CLOSE" and settled.exit_filled_at == close

@@ -7,7 +7,10 @@ import pytest
 from src.config.runtime_config import RunMode
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
-from src.strategies.time_based_seasonality.strategy import TurnOfMonthReplayCandidate, measure_turn_of_month
+from src.strategies.time_based_seasonality.strategy import (
+    FirstSessionOfMonthReplayCandidate, TurnOfMonthReplayCandidate, measure_first_session_of_month,
+    measure_turn_of_month,
+)
 from test_next_session_catalyst import receipt
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 from test_sim_market_replay import forbid_broker
@@ -94,5 +97,57 @@ def test_p17_refuses_unqualified_calendar_or_completed_window(turn_of_month, fau
 @pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE, RunMode.READ_ONLY])
 def test_p17_completed_research_window_does_not_reach_non_sim_modes(turn_of_month, mode, capsys):
     replay, now = turn_of_month
+    assert _process(replay, now, mode) == []
+    assert "[SEASONALITY][SIM_OBSERVATION]" not in capsys.readouterr().out
+
+
+@pytest.fixture
+def first_session_of_month(turn_of_month):
+    replay, now = turn_of_month
+    last_old_month, first_new_month = replay.history.bars[1:3]
+    first_new_month = replace(first_new_month, open=101.25)
+    history = replace(
+        replay.history, bars=(last_old_month, first_new_month),
+        request_dispatched_at_utc=first_new_month.timestamp.isoformat(),
+        completed_at_utc=(first_new_month.timestamp + timedelta(seconds=1)).isoformat(),
+    )
+    return FirstSessionOfMonthReplayCandidate(replay.candidate, history), now
+
+
+def test_p17_first_session_measures_adjusted_open_to_close_through_registered_runner(first_session_of_month, capsys):
+    replay, now = first_session_of_month
+    observation = measure_first_session_of_month(replay, assessed_at=now)
+    assert observation.session == "2026-12-01"
+    assert observation.opened_at == datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)
+    assert observation.closed_at == datetime(2026, 12, 1, 21, tzinfo=timezone.utc)
+    assert observation.adjusted_return == pytest.approx(102 / 101.25 - 1)
+    assert _process(replay, now) == []
+    assert "setup=FIRST_SESSION_OF_MONTH session=2026-12-01" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault", ["later_session", "skipped_first", "premature_dispatch", "unadjusted"])
+def test_p17_first_session_refuses_unqualified_data_without_scaffold_fallback(
+        first_session_of_month, turn_of_month, capsys, fault,
+):
+    replay, now = first_session_of_month
+    full_window, _ = turn_of_month
+    if fault == "later_session":
+        history = replace(full_window.history, bars=full_window.history.bars[2:4])
+    elif fault == "skipped_first":
+        history = replace(full_window.history, bars=(full_window.history[1], full_window.history[3]))
+    elif fault == "premature_dispatch":
+        dispatch = replay.history[-1].timestamp - timedelta(seconds=1)
+        history = replace(replay.history, request_dispatched_at_utc=dispatch.isoformat())
+    else:
+        history = replace(replay.history, request_spec=replace(replay.history.request_spec, what_to_show="TRADES"))
+    invalid = replace(replay, history=history)
+    assert measure_first_session_of_month(invalid, assessed_at=now) is None
+    assert _process(invalid, now) == []
+    assert "[SEASONALITY][SIM_OBSERVATION]" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE, RunMode.READ_ONLY])
+def test_p17_first_session_observations_are_sim_only(first_session_of_month, capsys, mode):
+    replay, now = first_session_of_month
     assert _process(replay, now, mode) == []
     assert "[SEASONALITY][SIM_OBSERVATION]" not in capsys.readouterr().out

@@ -414,6 +414,7 @@ def test_p02_runner_requires_coherent_matching_snapshot_receipts(fault, capsys):
 
 @pytest.mark.parametrize("changes", [
     pytest.param({"snapshot_completed_at_utc": "2026-11-13T16:30:00+00:00"}, id="unclaimed-end"),
+    pytest.param({"snapshot_complete": True}, id="claimed-end-without-receipt"),
     pytest.param({"completion_reason": "timeout"}, id="snapshot-timeout"),
     pytest.param({"broker_errors": [{"code": 10197}]}, id="broker-error"),
 ])
@@ -432,6 +433,38 @@ def test_p02_runner_refuses_explicit_snapshot_completion_conflicts(changes, caps
     )
     assert [intent.symbol for intent in intents] == ["NEXT"]
     assert "UNVERIFIED_SNAPSHOT_COMPLETION" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("feed", "returned", "confirmed", "admitted"), [
+    ("UNKNOWN", "UNKNOWN", False, True),
+    ("LIVE", "LIVE", True, True),
+    ("UNKNOWN", "LIVE", True, True),
+    ("DELAYED", "DELAYED", True, False),
+    ("FROZEN", "FROZEN", True, False),
+    ("LIVE", "LIVE", False, False),
+    ("DELAYED", "LIVE", True, False),
+    ("LIVE", "DELAYED", True, False),
+    ("UNKNOWN", "UNKNOWN", True, False),
+])
+def test_p02_runner_honors_snapshot_feed_provenance(feed, returned, confirmed, admitted, capsys):
+    configure("statistical_intraday_momentum")
+    assessed = datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc)
+    snapshot = MarketSnapshot(
+        symbol="TEST", con_id=42, last=110., bid=109.99, ask=110.01,
+        asof_utc=assessed, market_timestamp_utc=assessed, timestamp_source="LAST_TRADE",
+        market_data_type=feed, returned_market_data_type=returned, market_data_type_confirmed=confirmed,
+    )
+
+    intents = StrategyRunner().process(
+        strategy_key="statistical_intraday_momentum",
+        watchlist=[eligible_candidate(con_id=42), eligible_candidate(symbol="NEXT")],
+        snapshots={"TEST": snapshot}, session_label="RTH", timestamp_utc=assessed.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+
+    assert [intent.symbol for intent in intents] == (["TEST", "NEXT"] if admitted else ["NEXT"])
+    if not admitted:
+        assert "UNVERIFIED_SNAPSHOT_MARKET_DATA_TYPE" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("row_type", [dict, SimpleNamespace])

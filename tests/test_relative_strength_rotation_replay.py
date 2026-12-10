@@ -133,6 +133,32 @@ def test_p16_refuses_a_cohort_with_an_unqualified_nonleader(rotation, peer_quali
     assert intent.synthetic and intent.symbol == leader.symbol
 
 
+@pytest.mark.parametrize("rerank", ["replace_leader", "replace_peer_closes"])
+def test_p16_freezes_point_in_time_rank_inputs_before_a_trade_can_trigger(rotation, rerank):
+    leader, peer, quotes, now = rotation
+    runner = StrategyRunner()
+    before_trigger = now - timedelta(minutes=1)
+    assert _process(runner, [leader, peer], {}, before_trigger) == []
+
+    if rerank == "replace_leader":
+        replacement_leader = replace(leader, daily_history=replace(
+            leader.daily_history, bars=peer.daily_history.bars,
+        ))
+        replacement_peer = replace(peer, daily_history=replace(
+            peer.daily_history, bars=leader.daily_history.bars,
+        ))
+        changed = [replacement_leader, replacement_peer]
+    else:
+        replacement_peer = replace(peer, daily_history=replace(
+            peer.daily_history, bars=_daily_bars(8.5, .005, .012),
+        ))
+        changed = [leader, replacement_peer]
+    assert len(_process(StrategyRunner(), changed, quotes, now)) == 1
+    assert not _process(runner, changed, quotes, now)
+    intent, = _process(runner, [peer, leader], quotes, now)
+    assert intent.symbol == leader.symbol
+
+
 @pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE, RunMode.READ_ONLY])
 def test_p16_measured_ranking_retains_the_sim_boundary(rotation, mode):
     leader, peer, quotes, now = rotation

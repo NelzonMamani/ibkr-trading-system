@@ -106,6 +106,47 @@ def long_candidate(**changes):
     return candidate(**values)
 
 
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("wick_aligned", [False, True])
+def test_exhaustion_spike_setup_requires_side_aligned_wick(side, wick_aligned):
+    make_row = long_candidate if side == "LONG" else candidate
+    measured = facts(make_row(
+        volume_deceleration_flag=True,
+        failed_breakout_down_flag=side == "LONG",
+        failed_breakout_up_flag=side == "SHORT",
+        rejection_wick_down_flag=wick_aligned == (side == "LONG"),
+        rejection_wick_up_flag=wick_aligned == (side == "SHORT"),
+    ))
+    configured = MeanReversionStrategyPolicy(MeanReversionPolicyConfig(
+        enable_failed_breakout_reversion=False,
+        enable_vwap_extension_snapback=False,
+    ))
+
+    result = configured.evaluate_symbol(measured, calm())
+
+    assert result.allowed and result.intent.side.value == side
+    expected = "EXHAUSTION_SPIKE_TIME_REVERSION" if wick_aligned else "GENERIC_MEAN_REVERSION"
+    mapped = policy_decision_to_model_intent(
+        result, facts=measured, strategy_name="MeanReversionStrategy", trader_type="QUANT",
+    )
+    assert mapped.pattern_name == expected
+
+
+@pytest.mark.parametrize(("high", "low", "admitted"), [
+    (None, 89.50, False),
+    (90.20, None, False),
+    (90.20, 89.50, True),
+])
+def test_p03_range_required_stop_uses_known_range(high, low, admitted):
+    policy = MeanReversionStrategyPolicy(MeanReversionPolicyConfig(require_hod_lod=True))
+    result = policy.evaluate_symbol(facts(long_candidate(hod=high, lod=low)), calm())
+    assert result.allowed is admitted
+    if admitted:
+        assert result.intent.stop_price == pytest.approx(low - .75)
+    else:
+        assert result.reason == "SESSION_RANGE_REQUIRED"
+
+
 def test_complete_long_limit_policy_preserves_trade_geometry():
     measured = facts(long_candidate())
     approved = decision(measured)

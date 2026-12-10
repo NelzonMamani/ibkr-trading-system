@@ -1,4 +1,4 @@
-"""Time-based seasonality and offline turn-of-month observations."""
+"""Time-based seasonality observations from completed offline sessions."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbol
 
 
 @dataclass(frozen=True)
-class TurnOfMonthReplayCandidate:
+class _SeasonalReplayCandidate:
     candidate: CandidateMetrics
     history: HistoricalDataResult
 
@@ -28,6 +28,14 @@ class TurnOfMonthReplayCandidate:
     def symbol(self) -> str:
         symbol = getattr(self.candidate, "symbol", None)
         return symbol if isinstance(symbol, str) and symbol.strip() else ""
+
+
+class TurnOfMonthReplayCandidate(_SeasonalReplayCandidate):
+    """Five closes around a reviewed month boundary."""
+
+
+class FirstSessionOfMonthReplayCandidate(_SeasonalReplayCandidate):
+    """Adjacent completed sessions around a reviewed month boundary."""
 
 
 @dataclass(frozen=True)
@@ -41,15 +49,26 @@ class TurnOfMonthObservation:
     adjusted_return: float
 
 
-def measure_turn_of_month(replay: TurnOfMonthReplayCandidate, *, assessed_at: datetime) -> TurnOfMonthObservation | None:
-    """Measure the completed research window from the last through the third session."""
+@dataclass(frozen=True)
+class FirstSessionOfMonthObservation:
+    symbol: str
+    con_id: int
+    session: str
+    observed_at: datetime
+    opened_at: datetime
+    closed_at: datetime
+    adjusted_return: float
+
+
+def _completed_sessions(replay: _SeasonalReplayCandidate, *, assessed_at: datetime, bars: int):
+    """Verify receipt timing and each close against the finite exchange calendar."""
     assessed = aware_time(assessed_at)
     row, history = replay.candidate, replay.history
     if (assessed is None or not isinstance(row, CandidateMetrics) or not replay.symbol
             or type(row.con_id) is not int or row.con_id <= 0):
         return None
     receipt = bound_adjusted_replay_daily_history(history, row=row, assessed_at=assessed)
-    if receipt is None or len(history) != 5:
+    if receipt is None or len(history) != bars:
         return None
     dispatched, completed = receipt
     closes = tuple(bar.timestamp for bar in history)
@@ -59,15 +78,47 @@ def measure_turn_of_month(replay: TurnOfMonthReplayCandidate, *, assessed_at: da
     sessions = covered_replay_close_sessions(closes)
     if not sessions:
         return None
+    return completed, sessions
+
+
+def measure_turn_of_month(replay: TurnOfMonthReplayCandidate, *, assessed_at: datetime) -> TurnOfMonthObservation | None:
+    """Measure the completed research window from the last through the third session."""
+    completed_sessions = _completed_sessions(replay, assessed_at=assessed_at, bars=5)
+    if completed_sessions is None:
+        return None
+    completed, sessions = completed_sessions
     dates = tuple(session.target_session for session in sessions)
     start_month, next_month = dates[0][:7], dates[1][:7]
     if (start_month == next_month or any(day[:7] != next_month for day in dates[1:])
             or sessions[0].previous_session[:7] != start_month):
         return None
-    adjusted_return = history[-1].close / history[0].close - 1
+    baseline, last = replay.history[0], replay.history[-1]
+    adjusted_return = last.close / baseline.close - 1
     if not isfinite(adjusted_return):
         return None
-    return TurnOfMonthObservation(row.symbol, row.con_id, completed, closes[0], dates, closes[-1], adjusted_return)
+    return TurnOfMonthObservation(
+        replay.symbol, replay.candidate.con_id, completed, baseline.timestamp, dates, last.timestamp, adjusted_return,
+    )
+
+
+def measure_first_session_of_month(
+        replay: FirstSessionOfMonthReplayCandidate, *, assessed_at: datetime,
+) -> FirstSessionOfMonthObservation | None:
+    """Measure the official first regular session's adjusted open-to-close return."""
+    completed_sessions = _completed_sessions(replay, assessed_at=assessed_at, bars=2)
+    if completed_sessions is None:
+        return None
+    completed, (session,) = completed_sessions
+    if session.previous_session[:7] == session.target_session[:7]:
+        return None
+    first = replay.history[-1]
+    adjusted_return = first.close / first.open - 1
+    if not isfinite(adjusted_return):
+        return None
+    return FirstSessionOfMonthObservation(
+        replay.symbol, replay.candidate.con_id, session.target_session, completed,
+        session.current_open, session.current_close, adjusted_return,
+    )
 
 
 class TimeBasedSeasonalityStrategy(BaseStrategy):
@@ -97,15 +148,22 @@ class TimeBasedSeasonalityStrategy(BaseStrategy):
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
         if mode != RunMode.SIM:
             return []
-        research = [entry for entry in watchlist if isinstance(entry, TurnOfMonthReplayCandidate)]
+        research = [entry for entry in watchlist if isinstance(entry, _SeasonalReplayCandidate)]
         if research:
             assessed = aware_time(timestamp_utc)
             if assessed is not None:
                 for replay in research:
-                    result = measure_turn_of_month(replay, assessed_at=assessed)
-                    if result is not None:
-                        print(f"[SEASONALITY][SIM_OBSERVATION] symbol={result.symbol} con_id={result.con_id} "
-                              f"sessions={','.join(result.holding_sessions)} adjusted_return={result.adjusted_return:.8f}")
+                    if isinstance(replay, FirstSessionOfMonthReplayCandidate):
+                        first = measure_first_session_of_month(replay, assessed_at=assessed)
+                        if first is not None:
+                            print(f"[SEASONALITY][SIM_OBSERVATION] symbol={first.symbol} con_id={first.con_id} "
+                                  f"setup=FIRST_SESSION_OF_MONTH session={first.session} "
+                                  f"adjusted_return={first.adjusted_return:.8f}")
+                    elif isinstance(replay, TurnOfMonthReplayCandidate):
+                        result = measure_turn_of_month(replay, assessed_at=assessed)
+                        if result is not None:
+                            print(f"[SEASONALITY][SIM_OBSERVATION] symbol={result.symbol} con_id={result.con_id} "
+                                  f"sessions={','.join(result.holding_sessions)} adjusted_return={result.adjusted_return:.8f}")
             return []
         symbols = synthetic_watchlist_symbols(watchlist)
         if not symbols:

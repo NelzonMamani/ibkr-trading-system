@@ -9,19 +9,25 @@ from math import isfinite
 from typing import List
 
 from src.config.runtime_config import RunMode
+from src.core.engines.level_engine import LevelEngine
+from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.candles.functional import average_range
 from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
+from src.strategies.common.patterns.pattern_first_pullback import detect_first_pullback
 from src.strategies.common.patterns.pattern_orb import completed_opening_range_candles
 from src.strategies.common.intraday_replay import (
-    IntradayReplayCandidate, aware_time, confirmed_opening_replay_break, long_replay_exit_reason,
-    opening_replay_window, positive_number, validate_replay_evidence,
+    IntradayReplayCandidate, aware_time, confirmed_opening_replay_break, contiguous_regular_bars,
+    fresh_trigger_bar_end, long_replay_exit_reason, opening_replay_window, positive_number,
+    validate_replay_evidence,
 )
 from src.strategies.common.synthetic_watchlist import first_synthetic_watchlist_symbol
 from src.strategies.opening_drive.strategy_policy_v2 import POLICY_V2
+from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
+from src.strategies.strategy_contracts import SessionContext
 
 
 @dataclass(frozen=True)
@@ -37,6 +43,11 @@ class OpeningDriveExpansionReplayCandidate(OpeningDriveReplayCandidate):
 @dataclass(frozen=True)
 class OpeningDriveRetestReplayCandidate(OpeningDriveReplayCandidate):
     """Request the standalone SIM retest of a previously broken opening high."""
+
+
+@dataclass(frozen=True)
+class OpeningDriveFirstPullbackReplayCandidate(OpeningDriveReplayCandidate):
+    """Request a SIM pullback after the first two regular-session impulse bars."""
 
 
 class OpeningDriveStrategy(BaseStrategy):
@@ -100,6 +111,7 @@ class OpeningDriveStrategy(BaseStrategy):
         for replay in candidates:
             intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
             if intent is not None:
+                self._replay_entries.add(replay.candidate.con_id)
                 intents.append(intent)
         return intents
 
@@ -114,6 +126,8 @@ class OpeningDriveStrategy(BaseStrategy):
         con_id = row.con_id
         if con_id in self._replay_entries:
             return None
+        if isinstance(replay, OpeningDriveFirstPullbackReplayCandidate):
+            return self._first_opening_pullback(replay, snapshot, assessed_at, window, evidence)
 
         opening = completed_opening_range_candles(history, evidence.history_completed_at)
         if not opening:
@@ -148,7 +162,6 @@ class OpeningDriveStrategy(BaseStrategy):
         target = snapshot.ask + replay.target_r * (snapshot.ask - orl)
         if not isfinite(target) or target <= snapshot.ask:
             return None
-        self._replay_entries.add(con_id)
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.70,
             rationale=f"Measured SIM {pattern_name}. Target and holding time are replay hypotheses.",
@@ -169,10 +182,72 @@ class OpeningDriveStrategy(BaseStrategy):
         intent.entry_price = snapshot.ask
         return intent
 
+    def _first_opening_pullback(self, replay, snapshot, assessed_at, window, evidence):
+        bars = contiguous_regular_bars(replay.history, window.current_open)
+        if len(bars) != 5 or any(bar.volume <= 0 for bar in bars):
+            return None
+        first, impulse, pullback_a, pullback_b, rebound = bars
+        completed_at = fresh_trigger_bar_end(rebound, evidence, assessed_at)
+        if (completed_at is None or first.close <= first.open or impulse.close <= impulse.open
+                or pullback_a.close >= impulse.close or max(pullback_a.high, pullback_b.high) >= impulse.high
+                or min(pullback_a.low, pullback_b.low) <= min(first.low, impulse.low)
+                or rebound.volume <= (first.volume + impulse.volume) / 2):
+            return None
+
+        row = replay.candidate
+        levels = LevelEngine().compute_levels(row.symbol, bars[:-1], {"session": "RTH"}, {})
+        pattern = detect_first_pullback(PatternInputs(
+            symbol=row.symbol, timeframe="1m", candles=bars, observed_at_utc=assessed_at,
+            session_context=SessionContext.REGULAR, levels=LevelSet(),
+            indicators=IndicatorSet(ema9=levels["ema9"], ema20=levels["ema20"]),
+            liquidity_context=LiquidityContext(spread=snapshot.ask - snapshot.bid),
+        ))
+        stop, pivot = pattern.stop_level, pattern.trigger_level
+        if (not pattern.detected or stop is None or pivot is None or not 0 < stop < pivot < snapshot.bid
+                or rebound.low <= stop):
+            return None
+        setup = {
+            "setup_family_id": pattern.setup_family_id, "trigger_level": pivot,
+            "stop_level": stop, "invalidation_level": stop, "source": "canonical_pattern_result",
+            "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
+                                 "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
+        }
+        trigger, = TriggerEngine().evaluate_triggers(
+            symbol=row.symbol, candles=bars, levels=levels, structure={}, setups=[setup],
+        )
+        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "PULLBACK_HIGH_BREAK":
+            return None
+        target = snapshot.ask + replay.target_r * (snapshot.ask - stop)
+        if not isfinite(target) or target <= snapshot.ask:
+            return None
+        intent = TradeIntent(
+            symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=pattern.confidence,
+            rationale="Measured SIM opening impulse and first pullback. Exit settings are replay hypotheses.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="First Opening Pullback",
+            setup_family_id=pattern.setup_family_id, trigger_id=trigger["trigger_type"],
+            decision_id=f"P05:{row.con_id}:{completed_at.isoformat()}", stop_loss_price=stop,
+            take_profit_price=target, invalidation_level=stop,
+            setup_metadata={"con_id": row.con_id, "opening_impulse_high": impulse.high, "pullback_high": pivot,
+                            "trigger_completed_at_utc": completed_at.isoformat(),
+                            "opening_cutoff_utc": window.opening_end.isoformat(),
+                            "replay_target_r": replay.target_r,
+                            "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds()},
+        )
+        intent.entry_price = snapshot.ask
+        return intent
+
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
         """Choose an offline exit from a completed post-fill minute for this replay."""
-        if intent.strategy_name != self.name or intent.trigger_id not in {"XL_ORB_BREAK", "XL_ORB_RETEST"}:
+        if intent.strategy_name != self.name:
+            return None
+        if (intent.setup_family_id, intent.trigger_id) == ("FIRST_PULLBACK", "PULLBACK_HIGH_BREAK"):
+            return long_replay_exit_reason(
+                intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
+                failure_level=(intent.setup_metadata or {}).get("pullback_high"),
+                stop_reason="REPLAY_OPENING_PULLBACK_STOP", failure_reason="REPLAY_OPENING_PULLBACK_FAILED",
+            )
+        if intent.trigger_id not in {"XL_ORB_BREAK", "XL_ORB_RETEST"}:
             return None
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,

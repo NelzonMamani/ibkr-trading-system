@@ -7,6 +7,8 @@ import pytest
 from src.config.config_resolver import set_config_overrides
 from src.config.runtime_config import RunMode
 from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycle, PositionLifecycleEngine, PositionState
+from src.core.replay_engine import ReplayEngine
+from src.core.sim_market_replay import SimMarketCycle, SimReplayExitBar
 from src.domain.market_snapshot import MarketSnapshot
 from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
 from src.ibkr.market_data_client import HistoricalDataResult, historical_request_spec
@@ -15,7 +17,9 @@ from src.risk.risk_engine import RiskEngine
 from src.scanner.result_models import CandidateMetrics
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
-from src.strategies.opening_drive.strategy import OpeningDriveReplayCandidate, OpeningDriveStrategy
+from src.strategies.opening_drive.strategy import (
+    OpeningDriveFirstPullbackReplayCandidate, OpeningDriveReplayCandidate, OpeningDriveStrategy,
+)
 from test_next_session_catalyst import receipt
 
 
@@ -105,6 +109,79 @@ def _run_replay(runner, entry, quote, assessed_at, *, mode=RunMode.SIM):
     return runner.process(strategy_key="opening_drive", watchlist=[entry], snapshots={entry.symbol: quote},
                           session_label="RTH", timestamp_utc=assessed_at.isoformat(),
                           mode=mode, session_phase="RTH_OPEN")
+
+
+@pytest.fixture
+def measured_opening_pullback(measured_opening):
+    opening, quote, _ = measured_opening
+    start = opening.history.bars[0].timestamp
+    bars = (
+        Candle(10.00, 10.22, 9.98, 10.20, 1000, start),
+        Candle(10.20, 10.66, 10.17, 10.60, 1300, start + timedelta(minutes=1)),
+        Candle(10.56, 10.58, 10.37, 10.45, 700, start + timedelta(minutes=2)),
+        Candle(10.44, 10.50, 10.34, 10.40, 700, start + timedelta(minutes=3)),
+        Candle(10.46, 10.64, 10.39, 10.61, 1500, start + timedelta(minutes=4)),
+    )
+    now = start + timedelta(minutes=5, seconds=2)
+    history = replace(opening.history, bars=bars,
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=now.isoformat())
+    candidate = OpeningDriveFirstPullbackReplayCandidate(
+        opening.candidate, history, opening.target_r, opening.maximum_hold,
+    )
+    quote = replace(quote, last=10.62, bid=10.61, ask=10.63, asof_utc=now,
+                    market_timestamp_utc=now - timedelta(seconds=1))
+    return candidate, quote, now
+
+
+def test_opening_first_pullback_replays_below_the_initial_high(measured_opening_pullback):
+    entry, quote, now = measured_opening_pullback
+    runner = StrategyRunner()
+    intent, = _run_replay(runner, entry, quote, now)
+    assert intent.synthetic and (intent.setup_family_id, intent.trigger_id) == ("FIRST_PULLBACK", "PULLBACK_HIGH_BREAK")
+    assert intent.stop_loss_price == intent.invalidation_level == 10.34
+    assert intent.setup_metadata["pullback_high"] == 10.58 < entry.history.bars[1].high
+    assert intent.setup_metadata["trigger_completed_at_utc"] == (now - timedelta(seconds=2)).isoformat()
+    assert intent.take_profit_price == pytest.approx(11.21)
+    assert _run_replay(runner, entry, quote, now) == []
+
+    cycle = SimMarketCycle(now, "RTH", "RTH_OPEN", (entry,), {entry.symbol: quote}, {intent.decision_id: 2})
+    exit_bar = Candle(10.62, 10.66, 10.53, 10.56, 1300, now + timedelta(minutes=1))
+    exit_cycle = SimMarketCycle(
+        exit_bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+        exit_bars={intent.decision_id: SimReplayExitBar(entry.candidate.con_id, exit_bar)},
+    )
+    trade, = ReplayEngine().replay_market_cycles(
+        strategy_key="opening_drive", cycles=[cycle, exit_cycle], requested_quantity=4,
+    )
+    assert trade.state == PositionState.CLOSED and trade.remaining == 0
+    assert trade.initial_protection == trade.entry_filled == 2
+    assert trade.exit_reason == "REPLAY_OPENING_PULLBACK_FAILED"
+
+
+@pytest.mark.parametrize("fault", ["opening_impulse", "thin", "stop_lost", "unchallenged_high",
+                                   "quote_precedes_rebound", "stale_above_rebound"])
+def test_opening_first_pullback_refuses_near_misses_before_consuming(measured_opening_pullback, fault):
+    entry, quote, now = measured_opening_pullback
+    first, impulse, pullback_a, pullback_b, rebound = entry.history.bars
+    bad_quote, assessed = quote, now
+    if fault == "opening_impulse":
+        first = replace(first, open=10.21)
+    elif fault == "thin":
+        rebound = replace(rebound, volume=1150)
+    elif fault == "stop_lost":
+        rebound = replace(rebound, low=pullback_b.low)
+    elif fault == "unchallenged_high":
+        bad_quote = replace(quote, bid=pullback_a.high)
+    elif fault == "quote_precedes_rebound":
+        bad_quote = replace(quote, market_timestamp_utc=rebound.timestamp + timedelta(seconds=59))
+    else:
+        assessed += timedelta(minutes=1)
+        bad_quote = replace(quote, asof_utc=assessed, market_timestamp_utc=assessed - timedelta(seconds=1))
+    invalid = replace(entry, history=replace(entry.history, bars=(first, impulse, pullback_a, pullback_b, rebound)))
+    runner = StrategyRunner()
+    assert _run_replay(runner, invalid, bad_quote, assessed) == []
+    assert len(_run_replay(runner, entry, quote, now)) == 1
 
 
 @pytest.mark.parametrize("market_type", ["DELAYED", "FROZEN", "DELAYED_FROZEN"])

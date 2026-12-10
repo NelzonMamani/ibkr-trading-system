@@ -55,6 +55,23 @@ class IssuerProfitabilityObservation:
     gross_profit_to_assets: Fraction
 
 
+@dataclass(frozen=True)
+class IssuerProfitabilityComparisonCandidate:
+    previous: IssuerProfitabilityReplayCandidate
+    latest: IssuerProfitabilityReplayCandidate
+
+    @property
+    def symbol(self) -> str:
+        return self.latest.symbol if isinstance(self.latest, IssuerProfitabilityReplayCandidate) else ""
+
+
+@dataclass(frozen=True)
+class IssuerProfitabilityComparison:
+    previous: IssuerProfitabilityObservation
+    latest: IssuerProfitabilityObservation
+    profitability_change: Fraction
+
+
 def measure_issuer_profitability(
         replay: IssuerProfitabilityReplayCandidate, *, assessed_at: datetime,
 ) -> IssuerProfitabilityObservation | None:
@@ -93,6 +110,57 @@ def measure_issuer_profitability(
     )
 
 
+def compare_issuer_profitability(
+        replay: IssuerProfitabilityComparisonCandidate, *, assessed_at: datetime,
+) -> IssuerProfitabilityComparison | None:
+    """Compare two as-of annual profitability observations with no fiscal gap."""
+    earlier, later = replay.previous, replay.latest
+    if not isinstance(earlier, IssuerProfitabilityReplayCandidate) or not isinstance(later, IssuerProfitabilityReplayCandidate):
+        return None
+
+    previous = measure_issuer_profitability(earlier, assessed_at=assessed_at)
+    latest = measure_issuer_profitability(later, assessed_at=assessed_at)
+    if previous is None or latest is None:
+        return None
+    if (earlier.identity != later.identity or previous.issuer_cik != latest.issuer_cik
+            or previous.accession == latest.accession or previous.filed_on >= latest.filed_on
+            or (later.gross_profit.period_start - previous.fiscal_year_end).days != 1):
+        return None
+    return IssuerProfitabilityComparison(
+        previous, latest, latest.gross_profit_to_assets - previous.gross_profit_to_assets,
+    )
+
+
+def measure_filing_cohort(
+        research: list[IssuerProfitabilityReplayCandidate | IssuerProfitabilityComparisonCandidate],
+        *, assessed_at: datetime,
+) -> tuple[IssuerProfitabilityObservation | IssuerProfitabilityComparison, ...]:
+    """Keep one observation per measurement and reject conflicting filing facts."""
+    filing_facts: dict[tuple[int, str], tuple[AnnualFilingFact, AnnualFilingFact]] = {}
+    conflicting: set[tuple[int, str]] = set()
+    measurements: dict[
+        IssuerProfitabilityObservation | IssuerProfitabilityComparison, set[tuple[int, str]],
+    ] = {}
+    for candidate in research:
+        if isinstance(candidate, IssuerProfitabilityComparisonCandidate):
+            result = compare_issuer_profitability(candidate, assessed_at=assessed_at)
+            filings = (candidate.previous, candidate.latest)
+        else:
+            result = measure_issuer_profitability(candidate, assessed_at=assessed_at)
+            filings = (candidate,)
+        if result is None:
+            continue
+
+        dependencies = measurements.setdefault(result, set())
+        for filing in filings:
+            key = filing.issuer_cik, filing.gross_profit.accession
+            facts = filing.gross_profit, filing.assets
+            if filing_facts.setdefault(key, facts) != facts:
+                conflicting.add(key)
+            dependencies.add(key)
+    return tuple(result for result, dependencies in measurements.items() if not conflicting & dependencies)
+
+
 class LongHorizonQualityCompounderStrategy(BaseStrategy):
     name = "LongHorizonQualityCompounderStrategy"
     trader_type = "INVESTMENT"
@@ -111,13 +179,19 @@ class LongHorizonQualityCompounderStrategy(BaseStrategy):
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
         if mode != RunMode.SIM:
             return []
-        research = [entry for entry in watchlist if isinstance(entry, IssuerProfitabilityReplayCandidate)]
+        research = [entry for entry in watchlist if isinstance(
+            entry, (IssuerProfitabilityReplayCandidate, IssuerProfitabilityComparisonCandidate),
+        )]
         if research:
             assessed = aware_time(timestamp_utc)
             if assessed is not None:
-                for replay in research:
-                    result = measure_issuer_profitability(replay, assessed_at=assessed)
-                    if result is not None:
+                for result in measure_filing_cohort(research, assessed_at=assessed):
+                    if isinstance(result, IssuerProfitabilityComparison):
+                        previous, latest = result.previous, result.latest
+                        print(f"[QUALITY][SIM_COMPARISON] symbol={latest.symbol} cik={latest.issuer_cik} "
+                              f"previous_accession={previous.accession} latest_accession={latest.accession} "
+                              f"gross_profit_to_assets_change={result.profitability_change}")
+                    else:
                         print(f"[QUALITY][SIM_OBSERVATION] symbol={result.symbol} cik={result.issuer_cik} "
                               f"period={result.fiscal_year_end.isoformat()} accession={result.accession} "
                               f"gross_profit_to_assets={result.gross_profit_to_assets}")

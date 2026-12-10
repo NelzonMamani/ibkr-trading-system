@@ -56,7 +56,7 @@ def _process(runner, replay, quote, now, *, mode=RunMode.SIM, watchlist=None):
 
 
 @pytest.mark.parametrize("fault", ["foreign_contract", "partial", "unadjusted", "late_completion", "current_week",
-                                   "wick_only", "already_above", "weak_volume", "quote_below"])
+                                   "wick_only", "already_above", "previous_break_then_reclaim", "weak_volume", "quote_below"])
 def test_p18_rejects_bad_weekly_context_or_minute_confirmation(weekly_breakout, fault):
     replay, quote, now = weekly_breakout
     weekly = replay.weekly_history
@@ -75,6 +75,8 @@ def test_p18_rejects_bad_weekly_context_or_minute_confirmation(weekly_breakout, 
         bars = (*bars[:-1], replace(bars[-1], close=weekly[0].high))
     elif fault == "already_above":
         bars = (*bars[:-2], replace(bars[-2], close=10.31, high=10.32), bars[-1])
+    elif fault == "previous_break_then_reclaim":
+        bars = (*bars[:-3], replace(bars[-3], close=10.31, high=10.32), *bars[-2:])
     elif fault == "weak_volume":
         bars = (*bars[:-1], replace(bars[-1], volume=bars[-2].volume))
     else:

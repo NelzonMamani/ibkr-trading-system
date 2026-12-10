@@ -8,6 +8,7 @@ fresh-process guard. These are synthetic compatibility proofs, not readiness.
 """
 from contextlib import closing
 from copy import deepcopy
+from hashlib import sha256
 from importlib.metadata import version
 import json
 import shutil
@@ -358,6 +359,7 @@ def test_official_sdk_paper_preserves_reviewed_fractional_inventory(
     path.write_text(json.dumps(dict(schema="ROSS_PAPER_EXTERNAL_FRACTIONS_V1", account=facts["account"],
                                     positions=baseline)), encoding="utf-8")
     monkeypatch.setenv("ROSS_PAPER_EXTERNAL_INVENTORY_PATH", str(path))
+    monkeypatch.setenv("ROSS_PAPER_EXTERNAL_INVENTORY_SHA256", sha256(path.read_bytes()).hexdigest())
     rows = [dict(account=facts["account"], symbol=symbol, con_id=row["con_id"],
                  position=row["quantity"], avgCost=3.0) for symbol, row in zip(("TESTA", "TESTB"), baseline)]
     facts["positions"] = rows

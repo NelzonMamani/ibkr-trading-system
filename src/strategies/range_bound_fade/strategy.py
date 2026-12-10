@@ -11,6 +11,7 @@ from typing import List
 from src.config.runtime_config import RunMode
 from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
+from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
@@ -18,7 +19,9 @@ from src.strategies.common.candles.functional import average_range, range_expans
 from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate,
+    SIM_RECTANGLE_MEASUREMENT,
     aware_time,
+    completed_rectangle,
     contiguous_regular_bars,
     fresh_trigger_bar_end,
     long_replay_exit_reason,
@@ -36,6 +39,11 @@ class RangeBoundFadeReplayCandidate(IntradayReplayCandidate):
     baseline_bars: int
 
 
+@dataclass(frozen=True)
+class RangeBoundFadeEdgeProbeReplayCandidate(RangeBoundFadeReplayCandidate):
+    """Request a SIM rotation after a completed lower-edge rejection."""
+
+
 class RangeBoundFadeStrategy(BaseStrategy):
     name = "RangeBoundFadeStrategy"
     trader_type = "RANGE_BOUND_FADE"
@@ -43,6 +51,7 @@ class RangeBoundFadeStrategy(BaseStrategy):
     def __init__(self) -> None:
         self._replay_session: str | None = None
         self._replay_entries: set[int] = set()
+        self._rectangle_pattern = RangeBreakoutPattern(measurement_policy=SIM_RECTANGLE_MEASUREMENT)
 
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
         return []
@@ -105,20 +114,22 @@ class RangeBoundFadeStrategy(BaseStrategy):
             return None
         bars = contiguous_regular_bars(replay.history, window.current_open)
         length = replay.baseline_bars
-        if type(length) is not int or not 3 <= length <= len(bars) - 2:
+        edge_probe = isinstance(replay, RangeBoundFadeEdgeProbeReplayCandidate)
+        confirmation_bars = 1 if edge_probe else 2
+        if type(length) is not int or not 3 <= length <= len(bars) - confirmation_bars:
             return None
-        probe, reclaim = bars[-2:]
+        probe, reclaim = bars[-confirmation_bars], bars[-1]
         trigger_completed = fresh_trigger_bar_end(reclaim, evidence, assessed_at)
         if trigger_completed is None:
             return None
 
-        baseline = bars[-(length + 2):-2]
+        baseline = bars[-(length + confirmation_bars):-confirmation_bars]
         lower, upper = min(bar.low for bar in baseline), max(bar.high for bar in baseline)
         overlap_low, overlap_high = max(bar.low for bar in baseline), min(bar.high for bar in baseline)
         midpoint = lower + (upper - lower) / 2
         reference_range = average_range(baseline)
         if (overlap_low >= overlap_high or not isfinite(reference_range) or reference_range <= 0
-                or any(bar.volume <= 0 for bar in bars[-(length + 2):])
+                or any(bar.volume <= 0 for bar in bars[-(length + confirmation_bars):])
                 or not detect_setup_family("SF_BOX_RANGE", SetupContext(candles=baseline)).detected
                 or any(range_expansion(bar, reference_range).detected for bar in (probe, reclaim))):
             return None
@@ -126,22 +137,37 @@ class RangeBoundFadeStrategy(BaseStrategy):
                 or max(probe.high, reclaim.high) >= upper):
             return None
 
-        family = "SF_KEY_LEVEL_RECLAIM"
-        setup = {
-            "setup_family_id": family, "trigger_level": lower,
-            "stop_level": probe.low, "invalidation_level": probe.low,
-            "source": "canonical_pattern_result",
-            "execution_stream": {
-                "observed_at_utc": assessed_at.isoformat(),
-                "execution_trigger_timeframe": "1m",
-                "stream_provenance": "PRESENT",
-            },
-        }
-        trigger, = TriggerEngine().evaluate_triggers(
-            symbol=row.symbol, candles=[probe, reclaim], levels={}, structure={}, setups=[setup],
-        )
-        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "XL_LIQUIDITY_SWEEP_RECLAIM":
-            return None
+        edge_metadata = {}
+        if edge_probe:
+            if length != SIM_RECTANGLE_MEASUREMENT.formation_bars:
+                return None
+            box = completed_rectangle(
+                self._rectangle_pattern, bars=baseline, symbol=row.symbol,
+                spread=quote.ask - quote.bid, assessed_at=probe.timestamp,
+            )
+            if box is None:
+                return None
+            tolerance = box.setup_metadata["boundary_tolerance"]
+            if not (lower - tolerance <= probe.low <= lower < probe.close and probe.high < quote.bid):
+                return None
+            family, trigger_id = "SF_BOX_RANGE", "RANGE_EDGE_REJECTION"
+            pattern_name = "Lower-edge range rejection"
+            edge_metadata = {"edge_probe_high": probe.high}
+        else:
+            family, trigger_id = "SF_KEY_LEVEL_RECLAIM", "XL_LIQUIDITY_SWEEP_RECLAIM"
+            pattern_name = "Lower-edge range reclaim"
+            setup = {
+                "setup_family_id": family, "trigger_level": lower,
+                "stop_level": probe.low, "invalidation_level": probe.low,
+                "source": "canonical_pattern_result",
+                "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
+                                     "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
+            }
+            trigger, = TriggerEngine().evaluate_triggers(
+                symbol=row.symbol, candles=[probe, reclaim], levels={}, structure={}, setups=[setup],
+            )
+            if not trigger["trigger_ready_now"] or trigger["trigger_type"] != trigger_id:
+                return None
         reward, risk = midpoint - quote.ask, quote.ask - probe.low
         if reward / risk < replay.target_r:
             return None
@@ -150,12 +176,13 @@ class RangeBoundFadeStrategy(BaseStrategy):
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.55,
             rationale="Measured SIM rejection below a prior box. Midpoint and holding window are replay hypotheses.",
-            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="Lower-edge range reclaim",
-            setup_family_id=family, trigger_id=trigger["trigger_type"],
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=pattern_name,
+            setup_family_id=family, trigger_id=trigger_id,
             decision_id=f"P09:{row.con_id}:{trigger_completed.isoformat()}",
             stop_loss_price=probe.low, take_profit_price=midpoint, invalidation_level=probe.low,
             setup_metadata={
                 "con_id": row.con_id,
+                **edge_metadata,
                 "box_setup_family_id": "SF_BOX_RANGE",
                 "baseline_start_utc": baseline[0].timestamp.isoformat(),
                 "trigger_completed_at_utc": trigger_completed.isoformat(),
@@ -172,13 +199,19 @@ class RangeBoundFadeStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if (intent.strategy_name != self.name or intent.setup_family_id != "SF_KEY_LEVEL_RECLAIM"
-                or intent.trigger_id != "XL_LIQUIDITY_SWEEP_RECLAIM"):
+        if intent.strategy_name != self.name:
+            return None
+        setup = (intent.setup_family_id, intent.trigger_id)
+        if setup == ("SF_KEY_LEVEL_RECLAIM", "XL_LIQUIDITY_SWEEP_RECLAIM"):
+            stop_reason = "REPLAY_SWEEP_LOW_STOP"
+        elif setup == ("SF_BOX_RANGE", "RANGE_EDGE_REJECTION"):
+            stop_reason = "REPLAY_EDGE_PROBE_STOP"
+        else:
             return None
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
             failure_level=(intent.setup_metadata or {}).get("range_lower"),
-            stop_reason="REPLAY_SWEEP_LOW_STOP", failure_reason="REPLAY_RANGE_RECLAIM_FAILED",
+            stop_reason=stop_reason, failure_reason="REPLAY_RANGE_RECLAIM_FAILED",
         )
 
     def _qualifies(self, *, symbol: str, timestamp_utc: str, session_phase: str) -> bool:

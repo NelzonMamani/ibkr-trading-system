@@ -46,13 +46,21 @@ class LongHorizonValueStrategy(BaseStrategy):
                 "watchlist": watchlist,
                 "snapshots": snapshots,
                 "session_label": session_label,
-                "timestamp_utc": now,
+                "timestamp_utc": timestamp_utc,
                 "mode": mode.value,
                 "session_phase": session_phase,
             }
         )
         intents = list(result.get("trade_intents", []))
         reports = list(result.get("reports", []))
+        for report in reports:
+            if report["status"] == "SIM_DEEP_VALUE_OBSERVED":
+                print(
+                    "[LHV][SIM_OBSERVATION] "
+                    f"symbol={report['symbol']} setup={report['setup_family_id']} "
+                    f"filing={report['filing_accession']} mos={report['margin_of_safety']:.6f} "
+                    f"meets_discount={report['meets_discount_threshold']}"
+                )
         diagnostic_candidates = sum(report.get("status") == "FALLBACK_DIAGNOSTIC" for report in reports)
         print(
             "[LHV][SUMMARY] "

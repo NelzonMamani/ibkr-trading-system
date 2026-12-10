@@ -105,6 +105,9 @@ class PowerHourStrategy(BaseStrategy):
         window = covered_regular_session_window(assessed_at)
         if window is None or assessed_at < window.current_close - timedelta(hours=1):
             return []
+        # An immediate SIM fill still needs a complete post-entry minute for the close exit.
+        if assessed_at > window.current_close - timedelta(minutes=1):
+            return []
         if self._replay_session is not None and window.target_session < self._replay_session:
             return []
         if self._replay_session != window.target_session:

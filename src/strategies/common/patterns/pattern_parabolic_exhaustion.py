@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
-from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs
+from datetime import datetime
+from math import isfinite
+
+from src.adapters.data.historical_bar_timeframes import resolve_intraday_timeframe_request
+from src.strategies.common.patterns.pullback_utils import has_contiguous_candle_history
+from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs, _timeframe_provenance
 from src.strategies.ross_momentum.patterns.pattern_types import Direction, PatternFamily, PatternResult
+from src.strategies.ross_momentum.policy.pattern_input_policy import PatternInputPolicy
 
 
 def _safe_float(value: object) -> float | None:
     try:
-        return None if value is None else float(value)
-    except (TypeError, ValueError):
+        number = None if value is None or isinstance(value, bool) else float(value)
+        return number if number is not None and isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -38,12 +46,28 @@ def detect_parabolic_exhaustion(inputs: PatternInputs) -> PatternResult:
         return reject("insufficient_candles")
 
     recent = candles[-5:]
-    closes = [_safe_float(getattr(c, "close", None)) for c in recent]
-    highs = [_safe_float(getattr(c, "high", None)) for c in recent]
-    lows = [_safe_float(getattr(c, "low", None)) for c in recent]
-    volumes = [_safe_float(getattr(c, "volume", None)) for c in recent]
-    if any(v is None for v in [*closes, *highs, *lows, *volumes]):
-        return reject("missing_price_fields")
+    clock = inputs.observed_at_utc
+    invalid = abcd_candle_rejection(recent, observed_at_utc=clock,
+        require_clock=bool(inputs.timeframe_provenance or inputs.timeframe_candles))
+    if invalid:
+        return reject(invalid)
+    if clock is not None:
+        if isinstance(clock, str):
+            clock = datetime.fromisoformat(clock)
+        try:
+            timeframe = resolve_intraday_timeframe_request(timeframe=inputs.timeframe, requested_bars=len(recent))
+        except ValueError:
+            return reject("unsupported_exhaustion_timeframe")
+        if not has_contiguous_candle_history(recent, timeframe.bar_seconds):
+            return reject("gapped_exhaustion_source")
+        status = _timeframe_provenance(recent, timeframe.logical_timeframe,
+            PatternInputPolicy.from_policy_v2(), symbol=inputs.symbol, now_utc=clock)
+        if status != "PRESENT":
+            return reject("stale_exhaustion_source")
+    closes = [float(c.close) for c in recent]
+    highs = [float(c.high) for c in recent]
+    lows = [float(c.low) for c in recent]
+    volumes = [float(c.volume) for c in recent]
 
     prev_prev_move = closes[-3] - closes[-4]
     prev_move = closes[-2] - closes[-3]

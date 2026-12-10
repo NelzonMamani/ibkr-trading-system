@@ -48,6 +48,11 @@ class EarningsReactionReplayCandidate(IntradayReplayCandidate):
     release: EarningsReplayRelease
 
 
+@dataclass(frozen=True)
+class EarningsOpeningRangeRetestReplayCandidate(EarningsReactionReplayCandidate):
+    """Wait for a separately completed retest of the earnings opening break."""
+
+
 class EventEarningsReactionStrategy(BaseStrategy):
     name = "EventEarningsReactionStrategy"
     trader_type = "EVENT"
@@ -187,8 +192,10 @@ class EventEarningsReactionStrategy(BaseStrategy):
         frozen = self._replay_ranges.setdefault(row.con_id, opening)
         if opening != frozen:
             return None
+        retest = isinstance(replay, EarningsOpeningRangeRetestReplayCandidate)
         opening_break = confirmed_opening_replay_break(
             opening=frozen, history=replay.history, snapshot=quote, evidence=evidence, assessed_at=assessed_at,
+            retest=retest,
         )
         if opening_break is None:
             return None
@@ -199,10 +206,11 @@ class EventEarningsReactionStrategy(BaseStrategy):
             return None
         self._replay_entries.add(row.con_id)
         end = opening_break.trigger_end.isoformat()
+        structure_name = "opening-range retest" if retest else "opening-range break"
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.74,
-            rationale="Measured SIM earnings opening-range break with replay target and holding time.",
-            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="Earnings opening-range break",
+            rationale=f"Measured SIM earnings {structure_name} with replay target and holding time.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=f"Earnings {structure_name}",
             setup_family_id="SF_EARNINGS_REACTION", trigger_id=opening_break.trigger_id,
             decision_id=f"P11:{row.con_id}:{end}", stop_loss_price=stop,
             take_profit_price=target, invalidation_level=stop,
@@ -210,6 +218,7 @@ class EventEarningsReactionStrategy(BaseStrategy):
                 "con_id": row.con_id, "opening_cutoff_utc": deadline.isoformat(),
                 "range_high": opening_break.high, "range_low": stop,
                 "trigger_completed_at_utc": end, "opening_gap_pct": float(gap_pct),
+                **({"breakout_completed_at_utc": opening_break.breakout_end.isoformat()} if retest else {}),
                 "earnings_event_id": event.event_id, "earnings_source_id": event.source_id,
                 "released_at_utc": released_at.isoformat(), "event_observed_at_utc": observed_at.isoformat(),
                 "consensus_observed_at_utc": consensus_at.isoformat(),
@@ -223,7 +232,7 @@ class EventEarningsReactionStrategy(BaseStrategy):
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
         if (intent.strategy_name != self.name or intent.setup_family_id != "SF_EARNINGS_REACTION"
-                or intent.trigger_id != "XL_ORB_BREAK"):
+                or intent.trigger_id not in {"XL_ORB_BREAK", "XL_ORB_RETEST"}):
             return None
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,

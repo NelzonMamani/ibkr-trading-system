@@ -28,6 +28,11 @@ class VwapReclaimReplayCandidate(IntradayReplayCandidate):
     """An explicit SIM input for a standalone regular-session VWAP reclaim."""
 
 
+@dataclass(frozen=True)
+class VwapReclaimHoldReplayCandidate(VwapReclaimReplayCandidate):
+    """Wait for a completed hold above the frozen reclaim level in SIM."""
+
+
 class VwapReclaimStrategy(BaseStrategy):
     name = "VwapReclaimStrategy"
     trader_type = "VWAP_RECLAIM"
@@ -97,13 +102,15 @@ class VwapReclaimStrategy(BaseStrategy):
         if evidence is None or row.con_id in self._replay_entries:
             return None
         bars = contiguous_regular_bars(replay.history, window.current_open)
-        if len(bars) < 3:
+        require_hold = isinstance(replay, VwapReclaimHoldReplayCandidate)
+        reclaim_bars = bars[:-1] if require_hold else bars
+        if len(reclaim_bars) < 3:
             return None
-        previous, current = bars[-2:]
-        trigger_completed = fresh_trigger_bar_end(current, evidence, assessed_at)
+        previous, current = reclaim_bars[-2:]
+        trigger_completed = fresh_trigger_bar_end(bars[-1], evidence, assessed_at)
         if trigger_completed is None:
             return None
-        prior_bars = bars[:-1]
+        prior_bars = reclaim_bars[:-1]
         if (any(bar.volume <= 0 for bar in prior_bars)
                 or current.volume <= sum(bar.volume / len(prior_bars) for bar in prior_bars)):
             return None
@@ -112,6 +119,12 @@ class VwapReclaimStrategy(BaseStrategy):
         anchor = levels["vwap"]
         if anchor is None or snapshot.bid <= anchor:
             return None
+        hold_metadata = {}
+        if require_hold:
+            hold = bars[-1]
+            if hold.volume <= 0 or hold.low < anchor or hold.close <= anchor or snapshot.bid <= hold.high:
+                return None
+            hold_metadata = {"reclaim_completed_at_utc": hold.timestamp.isoformat(), "hold_high": hold.high}
         setup = {
             "setup_family_id": "SF_VWAP_RECLAIM", "trigger_level": anchor,
             "stop_level": previous.low, "invalidation_level": previous.low,
@@ -120,7 +133,7 @@ class VwapReclaimStrategy(BaseStrategy):
                                  "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
         }
         trigger, = TriggerEngine().evaluate_triggers(
-            symbol=row.symbol, candles=bars, levels=levels, structure={}, setups=[setup],
+            symbol=row.symbol, candles=reclaim_bars, levels=levels, structure={}, setups=[setup],
         )
         if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "XL_VWAP_RECLAIM":
             return None
@@ -129,15 +142,17 @@ class VwapReclaimStrategy(BaseStrategy):
         if not isfinite(target) or target <= snapshot.ask:
             return None
         self._replay_entries.add(row.con_id)
+        pattern_name = "VWAP Reclaim Hold" if require_hold else "VWAP Reclaim"
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.70,
-            rationale="Measured SIM VWAP reclaim. Target and holding time are replay hypotheses.",
-            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="VWAP Reclaim",
+            rationale=f"Measured SIM {pattern_name}. Target and holding time are replay hypotheses.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=pattern_name,
             setup_family_id=setup["setup_family_id"], trigger_id=trigger["trigger_type"],
             decision_id=f"P06:{row.con_id}:{trigger_completed.isoformat()}",
             stop_loss_price=stop, take_profit_price=target, invalidation_level=stop,
             setup_metadata={"con_id": row.con_id, "vwap": anchor, "vwap_anchor_at_utc": window.current_open.isoformat(),
                             "vwap_completed_at_utc": current.timestamp.isoformat(),
+                            **hold_metadata,
                             "trigger_completed_at_utc": trigger_completed.isoformat(),
                             "opening_cutoff_utc": window.opening_end.isoformat(),
                             "replay_target_r": replay.target_r,

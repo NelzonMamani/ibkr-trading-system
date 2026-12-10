@@ -3,6 +3,9 @@ from __future__ import annotations
 from quote_fixtures import current_broker_quote
 
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from src.core.engines.decision_engine import DecisionEngine
 from src.core.engines.setup_hierarchy import SUPPRESSION_REASON, apply_setup_hierarchy
@@ -56,6 +59,51 @@ def test_rejects_normal_trend_without_extension() -> None:
     result = ParabolicExhaustionPattern().evaluate(inputs)
     assert result.detected is False
     assert result.rejection_reason == "no_extreme_extension"
+
+
+def _clocked_exhaustion_inputs() -> PatternInputs:
+    base = _base_inputs()
+    opening = datetime(2026, 12, 10, 14, 30, tzinfo=timezone.utc)
+    candles = [replace(bar, timestamp=opening + timedelta(minutes=index))
+               for index, bar in enumerate(base.candles)]
+    # Live warning behavior does not require the last bar to close.
+    return replace(base, candles=candles, timeframe_provenance={"1m": "PRESENT"},
+                   observed_at_utc=candles[-1].timestamp + timedelta(seconds=30))
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("future", "FUTURE_CANDLE_DATA"),
+    ("stale", "stale_exhaustion_source"),
+    ("gap", "gapped_exhaustion_source"),
+    ("malformed_open", "INVALID_CANDLE_DATA"),
+    ("negative_volume", "INVALID_CANDLE_DATA"),
+    ("missing_clock", "INVALID_CANDLE_TIMESTAMPS"),
+    ("boolean_vwap", "missing_vwap"),
+])
+def test_unqualified_evidence_cannot_mint_parabolic_risk_off(fault, reason) -> None:
+    inputs = _clocked_exhaustion_inputs()
+    assert ParabolicExhaustionPattern().evaluate(inputs).detected
+    bars = list(inputs.candles)
+    if fault == "future":
+        bars[-1] = replace(bars[-1], timestamp=inputs.observed_at_utc + timedelta(seconds=1))
+    elif fault == "gap":
+        bars[0] = replace(bars[0], timestamp=bars[0].timestamp - timedelta(minutes=1))
+    elif fault == "malformed_open":
+        bars[-1] = replace(bars[-1], open=float("nan"))
+    elif fault == "negative_volume":
+        bars[0] = replace(bars[0], volume=-1)
+    elif fault == "stale":
+        inputs = replace(inputs, observed_at_utc=bars[-1].timestamp + timedelta(seconds=181))
+    elif fault == "missing_clock":
+        inputs = replace(inputs, observed_at_utc=None)
+    elif fault == "boolean_vwap":
+        inputs = replace(inputs, indicators=replace(inputs.indicators, vwap=True))
+
+    result = ParabolicExhaustionPattern().evaluate(replace(inputs, candles=bars))
+
+    assert not result.detected
+    assert result.rejection_reason == reason
+    assert result.non_entry_signal and result.signal_class == "RISK_OFF"
 
 
 def test_trigger_fires_with_rejection_or_failed_continuation() -> None:

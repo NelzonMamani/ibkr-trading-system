@@ -5,11 +5,15 @@ import pytest
 
 from src.config.runtime_config import RunMode
 from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycle, PositionLifecycleEngine, PositionState
+from src.core.replay_engine import ReplayEngine
+from src.core.sim_market_replay import SimMarketCycle, SimReplayExitBar
 from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
 from src.risk.risk_engine import RiskEngine
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
-from src.strategies.support_resistance_channel.strategy import SupportResistanceReplayCandidate
+from src.strategies.support_resistance_channel.strategy import (
+    ChannelSupportHoldReplayCandidate, SupportResistanceReplayCandidate,
+)
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 
 
@@ -140,3 +144,68 @@ def test_channel_replays_retest_protection_and_failed_resistance_exit(measured_c
     assert positions.apply_intent(position, LifecycleIntent.FULL_EXIT, run_mode=RunMode.SIM,
                                   requested_quantity=filled, reason=reason).accepted
     assert position.state == PositionState.CLOSED and position.current_size == 0
+
+
+@pytest.fixture
+def measured_channel_support_hold(measured_channel):
+    channel, _, quote, now = measured_channel
+    baseline = channel.history.bars[:-2]
+    touch = Candle(10.08, 10.18, 10.05, 10.16, 1200, channel.history.bars[-2].timestamp)
+    bounce = Candle(10.16, 10.23, 10.12, 10.20, 1400, channel.history.bars[-1].timestamp)
+    history = replace(channel.history, bars=(*baseline, touch, bounce))
+    quote = replace(quote, last=10.21, bid=10.20, ask=10.22)
+    entry = ChannelSupportHoldReplayCandidate(channel.candidate, history, channel.target_r, channel.maximum_hold)
+    return entry, quote, now
+
+
+def test_repeated_channel_shelf_hold_rotates_to_the_opposite_rail(measured_channel_support_hold):
+    entry, quote, now = measured_channel_support_hold
+    runner = StrategyRunner()
+    intent, = _dispatch(runner, entry, quote, now)
+    assert intent.synthetic and (intent.setup_family_id, intent.trigger_id) == ("SF_BOX_RANGE", "BREAKOUT_HIGH")
+    assert intent.stop_loss_price == intent.invalidation_level == 10.05
+    assert intent.take_profit_price == 10.44
+    assert intent.setup_metadata["channel_support"] == 10.04 and intent.setup_metadata["bounce_high"] == 10.18
+    assert intent.setup_metadata["support_pivot_starts"] == [
+        entry.history.bars[index].timestamp.isoformat() for index in (2, 4)
+    ]
+    assert _dispatch(runner, entry, quote, now) == []
+
+    cycle = SimMarketCycle(now, "RTH", "RTH_OPEN", (entry,), {entry.symbol: quote}, {intent.decision_id: 2})
+    exit_bar = Candle(10.30, 10.47, 10.22, 10.44, 1200, now + timedelta(minutes=1))
+    completed = SimMarketCycle(
+        exit_bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+        exit_bars={intent.decision_id: SimReplayExitBar(entry.candidate.con_id, exit_bar)},
+    )
+    trade, = ReplayEngine().replay_market_cycles(
+        strategy_key="support_resistance_channel", cycles=(cycle, completed), requested_quantity=4,
+    )
+    assert trade.state == PositionState.CLOSED and trade.remaining == 0
+    assert trade.initial_protection == trade.entry_filled == 2 and trade.exit_reason == "REPLAY_TARGET"
+
+
+@pytest.mark.parametrize("fault", ["adjacent_touches", "outside_shelf", "support_break", "wick_only",
+                                   "spent_target", "quote_precedes_confirmation", "invalidated_bounce"])
+def test_repeated_channel_shelf_refuses_unseparated_or_unconfirmed_reactions(measured_channel_support_hold, fault):
+    entry, quote, now = measured_channel_support_hold
+    baseline = list(entry.history.bars[:-2])
+    touch, bounce = entry.history.bars[-2:]
+    invalid_quote = quote
+    if fault == "adjacent_touches":
+        baseline = [replace(bar, low=10.04) for bar in baseline]
+    elif fault == "outside_shelf":
+        touch = replace(touch, open=10.10, low=10.09)
+    elif fault == "support_break":
+        touch = replace(touch, low=10.03)
+    elif fault == "wick_only":
+        bounce = replace(bounce, close=touch.high)
+    elif fault == "spent_target":
+        invalid_quote = replace(quote, last=10.43, bid=10.43, ask=10.44)
+    elif fault == "quote_precedes_confirmation":
+        invalid_quote = replace(quote, market_timestamp_utc=bounce.timestamp + timedelta(seconds=59))
+    else:
+        bounce = replace(bounce, low=touch.low)
+    invalid = replace(entry, history=replace(entry.history, bars=(*baseline, touch, bounce)))
+    runner = StrategyRunner()
+    assert _dispatch(runner, invalid, invalid_quote, now) == []
+    assert len(_dispatch(runner, entry, quote, now)) == 1

@@ -829,6 +829,8 @@ def test_runtime_rejects_unscoped_fee_terms_before_applying_paper_profile(tmp_pa
     ("attempted", ("PAPER_RELEASE_ENTRY_ATTEMPT_REQUIRES_LOCAL_REVIEW", 0)),
     ("cash_blocker", ("PAPER_RELEASE_NO_TRADE__PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT", 2)),
     ("fee_changed", ("PAPER_RELEASE_ENTRY_COST_AUTHORITY_CHANGED", 2)),
+    ("external_inventory_preserved", ("PAPER_RELEASE_NO_TRADE", 0)),
+    ("external_inventory_changed", ("PAPER_RELEASE_EXTERNAL_INVENTORY_CHANGED", 2)),
     ("first_flush", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
     ("missing", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
     ("malformed", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
@@ -866,20 +868,38 @@ def test_paper_launcher_reports_only_current_durable_shutdown(tmp_path, monkeypa
     fee_path = state / "entry-fee-ceiling.json"
     fee_record = _fee_ceiling_record("DU123")
     fee_path.write_text(json.dumps(fee_record), encoding="utf-8")
+    inventory_case = case in {"external_inventory_preserved", "external_inventory_changed"}
+    inventory_path = state / "external-positions.json"
+    inventory_record = {"schema": "ROSS_PAPER_EXTERNAL_FRACTIONS_V1", "account": "DU123",
+                        "positions": [{"con_id": 11, "quantity": "0.25"}]}
+    if inventory_case:
+        inventory_bytes = json.dumps(inventory_record, indent=2).replace("\n", "\r\n").encode("utf-8-sig")
+        inventory_path.write_bytes(inventory_bytes)
     calendar = tmp_path / "calendar.json"
     calendar.write_text('{"coverage":{},"holidays":"","half_days":"","early_close":"13:00"}', encoding="utf-8")
     shutdown_path = tmp_path / "shutdown_evidence.json"
 
     def core_main():
-        if case in {"no_trade", "fee_changed"}:
+        if case in {"no_trade", "fee_changed"} or inventory_case:
             if case == "fee_changed":
                 fee_record["max_fee"] = "4"
                 fee_path.write_text(json.dumps(fee_record), encoding="utf-8")
+            if case == "external_inventory_changed":
+                inventory_record["positions"] = [{"con_id": 12, "quantity": "0.5"}]
+                replacement = state / "replacement.json"
+                replacement.write_text(json.dumps(inventory_record), encoding="utf-8")
+                replacement.replace(inventory_path)
             monkeypatch.setattr(paper_release, "datetime", SimpleNamespace(now=lambda _: now))
             monkeypatch.setattr(paper_release, "get_config",
                                 lambda key: {"RISK_PROFILE": "MICRO", "SCANNER_DATA_SOURCE": "IBKR"}.get(key))
             release = paper_release.PaperRelease.from_environment(RunMode.PAPER, True, ["ross_momentum"])
             assert release.entry_fee_ceiling.max_fee == Decimal(fee_record["max_fee"])
+            if inventory_case:
+                row, = inventory_record["positions"]
+                assert release.external_inventory.quantities == ((row["con_id"], Decimal(row["quantity"])),)
+                assert release.external_inventory.receipt_sha256 == sha256(inventory_bytes).hexdigest()
+            else:
+                assert release.external_inventory is None
         proof = ShutdownEvidence()
         proof.record("SHUTDOWN_STARTED", completed=True, **({"mode": "PANIC"} if case == "panic" else {}))
         proof.attempt("storage_engine.shutdown", lambda: True)
@@ -913,7 +933,7 @@ def test_paper_launcher_reports_only_current_durable_shutdown(tmp_path, monkeypa
                                      sha256(calendar.read_bytes()).hexdigest()])
 
     reason, code = expected
-    if case == "fee_changed":
+    if case in {"fee_changed", "external_inventory_changed"}:
         with pytest.raises(RuntimeError, match=reason):
             release_operator.cli()
     else:

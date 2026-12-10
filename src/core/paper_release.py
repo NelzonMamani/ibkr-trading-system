@@ -1,10 +1,11 @@
 """Bounded, operator-attested PAPER entry for the standalone ABCD setup."""
 
+import hashlib
 import json
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -34,6 +35,7 @@ class ExternalPaperInventory:
 
     account: str
     quantities: tuple[tuple[int, Decimal], ...]
+    receipt_sha256: str | None = None
 
     @classmethod
     def load(cls, path, *, expected_account, optional=False):
@@ -50,8 +52,10 @@ class ExternalPaperInventory:
             source_path = Path(path)
             if not stat.S_ISREG(source_path.lstat().st_mode):
                 raise ValueError
-            with source_path.open(encoding="utf-8-sig") as source:
-                raw = source.read(EXTERNAL_PAPER_INVENTORY_MAX_CHARS + 1)
+            with source_path.open("rb") as source:
+                # Bind the original bytes while keeping the existing decoded character limit.
+                receipt_bytes = source.read((EXTERNAL_PAPER_INVENTORY_MAX_CHARS + 1) * 4)
+            raw = receipt_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
             if len(raw) > EXTERNAL_PAPER_INVENTORY_MAX_CHARS:
                 raise ValueError
             receipt = json.loads(raw, object_pairs_hook=unique_object)
@@ -61,7 +65,8 @@ class ExternalPaperInventory:
             raise RuntimeError("PAPER_RELEASE_EXTERNAL_INVENTORY_REQUIRED") from None
         except (OSError, TypeError, ValueError, InvalidOperation):
             raise RuntimeError("PAPER_RELEASE_EXTERNAL_INVENTORY_INVALID") from None
-        return cls.from_receipt(receipt, expected_account=expected_account)
+        inventory = cls.from_receipt(receipt, expected_account=expected_account)
+        return replace(inventory, receipt_sha256=hashlib.sha256(receipt_bytes).hexdigest())
 
     @classmethod
     def from_receipt(cls, receipt, *, expected_account):
@@ -149,6 +154,9 @@ class PaperRelease:
             raise RuntimeError("PAPER_RELEASE_ENTRY_COST_AUTHORITY_CHANGED")
         external_inventory = ExternalPaperInventory.load(
             os.environ.get("ROSS_PAPER_EXTERNAL_INVENTORY_PATH"), expected_account=account)
+        inventory_digest = None if external_inventory is None else external_inventory.receipt_sha256
+        if inventory_digest != os.environ.get("ROSS_PAPER_EXTERNAL_INVENTORY_SHA256"):
+            raise RuntimeError("PAPER_RELEASE_EXTERNAL_INVENTORY_CHANGED")
         return cls(account, entry_fee_ceiling=fee_ceiling, external_inventory=external_inventory)
 
     def _observe(self, event):

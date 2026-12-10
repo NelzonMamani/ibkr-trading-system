@@ -47,6 +47,11 @@ class VolatilityExpansionCoilReplayCandidate(VolatilityExpansionReplayCandidate)
 
 
 @dataclass(frozen=True)
+class VolatilityExpansionAccelerationReplayCandidate(VolatilityExpansionReplayCandidate):
+    """Require successive expanding ranges into the same SIM high break."""
+
+
+@dataclass(frozen=True)
 class VolatilityExpansionRangeReplayCandidate(VolatilityExpansionReplayCandidate):
     """Require directional expansion through a completed local rectangle."""
 
@@ -160,6 +165,13 @@ class VolatilityExpansionStrategy(BaseStrategy):
         flag = isinstance(replay, VolatilityExpansionBullFlagReplayCandidate)
         structural_levels = {}
         pattern_name = "Volatility Expansion"
+        if isinstance(replay, VolatilityExpansionAccelerationReplayCandidate):
+            first, second = prior_bars[-2:]
+            if not (0 < first.range < second.range < current.range
+                    and first.close < second.close < current.close):
+                return None
+            pattern_name = "Multi-bar Acceleration"
+            structural_levels = {"acceleration_ranges": [first.range, second.range, current.range]}
         if flag:
             family = "SF_BULL_FLAG"
             if length != 5 or not detect_setup_family(family, SetupContext(candles=prior_bars[-8:])).detected:

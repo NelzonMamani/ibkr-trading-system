@@ -6,12 +6,17 @@ import pytest
 from src.config.runtime_config import RunMode
 from src.core.engines.trigger_engine import TriggerEngine
 from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycle, PositionLifecycleEngine, PositionState
+from src.core.replay_engine import ReplayEngine
+from src.core.sim_market_replay import SimMarketCycle, SimReplayExitBar
 from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
 from src.risk.risk_engine import RiskEngine
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
-from src.strategies.range_bound_fade.strategy import RangeBoundFadeReplayCandidate
+from src.strategies.range_bound_fade.strategy import (
+    RangeBoundFadeEdgeProbeReplayCandidate, RangeBoundFadeReplayCandidate,
+)
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
+from test_support_resistance_replay import measured_channel
 
 
 @pytest.fixture
@@ -180,3 +185,70 @@ def test_sweep_trigger_refuses_invalid_anchor_or_completed_stream(measured_fade,
     )
     assert not trigger["trigger_ready_now"]
     assert trigger["trigger_reason"] == reason
+
+
+@pytest.fixture
+def measured_edge_probe(measured_channel, monkeypatch):
+    channel, _, quote, now = measured_channel
+    configure_measured_replay(monkeypatch, "range_bound_fade")
+    baseline = channel.history.bars[:-2]
+    timestamp = channel.history.bars[-2].timestamp
+    probe = Candle(10.07, 10.11, 10.03, 10.09, 1400, timestamp)
+    now -= timedelta(minutes=1)
+    history = replace(channel.history, bars=(*baseline, probe),
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=now.isoformat())
+    quote = replace(quote, last=10.12, bid=10.12, ask=10.13, asof_utc=now,
+                    market_timestamp_utc=now - timedelta(seconds=1))
+    return RangeBoundFadeEdgeProbeReplayCandidate(channel.candidate, history, 1.0, channel.maximum_hold, 6), quote, now
+
+
+def test_range_edge_probe_rotates_to_the_frozen_box_midpoint(measured_edge_probe):
+    entry, quote, now = measured_edge_probe
+    runner = StrategyRunner()
+    intent, = _dispatch(runner, entry, quote, now)
+    assert intent.synthetic and (intent.setup_family_id, intent.trigger_id) == ("SF_BOX_RANGE", "RANGE_EDGE_REJECTION")
+    assert intent.stop_loss_price == intent.invalidation_level == 10.03
+    assert intent.take_profit_price == pytest.approx(10.24)
+    assert intent.setup_metadata["range_lower"] == 10.04 and intent.setup_metadata["edge_probe_high"] == 10.11
+    assert _dispatch(runner, entry, quote, now) == []
+
+    cycle = SimMarketCycle(now, "RTH", "RTH_OPEN", (entry,), {entry.symbol: quote}, {intent.decision_id: 2})
+    exit_bar = Candle(10.15, 10.25, 10.12, 10.23, 1200, now + timedelta(minutes=1))
+    completed = SimMarketCycle(
+        exit_bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+        exit_bars={intent.decision_id: SimReplayExitBar(entry.candidate.con_id, exit_bar)},
+    )
+    trade, = ReplayEngine().replay_market_cycles(
+        strategy_key="range_bound_fade", cycles=(cycle, completed), requested_quantity=4,
+    )
+    assert trade.state == PositionState.CLOSED and trade.remaining == 0
+    assert trade.initial_protection == trade.entry_filled == 2 and trade.exit_reason == "REPLAY_TARGET"
+
+
+@pytest.mark.parametrize("fault", ["sloped_box", "missed_edge", "outside_tolerance", "close_at_edge",
+                                   "bid_at_high", "quote_precedes_probe", "insufficient_room"])
+def test_range_edge_probe_rejects_near_misses_before_consuming(measured_edge_probe, fault):
+    entry, quote, now = measured_edge_probe
+    bars = list(entry.history.bars)
+    probe = bars[-1]
+    invalid_quote = quote
+    if fault == "sloped_box":
+        bars[0] = replace(bars[0], low=10.12)
+    elif fault == "missed_edge":
+        probe = replace(probe, low=10.05)
+    elif fault == "outside_tolerance":
+        probe = replace(probe, low=9.99)
+    elif fault == "close_at_edge":
+        probe = replace(probe, close=10.04)
+    elif fault == "bid_at_high":
+        invalid_quote = replace(quote, bid=probe.high)
+    elif fault == "quote_precedes_probe":
+        invalid_quote = replace(quote, market_timestamp_utc=probe.timestamp + timedelta(seconds=59))
+    else:
+        invalid_quote = replace(quote, last=10.15, bid=10.14, ask=10.16)
+    bars[-1] = probe
+    rejected = replace(entry, history=replace(entry.history, bars=tuple(bars)))
+    runner = StrategyRunner()
+    assert _dispatch(runner, rejected, invalid_quote, now) == []
+    assert len(_dispatch(runner, entry, quote, now)) == 1

@@ -1705,7 +1705,8 @@ def test_joined_micro_keeps_ready_key_competition(reassessment,monkeypatch,tmp_p
     no_effects(h)
 
 
-def _install_variant_market(h,rows,current,*,pmh,early=None,completed_source=False,execution_history_minutes=5):
+def _install_variant_market(h,rows,current,*,pmh,early=None,completed_source=False,
+        execution_history_minutes=5,execution_last_start_seconds=20):
     end=h.life.clock.current.replace(second=0,microsecond=0)
     h.streams.clear();h.streams['1m']=_candles(rows,step_seconds=60,
         end=end-timedelta(minutes=1) if completed_source else end)
@@ -1722,7 +1723,7 @@ def _install_variant_market(h,rows,current,*,pmh,early=None,completed_source=Fal
     h.streams['5m']=_candles([early]*40+grouped,
         step_seconds=300,end=end-timedelta(minutes=4))
     h.streams['10s']=_closed_minutes_and_execution(h.streams['1m'] if completed_source else h.streams['1m'][:-1],current,
-        end=end-timedelta(seconds=10),source_minutes=execution_history_minutes)
+        end=end+timedelta(seconds=execution_last_start_seconds-30),source_minutes=execution_history_minutes)
     last=rows[-1][3];previous=9.4
     for row in h.rows.values():row.update(premarket_high=pmh,last_price=last,bid=last-.01,ask=last+.01,
         prev_close=previous,ref_close_rth=previous,reference_price=previous,
@@ -2549,9 +2550,15 @@ def measured_structure_joined(reassessment,monkeypatch,tmp_path,*,family='RANGE_
     if market_fault in {'touch_execution','low_volume'}:
         if market_fault=='touch_execution':current[-1]=(*current[-1][:3],entry,current[-1][4])
         else:current[-1]=(*current[-1][:4],1)
-        rows[-1]=(current[0][0],max(b[1] for b in current),min(b[2] for b in current),
-            current[-1][3],sum(b[4] for b in current))
-    _install_variant_market(h,rows,current,pmh=pmh,execution_history_minutes={'RANGE_BREAK':6,'ASCENDING_TRIANGLE':7,'PENNANT':5}[family])
+    # The first cycle warms news at :30 and the decision cycle starts at :41.
+    # Supply the completed :30–:40 breakout rather than the older :20–:30 bar.
+    if market_fault != 'missing_latest_execution':
+        current.insert(-1, current[-2])
+    rows[-1]=(current[0][0],max(b[1] for b in current),min(b[2] for b in current),
+        current[-1][3],sum(b[4] for b in current))
+    _install_variant_market(h,rows,current,pmh=pmh,
+        execution_history_minutes={'RANGE_BREAK':6,'ASCENDING_TRIANGLE':7,'PENNANT':5}[family],
+        execution_last_start_seconds=20 if market_fault=='missing_latest_execution' else 30)
     if market_fault=='future_source':
         h.streams['1m'][-1]=replace(h.streams['1m'][-1],timestamp=h.life.clock.current+timedelta(seconds=12))
     elif market_fault=='nan_source':h.streams['1m'][-3]=replace(h.streams['1m'][-3],low=float('nan'))
@@ -2609,7 +2616,7 @@ def test_native_measured_range_joined_full_registry_readonly(reassessment,monkey
 
 
 @pytest.mark.parametrize('market_fault',['touch_execution','low_volume','future_source','nan_source',
-    'incomplete_geometry','future_execution','nan_execution','forming_execution'])
+    'incomplete_geometry','future_execution','nan_execution','forming_execution','missing_latest_execution'])
 def test_native_range_joined_geometry_and_own_confirmation_rejections(reassessment,monkeypatch,
         tmp_path,capsys,market_fault):
     h=range_joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
@@ -2628,7 +2635,8 @@ def test_native_range_joined_geometry_and_own_confirmation_rejections(reassessme
         canonical=[r for p,_,r in h.range_triggers if p.get('canonical_result_index')==results.index(own)]
         reasons={'touch_execution':'awaiting_range_break','low_volume':'breakout_volume_confirmation_failed',
             'future_execution':'range_future_candle_data','nan_execution':'range_invalid_candle_data',
-            'forming_execution':'range_incomplete_execution_confirmation'}
+            'forming_execution':'range_incomplete_execution_confirmation',
+            'missing_latest_execution':'range_latest_completed_execution_bar_missing'}
         assert canonical and all(not r['trigger_ready_now'] and r['trigger_reason']==reasons[market_fault]
             for r in canonical)
     no_effects(h)
