@@ -98,11 +98,11 @@ class QualityBookStore:
         with closing(sqlite3.connect(self.path)) as db:
             return self._read(db)
 
-    def step(self, quotes, *, con_id, as_of, **controls):
-        if (type(con_id) is not int or con_id <= 0 or not isinstance(as_of,datetime)
+    def step(self, quotes, *, con_id=None, as_of, **controls):
+        if (con_id is not None and (type(con_id) is not int or con_id <= 0) or not isinstance(as_of,datetime)
                 or as_of.utcoffset() is None):
             raise ValueError('invalid portfolio receipt')
-        key = (con_id,as_of.astimezone(timezone.utc).isoformat())
+        key = (con_id or 0,as_of.astimezone(timezone.utc).isoformat())
         with closing(sqlite3.connect(self.path,timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             old = self._read(db)

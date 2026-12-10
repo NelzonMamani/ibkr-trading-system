@@ -172,3 +172,22 @@ def test_two_issuer_restart_lock_settlement_and_duplicate_orders(tmp_path):
         assert conn.execute("SELECT shares FROM p19_book_receipt ORDER BY assessed,contract").fetchall()==[(7,),(7,),(-2,),(-2,)]
     with pytest.raises(ValueError):
         QualityBookStore(db,initial_cash=999)
+
+
+def test_flat_open_mark_then_first_investment_and_fresh_held_marks(tmp_path):
+    from src.strategies.long_horizon_quality_compounder.quality_store import QualityBookStore
+    db=tmp_path/'flat.sqlite'
+    store=QualityBookStore(db,initial_cash=10000)
+    opening=T.replace(hour=14,minute=30)
+    marked=store.step({},as_of=opening)
+    assert marked.opening_equity==10000 and marked.campaigns==()
+    assert store.step({},as_of=opening)==marked
+    t=opening+timedelta(minutes=5)
+    invested=store.step({7:quote(t)},con_id=7,as_of=t,idea=idea(t))
+    assert invested.campaigns[0].shares==7
+    next_open=opening+timedelta(days=1)
+    with pytest.raises(ValueError):
+        store.step({7:quote(t)},as_of=next_open)
+    assert store.book()==invested
+    reviewed=store.step({7:quote(next_open,103,104)},as_of=next_open)
+    assert reviewed.opening_equity==invested.cash+7*103 and reviewed.campaigns==invested.campaigns

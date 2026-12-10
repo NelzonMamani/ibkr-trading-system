@@ -73,7 +73,7 @@ def _funded_payout(rows, buyback):
     return _compounds([r["dividends_paid"]/r["diluted_shares"] for r in rows], .05)
 
 
-_REQUIREMENTS = {
+REQUIREMENTS = {
     "INCREMENTAL_ROIC": ("invested_capital", "nopat"),
     "PRODUCTIVE_REINVESTMENT": ("invested_capital", "nopat", "capex", "depreciation", "noncash_working_capital"),
     "DURABLE_REVENUE_GROWTH": ("revenue",),
@@ -83,7 +83,7 @@ _REQUIREMENTS = {
     "FUNDED_SHARE_RETIREMENT": ("operating_cash_flow", "capex", "repurchases", "dividends_paid", "diluted_shares"),
     "COVERED_DIVIDEND_GROWTH": ("operating_cash_flow", "capex", "repurchases", "dividends_paid", "diluted_shares"),
 }
-METHODS = frozenset(_REQUIREMENTS)
+METHODS = frozenset(REQUIREMENTS)
 
 
 def detect(method, filings):
@@ -93,7 +93,7 @@ def detect(method, filings):
     for row in rows:
         if not isinstance(row, Mapping):
             return False
-        for key in _REQUIREMENTS[method]:
+        for key in REQUIREMENTS[method]:
             value = row.get(key)
             if type(value) not in (int, float) or not isfinite(value):
                 return False

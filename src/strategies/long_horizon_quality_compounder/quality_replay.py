@@ -7,6 +7,7 @@ from src.models.data_models import TradeIntent
 from src.strategies.common.intraday_replay import aware_time, positive_number
 from src.strategies.common.replay_fill_quote import displayed_shares, fresh_replay_quote
 from src.utils.time_utils import to_ny_time
+from .statement_exit import StatementThesis, statement_thesis_failed
 from .strategy import IssuerProfitabilityComparisonCandidate, compare_issuer_profitability
 
 
@@ -29,6 +30,8 @@ class QualityPosition:
     average_cost: float = 0
     sale_proceeds: float = 0  # net sale receipts are included in cash but reserved
     exit_reason: str | None = None
+    method: str | None = None
+    entry_accession: str | None = None
 
 
 def _entry_terms(idea, quote, as_of):
@@ -75,7 +78,8 @@ def open_quality(intent, quote, *, cash, max_risk, fee_per_share, as_of, max_wei
         return None
     decided, stamp = terms
     pos = QualityPosition(intent.symbol, quote.con_id, intent.setup_metadata['issuer_cik'], stamp, stamp, decided, cash, cash,
-                          max_weight, max_risk, fee_per_share, intent.stop_loss_price)
+                          max_weight, max_risk, fee_per_share, intent.stop_loss_price,
+                          method=intent.setup_metadata.get("method"), entry_accession=intent.setup_metadata.get("accession"))
     opened = _buy(pos, quote, pos.stop)
     return opened if opened.shares else None
 
@@ -115,6 +119,8 @@ def review_quality(position, quote, *, as_of, idea=None, thesis=None):
     if reason is None:
         if quote.bid <= position.stop:
             reason = 'STOP'
+        elif isinstance(thesis, StatementThesis) and statement_thesis_failed(position, thesis, stamp):
+            reason = 'METHOD_DETERIORATION'
         elif assess_quality_thesis(position, thesis, as_of=stamp):
             reason = 'FUNDAMENTAL_DETERIORATION'
     if reason:

@@ -23,12 +23,13 @@ class QualityBook:
     day_locked: bool = False
 
 
-def step_quality_book(book, quotes, *, con_id, as_of, idea=None, thesis=None,
+def step_quality_book(book, quotes, *, con_id=None, as_of, idea=None, thesis=None,
                       max_risk=100, fee_per_share=0, sale_settles_at=None):
     """Update one contract from a synchronized mark set. Establish each day at its open."""
     if (not isinstance(book, QualityBook) or type(book.cash) not in (int,float) or not isfinite(book.cash)
-            or book.cash < 0 or type(con_id) is not int or con_id<=0 or aware_time(as_of) is None
-            or not isinstance(as_of,datetime) or type(quotes) is not dict or con_id not in quotes
+            or book.cash < 0 or con_id is not None and (type(con_id) is not int or con_id<=0) or aware_time(as_of) is None
+            or not isinstance(as_of,datetime) or type(quotes) is not dict
+            or con_id is None and (idea is not None or thesis is not None)
             or not positive_number(max_risk) or type(fee_per_share) not in (int,float)
             or not isfinite(fee_per_share) or fee_per_share<0
             or sale_settles_at is not None and (not isinstance(sale_settles_at,datetime)
@@ -41,13 +42,14 @@ def step_quality_book(book, quotes, *, con_id, as_of, idea=None, thesis=None,
     old = states.get(con_id)
     if old and as_of <= old.last_quote_at:
         return book
-    if old is None and idea is None:
-        return book
-    for cid in set(held) | {con_id}:
+    mark_only = con_id is None or old is None and idea is None
+    for cid in set(held) | (set() if mark_only else {con_id}):
         symbol = states[cid].symbol if cid in states else getattr(idea,'symbol',None)
         if not fresh_replay_quote(quotes.get(cid), as_of, symbol, cid):
             raise ValueError('fresh quotes required for all held and affected equities')
     now = as_of.astimezone(NY)
+    if now.weekday() >= 5 or not time(9,30) <= now.time() < time(16):
+        raise ValueError('quality replay requires a modeled regular trading session')
     nav = book.cash + sum(p.shares*quotes[cid].bid for cid,p in held.items())
     if now.date() != book.day:
         if now.time().replace(second=0,microsecond=0) != time(9,30):
@@ -57,6 +59,9 @@ def step_quality_book(book, quotes, *, con_id, as_of, idea=None, thesis=None,
         opening, locked = book.opening_equity, book.day_locked
     locked = locked or nav <= opening * (1-.018)
     pending = tuple((due,value) for due,value in book.settlements if due is None or due>as_of)
+    if mark_only:
+        return replace(book,settlements=pending,last_execution=as_of,day=now.date(),
+                       opening_equity=opening,day_locked=locked)
     available = book.cash-sum(value for _,value in pending)
     q = quotes[con_id]
     fee = old.fee if old else fee_per_share

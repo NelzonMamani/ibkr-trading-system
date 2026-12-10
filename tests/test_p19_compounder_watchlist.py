@@ -94,3 +94,13 @@ def test_bad_fundamental_or_price_cannot_enter(compounder,fault):
                     for k,v in s.facts)) for s in row.statements))
     mode=RunMode[fault] if fault in ('PAPER','READ_ONLY','LIVE') else RunMode.SIM
     assert run(StrategyRunner(),row,q,now,mode)==[]
+
+
+def test_conflicting_contract_or_filing_blocks_double_interpretation(compounder):
+    row, quote, now = compounder
+    changed = replace(row, statements=tuple(replace(s,facts=tuple(
+        (k,v+1 if k=='total_assets' else v) for k,v in s.facts)) for s in row.statements))
+    result = StrategyRunner().process(strategy_key='long_horizon_quality_compounder',
+        watchlist=[row,changed],snapshots={row.symbol:quote},mode=RunMode.SIM,session_label='RTH',
+        session_phase='RTH_OPEN',timestamp_utc=now.isoformat())
+    assert result == []

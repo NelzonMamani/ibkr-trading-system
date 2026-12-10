@@ -198,13 +198,25 @@ class LongHorizonQualityCompounderStrategy(BaseStrategy):
             if window is None:
                 return []
             eligible = []
+            evidence = {}
+            conflicts = set()
             for entry in measured:
                 try:
                     signal = compounder_signal(entry, snapshots.get(entry.symbol), window, now)
+                    if signal:
+                        cid = signal.setup_metadata['con_id']
+                        binding = (entry.issuer_cik, entry.symbol, entry.ordinary_shares_per_unit)
+                        observed = evidence.setdefault(cid, {})
+                        if observed.setdefault('binding', binding) != binding:
+                            conflicts.add(cid)
+                        for filing in entry.statements:
+                            if filing.known_at <= now:
+                                facts = tuple(sorted(filing.facts))
+                                if observed.setdefault(filing.accession, facts) != facts:
+                                    conflicts.add(cid)
+                        eligible.append(signal)
                 except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, IndexError):
-                    signal = None
-                if signal:
-                    eligible.append(signal)
+                    continue
             previous = getattr(self, '_quality_session', '')
             if window.target_session < previous:
                 return []
@@ -214,7 +226,7 @@ class LongHorizonQualityCompounderStrategy(BaseStrategy):
             accepted = []
             for signal in sorted(eligible, key=lambda idea: idea.decision_id):
                 con_id = signal.setup_metadata['con_id']
-                if con_id not in self._quality_seen:
+                if con_id not in conflicts and con_id not in self._quality_seen:
                     self._quality_seen.add(con_id)
                     accepted.append(signal)
             return accepted
