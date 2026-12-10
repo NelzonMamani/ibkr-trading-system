@@ -137,6 +137,9 @@ def build_scanner_facts(
                 errors.append("UNVERIFIED_QUOTE_SECURITY")
             elif candidate_id != snapshot_id:
                 errors.append("FOREIGN_QUOTE_SECURITY")
+        if (type(snapshot.snapshot_complete) is not bool
+                or (snapshot.snapshot_complete and snapshot.snapshot_completed_at_utc is None)):
+            errors.append("UNVERIFIED_SNAPSHOT_COMPLETION")
         if _valid_quality_flags(snapshot.data_quality_flags):
             evidence = snapshot_quote_evidence(snapshot)
         else:
