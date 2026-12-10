@@ -907,6 +907,7 @@ def test_paper_launcher_reports_only_current_durable_shutdown(tmp_path, monkeypa
     ("boolean_epoch", "HISTORICAL_PROBE_UNVERIFIED"),
     ("float_contract", "HISTORICAL_PROBE_UNVERIFIED"),
     ("impossible_date", "HISTORICAL_COMPARISON_DATE"),
+    ("trade_after_volume_receipt", "WATCHLIST_COMPARISON_MISMATCH"),
     ("duplicate_contract", "CALIBRATION_FORMAT"),
     ("nested_json", "CALIBRATION_FORMAT"),
     ("missing_symbol", "WATCHLIST_COMPARISON_MISMATCH"),
@@ -930,6 +931,8 @@ def test_offline_preflight_refuses_ambiguous_volume_witness(tmp_path, monkeypatc
     elif fault == "impossible_date":
         record["comparison"]["historical_bar_date"] = "20261100"
         history["bars"][0][0] = "20261100"
+    elif fault == "trade_after_volume_receipt":
+        watchlist["market_timestamp_utc"] = "2026-11-25T11:00:00+00:00"
     elif fault == "missing_symbol":
         del watchlist["symbol"]
     elif fault == "blank_symbol":
