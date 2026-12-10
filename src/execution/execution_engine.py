@@ -5805,7 +5805,7 @@ class ExecutionEngine:
         external_inventory = release.external_inventory
 
         def read_managed_positions():
-            revision = release.position_revision if external_inventory is not None else None
+            revision = release.position_revision
             observed = read_positions()
             if external_inventory is None:
                 return observed, True, revision

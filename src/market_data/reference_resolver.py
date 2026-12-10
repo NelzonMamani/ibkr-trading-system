@@ -217,11 +217,13 @@ class PersistentReferenceCache:
             if not old:
                 self.put(("premarket:"+identity.key,), deepcopy(record))
             return deepcopy(record)
-        if matching_identity and old.get("source_identity"):
+        contract_fields = ("symbol", "con_id", "sec_type", "currency", "primary_exchange", "local_symbol", "trading_class")
+        retained_source = old.get("source_identity") or {}
+        if matching_identity:
             source = asdict(source_identity)
-            if any(old["source_identity"].get(k) and source.get(k)
-                    and old["source_identity"][k] != source[k]
-                    for k in ("symbol","con_id","sec_type","currency","primary_exchange","local_symbol","trading_class")):
+            if any(retained_source.get(k) and source.get(k)
+                    and retained_source[k] != source[k]
+                    for k in contract_fields):
                 record.update(status="CONFLICTED", reason="PRE_REFERENCE_RETAINED_CONTRACT_CONFLICT")
                 self.put(("premarket:"+identity.key,),deepcopy(record))
                 return deepcopy(record)
@@ -245,7 +247,10 @@ class PersistentReferenceCache:
             incoming_stamps = set()
             new_coverage = False
             if usable:
-                record["source_identity"] = asdict(source_identity)
+                for field in contract_fields:
+                    if retained_source.get(field):
+                        source[field] = retained_source[field]
+                record["source_identity"] = source
                 record["request_id"] = history.request_id
                 for bar in history:
                     raw = getattr(bar, "timestamp", None) or getattr(bar, "date", None)
@@ -291,6 +296,9 @@ class PersistentReferenceCache:
                     record.update(status="CONFLICTED", reason="PRE_REFERENCE_RETAINED_MEASUREMENT_CONFLICT")
                     self.put(("premarket:"+identity.key,),deepcopy(record))
                     return deepcopy(record)
+                if usable and any(source.get(k) and not retained_source.get(k) for k in contract_fields):
+                    old = {**old, "source_identity": source}
+                    self.put(("premarket:"+identity.key,), deepcopy(old))
                 return deepcopy(old)
             self.put(("premarket:"+identity.key,), deepcopy(record))
             return deepcopy(record)

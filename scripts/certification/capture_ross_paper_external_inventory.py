@@ -50,11 +50,14 @@ def _account_report(observer, account, summary, capital, started, completed):
     else:
         cash_state = "POSITIVE"
 
-    return {
+    report = {
         "status": "PAPER_ACCOUNT_READ_ONLY", "observed_at_utc": completed.isoformat(),
         "positions": summary["positions"], "open_orders": summary["working_orders"],
         "settled_usd_state": cash_state, "blocked_checks": blockers, "paper_ready": False,
     }
+    if cash_state == "NONPOSITIVE" and capital.currency_evidence.projected_positive_date is not None:
+        report["projected_positive_usd_date"] = capital.currency_evidence.projected_positive_date.isoformat()
+    return report
 
 
 def _observe(observer, expected_account, *, account_only=False):
