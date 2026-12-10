@@ -25,6 +25,7 @@ from src.strategies.common.intraday_replay import (
 )
 from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbols
 from src.strategies.cross_sectional_relative_strength_rotation.strategy_policy_v2 import POLICY_V2
+from .rotation_research import RotationRequest, measure_rotation
 
 
 _LEADER = "SF_RELATIVE_STRENGTH_LEADER"
@@ -47,6 +48,7 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
     def __init__(self) -> None:
         self._replay_session: str | None = None
         self._replay_entered = False
+        self.last_rotation_selection = None
         self._replay_rank_inputs: dict[int, tuple[str, tuple[float, ...]]] | None = None
 
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
@@ -68,7 +70,13 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
         return statistics.fmean(returns) / (statistics.pstdev(returns) + 1e-6)
 
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
+        self.last_rotation_selection = None
         if mode != RunMode.SIM:
+            return []
+        requests = [item for item in watchlist if isinstance(item, RotationRequest)]
+        if requests:
+            if len(watchlist) == len(requests) == 1 and session_label in ("RTH", "RTH_OPEN"):
+                self.last_rotation_selection = measure_rotation(requests[0], aware_time(timestamp_utc))
             return []
         if any(isinstance(entry, IntradayReplayCandidate) for entry in watchlist):
             return self._evaluate_replay(watchlist, snapshots, session_label, timestamp_utc)
