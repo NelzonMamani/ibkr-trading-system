@@ -9,6 +9,7 @@ from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs
 from src.strategies.ross_momentum.patterns.pattern_types import Direction, PatternFamily, PatternResult
 from src.strategies.strategy_contracts import SessionContext
 from src.strategies.ross_momentum.strategy_policy import ORB_DESCRIPTIVE_OBJECTIVE
+from src.utils.time_utils import to_ny_time
 
 _ORB_RANGE_LOCK: dict[tuple[str, str], tuple[float, float]] = {}
 
@@ -32,8 +33,7 @@ def _is_opening_window_candle(candle) -> bool:
     ts = getattr(candle, "timestamp", None)
     if not isinstance(ts, datetime):
         return False
-    ts_utc = ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-    return time(14, 30) <= ts_utc.time() <= time(14, 34)
+    return time(9, 30) <= to_ny_time(ts).time() <= time(9, 34)
 
 
 def _resolve_orb_levels(inputs: PatternInputs) -> tuple[float | None, float | None, str | None]:

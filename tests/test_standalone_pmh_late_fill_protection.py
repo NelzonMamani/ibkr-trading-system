@@ -1,7 +1,7 @@
 """Joined native PMH callback investigation. No production changes or real I/O."""
 from copy import deepcopy
 from contextlib import contextmanager
-from datetime import timedelta, timezone
+from datetime import time, timedelta, timezone
 from types import SimpleNamespace as NS
 
 import pytest
@@ -806,6 +806,7 @@ def late_orb(reassessment,monkeypatch,tmp_path,*,market_fault='none'):
 
 def acknowledge_orb(h,capsys):
     from src.strategies.ross_momentum.patterns.pattern_registry import RossPatternRegistry
+    from src.utils.time_utils import to_ny_time
     request=acknowledge_selected(h,capsys,family='OPENING_RANGE_BREAKOUT',entry=10.3,
         stop=9.95,invalidation=9.95,triggers=h.orb_triggers,pattern_id='P_ORB')
     intent,received,decision=h.evaluated[0]
@@ -814,7 +815,7 @@ def acknowledge_orb(h,capsys):
     assert index>0 and len(h.strategy._pattern_registry.patterns)==33
     assert [p.pattern_id for p in h.strategy._pattern_registry.patterns]==[
         p.pattern_id for p in RossPatternRegistry().patterns]
-    opening=[b for b in source.candles if b.timestamp.hour==14 and 30<=b.timestamp.minute<=34]
+    opening=[b for b in source.candles if time(9,30)<=to_ny_time(b.timestamp).time()<time(9,35)]
     assert len(opening)==5 and source.primary_timeframe=='1m'
     assert all(b.timestamp+timedelta(minutes=1)<=source.observed_at_utc for b in opening)
     assert (max(b.high for b in opening),min(b.low for b in opening))==(10.3,9.95)
