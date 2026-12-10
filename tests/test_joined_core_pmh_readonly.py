@@ -35,6 +35,7 @@ def raw_fixture_quote(h, snapshot, symbol):
         market_data_type_confirmed=snapshot.market_data_type_confirmed,
         timestamp_source=snapshot.timestamp_source,received_at_utc=stamp.isoformat(),
         snapshot_complete=snapshot.snapshot_complete,request_id=snapshot.request_id,
+        con_id=snapshot.con_id,
         market_data_type_confirmation_source=snapshot.market_data_type_confirmation_source,
         field_availability={name:value is not None for name,value in fields.items()}|{'close':close is not None})
 
@@ -1276,9 +1277,9 @@ def test_joined_orb_existing_gates_still_block(reassessment,monkeypatch,tmp_path
 
 
 def hod_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=False,
-               market_fault='none',position_case='complete_empty',runtime_options=None):
+               market_fault='none',position_case='complete_empty',runtime_options=None,clock_time=(14,10,30)):
     h=pmh_joined(reassessment,monkeypatch,tmp_path,news_fault=news_fault,peer=peer,
-        position_case=position_case,clock_time=(14,10,30),runtime_options=runtime_options)
+        position_case=position_case,clock_time=clock_time,runtime_options=runtime_options)
     rows=[(10.2,10.25,10.18,10.22,900)]*44+[
         (10.23,10.29,10.21,10.27,900),(10.27,10.30,10.20,10.28,900),
         (10.28,10.30,10.22,10.29,900),(10.29,10.30,10.23,10.28,900),
@@ -1515,6 +1516,68 @@ def test_joined_hod_reference_requires_qualified_candidate_history(reassessment,
     assert not hod.detected and hod.rejection_reason=='invalid_hod_source'
     assert not h.hod_triggers
     assert not [i for batch in h.batches for i in batch if i.setup_family_id=='HOD_BREAK']
+    no_effects(h)
+
+
+def test_joined_manual_only_hod_uses_qualified_snapshot_identity(reassessment,monkeypatch,tmp_path,capsys):
+    from src.core import orchestrator
+    from src.market_data.float_provider import FloatProvider
+    from src.strategies.ross_momentum.patterns.pattern_trace import build_runtime_pattern_inputs
+    from test_pr1082_rth_watchlist_continuity import _acquire_scan_payload, _payload
+
+    h=hod_joined(reassessment,monkeypatch,tmp_path,news_fault='missing',clock_time=(13,55,30),
+        runtime_options={'config_overrides':{'MANUAL_FOCUS_ENABLED':True}})
+    manual_config=tmp_path/'manual-focus.json'
+    manual_config.write_text('{"enabled":true,"manual_focus":["JPM"]}',encoding='utf-8')
+    monkeypatch.setattr(orchestrator,'MANUAL_FOCUS_PATH',manual_config)
+
+    def empty_scan(**kwargs):
+        h.scans.append(kwargs)
+        return _acquire_scan_payload(_payload([],focus=[]))
+
+    monkeypatch.setattr(orchestrator,'run_scanner_cycle',empty_scan)
+    monkeypatch.setattr(FloatProvider,'provider_yahoo',lambda self,symbol:(12_000_000,None))
+    snapshot=replace(_snapshot(symbol='JPM'),last=10.34,bid=10.33,ask=10.35,con_id=123)
+    h.core.market_data_snapshot_manager=NS(batch_snapshots=lambda symbols:fixture_quote_batch(h,snapshot,symbols))
+    received=[]
+    process=h.core.strategy_runner.process
+
+    def observe(**kwargs):
+        received.extend((row,kwargs['snapshots'][row.symbol]) for row in kwargs['watchlist'])
+        return process(**kwargs)
+
+    monkeypatch.setattr(h.core.strategy_runner,'process',observe)
+    out=cycles(h,capsys)
+    assert '[FINAL_EVAL][MANUAL_ONLY]' in out
+    assert received and all(row.watchlist_source=='MANUAL_FOCUS' and row.con_id is None
+        for row,_ in received),out
+    assert h.registry_batches,out
+    source,results=h.registry_batches[-1]
+    hod=next(r for r in results if r.setup_id=='P_HOD_BREAK')
+    assert source.levels.established_rth_hod==10.30
+    assert source.levels.opening_range_candles==() and source.levels.opening_range_con_id is None
+    assert source.levels.premarket_reference['reason']=='PRE_REFERENCE_IDENTITY_OR_CLOCK_MISSING'
+    assert hod.detected and hod.trigger_level==10.30
+    assert h.evaluated and all(intent.setup_family_id=='HOD_BREAK' and decision.reason_code=='LIVE_READ_ONLY_BLOCK'
+        for intent,_,decision in h.evaluated),out
+
+    # Normal Core's quote checks also reject invalid snapshots. Exercise the
+    # reference builder directly to ensure the fallback itself cannot take them.
+    row,quote=received[-1]
+    faults={
+        'explicit_row_contract':(replace(row,con_id=456),quote),
+        'explicit_row_alias':({**vars(row),'conId':456},quote),
+        'nonmanual_row':(replace(row,watchlist_source='SCANNER',promotion_reason=None),quote),
+        'wrong_quote_contract':(row,replace(quote,con_id=456)),
+        'missing_quote_contract':(row,replace(quote,con_id=None)),
+        'foreign_quote_symbol':(row,replace(quote,symbol='OTHER')),
+        'simulated_quote':(row,replace(quote,source='SIM')),
+        'stale_quote':(row,replace(quote,market_timestamp_utc=quote.market_timestamp_utc-timedelta(minutes=1))),
+    }
+    for fault,(invalid_row,invalid_quote) in faults.items():
+        unbound,_=build_runtime_pattern_inputs(symbol='JPM',row=invalid_row,snapshot=invalid_quote,
+            session_label=source.session_label,session_phase=source.session_phase)
+        assert unbound is not None and unbound.levels.established_rth_hod is None,fault
     no_effects(h)
 
 
