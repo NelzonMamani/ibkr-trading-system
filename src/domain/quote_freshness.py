@@ -95,6 +95,17 @@ def confirmed_live_snapshot_feed(snapshot: MarketSnapshot) -> bool:
     )
 
 
+def snapshot_completion_consistent(complete, *, snapshot_end, reason, broker_errors) -> bool:
+    """Reject explicit contradictions and keep omitted legacy completion metadata."""
+    if type(complete) is not bool or type(broker_errors) is not list or broker_errors:
+        return False
+    if reason == 'NOT_REQUESTED':
+        return complete or snapshot_end is None
+    if reason == 'snapshot_end':
+        return complete and snapshot_end is not None
+    return reason == 'required_fields' and not complete and snapshot_end is None
+
+
 def snapshot_end_precedes_price(
         snapshot_end: datetime | None, market_time: datetime, price_receipts: Iterable[datetime],
 ) -> bool:

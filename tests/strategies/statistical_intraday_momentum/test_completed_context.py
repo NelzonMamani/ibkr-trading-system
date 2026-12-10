@@ -182,6 +182,16 @@ def test_completed_quote_requires_a_coherent_request_interval(facts, fault):
         build(facts, quote=replace(quote, **changes[fault]))
 
 
+@pytest.mark.parametrize("changes", [
+    pytest.param({"snapshot_completed_at_utc": None}, id="missing-end"),
+    pytest.param({"completion_reason": "timeout"}, id="reported-timeout"),
+    pytest.param({"broker_errors": [{"code": 10197}]}, id="broker-error"),
+])
+def test_completed_context_rejects_an_unverified_snapshot_completion(facts, changes):
+    with pytest.raises(CompletedContextError, match="QUOTE_UNVERIFIED"):
+        build(facts, quote=replace(facts.quote, **changes))
+
+
 @pytest.mark.parametrize('fault', ['unknown_spec', 'custom_size', 'midpoint', 'format1', 'streaming',
     'missing_end', 'missing_request', 'foreign', 'wrong_symbol', 'missing_identity', 'quote_foreign',
     'reference_foreign', 'reference_old', 'reference_degraded', 'naive', 'bool_price', 'nan',

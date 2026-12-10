@@ -36,6 +36,7 @@ class PaperEntryFeeCeiling:
     max_limit_price: Decimal
     max_fee: Decimal
     valid_until_utc: datetime
+    receipt_sha256: str
 
     @classmethod
     def load(cls, path, *, expected_account, now):
@@ -49,8 +50,11 @@ class PaperEntryFeeCeiling:
             return result
 
         try:
-            with Path(path).open(encoding="utf-8-sig") as receipt:
-                raw = receipt.read(16_385)
+            with Path(path).open("rb") as receipt:
+                # Preserve the character limit while attesting the same bytes
+                # that are decoded, including any UTF-8 BOM or CRLF endings.
+                receipt_bytes = receipt.read(16_385 * 4)
+            raw = receipt_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
             if len(raw) > 16_384:
                 raise ValueError
             fields = json.loads(raw, object_pairs_hook=unique_object)
@@ -85,7 +89,7 @@ class PaperEntryFeeCeiling:
             raise RuntimeError("PAPER_RELEASE_ENTRY_COST_AUTHORITY_WRONG_ACCOUNT")
         if now >= valid_until:
             raise RuntimeError("PAPER_RELEASE_ENTRY_COST_AUTHORITY_EXPIRED")
-        return cls(expected_account, price, fee, valid_until)
+        return cls(expected_account, price, fee, valid_until, hashlib.sha256(receipt_bytes).hexdigest())
 
     def require_rth_close(self, session_close: datetime) -> None:
         if self.valid_until_utc <= session_close:

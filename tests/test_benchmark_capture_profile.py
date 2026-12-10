@@ -42,7 +42,8 @@ OPEN = NOW.replace(minute=30, second=0)
 class Clock(datetime):
     @classmethod
     def now(cls, tz=None):
-        return NOW if tz is None else NOW.astimezone(tz)
+        now = NOW if tz is None else NOW.astimezone(tz)
+        return cls.fromisoformat(now.isoformat())
 
 
 @contextmanager
@@ -398,6 +399,7 @@ def test_actual_capture_owners_preserve_exact_source_and_measurement(component, 
         assert raw['assessed_at']=={'datetime':NOW.isoformat(),'fold':0}
         assert raw['quote_original_diagnostics']['attempts'][0]['label']=='primary'
         assert raw["quote"]["completion_reason"] == "snapshot_end"
+        assert raw["quote"]["snapshot_completed_at_utc"] == NOW.isoformat()
         assert raw['opening_history']['source_bar_count']==20
         report=json.loads((component.private/(symbol+'-offline-report.json')).read_bytes())
         assert report['classification']=='MARKET_UNVERIFIED' and not report['approved_dataset']

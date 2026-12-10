@@ -15,7 +15,12 @@ from src.regime.contracts import RegimeSnapshot
 from src.scanner.result_models import CandidateMetrics
 from src.market_data.session_pct_change import normalize_session_label, resolve_market_session_context
 from src.config.config_resolver import get_config
-from src.domain.quote_freshness import confirmed_live_snapshot_feed, evidence_rejection, snapshot_quote_evidence
+from src.domain.quote_freshness import (
+    confirmed_live_snapshot_feed,
+    evidence_rejection,
+    snapshot_completion_consistent,
+    snapshot_quote_evidence,
+)
 from src.strategies.mean_reversion.mean_reversion_strategy_policy import (
     MarketRegimeFacts,
     PolicyDecision,
@@ -137,8 +142,10 @@ def build_scanner_facts(
                 errors.append("UNVERIFIED_QUOTE_SECURITY")
             elif candidate_id != snapshot_id:
                 errors.append("FOREIGN_QUOTE_SECURITY")
-        if (type(snapshot.snapshot_complete) is not bool
-                or (snapshot.snapshot_complete and snapshot.snapshot_completed_at_utc is None)):
+        if ((snapshot.snapshot_complete is True and snapshot.snapshot_completed_at_utc is None)
+                or not snapshot_completion_consistent(
+                    snapshot.snapshot_complete, snapshot_end=snapshot.snapshot_completed_at_utc,
+                    reason=snapshot.completion_reason, broker_errors=snapshot.broker_errors)):
             errors.append("UNVERIFIED_SNAPSHOT_COMPLETION")
         market_types = (snapshot.market_data_type, snapshot.returned_market_data_type)
         confirmation = snapshot.market_data_type_confirmed

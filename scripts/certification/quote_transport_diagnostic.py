@@ -213,6 +213,7 @@ def acquire(client, put, *, put_private=None, requested_type="DELAYED", volume_s
         return _acquire_live_volume_stream(client, put, put_private, volume_symbol)
     from ibapi.scanner import ScannerSubscription
     from src.core.acquisition import acquisition_deadline, checkpoint, wait_event
+    from src.domain.quote_freshness import snapshot_acquisition_rejection
     from src.ibkr.market_data_client import _returned_market_data_type, _resolve_snapshot_timestamp
     from src.config.config_resolver import get_config
     subscription = ScannerSubscription()
@@ -311,6 +312,10 @@ def acquire(client, put, *, put_private=None, requested_type="DELAYED", volume_s
                         volume_sample = client.snapshot_volume_evidence(t)
                         rejection = native_stock_volume_rejection(
                             volume_sample, now=now if retry_stale_snapshot else None)
+                        if rejection is None and snapshot_acquisition_rejection(
+                                volume_sample.get("received_at_utc"),
+                                volume_sample.get("market_timestamp_utc"), now=now):
+                            rejection = "ROSS_VOLUME_STALE_OR_UNTIMED"
                         scope = None
                         if volume_sample and volume_sample.get("request_id") == req and (
                                 volume_sample.get("con_id"), volume_sample.get("symbol"),

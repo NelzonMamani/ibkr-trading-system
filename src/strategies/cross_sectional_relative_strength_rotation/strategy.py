@@ -144,6 +144,7 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
             symbol = replay.symbol.strip().upper()
             if (not isinstance(row, CandidateMetrics) or not replay.symbol or type(row.con_id) is not int
                     or row.con_id not in declared or row.con_id in contract_ids or symbol in symbols
+                    or row.data_quality_ok is not True or row.data_quality_flags or row.data_integrity_flags
                     or type(replay.cohort_contract_ids) is not frozenset or replay.cohort_contract_ids != declared):
                 return None
             history = replay.daily_history

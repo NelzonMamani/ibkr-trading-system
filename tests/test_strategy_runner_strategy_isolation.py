@@ -412,6 +412,28 @@ def test_p02_runner_requires_coherent_matching_snapshot_receipts(fault, capsys):
         assert "QUOTE_EVIDENCE_BLOCKED:QUOTE_ACQUISITION_CLOCK_CONFLICT" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("changes", [
+    pytest.param({"snapshot_completed_at_utc": "2026-11-13T16:30:00+00:00"}, id="unclaimed-end"),
+    pytest.param({"completion_reason": "timeout"}, id="snapshot-timeout"),
+    pytest.param({"broker_errors": [{"code": 10197}]}, id="broker-error"),
+])
+def test_p02_runner_refuses_explicit_snapshot_completion_conflicts(changes, capsys):
+    configure("statistical_intraday_momentum")
+    assessed = datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc)
+    snapshot = MarketSnapshot(
+        symbol="TEST", con_id=42, last=110., bid=109.99, ask=110.01,
+        asof_utc=assessed, market_timestamp_utc=assessed, timestamp_source="LAST_TRADE", **changes,
+    )
+    intents = StrategyRunner().process(
+        strategy_key="statistical_intraday_momentum",
+        watchlist=[eligible_candidate(con_id=42), eligible_candidate(symbol="NEXT")],
+        snapshots={"TEST": snapshot}, session_label="RTH", timestamp_utc=assessed.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["NEXT"]
+    assert "UNVERIFIED_SNAPSHOT_COMPLETION" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("row_type", [dict, SimpleNamespace])
 @pytest.mark.parametrize("flags", [["MD_STALE"], ["QUOTE_UNAVAILABLE"], True, ["MD_STALE", []]])
 def test_p02_runner_retains_scanner_quote_integrity_refusal(row_type, flags, capsys):

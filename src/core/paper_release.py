@@ -145,6 +145,8 @@ class PaperRelease:
             raise RuntimeError("PAPER_RELEASE_EXPECTED_ACCOUNT_REQUIRED")
         fee_ceiling = PaperEntryFeeCeiling.load(
             os.environ.get("ROSS_PAPER_ENTRY_FEE_CEILING_PATH"), expected_account=account, now=datetime.now(timezone.utc))
+        if fee_ceiling.receipt_sha256 != os.environ.get("ROSS_PAPER_ENTRY_FEE_CEILING_SHA256"):
+            raise RuntimeError("PAPER_RELEASE_ENTRY_COST_AUTHORITY_CHANGED")
         external_inventory = ExternalPaperInventory.load(
             os.environ.get("ROSS_PAPER_EXTERNAL_INVENTORY_PATH"), expected_account=account)
         return cls(account, entry_fee_ceiling=fee_ceiling, external_inventory=external_inventory)
