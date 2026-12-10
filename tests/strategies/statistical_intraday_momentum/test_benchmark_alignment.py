@@ -8,7 +8,7 @@ import pytest
 from src.config import config_resolver as cfg
 from src.strategies.statistical_intraday_momentum.signal_engine.features import (
     BENCHMARK_COMPANION_INPUT_SCHEMA, CompletedContextError, build_benchmark_completed_context,
-    offline_benchmark_alignment,
+    offline_atr_report, offline_benchmark_alignment,
 )
 from test_benchmark_volume_companion_context import benchmark_facts
 from test_completed_context import (
@@ -115,6 +115,21 @@ def test_p02_offline_alignment_cannot_substitute_benchmark_bytes(benchmark_input
     spy, qqq = benchmark_input("SPY", 123), benchmark_input("QQQ", 456)
     with pytest.raises(CompletedContextError, match="OFFLINE_HASH_CONFLICT"):
         offline_benchmark_alignment(spy, qqq, spy_sha256="0" * 64, qqq_sha256=hashlib.sha256(qqq).hexdigest())
+
+
+def test_p02_offline_alignment_requires_the_committed_reports_to_reproduce(benchmark_input):
+    spy, qqq = benchmark_input("SPY", 123), benchmark_input("QQQ", 456)
+    spy_hash, qqq_hash = (hashlib.sha256(raw).hexdigest() for raw in (spy, qqq))
+    expected_reports = {
+        symbol: hashlib.sha256(offline_atr_report(raw, expected_sha256=digest)).hexdigest()
+        for symbol, raw, digest in (("SPY", spy, spy_hash), ("QQQ", qqq, qqq_hash))
+    }
+    kwargs = {"spy_sha256": spy_hash, "qqq_sha256": qqq_hash, "expected_report_sha256": expected_reports}
+    assert json.loads(offline_benchmark_alignment(spy, qqq, **kwargs)) == _align(spy, qqq)
+
+    expected_reports["QQQ"] = expected_reports["SPY"]
+    with pytest.raises(CompletedContextError, match="BENCHMARK_ALIGNMENT_REPORT_CONFLICT"):
+        offline_benchmark_alignment(spy, qqq, **kwargs)
 
 
 @pytest.mark.parametrize("later_spy_id, later_qqq_id, aligned", [

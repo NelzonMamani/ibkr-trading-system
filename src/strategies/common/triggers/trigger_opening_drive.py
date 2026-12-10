@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 
 
@@ -13,9 +15,10 @@ def _safe_float(value):
 
 
 def evaluate_opening_drive_trigger(pattern_result, inputs):
+    pattern = pattern_result or {}
     candles = list((inputs or {}).get("candles") or [])
-    trigger_level = _safe_float((pattern_result or {}).get("trigger_level"))
-    stop_level = _safe_float((pattern_result or {}).get("invalidation_level") or (pattern_result or {}).get("stop_level"))
+    trigger_level = _safe_float(pattern.get("trigger_level"))
+    stop_level = _safe_float(pattern.get("invalidation_level") or pattern.get("stop_level"))
 
     if trigger_level is None:
         payload = {
@@ -42,17 +45,32 @@ def evaluate_opening_drive_trigger(pattern_result, inputs):
         print(f"[TRIGGER][OPENING_DRIVE] fired=False reason={payload['trigger_reason']}")
         return payload
 
-    stream = (pattern_result or {}).get("execution_stream")
-    if isinstance(stream, dict):
+    last = candles[-1]
+    stream = pattern.get("execution_stream")
+    canonical = pattern.get("source") == "canonical_pattern_result"
+    if canonical or isinstance(stream, dict):
         rejection = abcd_candle_rejection(candles,
-            observed_at_utc=stream.get("observed_at_utc"), require_clock=True)
+            observed_at_utc=stream.get("observed_at_utc") if isinstance(stream, dict) else None,
+            require_clock=True)
+        if not rejection and canonical:
+            metadata = pattern.get("setup_metadata")
+            stamp = metadata.get("structure_completed_at") if isinstance(metadata, dict) else None
+            try:
+                completed_at = datetime.fromisoformat(stamp)
+            except (TypeError, ValueError):
+                completed_at = None
+            start = last["timestamp"] if isinstance(last, dict) else last.timestamp
+            if completed_at is None or completed_at.utcoffset() is None:
+                rejection = "structure_completion_missing"
+            elif start < completed_at:
+                # The native touch may occur intrabar after the source bar closes.
+                rejection = "execution_precedes_completed_structure"
         if rejection:
             return {"trigger_type": "XL_OPENING_DRIVE_BREAK", "trigger_state": "BLOCKED",
                 "trigger_ready_now": False, "trigger_reason": "opening_drive_" + rejection.lower(),
                 "trigger_price_reference": trigger_level, "invalidation_price_reference": stop_level,
                 "trigger_quality_flags": ["BLOCKED"]}
 
-    last = candles[-1]
     last_high = _safe_float(last.get("high") if isinstance(last, dict) else getattr(last, "high", None))
     last_close = _safe_float(last.get("close") if isinstance(last, dict) else getattr(last, "close", None))
     if last_high is None and last_close is None:

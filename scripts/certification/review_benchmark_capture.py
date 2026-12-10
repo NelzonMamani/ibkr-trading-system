@@ -1,7 +1,9 @@
-"""Verify benchmark metadata and, locally, the retained file commitments."""
+"""Verify benchmark metadata, optionally replaying the locally retained benchmark inputs."""
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import math
 import re
@@ -50,10 +52,11 @@ def _commitment(value, *, limit=_CAPTURE_LIMIT):
     return value
 
 
-def _match_retained_files(directory, commitments):
+def _match_retained_files(directory, commitments, *, retain=()):
     _require(directory.is_dir() and not directory.is_symlink(), "PRIVATE_CAPTURE_DIR_UNVERIFIED")
     _require(sum(item["bytes"] for item in commitments.values()) <= _CAPTURE_LIMIT,
              "PRIVATE_CAPTURE_SIZE_INVALID")
+    retained = {}
     for name, commitment in commitments.items():
         path = directory / name
         _require(path.is_file() and not path.is_symlink(), "PRIVATE_CAPTURE_FILE_UNVERIFIED")
@@ -65,6 +68,43 @@ def _match_retained_files(directory, commitments):
             raise BenchmarkReviewRefused("PRIVATE_CAPTURE_FILE_UNVERIFIED") from None
         _require(len(data) == commitment["bytes"] and hashlib.sha256(data).hexdigest() == commitment["sha256"],
                  "PRIVATE_CAPTURE_COMMITMENT_MISMATCH")
+        if name in retain:
+            retained[name] = data
+    return retained
+
+
+def _review_alignment(retained, rows):
+    from src.config.config_resolver import ConfigResolutionError
+    from src.strategies.statistical_intraday_momentum.signal_engine.features import (
+        CompletedContextError, offline_benchmark_alignment,
+    )
+
+    spy, qqq = rows
+    try:
+        aligned = offline_benchmark_alignment(
+            retained["SPY-offline-input.json"], retained["QQQ-offline-input.json"],
+            spy_sha256=spy["input"]["sha256"], qqq_sha256=qqq["input"]["sha256"],
+            expected_report_sha256={row["symbol"]: row["report"]["sha256"] for row in rows},
+        )
+    except ConfigResolutionError:
+        raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_CONFIGURATION_UNVERIFIED") from None
+    except CompletedContextError as exc:
+        if str(exc) == "BENCHMARK_ALIGNMENT_REPORT_CONFLICT":
+            raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_REPORT_CONFLICT") from None
+        raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_REPLAY_REFUSED") from None
+    report = json.loads(aligned)
+    _require(report["classification"] == "MARKET_UNVERIFIED" and len(report["sessions"]) == 1,
+             "PRIVATE_ALIGNMENT_COHORT_CONFLICT")
+    session = report["sessions"][0]
+    count = len(session["minute_starts_utc"])
+    _require(all(count + session["members"][row["symbol"]]["excluded_later_minutes"] == row["completed_1m"]
+                 for row in rows), "PRIVATE_ALIGNMENT_COVERAGE_CONFLICT")
+    return {
+        "status": "P02_PRIVATE_ALIGNMENT_VERIFIED",
+        "trading_date": session["trading_date"],
+        "common_completed_1m": count,
+        "sha256": hashlib.sha256(aligned).hexdigest(),
+    }
 
 
 def _verify_terminal(terminal, shutdown):
@@ -90,10 +130,11 @@ def _verify_terminal(terminal, shutdown):
     )
 
 
-def review_capture(path, *, expected_head, private_capture=None):
+def review_capture(path, *, expected_head, private_capture=None, align_private=False):
     """Cross-check a successful capture's public receipts without giving it trading authority."""
     _require(isinstance(expected_head, str) and re.fullmatch(r"[a-f0-9]{40}", expected_head),
              "EXPECTED_SOURCE_PIN_INVALID")
+    _require(not align_private or private_capture is not None, "PRIVATE_ALIGNMENT_REQUIRES_CAPTURE")
     try:
         with zipfile.ZipFile(path) as archive:
             names = archive.namelist()
@@ -155,9 +196,7 @@ def review_capture(path, *, expected_head, private_capture=None):
                      "BENCHMARK_MEASUREMENT_INVALID")
             outcomes.append({"symbol": symbol, "status": "REFUSED"})
 
-    if private_capture is not None:
-        _match_retained_files(Path(private_capture), commitments)
-    return {
+    result = {
         "status": "BENCHMARK_RECEIPTS_VERIFIED",
         "source_head": expected_head,
         "assets": outcomes,
@@ -166,6 +205,20 @@ def review_capture(path, *, expected_head, private_capture=None):
         "ATR_admission": "UNKNOWN",
         "PAPER_READY": False,
     }
+    if private_capture is not None:
+        if align_private:
+            _require(all(row["status"] == "MEASUREMENT_RECORDED" for row in rows),
+                     "PRIVATE_ALIGNMENT_REQUIRES_BOTH_MEASUREMENTS")
+        retained = _match_retained_files(
+            Path(private_capture), commitments,
+            retain=tuple(f"{symbol}-offline-input.json" for symbol in _SYMBOLS) if align_private else (),
+        )
+        if align_private:
+            # The configuration resolver can print effective values when
+            # replay initializes. Only the bounded review result is shareable.
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                result["private_alignment"] = _review_alignment(retained, rows)
+    return result
 
 
 def main(argv=None):
@@ -173,9 +226,12 @@ def main(argv=None):
     parser.add_argument("archive", type=Path)
     parser.add_argument("--expected-head", required=True, help="Reviewed source commit for this run.")
     parser.add_argument("--private-capture", type=Path, help="Optional original local private/capture folder.")
+    parser.add_argument("--align-private", action="store_true",
+                        help="Replay both retained measurements using the original reviewed calendar configuration.")
     args = parser.parse_args(argv)
     try:
-        report = review_capture(args.archive, expected_head=args.expected_head, private_capture=args.private_capture)
+        report = review_capture(args.archive, expected_head=args.expected_head, private_capture=args.private_capture,
+                                align_private=args.align_private)
     except BenchmarkReviewRefused as exc:
         print(json.dumps({"status": "BENCHMARK_REVIEW_REFUSED", "reason": str(exc), "PAPER_READY": False}))
         return 2

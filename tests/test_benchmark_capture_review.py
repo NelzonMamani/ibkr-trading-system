@@ -6,7 +6,7 @@ import zipfile
 
 import pytest
 
-from scripts.certification.review_benchmark_capture import BenchmarkReviewRefused, review_capture
+from scripts.certification.review_benchmark_capture import BenchmarkReviewRefused, main, review_capture
 from src.ibkr.shutdown_evidence import (
     BENCHMARK_PROFILE, BENCHMARK_REQUIRED_HOOKS, ShutdownEvidence, complete_after_process_exit,
 )
@@ -93,6 +93,83 @@ def test_review_public_receipt_and_private_commitments(capture):
     assert [row["completed_1m"] for row in local["assets"]] == [43, 43]
     assert local["approved_dataset"] is local["PAPER_READY"] is False
     assert local["ATR_admission"] == "UNKNOWN"
+
+
+def test_private_alignment_requires_retained_originals_and_both_measurements(capture):
+    records, write_zip, private = capture
+    with pytest.raises(BenchmarkReviewRefused, match="PRIVATE_ALIGNMENT_REQUIRES_CAPTURE"):
+        review_capture(write_zip(), expected_head=HEAD, align_private=True)
+
+    qqq = records["terminal/benchmark-capture-summary.json"]["assets"][1]
+    qqq.update(status="REFUSED", reason="SOURCE_REFUSED")
+    del qqq["input"], qqq["report"]
+    with pytest.raises(BenchmarkReviewRefused, match="PRIVATE_ALIGNMENT_REQUIRES_BOTH_MEASUREMENTS"):
+        review_capture(write_zip(), expected_head=HEAD, private_capture=private, align_private=True)
+
+
+def test_private_alignment_uses_verified_bytes_and_emits_only_summary(capture, monkeypatch, capsys):
+    records, write_zip, private = capture
+    rows = records["terminal/benchmark-capture-summary.json"]["assets"]
+    rows[0]["completed_1m"] = 42
+    calls = []
+
+    def align(spy, qqq, *, spy_sha256, qqq_sha256, expected_report_sha256):
+        assert spy == qqq == b"private fixture input"
+        assert (spy_sha256, qqq_sha256) == tuple(row["input"]["sha256"] for row in rows)
+        assert expected_report_sha256 == {row["symbol"]: row["report"]["sha256"] for row in rows}
+        calls.append(True)
+        print("private diagnostic")
+        return json.dumps({
+            "classification": "MARKET_UNVERIFIED",
+            "sessions": [{
+                "trading_date": "2026-12-10",
+                "minute_starts_utc": list(range(42)),
+                "members": {"SPY": {"excluded_later_minutes": 0, "closes": ["private price"]},
+                            "QQQ": {"excluded_later_minutes": 1, "closes": ["private price"]}},
+            }],
+        }).encode()
+
+    monkeypatch.setattr("src.strategies.statistical_intraday_momentum.signal_engine.features.offline_benchmark_alignment",
+                        align)
+    argv = [str(write_zip()), "--expected-head", HEAD, "--private-capture", str(private), "--align-private"]
+    assert main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    alignment = report["private_alignment"]
+    assert set(alignment) == {"status", "trading_date", "common_completed_1m", "sha256"}
+    assert alignment["status"] == "P02_PRIVATE_ALIGNMENT_VERIFIED"
+    assert alignment["trading_date"] == "2026-12-10" and alignment["common_completed_1m"] == 42
+    assert report["PAPER_READY"] is report["approved_dataset"] is False
+    assert report["ATR_admission"] == "UNKNOWN" and calls == [True]
+
+    rows[0]["completed_1m"] += 1
+    write_zip()
+    assert main(argv) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "PRIVATE_ALIGNMENT_COVERAGE_CONFLICT"
+
+    (private / "SPY-offline-input.json").write_bytes(b"private fixture tampered")
+    assert main(argv) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "PRIVATE_CAPTURE_COMMITMENT_MISMATCH"
+    assert calls == [True, True]
+
+
+def test_private_alignment_redacts_configuration_errors(capture, monkeypatch, capsys):
+    from src.config.config_resolver import ConfigResolutionError
+
+    def fail(*args, **kwargs):
+        raise ConfigResolutionError("private configuration")
+
+    _, write_zip, private = capture
+    monkeypatch.setattr("src.strategies.statistical_intraday_momentum.signal_engine.features.offline_benchmark_alignment",
+                        fail)
+    argv = [str(write_zip()), "--expected-head", HEAD, "--private-capture", str(private), "--align-private"]
+    assert main(argv) == 2
+    output = capsys.readouterr()
+    assert json.loads(output.out) == {
+        "status": "BENCHMARK_REVIEW_REFUSED",
+        "reason": "PRIVATE_ALIGNMENT_CONFIGURATION_UNVERIFIED",
+        "PAPER_READY": False,
+    }
+    assert output.err == ""
 
 
 @pytest.mark.parametrize(("file", "key", "value", "code"), [

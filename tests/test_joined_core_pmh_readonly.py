@@ -330,7 +330,11 @@ def key_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=False,
     flat=(10.9,10.9,10.9,10.9,0)
     _coherent_profile_streams(h,[flat]*(1 if market_fault=='forming_source' else 4)+[
         (10.9,10.95,10.88,10.9,1300),(10.9,11.05,10.88,11.02,1500)])
-    if market_fault=='forming_execution':
+    if market_fault=='competing_opening_drive':
+        # A fresh level cross and Opening Drive touch after the structure closes.
+        h.streams['10s'].extend(_candles([(11.02,11.02,10.88,10.9,1300),
+            (10.9,11.05,10.88,11.02,1500)],step_seconds=10,end=end+timedelta(seconds=10)))
+    elif market_fault=='forming_execution':
         last=h.streams['10s'][-1]
         h.streams['10s'].extend([replace(last,timestamp=end+timedelta(seconds=30),
             open=11.02,high=11.02,low=10.9,close=10.9,volume=1300),
@@ -1990,18 +1994,30 @@ def test_joined_cup_retains_genuine_completed_abcd_competition(reassessment,monk
 
 def opening_drive_joined(reassessment,monkeypatch,tmp_path,*,position_case='complete_empty',runtime_options=None,
         peer=False,news_fault='none',market_fault='none'):
+    early_execution=market_fault in {'execution_inside_structure','forming_touch_execution'}
+    clock_time={'execution_inside_structure':(13,40,1),'forming_touch_execution':(13,39,56)}.get(
+        market_fault,(13,40,30))
     h=pmh_joined(reassessment,monkeypatch,tmp_path,position_case=position_case,
-        runtime_options=runtime_options,clock_time=(13,40,30),peer=peer,news_fault=news_fault)
+        runtime_options=runtime_options,clock_time=clock_time,peer=peer,news_fault=news_fault)
     rows=[(10.,10.02,9.98,10.,1500)]*5+[(10.,10.18,9.99,10.16,1600),
         (10.16,10.32,10.15,10.30,1750),(10.30,10.46,10.28,10.42,1900),
         (10.42,10.52,10.40,10.50,1650),(10.50,10.60,10.47,10.58,1800)]
     if market_fault!='competing_stair':
         bar=rows[-2];rows[-2]=(bar[0],bar[1],10.14,bar[3],bar[4])
     end=h.life.clock.current.replace(second=0,microsecond=0)
+    if market_fault=='forming_touch_execution':
+        end+=timedelta(minutes=1)  # Focus's second cycle sees the first post-structure bar forming.
     h.streams.clear();h.streams['1m']=_candles(rows,step_seconds=60,end=end-timedelta(minutes=1))
     current=[(10.58,10.60,10.57,10.59,300),(10.59,10.60,10.58,10.60,300),
         (10.60,10.63,10.59,10.62,1200)]
-    h.streams['10s']=_closed_minutes_and_execution(h.streams['1m'],current,end=end-timedelta(seconds=10))
+    if early_execution:
+        after_structure=[] if market_fault=='execution_inside_structure' else current[:1]
+        h.streams['10s']=_closed_minutes_and_execution(h.streams['1m'],after_structure,end=end-timedelta(seconds=30))
+    else:
+        h.streams['10s']=_closed_minutes_and_execution(h.streams['1m'],current,end=end-timedelta(seconds=10))
+    if market_fault=='execution_inside_structure':
+        bar=h.streams['10s'][-1]
+        h.streams['10s'][-1]=replace(bar,high=rows[-1][1])
     groups=[]
     for start in range(0,len(rows),5):
         chunk=rows[start:start+5]
@@ -2030,7 +2046,7 @@ def opening_drive_joined(reassessment,monkeypatch,tmp_path,*,position_case='comp
     elif market_fault=='future_execution':
         h.streams['10s'][-1]=replace(h.streams['10s'][-1],timestamp=h.life.clock.current+timedelta(seconds=12))
     elif market_fault=='infinite_execution':h.streams['10s'][-1]=replace(h.streams['10s'][-1],close=-float('inf'))
-    last=10.59 if market_fault in {'waiting_execution','touch_execution'} else 10.62
+    last=10.59 if early_execution or market_fault in {'waiting_execution','touch_execution'} else 10.62
     for row in h.rows.values():row.update(premarket_high=10.75,last_price=last,bid=last-.01,ask=last+.01,
         prev_close=9.4,ref_close_rth=9.4,reference_price=9.4,gap_pct=(last/9.4-1)*100,
         pct_change=(last/9.4-1)*100,spread_pct=100*.02/last,dollar_volume=last*1_800_000)
@@ -2061,6 +2077,9 @@ def test_joined_opening_drive_native_authorized_objective_readonly(reassessment,
     assert intent.setup_family_id=='OPENING_DRIVE'
     assert results[intent.setup_metadata['canonical_result_index']].setup_id=='P_OPENING_DRIVE'
     assert (intent.entry_price,intent.stop_loss_price,intent.invalidation_level)==(10.60,10.47,10.47)
+    completed=source.candles[-1].timestamp+timedelta(minutes=1)
+    assert native.setup_metadata['structure_completed_at']==completed.isoformat()
+    assert received['setup_metadata']['source_metadata']==native.setup_metadata
     assert intent.target_model==native.target_suggestion and intent.take_profit_price is None
     assert received==vars(intent) and decision.reason_code=='LIVE_READ_ONLY_BLOCK'
     no_effects(h)
@@ -2088,20 +2107,47 @@ def test_opening_drive_rejects_invalid_source_and_execution_facts(reassessment,m
     no_effects(h)
 
 
-@pytest.mark.parametrize('market_fault,ready',[('waiting_execution',False),('touch_execution',True)])
+@pytest.mark.parametrize('market_fault,ready',[('waiting_execution',False),('touch_execution',True),
+    ('forming_touch_execution',True)])
 def test_opening_drive_retains_native_touch_confirmation(reassessment,monkeypatch,tmp_path,capsys,market_fault,ready):
     h=opening_drive_joined(reassessment,monkeypatch,tmp_path,market_fault=market_fault)
     cycles(h,capsys)
-    _,results=h.registry_batches[-1]
+    source,results=h.registry_batches[-1]
     native=next(r for r in results if r.setup_id=='P_OPENING_DRIVE')
     assert len(results)==33 and native.detected and native.trigger_level==10.60
-    canonical=[r for p,_,r in h.opening_drive_triggers if p.get('canonical_result_index')==results.index(native)]
-    assert canonical and all(r['trigger_ready_now']==ready for r in canonical)
+    canonical=[(p,inputs,r) for p,inputs,r in h.opening_drive_triggers
+        if p.get('canonical_result_index')==results.index(native)]
+    assert canonical and all(r['trigger_ready_now']==ready for _,_,r in canonical)
+    if market_fault=='forming_touch_execution':
+        completed=source.candles[-1].timestamp+timedelta(minutes=1)
+        assert all(inputs['candles'][-1].timestamp==completed for _,inputs,_ in canonical)
+        clocks=[datetime.fromisoformat(p['execution_stream']['observed_at_utc']) for p,_,_ in canonical]
+        assert any(completed <= clock < completed+timedelta(seconds=10) for clock in clocks)
     own=[i for batch in h.batches for i in batch if i.setup_family_id=='OPENING_DRIVE']
     if ready:
         assert len(own)==1 and own[0].entry_price==10.60
         assert h.evaluated[-1][2].reason_code=='LIVE_READ_ONLY_BLOCK'
     else:assert own==[]
+    no_effects(h)
+
+
+def test_opening_drive_cannot_use_its_own_structure_high_as_a_later_confirmation(reassessment,monkeypatch,tmp_path,capsys):
+    h=opening_drive_joined(reassessment,monkeypatch,tmp_path,market_fault='execution_inside_structure')
+    cycles(h,capsys)
+    source,results=h.registry_batches[-1]
+    native=next(r for r in results if r.setup_id=='P_OPENING_DRIVE')
+    assert native.detected and native.trigger_level==10.60
+    canonical=[(inputs,r) for p,inputs,r in h.opening_drive_triggers
+        if p.get('canonical_result_index')==results.index(native)]
+    completed=source.candles[-1].timestamp+timedelta(minutes=1)
+    assert canonical
+    for inputs,result in canonical:
+        witness=inputs['candles'][-1]
+        assert witness.timestamp==completed-timedelta(seconds=10)
+        assert witness.high==native.trigger_level
+        assert result['trigger_state']=='BLOCKED'
+        assert result['trigger_reason']=='opening_drive_execution_precedes_completed_structure'
+    assert not [i for batch in h.batches for i in batch if i.setup_family_id=='OPENING_DRIVE']
     no_effects(h)
 
 

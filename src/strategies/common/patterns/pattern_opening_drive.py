@@ -58,17 +58,18 @@ def detect_opening_drive(inputs: PatternInputs) -> PatternResult:
         require_clock=bool(inputs.timeframe_provenance))
     if rejection:
         return reject(rejection)
+    metadata = {}
     if inputs.observed_at_utc is not None:
         try:
             request = resolve_intraday_timeframe_request(
                 timeframe=inputs.primary_timeframe or inputs.timeframe, requested_bars=5)
         except ValueError:
             return reject("INVALID_STRUCTURE_TIMEFRAME")
+        bar_width = timedelta(seconds=request.bar_seconds)
+        structure_completed_at = candles[-1].timestamp + bar_width
         # The native final source bar supplies both entry and stop anchors.
-        if any(c.timestamp + timedelta(seconds=request.bar_seconds) > inputs.observed_at_utc for c in candles):
+        if structure_completed_at > inputs.observed_at_utc:
             return reject("incomplete_opening_drive_structure")
-
-    if inputs.observed_at_utc is not None:
         # Opening authority is the actual current-day RTH origin, never a PRE
         # or truncated rolling window's first bar. Keep the native formulas.
         local = to_ny_time(inputs.observed_at_utc)
@@ -76,9 +77,9 @@ def detect_opening_drive(inputs: PatternInputs) -> PatternResult:
         candles = [c for c in candles if c.timestamp >= opening]
         if len(candles) < 5 or candles[0].timestamp != opening:
             return reject("missing_opening_drive_origin")
-        bar_width = timedelta(seconds=request.bar_seconds)
         if any(candle.timestamp != opening + index * bar_width for index, candle in enumerate(candles)):
             return reject("gapped_opening_drive_structure")
+        metadata["structure_completed_at"] = structure_completed_at.isoformat()
 
     if not getattr(inputs, "levels", None):
         return reject("missing_levels")
@@ -146,4 +147,5 @@ def detect_opening_drive(inputs: PatternInputs) -> PatternResult:
         trigger_level=trigger_level,
         stop_level=stop_level,
         invalidation_level=stop_level,
+        setup_metadata=metadata,
     )

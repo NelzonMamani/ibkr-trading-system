@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import timedelta
+from datetime import timedelta, tzinfo
 
 import pytest
 
@@ -191,7 +191,13 @@ def test_measured_reclaim_refuses_invalid_symbol_without_losing_the_next_row(mea
     assert [intent.symbol for intent in result] == [valid.symbol]
 
 
-@pytest.mark.parametrize("fault", ["candidate", "identity", "dispatch_identity", "request", "format", "end"])
+class _UndefinedOffset(tzinfo):
+    def utcoffset(self, dt):
+        return None
+
+
+@pytest.mark.parametrize("fault", ["candidate", "identity", "dispatch_identity", "request", "format", "end",
+                                   "overflowing_volume", "undefined_timezone_offset"])
 def test_measured_reclaim_rejects_malformed_receipts_and_preserves_next_row(measured_reclaim, fault):
     valid, quote, now = measured_reclaim
     history = valid.history
@@ -208,6 +214,12 @@ def test_measured_reclaim_rejects_malformed_receipts_and_preserves_next_row(meas
         history = replace(history, request_spec={"bar_size_setting": "1 min", "what_to_show": "TRADES"})
     elif fault == "format":
         history = replace(history, request_spec=replace(history.request_spec, format_date=2.0))
+    elif fault == "overflowing_volume":
+        history = replace(history, bars=(replace(history.bars[0], volume=10 ** 400), *history.bars[1:]))
+    elif fault == "undefined_timezone_offset":
+        first = history.bars[0]
+        first = replace(first, timestamp=first.timestamp.replace(tzinfo=_UndefinedOffset()))
+        history = replace(history, bars=(first, *history.bars[1:]))
     else:
         history = replace(history, end_received="False")
     malformed = replace(valid, candidate=candidate, history=history)

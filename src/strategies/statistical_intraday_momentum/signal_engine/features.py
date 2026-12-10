@@ -650,12 +650,17 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
 
 def offline_benchmark_alignment(
         spy_input: bytes, qqq_input: bytes, *, spy_sha256: str, qqq_sha256: str,
+        expected_report_sha256: Mapping[str, str] | None = None,
 ) -> bytes:
-    """Align verified SPY and QQQ measurements on their common completed RTH minutes."""
+    """Align common completed RTH minutes, optionally reproducing retained ATR reports."""
     reports = {}
     sessions = {}
     for symbol, raw, expected in (("SPY", spy_input, spy_sha256), ("QQQ", qqq_input, qqq_sha256)):
-        report = json.loads(offline_atr_report(raw, expected_sha256=expected))
+        replay = offline_atr_report(raw, expected_sha256=expected)
+        if (expected_report_sha256 is not None
+                and hashlib.sha256(replay).hexdigest() != expected_report_sha256.get(symbol)):
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_REPORT_CONFLICT")
+        report = json.loads(replay)
         indexed = {}
         listing = {field: set() for field in ("primary_exchange", "trading_class", "local_symbol")}
         for session in report["sessions"]:

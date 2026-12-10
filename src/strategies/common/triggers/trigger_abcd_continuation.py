@@ -15,7 +15,7 @@ def abcd_candle_rejection(candles, *, observed_at_utc=None, require_clock=False)
         except ValueError:
             return "INVALID_CANDLE_TIMESTAMPS"
     if observed_at_utc is not None and (not isinstance(observed_at_utc, datetime)
-                                       or observed_at_utc.tzinfo is None):
+                                       or observed_at_utc.utcoffset() is None):
         return "INVALID_CANDLE_TIMESTAMPS"
     if require_clock and observed_at_utc is None:
         return "INVALID_CANDLE_TIMESTAMPS"
@@ -23,14 +23,19 @@ def abcd_candle_rejection(candles, *, observed_at_utc=None, require_clock=False)
     for candle in candles:
         read = candle.get if isinstance(candle, dict) else lambda key: getattr(candle, key, None)
         values = [read(key) for key in ("open", "high", "low", "close", "volume")]
-        if any(isinstance(v, bool) or not isinstance(v, Real) or not isfinite(v) for v in values):
+        try:
+            valid_values = all(isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
+                               for value in values)
+        except OverflowError:
+            return "INVALID_CANDLE_DATA"
+        if not valid_values:
             return "INVALID_CANDLE_DATA"
         opening, high, low, close, volume = values
         if min(opening, high, low, close) <= 0 or volume < 0 or low > min(opening, close) or high < max(opening, close):
             return "INVALID_CANDLE_DATA"
         if observed_at_utc is not None:
             timestamp = read("timestamp")
-            if not isinstance(timestamp, datetime) or timestamp.tzinfo is None:
+            if not isinstance(timestamp, datetime) or timestamp.utcoffset() is None:
                 return "INVALID_CANDLE_TIMESTAMPS"
             if timestamp > observed_at_utc:
                 return "FUTURE_CANDLE_DATA"
