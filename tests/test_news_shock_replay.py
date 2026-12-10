@@ -232,3 +232,84 @@ def test_news_vwap_reclaim_refuses_substitute_evidence(news_vwap_reclaim, fault)
 def test_news_vwap_reclaim_is_sim_only(news_vwap_reclaim, mode):
     replay, quote, now = news_vwap_reclaim
     assert not _process(StrategyRunner(), replay, quote, now, mode=mode)
+
+
+@pytest.mark.parametrize(("variant", "family", "trigger"), [
+    ("continuation", "SF_EVENT_CONTINUATION", "XL_RANGE_BREAK"),
+    ("expansion", "SF_RANGE_EXPANSION", "XL_RANGE_BREAK"),
+    ("hod", "SF_HIGH_OF_DAY_BREAK", "XL_HOD_BREAK"),
+])
+def test_named_news_setup_requires_its_measured_structure_and_manages_partial_fill(
+    news_rectangle, variant, family, trigger,
+):
+    from src.strategies.event_news_shock_continuation.strategy import (
+        NewsContinuationReplayCandidate, NewsRangeExpansionReplayCandidate, NewsHighOfDayReplayCandidate,
+    )
+    replay, quote, now = news_rectangle
+    bars = list(replay.history.bars)
+    bars[0] = replace(bars[0], open=9.80, low=9.75, high=10.42, close=10.36)
+    publication = bars[0].timestamp - timedelta(seconds=30)
+    article = replace(replay.news, published_at=publication, first_seen_at=publication + timedelta(seconds=1),
+                      fetched_at=publication + timedelta(seconds=2))
+    cls = {"continuation": NewsContinuationReplayCandidate, "expansion": NewsRangeExpansionReplayCandidate,
+           "hod": NewsHighOfDayReplayCandidate}[variant]
+    typed = cls(replay.candidate, replace(replay.history, bars=tuple(bars)), replay.target_r, replay.maximum_hold,
+                article, replay.news_identity, publication + timedelta(seconds=3))
+    runner = StrategyRunner()
+    invalid = list(bars)
+    if variant == "continuation":
+        invalid[0] = replace(invalid[0], open=invalid[0].close)
+    elif variant == "expansion":
+        invalid[-1] = replace(invalid[-1], high=10.53, low=10.20)
+    else:
+        invalid[0] = replace(invalid[0], high=10.80)
+    assert not _process(runner, replace(typed, history=replace(typed.history, bars=tuple(invalid))), quote, now)
+    for mode in (RunMode.PAPER, RunMode.LIVE, RunMode.READ_ONLY):
+        assert not _process(runner, typed, quote, now, mode=mode)
+    intent, = _process(runner, typed, quote, now)
+    assert (intent.setup_family_id, intent.trigger_id) == (family, trigger)
+    assert not _process(runner, typed, quote, now)
+
+    entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (typed,), {quote.symbol: quote}, {intent.decision_id: 2})
+    bar = Candle(10.53, 10.56, 10.39, 10.42, 1000, now + timedelta(minutes=1))
+    exit_cycle = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN", exit_bars={
+        intent.decision_id: SimReplayExitBar(typed.candidate.con_id, bar),
+    })
+    trade, = ReplayEngine().replay_market_cycles(
+        strategy_key=STRATEGY_KEY, cycles=(entry, exit_cycle), requested_quantity=4,
+    )
+    assert trade.entry_filled == trade.initial_protection == 2
+    assert trade.state == PositionState.CLOSED
+    assert trade.exit_reason == ("REPLAY_NEWS_HOD_LOSS" if variant == "hod" else "REPLAY_NEWS_RANGE_FAILURE")
+
+
+@pytest.mark.parametrize("action", ["WITHDRAWAL", "CORRECTION"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_known_news_revision_vetoes_cluster_in_either_watchlist_order(news_rectangle, action, reverse):
+    from src.strategies.event_news_shock_continuation.strategy import NewsReplayRevision
+
+    replay, quote, now = news_rectangle
+    news = replace(replay.news, duplicate_cluster_id="issuer-story")
+    notice = NewsReplayRevision(replay.news_identity, news.evidence_id, news.observed_source, action,
+                                now - timedelta(seconds=2), now)
+    revised = replace(replay, news=news, revisions=(notice,))
+    copy = replace(replay, news=replace(news, evidence_id="syndicated-copy"))
+    runner = StrategyRunner()
+    watchlist = [copy, revised] if reverse else [revised, copy]
+    assert _process(runner, revised, quote, now, watchlist=watchlist) == []
+    assert _process(runner, copy, quote, now) == []
+    # An unrelated story remains eligible on the same contract.
+    assert len(_process(runner, replace(replay, news=replace(news, evidence_id="independent", duplicate_cluster_id=None)), quote, now)) == 1
+
+
+def test_future_or_foreign_withdrawal_cannot_poison_current_news(news_rectangle):
+    from src.strategies.event_news_shock_continuation.strategy import NewsReplayRevision
+
+    replay, quote, now = news_rectangle
+    notice = NewsReplayRevision(replay.news_identity, replay.news.evidence_id, replay.news.observed_source,
+                                "WITHDRAWAL", now, now + timedelta(seconds=1))
+    assert len(_process(StrategyRunner(), replace(replay, revisions=(notice,)), quote, now)) == 1
+    bad = replace(notice, identity=replace(replay.news_identity, con_id=replay.news_identity.con_id + 1), observed_at=now)
+    runner = StrategyRunner()
+    assert _process(runner, replace(replay, revisions=(bad,)), quote, now) == []
+    assert len(_process(runner, replay, quote, now)) == 1

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from math import isfinite
@@ -20,6 +20,7 @@ from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.candles.functional import average_range, range_expansion
 from src.strategies.common.intraday_replay import (
     SIM_RECTANGLE_MEASUREMENT, IntradayReplayCandidate, aware_time, confirmed_rectangle_break,
     contiguous_regular_bars, fresh_trigger_bar_end, long_replay_exit_reason, opening_replay_window,
@@ -35,17 +36,89 @@ _MIN_RVOL = 1.8
 
 
 @dataclass(frozen=True)
+class NewsReplayRevision:
+    """SIM notice against a previously published story, from the same observed source."""
+
+    identity: CandidateIdentity
+    evidence_id: str
+    observed_source: str
+    action: str
+    published_at: datetime
+    observed_at: datetime
+
+
+@dataclass(frozen=True)
 class NewsShockReplayCandidate(IntradayReplayCandidate):
     """Bind retained point-in-time news and its score to the measured equity."""
 
     news: NewsEvidence
     news_identity: CandidateIdentity
     score_assessed_at: datetime
+    revisions: tuple[NewsReplayRevision, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True)
 class NewsVwapReclaimReplayCandidate(NewsShockReplayCandidate):
     """Verified-news advance, VWAP loss, reclaim and subsequent continuation."""
+
+
+@dataclass(frozen=True)
+class NewsContinuationReplayCandidate(NewsShockReplayCandidate):
+    """Advance after news, hold over the first leg midpoint and break the base."""
+
+
+@dataclass(frozen=True)
+class NewsRangeExpansionReplayCandidate(NewsShockReplayCandidate):
+    """A wider post-news breakout candle resolves the established range."""
+
+
+@dataclass(frozen=True)
+class NewsHighOfDayReplayCandidate(NewsShockReplayCandidate):
+    """Post-news participation breaks the frozen regular-session high."""
+
+
+@dataclass(frozen=True)
+class HaltResumeReplayReceipt:
+    """Retained synthetic halt and actual trade-resumption facts for one instrument."""
+    identity: CandidateIdentity
+    news_evidence_id: str
+    source_id: str
+    status: str
+    halted_at: datetime
+    resumed_at: datetime
+    observed_at: datetime
+
+
+@dataclass(frozen=True)
+class NewsHaltResumeReplayCandidate(NewsShockReplayCandidate):
+    halt: HaltResumeReplayReceipt
+
+
+def _post_resume_trades(replay, opened_at):
+    halt = replay.halt
+    if (not isinstance(halt, HaltResumeReplayReceipt)
+            or not isinstance(halt.identity, CandidateIdentity) or type(halt.identity.con_id) is not int
+            or halt.identity != replay.news_identity or halt.news_evidence_id != replay.news.evidence_id
+            or not isinstance(halt.source_id, str) or not halt.source_id.strip()
+            or halt.status != "TRADING_RESUMED"):
+        return []
+    halted, resumed, observed = (aware_time(value) for value in (halt.halted_at, halt.resumed_at, halt.observed_at))
+    scored = aware_time(replay.score_assessed_at)
+    if (None in (halted, resumed, observed, scored) or not opened_at < halted < resumed <= observed
+            or scored > resumed or halted.second or halted.microsecond or resumed.second or resumed.microsecond):
+        return []
+    # Only complete minute-aligned episodes are modeled. No trades or filled-in bars during the halt.
+    minute = timedelta(minutes=1)
+    session = [bar for bar in replay.history if bar.timestamp >= opened_at]
+    pre = [bar for bar in session if bar.timestamp < halted]
+    if (not pre or pre[-1].timestamp + minute != halted
+            or any(bar.timestamp != opened_at + i * minute for i, bar in enumerate(pre))
+            or any(halted <= bar.timestamp < resumed for bar in session)):
+        return []
+    post = contiguous_regular_bars(replay.history, resumed)
+    if not post or observed > post[-1].timestamp or any(bar.volume <= 0 for bar in post):
+        return []
+    return post
 
 
 class EventNewsShockContinuationStrategy(BaseStrategy):
@@ -55,6 +128,7 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
     def __init__(self) -> None:
         self._replay_session: str | None = None
         self._replay_entries: set[int] = set()
+        self._superseded_news: dict[tuple[int, str, str], datetime] = {}
         self._rectangle_pattern = RangeBreakoutPattern(measurement_policy=SIM_RECTANGLE_MEASUREMENT)
 
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
@@ -128,13 +202,56 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
         if window.target_session != self._replay_session:
             self._replay_session = window.target_session
             self._replay_entries.clear()
-        intents = []
+            self._superseded_news.clear()
+        candidates = []
         for replay in watchlist:
-            if isinstance(replay, NewsShockReplayCandidate):
-                intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
-                if intent is not None:
-                    intents.append(intent)
+            if not isinstance(replay, NewsShockReplayCandidate):
+                continue
+            keys = self._collect_news_revisions(replay, assessed_at)
+            if keys:
+                candidates.append((replay, keys))
+        intents = []
+        for replay, keys in candidates:
+            if any(key in self._superseded_news and self._superseded_news[key] <= assessed_at for key in keys):
+                continue
+            intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
+            if intent is not None:
+                intents.append(intent)
         return intents
+
+    def _collect_news_revisions(self, replay, assessed_at):
+        news = replay.news
+        identity = replay.news_identity
+        if (not isinstance(news, NewsEvidence) or not isinstance(identity, CandidateIdentity)
+                or identity != getattr(replay.history, "contract_identity", None)
+                or news.symbol != identity.symbol or type(identity.con_id) is not int
+                or getattr(replay.candidate, "con_id", None) != identity.con_id
+                or news.verified_source is not True or not isinstance(replay.revisions, tuple)
+                or not isinstance(news.evidence_id, str) or not news.evidence_id.strip()):
+            return ()
+        keys = [(identity.con_id, "story", news.evidence_id)]
+        if news.duplicate_cluster_id is not None:
+            if not isinstance(news.duplicate_cluster_id, str) or not news.duplicate_cluster_id.strip():
+                return ()
+            keys.append((identity.con_id, "cluster", news.duplicate_cluster_id))
+        original_time = aware_time(news.published_at)
+        # Inspect notices before choosing a family so watchlist order cannot revive a reprint.
+        earliest = None
+        for notice in replay.revisions:
+            if (not isinstance(notice, NewsReplayRevision) or notice.identity != identity
+                    or notice.evidence_id != news.evidence_id or not isinstance(notice.observed_source, str)
+                    or not notice.observed_source.strip() or notice.observed_source != news.observed_source
+                    or notice.action not in ("CORRECTION", "WITHDRAWAL")):
+                return ()
+            publication, observation = aware_time(notice.published_at), aware_time(notice.observed_at)
+            if original_time is None or publication is None or observation is None or not original_time <= publication <= observation:
+                return ()
+            if observation <= assessed_at:
+                earliest = observation if earliest is None else min(earliest, observation)
+        if earliest is not None:
+            for key in keys:
+                self._superseded_news[key] = min(self._superseded_news.get(key, earliest), earliest)
+        return keys
 
     def _replay_entry(self, replay, quote, assessed_at, window):
         evidence = validate_replay_evidence(
@@ -156,7 +273,9 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
                 or not _MIN_SCORE * 100 <= news.heat_score <= 100):
             return None
 
-        bars = contiguous_regular_bars(replay.history, window.current_open)
+        halt_resume = isinstance(replay, NewsHaltResumeReplayCandidate)
+        bars = (_post_resume_trades(replay, window.current_open) if halt_resume
+                else contiguous_regular_bars(replay.history, window.current_open))
         vwap_reclaim = isinstance(replay, NewsVwapReclaimReplayCandidate)
         required_bars = 4 if vwap_reclaim else SIM_RECTANGLE_MEASUREMENT.formation_bars + 1
         if len(bars) < required_bars:
@@ -180,6 +299,7 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
         if (last_trade - previous_close) / previous_close * 100 < _MIN_CHANGE_PCT:
             return None
 
+        family = "SF_NEWS_SPIKE"
         if vwap_reclaim:
             if scored > bars[-4].timestamp:
                 return None
@@ -191,6 +311,29 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
             structure_metadata = {"advance_vwap": advance_vwap, "vwap": vwap,
                                   "reclaim_high": anchor, "sweep_low": stop,
                                   "vwap_reclaimed_at_utc": current.timestamp.isoformat()}
+        elif isinstance(replay, NewsHighOfDayReplayCandidate):
+            if scored > bars[-2].timestamp or any(bar.volume <= 0 for bar in bars[-6:]):
+                return None
+            levels = LevelEngine().compute_levels(row.symbol, bars[:-1], {"session": "RTH"}, {})
+            anchor, stop = levels["hod"], bars[-2].low
+            average_volume = mean(bar.volume for bar in bars[-6:-1])
+            if not positive_number(anchor) or current.volume <= average_volume or current.close <= anchor:
+                return None
+            family, trigger_id = "SF_HIGH_OF_DAY_BREAK", "XL_HOD_BREAK"
+            setup = {
+                "setup_family_id": family, "trigger_level": anchor, "stop_level": stop,
+                "invalidation_level": stop, "source": "canonical_pattern_result",
+                "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
+                                     "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
+            }
+            trigger, = TriggerEngine().evaluate_triggers(
+                symbol=row.symbol, candles=bars, levels={**levels, "avg_volume": average_volume},
+                structure={}, setups=[setup],
+            )
+            if not trigger["trigger_ready_now"] or trigger["trigger_type"] != trigger_id:
+                return None
+            name = "News high of day break"
+            structure_metadata = {"prior_session_high": anchor, "previous_low": stop}
         else:
             rectangle = confirmed_rectangle_break(
                 self._rectangle_pattern, bars=bars, symbol=row.symbol,
@@ -201,6 +344,31 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
             anchor, stop = rectangle.trigger_level, rectangle.stop_level
             name, trigger_id = "News spike rectangle break", "XL_RANGE_BREAK"
             structure_metadata = {"range_high": anchor, "range_low": stop}
+            formation_start = len(bars) - SIM_RECTANGLE_MEASUREMENT.formation_bars - 1
+            base = bars[formation_start:-1]
+            if isinstance(replay, NewsContinuationReplayCandidate):
+                if formation_start < 1:
+                    return None
+                impulse = bars[formation_start - 1]
+                if (scored > impulse.timestamp or impulse.close <= impulse.open
+                        or impulse.close < float(previous_close * (1 + _MIN_CHANGE_PCT / 100))
+                        or stop <= (impulse.open + impulse.close) / 2 or current.close <= impulse.high):
+                    return None
+                family, name = "SF_EVENT_CONTINUATION", "News impulse and second-leg breakout"
+                structure_metadata["impulse_high"] = impulse.high
+            elif isinstance(replay, NewsRangeExpansionReplayCandidate):
+                baseline_range = average_range(base)
+                if (scored > base[0].timestamp or any(bar.volume <= 0 for bar in base)
+                        or not range_expansion(current, baseline_range).detected):
+                    return None
+                family, name = "SF_RANGE_EXPANSION", "News range expansion"
+                structure_metadata["baseline_average_range"] = baseline_range
+        if halt_resume:
+            family, name = "SF_HALT_RESUME", "News halt resumption range break"
+            structure_metadata.update(halt_source=replay.halt.source_id,
+                                      halted_at_utc=aware_time(replay.halt.halted_at).isoformat(),
+                                      resumed_at_utc=aware_time(replay.halt.resumed_at).isoformat(),
+                                      resume_observed_at_utc=aware_time(replay.halt.observed_at).isoformat())
         if not stop < anchor < quote.bid or current.low <= stop:
             return None
         target = quote.ask + replay.target_r * (quote.ask - stop)
@@ -208,12 +376,11 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
             return None
         self._replay_entries.add(row.con_id)
         trigger_at = trigger_end.isoformat()
-        structure_name = "VWAP reclaim" if vwap_reclaim else "rectangle break"
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.76,
-            rationale=f"Measured SIM news-driven {structure_name} with replay target and holding time.",
+            rationale=f"Measured SIM {name} with replay target and holding time.",
             trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=name,
-            setup_family_id="SF_NEWS_SPIKE", trigger_id=trigger_id,
+            setup_family_id=family, trigger_id=trigger_id,
             decision_id=f"P12:{row.con_id}:{trigger_at}", stop_loss_price=stop,
             take_profit_price=target, invalidation_level=stop,
             setup_metadata={
@@ -263,11 +430,15 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if intent.strategy_name != self.name or intent.setup_family_id != "SF_NEWS_SPIKE":
+        if intent.strategy_name != self.name:
             return None
-        if intent.trigger_id == "XL_VWAP_RECLAIM":
+        if (intent.setup_family_id, intent.trigger_id) == ("SF_NEWS_SPIKE", "XL_VWAP_RECLAIM"):
             failure_key, stop_reason, failure_reason = "vwap", "REPLAY_NEWS_SWEEP_LOW_STOP", "REPLAY_NEWS_VWAP_LOSS"
-        elif intent.trigger_id == "XL_RANGE_BREAK":
+        elif (intent.setup_family_id, intent.trigger_id) == ("SF_HIGH_OF_DAY_BREAK", "XL_HOD_BREAK"):
+            failure_key, stop_reason, failure_reason = "prior_session_high", "REPLAY_NEWS_HOD_STOP", "REPLAY_NEWS_HOD_LOSS"
+        elif intent.trigger_id == "XL_RANGE_BREAK" and intent.setup_family_id in {
+            "SF_NEWS_SPIKE", "SF_EVENT_CONTINUATION", "SF_RANGE_EXPANSION", "SF_HALT_RESUME",
+        }:
             failure_key, stop_reason, failure_reason = "range_high", "REPLAY_RANGE_LOW_STOP", "REPLAY_NEWS_RANGE_FAILURE"
         else:
             return None
