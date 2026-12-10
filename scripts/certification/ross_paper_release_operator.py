@@ -20,12 +20,18 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.certification.pr1090_terminal_observation_supervisor import runtime_inventory
 from src.config.config_registry import CONFIG_REGISTRY
+from src.config.config_resolver import ConfigResolutionError, _cast_env_value
 from src.ibkr.evidence_safety import sanitize, write_json
 from src.runtime.process_identity import WindowsProcessHandle, read_process_identity
 
 _DURATION_SECONDS = 900
 _STATE_FILES = ("ibkr_system.db", "order-id.json", "submission-guard.json")
-_CALENDAR_FIELDS = {"coverage", "holidays", "half_days", "early_close"}
+_CALENDAR_ENVIRONMENT_FIELDS = {
+    "holidays": "MARKET_HOLIDAYS",
+    "half_days": "MARKET_HALF_DAYS",
+    "early_close": "MARKET_EARLY_CLOSE_TIME",
+}
+_CALENDAR_FIELDS = {"coverage", *_CALENDAR_ENVIRONMENT_FIELDS}
 
 
 class _ReleaseInputError(RuntimeError):
@@ -95,10 +101,19 @@ def _load_reviewed_calendar(calendar, calendar_sha256):
         raise _ReleaseInputError("PAPER_RELEASE_CALENDAR_HASH_MISMATCH")
     try:
         receipt = json.loads(raw, object_pairs_hook=_unique_json_keys)
-    except (ValueError, RecursionError):
+        if (type(receipt) is not dict or set(receipt) != _CALENDAR_FIELDS
+                or type(receipt["coverage"]) is not dict):
+            raise ValueError
+        # Parse the exact reviewed overrides before the runtime config can
+        # apply defaults or a malformed field can enter either environment.
+        for field, key in _CALENDAR_ENVIRONMENT_FIELDS.items():
+            value = receipt[field]
+            if not isinstance(value, str):
+                raise ValueError
+            entry = CONFIG_REGISTRY[key]
+            _cast_env_value(key, value, entry["type"], entry)
+    except (ConfigResolutionError, ValueError, RecursionError):
         raise _ReleaseInputError("PAPER_RELEASE_CALENDAR_FORMAT_INVALID") from None
-    if type(receipt) is not dict or set(receipt) != _CALENDAR_FIELDS:
-        raise _ReleaseInputError("PAPER_RELEASE_CALENDAR_FORMAT_INVALID")
     return receipt
 
 
@@ -194,11 +209,10 @@ def _opening_envelope(start_time, read_window):
 
 
 def _calendar_environment(receipt):
-    return dict(
-        MARKET_SESSION_COVERAGE=json.dumps(receipt["coverage"], separators=(",", ":")),
-        MARKET_HOLIDAYS=receipt["holidays"], MARKET_HALF_DAYS=receipt["half_days"],
-        MARKET_EARLY_CLOSE_TIME=receipt["early_close"],
-    )
+    return {
+        "MARKET_SESSION_COVERAGE": json.dumps(receipt["coverage"], separators=(",", ":")),
+        **{key: receipt[field] for field, key in _CALENDAR_ENVIRONMENT_FIELDS.items()},
+    }
 
 
 def _plan_opening_envelope(stamp, receipt):

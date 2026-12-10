@@ -678,12 +678,20 @@ def test_laptop_preflight_refuses_missing_private_evidence(tmp_path, monkeypatch
 @pytest.mark.parametrize("payload", [
     b'{"coverage":{},"holidays":"","holidays":"2026-11-26","half_days":"","early_close":"13:00"}',
     b'{"coverage":{"schema":"old","schema":"new"},"holidays":"","half_days":"","early_close":"13:00"}',
+    b'{"coverage":[],"holidays":"","half_days":"","early_close":"13:00"}',
+    b'{"coverage":{},"holidays":["2026-11-26"],"half_days":"","early_close":"13:00"}',
+    b'{"coverage":{},"holidays":"","half_days":null,"early_close":"13:00"}',
+    b'{"coverage":{},"holidays":"","half_days":"","early_close":1300}',
+    b'{"coverage":{},"holidays":"2026-11-31","half_days":"","early_close":"13:00"}',
+    b'{"coverage":{},"holidays":"","half_days":"2026-11-00","early_close":"13:00"}',
+    b'{"coverage":{},"holidays":"","half_days":"","early_close":"24:00"}',
+    b'{"coverage":{},"holidays":"","half_days":"","early_close":""}',
 ])
-def test_reviewed_calendar_refuses_duplicate_members_before_runtime(tmp_path, monkeypatch, payload):
+def test_reviewed_calendar_refuses_invalid_members_before_runtime(tmp_path, monkeypatch, payload):
     from hashlib import sha256
 
     def unexpected(*args, **kwargs):
-        pytest.fail("Ambiguous calendar reached the next preflight stage")
+        pytest.fail("Invalid calendar reached the next preflight stage")
 
     calendar = tmp_path / "calendar.json"
     calendar.write_bytes(payload)
@@ -695,6 +703,19 @@ def test_reviewed_calendar_refuses_duplicate_members_before_runtime(tmp_path, mo
     assert release_operator.run(None, tmp_path, calendar, digest) == (
         "PAPER_RELEASE_CALENDAR_FORMAT_INVALID", 2)
     assert calendar.read_bytes() == payload
+
+    # Check-only may diagnose other inputs but must not pass this calendar to
+    # the planner or include a private value in its fixed status.
+    monkeypatch.setattr(release_operator, "_require_state_files", lambda _: None)
+    monkeypatch.setattr(release_operator, "_verified_sdk", lambda: "10.50.2")
+    current_time = datetime(2026, 11, 25, 14, tzinfo=timezone.utc)
+    monkeypatch.setattr(release_operator, "datetime", SimpleNamespace(
+        now=lambda _: current_time, fromisoformat=datetime.fromisoformat))
+    monkeypatch.setattr(release_operator, "_plan_opening_envelope", unexpected)
+    report = release_operator._check_only(None, calendar, digest, None, "2026-11-25T14:38:00+00:00")
+    assert report["checks"]["calendar"] == "PAPER_RELEASE_CALENDAR_FORMAT_INVALID"
+    assert report["checks"]["opening_envelope"] == "PAPER_RELEASE_REVIEWED_CALENDAR_REQUIRED"
+    assert report["blocked_checks"] and report["paper_ready"] is False
 
 
 @pytest.mark.parametrize("installed,captured,accepted", [
