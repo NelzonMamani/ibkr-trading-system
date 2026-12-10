@@ -5,12 +5,14 @@ import json
 
 import pytest
 
+from scripts.certification.review_benchmark_capture import main as review_benchmark_main
 from src.config import config_resolver as cfg
 from src.strategies.statistical_intraday_momentum.signal_engine.features import (
     BENCHMARK_COMPANION_INPUT_SCHEMA, CompletedContextError, build_benchmark_completed_context,
     offline_atr_report, offline_benchmark_alignment,
 )
 from test_benchmark_volume_companion_context import benchmark_facts
+from test_benchmark_capture_review import HEAD, capture
 from test_completed_context import (
     END, NOW, build, bundle_for, chain, encoded, facts, owner, prohibit_acquisition_and_mutation,
 )
@@ -130,6 +132,58 @@ def test_p02_offline_alignment_requires_the_committed_reports_to_reproduce(bench
     expected_reports["QQQ"] = expected_reports["SPY"]
     with pytest.raises(CompletedContextError, match="BENCHMARK_ALIGNMENT_REPORT_CONFLICT"):
         offline_benchmark_alignment(spy, qqq, **kwargs)
+
+
+def test_private_replay_measures_p03_at_each_original_assessment(benchmark_input, capture, capsys):
+    records, write_zip, private = capture
+    inputs = {
+        "SPY": benchmark_input("SPY", 123, drop_last=True, classification="MARKET_UNVERIFIED"),
+        "QQQ": benchmark_input("QQQ", 456, classification="MARKET_UNVERIFIED"),
+    }
+    for row in records["terminal/benchmark-capture-summary.json"]["assets"]:
+        symbol = row["symbol"]
+        replay_input = inputs[symbol]
+        replay_sha = hashlib.sha256(replay_input).hexdigest()
+        report = offline_atr_report(replay_input, expected_sha256=replay_sha)
+        row["completed_1m"] = 34 if symbol == "SPY" else 35
+        for key, data in (("input", replay_input), ("report", report)):
+            (private / f"{symbol}-offline-{key}.json").write_bytes(data)
+            row[key] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    capsys.readouterr()
+
+    argv = [str(write_zip()), "--expected-head", HEAD, "--private-capture", str(private), "--align-private"]
+    assert review_benchmark_main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    review = report["private_alignment"]
+    assert review["common_completed_1m"] == 34
+    structure = review["p03_structure_research"]
+    assert structure["admission"] == structure["major_macro_event_window"] == "UNKNOWN"
+    assert structure["benchmarks"] == {
+        "SPY": {"direction": "UP", "assessed_at_utc": "2026-11-13T15:04:05+00:00",
+                "last_completed_5m_end_utc": "2026-11-13T15:00:00+00:00"},
+        "QQQ": {"direction": "UP", "assessed_at_utc": "2026-11-13T15:05:05+00:00",
+                "last_completed_5m_end_utc": "2026-11-13T15:05:00+00:00"},
+    }
+    assert report["PAPER_READY"] is report["approved_dataset"] is False
+    assert report["ATR_admission"] == "UNKNOWN"
+
+
+def test_private_research_keeps_p03_unknown_for_an_atr_only_companion(benchmark_input, benchmark_facts):
+    spy = build_benchmark_completed_context(**benchmark_facts("SPY"))
+    bundle = bundle_for(spy)
+    bundle["schema"] = BENCHMARK_COMPANION_INPUT_SCHEMA
+    bundle["classification"] = "MARKET_UNVERIFIED"
+    spy_input = encoded(bundle)
+    qqq_input = benchmark_input("QQQ", 456, classification="MARKET_UNVERIFIED")
+    report = json.loads(offline_benchmark_alignment(
+        spy_input, qqq_input, spy_sha256=hashlib.sha256(spy_input).hexdigest(),
+        qqq_sha256=hashlib.sha256(qqq_input).hexdigest(), include_p03_structure=True,
+    ))
+    members = report["sessions"][0]["members"]
+    spy_structure = members["SPY"]["p03_opening_structure"]
+    assert spy_structure["direction"] == "UNKNOWN" and spy_structure["last_completed_5m_end_utc"] is None
+    assert members["QQQ"]["p03_opening_structure"]["direction"] == "UP"
+    assert report["eligible"] is report["approved_dataset"] is False
 
 
 @pytest.mark.parametrize("later_spy_id, later_qqq_id, aligned", [

@@ -113,7 +113,8 @@ def test_actual_runtime_detector_to_registered_trigger_and_intent(monkeypatch,tm
 @pytest.mark.parametrize("reverse",[False,True])
 def test_ready_first_pullback_occurrence_wins_with_own_contract(monkeypatch,tmp_path,reverse):
     valid = result()
-    waiting = replace(valid,confidence=.99,trigger_level=11.,setup_metadata={"occurrence":"waiting"})
+    waiting = replace(valid,confidence=.99,trigger_level=11.,
+                      setup_metadata={**valid.setup_metadata,"occurrence":"waiting"})
     supplied = [waiting,valid] if reverse else [valid,waiting]
     strategy,intents,_,_ = run(monkeypatch,tmp_path,supplied=supplied)
     assert len(intents)==1

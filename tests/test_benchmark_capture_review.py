@@ -107,16 +107,42 @@ def test_private_alignment_requires_retained_originals_and_both_measurements(cap
         review_capture(write_zip(), expected_head=HEAD, private_capture=private, align_private=True)
 
 
+def test_private_review_checks_the_original_volume_companion(capture):
+    records, write_zip, private = capture
+    row = records["terminal/benchmark-capture-summary.json"]["assets"][0]
+    companion = private / "SPY-volume-companion.json"
+    witness = b'{"value":100}'
+    companion.write_bytes(witness)
+    row["volume_companion"] = {"bytes": len(witness), "sha256": hashlib.sha256(witness).hexdigest()}
+    row["quote_volume_source"] = "LIVE_STREAM_COMPANION"
+    archive = write_zip()
+
+    assert review_capture(archive, expected_head=HEAD, private_capture=private)["private_files_verified"]
+    companion.write_bytes(b'{"value":200}')
+    with pytest.raises(BenchmarkReviewRefused, match="PRIVATE_CAPTURE_COMMITMENT_MISMATCH"):
+        review_capture(archive, expected_head=HEAD, private_capture=private)
+
+
+def test_measured_companion_requires_a_commitment_in_the_public_receipt(capture):
+    records, write_zip, _ = capture
+    row = records["terminal/benchmark-capture-summary.json"]["assets"][0]
+    row["quote_volume_source"] = "LIVE_STREAM_COMPANION"
+
+    with pytest.raises(BenchmarkReviewRefused, match="BENCHMARK_VOLUME_SOURCE_INVALID"):
+        review_capture(write_zip(), expected_head=HEAD)
+
+
 def test_private_alignment_uses_verified_bytes_and_emits_only_summary(capture, monkeypatch, capsys):
     records, write_zip, private = capture
     rows = records["terminal/benchmark-capture-summary.json"]["assets"]
     rows[0]["completed_1m"] = 42
     calls = []
 
-    def align(spy, qqq, *, spy_sha256, qqq_sha256, expected_report_sha256):
+    def align(spy, qqq, *, spy_sha256, qqq_sha256, expected_report_sha256, include_p03_structure):
         assert spy == qqq == b"private fixture input"
         assert (spy_sha256, qqq_sha256) == tuple(row["input"]["sha256"] for row in rows)
         assert expected_report_sha256 == {row["symbol"]: row["report"]["sha256"] for row in rows}
+        assert include_p03_structure is True
         calls.append(True)
         print("private diagnostic")
         return json.dumps({
@@ -124,8 +150,9 @@ def test_private_alignment_uses_verified_bytes_and_emits_only_summary(capture, m
             "sessions": [{
                 "trading_date": "2026-12-10",
                 "minute_starts_utc": list(range(42)),
-                "members": {"SPY": {"excluded_later_minutes": 0, "closes": ["private price"]},
-                            "QQQ": {"excluded_later_minutes": 1, "closes": ["private price"]}},
+                "members": {symbol: {"excluded_later_minutes": excluded, "closes": ["private price"],
+                                     "p03_opening_structure": {"direction": "UNKNOWN"}}
+                            for symbol, excluded in (("SPY", 0), ("QQQ", 1))},
             }],
         }).encode()
 
@@ -135,7 +162,7 @@ def test_private_alignment_uses_verified_bytes_and_emits_only_summary(capture, m
     assert main(argv) == 0
     report = json.loads(capsys.readouterr().out)
     alignment = report["private_alignment"]
-    assert set(alignment) == {"status", "trading_date", "common_completed_1m", "sha256"}
+    assert set(alignment) == {"status", "trading_date", "common_completed_1m", "sha256", "p03_structure_research"}
     assert alignment["status"] == "P02_PRIVATE_ALIGNMENT_VERIFIED"
     assert alignment["trading_date"] == "2026-12-10" and alignment["common_completed_1m"] == 42
     assert report["PAPER_READY"] is report["approved_dataset"] is False
