@@ -48,4 +48,24 @@ Codex must map each SF_* to its invalidation set.
 - READ_ONLY: intents and logs only, no orders
 - LIVE: execution authority + risk veto enforced; safe defaults.
 
+
+## Research replay parameters and invalidations
+
+The explicit long-side research inputs share the existing news, identity, chronology, tradability, volume and opening-session gates. The replay requires a news score of at least 70/100, relative volume of at least 1.8, a last price at least 3% above the previous close, and a spread within the policy limit. The earlier of the opening cutoff and four hours after original publication bounds entry. The quote ask sets the simulated entry reference. Supplied target-R and maximum holding time are replay parameters. Initial risk is the ask less the structural stop. A completed close losing the recorded failure level, a stop hit, a target hit or time expiry can end the replay.
+
+| ID | Evidence used for entry | Stop or failure reference |
+|---|---|---|
+| S01 | First lower-volume red pullback holds the upper half of the scored advance; a later close clears the pullback high with increased volume. | Pullback low and recovered pivot |
+| S02 | A complete post-score local rectangle breaks with a confirmable quote. | Rectangle floor and breakout level |
+| S03 | A completed rectangle break precedes a later test of the frozen level; price holds and then clears the retest high. | Retest low and its high |
+| S04 | The shared flag measurement qualifies a post-event impulse, consolidation and resistance break. | Flag low and flag resistance |
+| S05 | A smaller bullish body on lower volume follows the impulse; the trigger bar expands beyond the impulse range and clears both highs. | Pause low and breakout level |
+| S06 | First five completed regular-session minutes form an opening range. First qualifying break over its high also clears the post-news rectangle. | Rectangle floor and higher of opening high or broken resistance |
+| S07 | A post-impulse base touches prior-only session VWAP and holds it on the close, then breaks. Separate reclaim variants require a loss, recovery and subsequent continuation. | Hold uses the box floor and resistance. Reclaims use the sweep low and VWAP. |
+| S08 | Two completed session-aligned five-minute structures precede the lower-timeframe base. The second period holds a higher low and closes above the first high. | Rectangle floor and the higher-timeframe confirmation level |
+| S09 | The first regular-session bar opens at least 3% above the previous close. Price keeps more than half the gap and breaks back above the open and rectangle. | Rectangle floor and opening price or higher broken resistance |
+| S10 | Two distinct same-issuer stories have different event and cluster IDs. An explicitly supplied incremental fact appears in the second text and is absent from the first. A qualified initial impulse precedes the second publication. A later rectangle breaks. | Rectangle floor and resistance |
+
+All research variants use the common decision journal in the replay log. The simulator accepts explicit candidate selections. Supplied event facts, thresholds, entry styles, and modeled fills require independent calibration and historical evaluation before any trading release. See the [capability map](STRATEGY_CAPABILITY_MAP.md) for empirical acceptance requirements and source references.
+
 END

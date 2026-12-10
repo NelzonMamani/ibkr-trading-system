@@ -313,3 +313,77 @@ def test_future_or_foreign_withdrawal_cannot_poison_current_news(news_rectangle)
     runner = StrategyRunner()
     assert _process(runner, replace(replay, revisions=(bad,)), quote, now) == []
     assert len(_process(runner, replay, quote, now)) == 1
+
+
+def test_research_breakout_stamp_requires_post_news_formation(news_rectangle):
+    replay, quote, now = news_rectangle
+    earlier = replay.history.bars[0].timestamp - timedelta(seconds=5)
+    early_news = replace(replay.news, published_at=earlier, first_seen_at=earlier, fetched_at=earlier)
+    trace, = _process(StrategyRunner(), replace(replay, news=early_news, score_assessed_at=earlier), quote, now)
+    assert trace.setup_metadata["research_setup_id"] == "P12-S02"
+    historical, = _process(StrategyRunner(), replay, quote, now)
+    assert "research_setup_id" not in historical.setup_metadata
+
+
+def test_vwap_hold_requires_prior_vwap_tests_and_manages_partial_fill(news_rectangle):
+    from src.strategies.event_news_shock_continuation.strategy import NewsVwapHoldReplayCandidate
+
+    replay, quote, now = news_rectangle
+    bars = list(replay.history.bars)
+    bars[0] = replace(bars[0], open=9.95, high=10.4, low=9.88, close=10.32)
+    published = bars[0].timestamp - timedelta(seconds=10)
+    event = replace(replay.news, published_at=published, first_seen_at=published, fetched_at=published)
+    typed = NewsVwapHoldReplayCandidate(replay.candidate, replace(replay.history, bars=tuple(bars)),
+                                        replay.target_r, replay.maximum_hold, event, replay.news_identity, published)
+    invalid = list(bars)
+    invalid[3] = replace(invalid[3], close=10.11)
+    assert not _process(StrategyRunner(), replace(typed, history=replace(typed.history, bars=tuple(invalid))), quote, now)
+    intent, = _process(StrategyRunner(), typed, quote, now)
+    assert (intent.setup_family_id, intent.trigger_id) == ("SF_EVENT_CONTINUATION", "XL_RANGE_BREAK")
+    assert (intent.setup_metadata["research_setup_id"], intent.setup_metadata["vwap_variant"]) == ("P12-S07", "HOLD")
+    entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (typed,), {typed.symbol: quote}, {intent.decision_id: 2})
+    bar = Candle(10.53, 10.56, 10.39, 10.42, 1000, now + timedelta(minutes=1))
+    exit_cycle = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+                                exit_bars={intent.decision_id: SimReplayExitBar(typed.candidate.con_id, bar)})
+    trade, = ReplayEngine().replay_market_cycles(strategy_key=STRATEGY_KEY,
+                                                 cycles=(entry, exit_cycle), requested_quantity=4)
+    assert trade.entry_filled == trade.initial_protection == 2
+    assert trade.exit_reason == "REPLAY_NEWS_RANGE_FAILURE"
+
+
+def test_research_vwap_reclaim_is_separate_from_hold(news_vwap_reclaim):
+    replay, quote, now = news_vwap_reclaim
+    intent, = _process(StrategyRunner(), replay, quote, now)
+    assert (intent.setup_metadata["research_setup_id"], intent.setup_metadata["vwap_variant"]) == ("P12-S07", "RECLAIM")
+
+
+def test_event_anchored_vwap_excludes_the_mixed_publication_minute(news_vwap_reclaim):
+    from src.strategies.event_news_shock_continuation.strategy import NewsEventAnchoredReclaimReplayCandidate
+
+    original, quote, now = news_vwap_reclaim
+    start = original.history.bars[0].timestamp
+    shift = timedelta(minutes=1)
+    bars = (Candle(11.9, 12.1, 11.8, 12.0, 100000, start),) + tuple(
+        replace(bar, timestamp=bar.timestamp + shift) for bar in original.history.bars
+    )
+    now += shift
+    published = start + timedelta(seconds=15)
+    news = replace(original.news, published_at=published, first_seen_at=published + timedelta(seconds=2),
+                   fetched_at=published + timedelta(seconds=5))
+    history = replace(original.history, bars=bars, request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=now.isoformat())
+    quote = replace(quote, asof_utc=now, market_timestamp_utc=now - timedelta(seconds=1))
+    session = replace(original, news=news, history=history, score_assessed_at=published + timedelta(seconds=6))
+    anchored = NewsEventAnchoredReclaimReplayCandidate(
+        session.candidate, session.history, session.target_r, session.maximum_hold, news,
+        session.news_identity, session.score_assessed_at,
+    )
+    assert not _process(StrategyRunner(), session, quote, now)
+    intent, = _process(StrategyRunner(), anchored, quote, now)
+    assert intent.setup_metadata["vwap_variant"] == "EVENT_ANCHORED_RECLAIM"
+    assert intent.setup_metadata["vwap_anchor_start_utc"] == (start + shift).isoformat()
+    assert intent.setup_metadata["vwap"] == pytest.approx(10.311667)
+    assert intent.stop_loss_price == 10.20
+    # The first eligible bar must also be known before the ensuing structure.
+    assert not _process(StrategyRunner(), replace(anchored, score_assessed_at=start + shift + timedelta(seconds=1)),
+                        quote, now)
