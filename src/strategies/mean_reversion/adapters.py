@@ -15,7 +15,7 @@ from src.regime.contracts import RegimeSnapshot
 from src.scanner.result_models import CandidateMetrics
 from src.market_data.session_pct_change import normalize_session_label, resolve_market_session_context
 from src.config.config_resolver import get_config
-from src.domain.quote_freshness import evidence_rejection, snapshot_quote_evidence
+from src.domain.quote_freshness import confirmed_live_snapshot_feed, evidence_rejection, snapshot_quote_evidence
 from src.strategies.mean_reversion.mean_reversion_strategy_policy import (
     MarketRegimeFacts,
     PolicyDecision,
@@ -145,8 +145,7 @@ def build_scanner_facts(
         # Older replay fixtures may omit feed metadata. A broker receipt that
         # declares a feed must confirm its actual type, even if the request differed.
         omitted_market_type = market_types == ("UNKNOWN", "UNKNOWN") and confirmation is False
-        confirmed_live = market_types in (("LIVE", "LIVE"), ("UNKNOWN", "LIVE")) and confirmation is True
-        if not (omitted_market_type or confirmed_live):
+        if not (omitted_market_type or confirmed_live_snapshot_feed(snapshot)):
             errors.append("UNVERIFIED_SNAPSHOT_MARKET_DATA_TYPE")
         if _valid_quality_flags(snapshot.data_quality_flags):
             evidence = snapshot_quote_evidence(snapshot)

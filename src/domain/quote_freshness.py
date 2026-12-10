@@ -86,6 +86,15 @@ def snapshot_quote_evidence(snapshot):
     return evidence
 
 
+def confirmed_live_snapshot_feed(snapshot: MarketSnapshot) -> bool:
+    """Use the returned feed and reject an explicitly conflicting feed alias."""
+    return (
+        snapshot.market_data_type_confirmed is True
+        and snapshot.returned_market_data_type == 'LIVE'
+        and snapshot.market_data_type in ('UNKNOWN', 'LIVE')
+    )
+
+
 def snapshot_end_precedes_price(
         snapshot_end: datetime | None, market_time: datetime, price_receipts: Iterable[datetime],
 ) -> bool:
