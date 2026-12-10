@@ -13,6 +13,8 @@ import re
 from statistics import pstdev
 from typing import Iterable, Mapping
 
+from src.domain.quote_freshness import snapshot_end_precedes_price
+
 
 @dataclass(frozen=True)
 class FeatureVector:
@@ -154,14 +156,17 @@ def validate_quote_acquisition_clock(quote: Mapping, *, assessed_at: datetime) -
     request_completed_at = quote["request_completed_at_utc"]
     started_at = _context_utc(request_started_at) if request_started_at is not None else None
     completed_at = _context_utc(request_completed_at) if request_completed_at is not None else quote_asof
-    callback_receipts = [_context_utc(quote[name]) for name in (
+    callback_receipts = {name: _context_utc(quote[name]) for name in (
         "snapshot_completed_at_utc", "received_at_utc", "market_data_type_received_at_utc",
-    ) if quote[name] is not None]
-    callback_receipts.extend(_context_utc(value) for value in field_receipts.values())
+    ) if quote[name] is not None}
+    field_receipts = {name: _context_utc(value) for name, value in field_receipts.items()}
     market_time = _context_utc(quote["market_timestamp_utc"])
     if (not market_time <= completed_at <= quote_asof or (started_at is not None and started_at > completed_at)
             or any((started_at is not None and stamp < started_at) or stamp > completed_at
-                   for stamp in callback_receipts)):
+                   for stamp in (*callback_receipts.values(), *field_receipts.values()))):
+        raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
+    price_receipts = (field_receipts[field] for field in ("bid", "ask", "last") if field in field_receipts)
+    if snapshot_end_precedes_price(callback_receipts.get("snapshot_completed_at_utc"), market_time, price_receipts):
         raise CompletedContextError("QUOTE_ACQUISITION_CLOCK_CONFLICT")
 
 

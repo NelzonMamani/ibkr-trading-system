@@ -145,6 +145,8 @@ def test_completed_context_refuses_conflicting_history_receipts(facts, contradic
     "snapshot_end_after_return",
     "field_receipt_after_return",
     "market_trade_after_return",
+    "market_trade_after_snapshot_end",
+    "price_callback_after_snapshot_end",
 ])
 def test_completed_quote_requires_a_coherent_request_interval(facts, fault):
     before = END - timedelta(seconds=2)
@@ -167,6 +169,14 @@ def test_completed_quote_requires_a_coherent_request_interval(facts, fault):
         "snapshot_end_after_return": {"snapshot_completed_at_utc": late.isoformat()},
         "field_receipt_after_return": {"field_received_at_utc": {"last": late.isoformat()}},
         "market_trade_after_return": {"market_timestamp_utc": late},
+        "market_trade_after_snapshot_end": {
+            "snapshot_completed_at_utc": started.isoformat(),
+            "field_received_at_utc": {"last": started.isoformat()},
+        },
+        "price_callback_after_snapshot_end": {
+            "snapshot_completed_at_utc": started.isoformat(), "market_timestamp_utc": started,
+            "field_received_at_utc": {"ask": returned.isoformat()},
+        },
     }
     with pytest.raises(CompletedContextError, match="QUOTE_ACQUISITION_CLOCK_CONFLICT"):
         build(facts, quote=replace(quote, **changes[fault]))
