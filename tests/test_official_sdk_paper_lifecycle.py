@@ -13,6 +13,7 @@ from importlib.metadata import version
 import json
 import shutil
 import sqlite3
+import sys
 
 import pytest
 
@@ -222,7 +223,7 @@ def _official_readonly_child_source(source):
 
 
 def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, adapt_source=_official_child_source,
-                     restart=False):
+                     restart=False, child_timeout=None):
     import test_startup_recovery_and_stop_protection as joined
     source = adapt_source(joined._NATIVE_CORE_COLD_START_CHILD)
     database = tmp_path / "official-ordinary.sqlite3"
@@ -231,9 +232,10 @@ def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, a
     path = tmp_path / ("official-restart.json" if restart else "official-ordinary.json")
     path.write_text(json.dumps(facts, default=str), encoding="utf-8")
     evidence_dir = tmp_path / ("official-restart" if restart else "official-child")
+    supervisor_options = {"timeout": child_timeout} if child_timeout is not None else {}
     with monkeypatch.context() as patch:
         patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", source)
-        report = joined.run_native_core_cold_start(database, path, evidence_dir)
+        report = joined.run_native_core_cold_start(database, path, evidence_dir, **supervisor_options)
     summary = {key: report.get(key) for key in (
         "constructor_exception", "harness_exception", "cycle_exception", "stage", "evidence_dir")}
     summary["supervisor"] = joined.native_child_supervisor_summary(report)
@@ -1351,7 +1353,9 @@ def _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_s
         ack, filled, repeated, *_ = facts["paper_cycle_steps"]
         repeated.update(name="REPLAY_WITHOUT_VERIFIED_STANDALONE_STOP", open_orders=[], executions=filled["executions"])
         facts["paper_cycle_steps"] = [ack, filled, repeated]
-    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    # Hosted Windows has exceeded the default child budget mid-cycle in these tapes.
+    child_timeout = 30 if sys.platform == "win32" else None
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, child_timeout=child_timeout)
 
     entry, stop = report["synthetic_memory_dispatches"]
     root = entry["root_id"]

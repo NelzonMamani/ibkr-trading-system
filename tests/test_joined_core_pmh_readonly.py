@@ -1488,6 +1488,36 @@ def test_joined_hod_existing_guards_and_reference_limits(reassessment,monkeypatc
     no_effects(h)
 
 
+@pytest.mark.parametrize('fault',['wrong_symbol','wrong_contract','wrong_security_type','missing_identity'])
+def test_joined_hod_reference_requires_qualified_candidate_history(reassessment,monkeypatch,tmp_path,capsys,fault):
+    h=hod_joined(reassessment,monkeypatch,tmp_path)
+    from src.strategies.ross_momentum.patterns import pattern_trace
+    original=pattern_trace.get_intraday_bars
+
+    def external_history(**kwargs):
+        history=original(**kwargs)
+        if kwargs['timeframe']!='1m' or kwargs['limit']!=50:
+            return history
+        identity=history.contract_identity
+        invalid={'wrong_symbol':replace(identity,symbol='OTHER'),
+            'wrong_contract':replace(identity,con_id=456),
+            'wrong_security_type':replace(identity,sec_type='CASH'),
+            'missing_identity':None}
+        return replace(history,contract_identity=invalid[fault])
+
+    monkeypatch.setattr(pattern_trace,'get_intraday_bars',external_history)
+    cycles(h,capsys)
+    source,results=h.registry_batches[-1]
+    hod=next(r for r in results if r.setup_id=='P_HOD_BREAK')
+    assert source.levels.hod==source.levels.key_levels['HOD']==12.
+    assert source.levels.established_rth_hod is None
+    assert source.levels.rth_open_price is source.levels.rth_open_timestamp is None
+    assert not hod.detected and hod.rejection_reason=='invalid_hod_source'
+    assert not h.hod_triggers
+    assert not [i for batch in h.batches for i in batch if i.setup_family_id=='HOD_BREAK']
+    no_effects(h)
+
+
 def test_joined_hod_preserves_genuine_key_winner(reassessment,monkeypatch,tmp_path,capsys):
     h=hod_joined(reassessment,monkeypatch,tmp_path,market_fault='competing_key')
     out=cycles(h,capsys)

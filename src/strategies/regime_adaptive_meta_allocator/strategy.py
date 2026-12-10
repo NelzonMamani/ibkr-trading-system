@@ -52,6 +52,7 @@ def measure_sim_sleeve_settlements(
                 or not isinstance(trade.strategy_owner, str) or not trade.strategy_owner.strip()
                 or type(trade.contract_id) is not int or trade.contract_id <= 0
                 or type(trade.entry_filled) is not int or trade.entry_filled <= 0
+                or type(trade.initial_protection) is not int or trade.initial_protection != trade.entry_filled
                 or type(trade.remaining) is not int or trade.remaining != 0
                 or type(trade.working_protection) is not int or trade.working_protection != 0):
             return ()

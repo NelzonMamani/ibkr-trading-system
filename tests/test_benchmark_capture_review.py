@@ -139,11 +139,12 @@ def test_private_alignment_uses_verified_bytes_and_emits_only_summary(capture, m
     calls = []
 
     def align(spy, qqq, *, spy_sha256, qqq_sha256, expected_report_sha256,
-              expected_companion_sha256, include_p03_structure):
+              expected_companion_sha256, expected_account_scope_sha256, include_p03_structure):
         assert spy == qqq == b"private fixture input"
         assert (spy_sha256, qqq_sha256) == tuple(row["input"]["sha256"] for row in rows)
         assert expected_report_sha256 == {row["symbol"]: row["report"]["sha256"] for row in rows}
         assert expected_companion_sha256 == {"SPY": None, "QQQ": None}
+        assert expected_account_scope_sha256 == records["terminal/benchmark-capture-summary.json"]["account_scope"]["sha256"]
         assert include_p03_structure is True
         calls.append(True)
         print("private diagnostic")

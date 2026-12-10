@@ -73,7 +73,7 @@ def _match_retained_files(directory, commitments, *, retain=()):
     return retained
 
 
-def _review_alignment(retained, rows):
+def _review_alignment(retained, rows, *, account_scope_sha256):
     from src.config.config_resolver import ConfigResolutionError
     from src.strategies.statistical_intraday_momentum.signal_engine.features import (
         CompletedContextError, offline_benchmark_alignment,
@@ -86,6 +86,7 @@ def _review_alignment(retained, rows):
             spy_sha256=spy["input"]["sha256"], qqq_sha256=qqq["input"]["sha256"],
             expected_report_sha256={row["symbol"]: row["report"]["sha256"] for row in rows},
             expected_companion_sha256={row["symbol"]: row.get("volume_companion", {}).get("sha256") for row in rows},
+            expected_account_scope_sha256=account_scope_sha256,
             include_p03_structure=True,
         )
     except ConfigResolutionError:
@@ -95,6 +96,8 @@ def _review_alignment(retained, rows):
             raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_REPORT_CONFLICT") from None
         if str(exc) == "BENCHMARK_ALIGNMENT_COMPANION_CONFLICT":
             raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_COMPANION_CONFLICT") from None
+        if str(exc) == "BENCHMARK_ALIGNMENT_COMPANION_SCOPE_CONFLICT":
+            raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_COMPANION_SCOPE_CONFLICT") from None
         raise BenchmarkReviewRefused("PRIVATE_ALIGNMENT_REPLAY_REFUSED") from None
     report = json.loads(aligned)
     _require(report["classification"] == "MARKET_UNVERIFIED" and len(report["sessions"]) == 1,
@@ -233,7 +236,7 @@ def review_capture(path, *, expected_head, private_capture=None, align_private=F
             # The configuration resolver can print effective values when
             # replay initializes. Only the bounded review result is shareable.
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                result["private_alignment"] = _review_alignment(retained, rows)
+                result["private_alignment"] = _review_alignment(retained, rows, account_scope_sha256=account["sha256"])
     return result
 
 

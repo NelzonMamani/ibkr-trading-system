@@ -690,11 +690,11 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
         _safe_float(_get_value(row, "pm_low")),
         premarket_low,
     )
-    established_hod = _established_rth_hod(rth_reference_candles, observed_at_utc) if _is_rth_session(session) else None
-    # Keep only the five completed OR source bars from the already fetched
-    # same-contract 1m response. The rolling strategy window remains unchanged.
+    established_hod = None
     opening_range = None
     opening_range_con_id = None
+    # Both RTH measurements use the same end-confirmed, candidate-bound 1m
+    # response. The rolling levels used by other setups stay independent.
     if _is_rth_session(session) and isinstance(intraday_bars, HistoricalDataResult):
         opening_range = ()
         history_identity = intraday_bars.contract_identity
@@ -703,6 +703,7 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
                 and type(identity.con_id) is int and identity.con_id > 0
                 and type(history_identity.con_id) is int and history_identity.con_id == identity.con_id
                 and history_identity.sec_type == "STK"):
+            established_hod = _established_rth_hod(rth_reference_candles, observed_at_utc)
             opening_range = tuple(completed_opening_range_candles(rth_reference_candles, observed_at_utc))
             if opening_range:
                 opening_range_con_id = identity.con_id

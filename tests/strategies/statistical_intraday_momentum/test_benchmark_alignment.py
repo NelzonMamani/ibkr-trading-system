@@ -190,13 +190,19 @@ def test_private_research_keeps_p03_unknown_for_an_atr_only_companion(benchmark_
     assert report["eligible"] is report["approved_dataset"] is False
 
 
-@pytest.mark.parametrize("fault", [None, "missing_sidecar", "strict_with_sidecar", "contradictory_sidecar"])
+@pytest.mark.parametrize("fault", [
+    None, "missing_sidecar", "strict_with_sidecar", "contradictory_sidecar", "different_account_scope",
+])
 def test_private_replay_binds_sidecar_to_the_companion_input(
         benchmark_input, benchmark_facts, capture, capsys, fault,
 ):
     records, write_zip, private = capture
     parts = benchmark_facts("SPY")
     companion = parts["volume_companion"]
+    summary = records["terminal/benchmark-capture-summary.json"]
+    if fault != "different_account_scope":
+        for owner in ("snapshot_scope", "stream_scope"):
+            companion[owner]["account_scope_sha256"] = summary["account_scope"]["sha256"]
     context = build_benchmark_completed_context(**parts)
     bundle = bundle_for(context)
     bundle["schema"] = BENCHMARK_COMPANION_INPUT_SCHEMA
@@ -206,7 +212,7 @@ def test_private_replay_binds_sidecar_to_the_companion_input(
                 if fault == "strict_with_sidecar" else encoded(bundle)),
         "QQQ": benchmark_input("QQQ", 456, classification="MARKET_UNVERIFIED"),
     }
-    rows = records["terminal/benchmark-capture-summary.json"]["assets"]
+    rows = summary["assets"]
     _retain_capture_inputs(rows, private, inputs)
     if fault != "missing_sidecar":
         if fault == "contradictory_sidecar":
@@ -232,7 +238,9 @@ def test_private_replay_binds_sidecar_to_the_companion_input(
         assert structure["benchmarks"]["QQQ"]["direction"] == "UP"
     else:
         assert exit_code == 2
-        assert result["reason"] == "PRIVATE_ALIGNMENT_COMPANION_CONFLICT"
+        reason = ("PRIVATE_ALIGNMENT_COMPANION_SCOPE_CONFLICT" if fault == "different_account_scope"
+                  else "PRIVATE_ALIGNMENT_COMPANION_CONFLICT")
+        assert result["reason"] == reason
     assert result["PAPER_READY"] is False
 
 
