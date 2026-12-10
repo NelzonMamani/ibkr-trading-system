@@ -107,6 +107,18 @@ def _run_replay(runner, entry, quote, assessed_at, *, mode=RunMode.SIM):
                           mode=mode, session_phase="RTH_OPEN")
 
 
+@pytest.mark.parametrize("market_type", ["DELAYED", "FROZEN", "DELAYED_FROZEN"])
+def test_p05_runner_refuses_conflicting_actual_quote_feed(measured_opening, market_type):
+    entry, quote, now = measured_opening
+    runner = StrategyRunner()
+    conflicting = replace(quote, market_data_type=market_type)
+
+    assert _run_replay(runner, entry, conflicting, now) == []
+    confirmed = replace(quote, market_data_type="LIVE", requested_market_data_type="DELAYED")
+    intent, = _run_replay(runner, entry, confirmed, now)
+    assert intent.synthetic and intent.trigger_id == "XL_ORB_BREAK"
+
+
 @pytest.mark.parametrize("fault", ["incomplete_range", "previous_session", "forming", "foreign_history",
                                   "foreign_quote", "stale_quote", "wide_spread", "touch", "entered_range"])
 def test_runner_refuses_unqualified_measured_opening_drive_without_scaffold_fallback(measured_opening, fault):

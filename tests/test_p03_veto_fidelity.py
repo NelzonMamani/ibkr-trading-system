@@ -451,6 +451,47 @@ def test_p03_runner_binds_snapshot_to_candidate_contract(
         assert "symbol=MRV decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("market_type, returned_type, confirmed, admitted", [
+    ("UNKNOWN", "UNKNOWN", False, True),
+    ("LIVE", "LIVE", True, True),
+    ("UNKNOWN", "LIVE", True, True),
+    ("DELAYED", "DELAYED", True, False),
+    ("FROZEN", "FROZEN", True, False),
+    ("DELAYED_FROZEN", "DELAYED_FROZEN", True, False),
+    ("FROZEN", "LIVE", True, False),
+    ("LIVE", "LIVE", False, False),
+    ("LIVE", "UNKNOWN", True, False),
+    ("UNKNOWN", "UNKNOWN", "false", False),
+])
+def test_p03_runner_refuses_explicit_nonlive_or_contradictory_quote_source(
+    market_type, returned_type, confirmed, admitted, monkeypatch, capsys,
+):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    snapshot = MarketSnapshot(
+        symbol="MRV", con_id=123, last=110., bid=109.99, ask=110.01,
+        asof_utc=NOW, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE",
+        market_data_type=market_type, returned_market_data_type=returned_type, market_data_type_confirmed=confirmed,
+        requested_market_data_type="DELAYED",
+    )
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[candidate(con_id=123), candidate(symbol="NEXT")],
+        snapshots={"MRV": snapshot}, session_label="RTH", timestamp_utc=NOW.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == (["MRV", "NEXT"] if admitted else ["NEXT"])
+    if not admitted:
+        assert "UNVERIFIED_SNAPSHOT_MARKET_DATA_TYPE" in facts(candidate(con_id=123), snapshot).source_fact_errors
+        assert "symbol=MRV decision=SKIP reason=INVALID_SOURCE_FACTS" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("contract_id", [0, -1, True, 123.0, "123"])
 def test_p03_candidate_only_quote_refuses_invalid_contract_id(contract_id, monkeypatch, capsys):
     monkeypatch.setattr(
