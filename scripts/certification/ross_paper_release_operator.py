@@ -94,8 +94,8 @@ def _load_reviewed_calendar(calendar, calendar_sha256):
     if hashlib.sha256(raw).hexdigest() != calendar_sha256:
         raise _ReleaseInputError("PAPER_RELEASE_CALENDAR_HASH_MISMATCH")
     try:
-        receipt = json.loads(raw)
-    except ValueError:
+        receipt = json.loads(raw, object_pairs_hook=_unique_json_keys)
+    except (ValueError, RecursionError):
         raise _ReleaseInputError("PAPER_RELEASE_CALENDAR_FORMAT_INVALID") from None
     if type(receipt) is not dict or set(receipt) != _CALENDAR_FIELDS:
         raise _ReleaseInputError("PAPER_RELEASE_CALENDAR_FORMAT_INVALID")
@@ -143,15 +143,16 @@ def _require_state_files(state):
         raise _ReleaseInputError(guard_error)
 
 
-def _read_json_object(path, reason):
-    def unique_keys(pairs):
-        payload = dict(pairs)
-        if len(payload) != len(pairs):
-            raise ValueError
-        return payload
+def _unique_json_keys(pairs):
+    payload = dict(pairs)
+    if len(payload) != len(pairs):
+        raise ValueError
+    return payload
 
+
+def _read_json_object(path, reason):
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+        payload = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_keys)
     except (OSError, ValueError, RecursionError):
         raise _ReleaseInputError(reason) from None
     if not isinstance(payload, dict):
