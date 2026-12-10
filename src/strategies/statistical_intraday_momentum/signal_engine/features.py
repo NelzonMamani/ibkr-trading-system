@@ -660,6 +660,8 @@ def offline_benchmark_alignment(
             if day in indexed:
                 raise CompletedContextError("BENCHMARK_ALIGNMENT_DUPLICATE_SESSION")
             indexed[day] = session
+        if len({session["identity"]["con_id"] for session in indexed.values()}) != 1:
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_SECURITY_CONFLICT")
         reports[symbol] = report
         sessions[symbol] = indexed
 
