@@ -76,3 +76,9 @@ The integration candidate reviewed on 10 December 2026 (`a39062a2250d38c83a2b09b
 The integration tests exercise the standalone Runner path, including malformed evidence, repeated breaks, risk approval, zero and partial fills, protection sized from owned quantity, and target, invalidation and time exits. Targets and holding periods remain replay parameters. Any expansion to the other catalogue families or to supervised Paper needs its own evidence. The Ross release remains tracked in [#1257](https://github.com/NelzonMamani/ibkr-trading-system/pull/1257). The historical P05 starting point is [#1304](https://github.com/NelzonMamani/ibkr-trading-system/pull/1304).
 
 **END**
+
+## P11 measured earnings replay
+
+All five P11 catalogue families have typed long-side SIM paths. The original earnings reaction uses a confirmed opening break or later gap-base breakout. Its historical opening retest remains a simulation variant. The stand-alone opening-range family requires a strong final opening close above the opening price and range midpoint. Event continuation requires an initial close above the opening high and a separate base holding above that high before the second break. Range expansion compares the bullish breakout bar's range with the preceding completed base. The downside reversal requires a miss, a negative gap, a bearish first candle and a later bullish opening-range recovery.
+
+These fixtures use positive reported and consensus EPS, a consensus observation preceding release, and release evidence received by the opening bell. The current four-hour freshness window excludes most prior-evening releases. An event ID and source ID identify synthetic input and do not authenticate a live earnings feed. Selection from ordinary scanner data, independent out-of-sample results and broker-confirmed execution remain unverified.
