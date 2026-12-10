@@ -30,6 +30,9 @@ from scripts.certification import capture_ross_paper_external_inventory as inven
     ("mutation_attempt", "PAPER_EXTERNAL_MUTATION_AUDIT_UNVERIFIED"),
     ("account_positive", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_nonpositive", "PAPER_ACCOUNT_READ_ONLY"),
+    ("account_future_credit", "PAPER_ACCOUNT_READ_ONLY"),
+    ("account_future_debit", "PAPER_ACCOUNT_READ_ONLY"),
+    ("account_transient_credit", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_blockers", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_unverified_cash", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_changed_scope", "PAPER_EXTERNAL_POSITIONS_UNVERIFIED"),
@@ -75,14 +78,29 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
             observer.openOrder(*order_row(account=account, client_id=999))
         observer.openOrderEnd()
 
+    expected_positive_date = None
+
     def settled_usd(observer, request_id, requested_account, model, ledger_and_nlv):
         assert requested_account == account and model == "" and ledger_and_nlv is False
         traces.append("settled-cash")
         query = observer._request_context_by_req_id[request_id]["account_currency_query"]
-        current_date = query["cash_as_of_date"].strftime("%Y%m%d")
+        nonlocal expected_positive_date
+        today = query["cash_as_of_date"]
+        current_date = today.strftime("%Y%m%d")
         cash = "10.125" if case == "account_positive" else "-24.315"
         tag = "SettledCashByDate" if case == "account_unverified_cash" else "SettledCashByDate-S"
-        observer.accountUpdateMulti(request_id, account, "", tag, f"{current_date}:{cash}", "USD")
+        schedule = f"{current_date}:{cash}"
+        future = {
+            "account_future_credit": ("10",),
+            "account_future_debit": ("10", "0", "11"),
+            "account_transient_credit": ("10", "-1"),
+        }.get(case, ())
+        for index, value in enumerate(future, start=1):
+            settlement_date = today + timedelta(days=index)
+            schedule += f";{settlement_date:%Y%m%d}:{value}"
+        if case in {"account_future_credit", "account_future_debit"}:
+            expected_positive_date = (today + timedelta(days=len(future))).isoformat()
+        observer.accountUpdateMulti(request_id, account, "", tag, schedule, "USD")
         observer.accountUpdateMultiEnd(request_id)
 
     def capital_summary(observer, request_id, group, tags):
@@ -125,6 +143,8 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
         monkeypatch.setattr(mutation_audit, "snapshot", lambda: {"place": 1, "modify": 0, "cancel": 0})
 
     complete = case in {"fractional", "flat", "account_positive", "account_nonpositive", "account_blockers"}
+    scheduled = case in {"account_future_credit", "account_future_debit", "account_transient_credit"}
+    complete = complete or scheduled
     args = ["--account-only"] if account_only else ["--private-dir", str(tmp_path)]
     previous_umask = os.umask(0o022) if os.name == "posix" else None
     try:
@@ -163,7 +183,9 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
                 "account_blockers": ["PAPER_RELEASE_START_NOT_FLAT", "PAPER_RELEASE_ACCOUNT_ORDERS_PRESENT",
                                      "PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT"],
                 "account_unverified_cash": ["PAPER_CAPITAL_SETTLED_CASH_UNAVAILABLE"],
-            }[case]
+            }["account_nonpositive" if scheduled else case]
+            assert report.get("projected_positive_usd_date") == expected_positive_date
+            assert ("projected_positive_usd_date" in report) == (expected_positive_date is not None)
         assert report["paper_ready"] is False
     elif case == "fractional":
         if os.name == "posix":
