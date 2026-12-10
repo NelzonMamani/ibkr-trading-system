@@ -3165,6 +3165,88 @@ def test_standalone_failure_blocks_conflicting_stop_callback_after_inventory(
     assert no_external_activity == []
 
 
+@pytest.mark.parametrize("execution_account", [None, "owned", "foreign"])
+def test_standalone_failure_checks_native_execution_before_amending_stop(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity, execution_account):
+    h, _, life = pmh_failure_case(reassessment, monkeypatch, tmp_path, capsys)
+    install_real_selected_stop_conversion(h, monkeypatch)
+    inventory = h.native_client.openOrders
+    native_write = h.native_client.placeOrder
+    execution_arrives = execution_account is not None
+
+    def inventory_with_latest_execution(**kwargs):
+        assert not h.native_client._lock._is_owned()
+        rows = inventory(**kwargs)
+        assert rows[0].orderState.status == "Submitted"
+        if execution_arrives:
+            if execution_account == "owned":
+                h.native_quantity[0] = 0
+            deliver_native_execution(h, native_id=72, execution_id="stop-filled-before-amendment",
+                side="SLD", quantity=1, cumulative=1, price=10.28, average=10.28,
+                timestamp=h.life.clock.current, account="FOREIGN" if execution_account == "foreign" else None)
+            assert h.native_client.cached_native_executions(72)[0]["cumQty"] == 1
+        return rows
+
+    def write_under_callback_lock(*args):
+        assert h.native_client._lock._is_owned()
+        native_write(*args)
+
+    h.facts[72] = {"status": "Submitted", "filled": 0, "remaining": 1}
+    monkeypatch.setattr(h.native_client, "openOrders", inventory_with_latest_execution)
+    monkeypatch.setattr(h.native_client, "placeOrder", write_under_callback_lock)
+    assert h.core.run_once()
+    assert len(h.failure_conversions) == (0 if execution_arrives else 1)
+    if execution_arrives:
+        assert h.failure_owner["pmh_failure_exit"]["dispatch_error"] == "RuntimeError"
+        assert life.filled_qty == 1
+    assert no_external_activity == []
+
+
+def test_standalone_failure_waits_for_registered_stop_execution_callback(
+        reassessment, monkeypatch, tmp_path, capsys, no_external_activity):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    h, _, life = pmh_failure_case(reassessment, monkeypatch, tmp_path, capsys)
+    install_real_selected_stop_conversion(h, monkeypatch)
+    inventory = h.native_client.openOrders
+    begin_intake = h.native_client.begin_local_intake
+    registered, release = Event(), Event()
+
+    def pause_execution_intake(kind):
+        if kind == "execDetails":
+            registered.set()
+            assert release.wait(5)
+        return begin_intake(kind)
+
+    monkeypatch.setattr(h.native_client, "begin_local_intake", pause_execution_intake)
+    h.facts[72] = {"status": "Submitted", "filled": 0, "remaining": 1}
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        callbacks = []
+
+        def inventory_with_paused_execution(**kwargs):
+            rows = inventory(**kwargs)
+            callbacks.append(worker.submit(deliver_native_execution, h, native_id=72,
+                execution_id="stop-execution-in-flight", side="SLD", quantity=1, cumulative=1,
+                price=10.28, average=10.28, timestamp=h.life.clock.current))
+            assert registered.wait(2)
+            assert not h.native_client.cached_native_executions(72)
+            return rows
+
+        monkeypatch.setattr(h.native_client, "openOrders", inventory_with_paused_execution)
+        try:
+            assert h.core.run_once()
+            assert not h.failure_conversions
+            assert h.failure_owner["pmh_failure_exit"]["dispatch_error"] == "RuntimeError"
+            assert life.filled_qty == 1
+        finally:
+            release.set()
+        assert len(callbacks) == 1
+        callbacks[0].result(timeout=2)
+    assert h.native_client.cached_native_executions(72)[0]["cumQty"] == 1
+    assert no_external_activity == []
+
+
 def test_standalone_failure_retains_accounted_partial_stop_quantity_at_write(
         reassessment, monkeypatch, tmp_path, capsys, no_external_activity):
     h, request, life = small_pmh_owned(reassessment, monkeypatch, tmp_path, capsys)
@@ -3173,6 +3255,8 @@ def test_standalone_failure_retains_accounted_partial_stop_quantity_at_write(
     h.life.clock.current += timedelta(seconds=1)
     assert h.core.run_once()
     assert life.filled_qty == 1 and life.exited_qty == 1
+    deliver_native_execution(h, native_id=72, execution_id="accounted-partial-stop",
+        side="SLD", quantity=1, cumulative=1, price=10.28, average=10.28, timestamp=h.life.clock.current)
 
     h, _, life = pmh_failure_case(reassessment, monkeypatch, tmp_path, capsys, prepared=(h, request, life))
     install_real_selected_stop_conversion(h, monkeypatch)

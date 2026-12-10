@@ -1778,6 +1778,15 @@ class IbkrClient(EWrapper, EClient):
             and report.get("commission_decoder_generation") == 1
             and report.get("commission_decoder_thread_id") == getattr(self._thread, "ident", None))
 
+    def require_no_pending_stop_amendment_callbacks(self) -> None:
+        # The adapter holds the client lock. Intake registers before acquiring
+        # that lock to publish a new status or execution into the cache.
+        lifetime = self._p02_source_lifetime
+        with lifetime["lock"]:
+            if any(operation[3] in {"orderStatus", "execDetails"}
+                   for operation in lifetime["operations"].values()):
+                raise RuntimeError("SELECTED_STOP_AMENDMENT_CALLBACK_IN_FLIGHT")
+
     def disconnect(self, *, final_authorization=None) -> None:  # type: ignore[override]
         if final_authorization is not None:
             with self._lock:

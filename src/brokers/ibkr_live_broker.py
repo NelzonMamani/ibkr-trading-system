@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -641,23 +642,27 @@ class IbkrLiveBroker(BaseBroker):
                 raise RuntimeError("STOP_REVISION_NATIVE_PRICE_UNREPRESENTABLE_OR_UNAUTHORIZED")
         amended.orderType = "MKT" if _revision_price is None else "STP"
         amended.auxPrice = 0.0 if _revision_price is None else float(proposed)
-        if not enabled() or manager.existing_client is not client or not client.isConnected():
-            raise RuntimeError("PMH_NATIVE_AMENDMENT_AUTHORITY_CHANGED")
-        if authorization_guard is not None and (not callable(authorization_guard)
-                or not authorization_guard(datetime.now(timezone.utc))):
-            raise RuntimeError("SELECTED_EXIT_AUTHORIZATION_EXPIRED")
-        if _revision_price is not None:
-            from src.strategies.ross_momentum.strategy_policy import standalone_profit_quote_evidence
-            if (not client.validate_price_rule(_revision_rule,contract,route=contract.exchange,
-                    observed_at=datetime.now(timezone.utc),max_age_seconds=get_ibkr_snapshot_max_age_seconds())
-                    or not standalone_profit_quote_evidence(_revision_quote,symbol=symbol,milestone=float(proposed),observed_at=datetime.now(timezone.utc))
-                    or proposed >= _price_decimal(_revision_quote.bid)):
-                raise RuntimeError("STOP_REVISION_PRICE_AUTHORITY_EXPIRED")
-            # No further blocking owner call occurs between the final immutable
-            # authorization and SDK write. Guard does not renew any timestamps.
-            if not authorization_guard(datetime.now(timezone.utc)):
-                raise RuntimeError("STOP_REVISION_FINAL_AUTHORIZATION_CHANGED")
-        client.placeOrder(int(broker_order_id), deepcopy(contract), amended)
+        # Blocking queries are complete. Keep standalone callback state fixed
+        # from final authorization through the SDK call.
+        guarded_standalone = authorization_guard is not None and unit_orders is None
+        with client._lock if guarded_standalone else nullcontext():
+            if not enabled() or manager.existing_client is not client or not client.isConnected():
+                raise RuntimeError("PMH_NATIVE_AMENDMENT_AUTHORITY_CHANGED")
+            if authorization_guard is not None and (not callable(authorization_guard)
+                    or not authorization_guard(datetime.now(timezone.utc))):
+                raise RuntimeError("SELECTED_EXIT_AUTHORIZATION_EXPIRED")
+            if _revision_price is not None:
+                from src.strategies.ross_momentum.strategy_policy import standalone_profit_quote_evidence
+                if (not client.validate_price_rule(_revision_rule,contract,route=contract.exchange,
+                        observed_at=datetime.now(timezone.utc),max_age_seconds=get_ibkr_snapshot_max_age_seconds())
+                        or not standalone_profit_quote_evidence(_revision_quote,symbol=symbol,milestone=float(proposed),observed_at=datetime.now(timezone.utc))
+                        or proposed >= _price_decimal(_revision_quote.bid)):
+                    raise RuntimeError("STOP_REVISION_PRICE_AUTHORITY_EXPIRED")
+                if not authorization_guard(datetime.now(timezone.utc)):
+                    raise RuntimeError("STOP_REVISION_FINAL_AUTHORIZATION_CHANGED")
+            if guarded_standalone:
+                client.require_no_pending_stop_amendment_callbacks()
+            client.placeOrder(int(broker_order_id), deepcopy(contract), amended)
         return {"broker_order_id": str(broker_order_id), "status": "DISPATCHED_UNCONFIRMED"}
 
     def revise_selected_stop_price(self, *, proposed_price, price_rule, quote, **scope):
