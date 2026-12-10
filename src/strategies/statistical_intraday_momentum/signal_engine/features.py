@@ -642,3 +642,63 @@ def offline_atr_report(raw: bytes, *, expected_sha256: str) -> bytes:
         if isinstance(exc, CompletedContextError):
             raise
         raise CompletedContextError("OFFLINE_INPUT_MALFORMED") from exc
+
+
+def offline_benchmark_alignment(
+        spy_input: bytes, qqq_input: bytes, *, spy_sha256: str, qqq_sha256: str,
+) -> bytes:
+    """Align verified SPY and QQQ measurements on their common completed RTH minutes."""
+    reports = {}
+    sessions = {}
+    for symbol, raw, expected in (("SPY", spy_input, spy_sha256), ("QQQ", qqq_input, qqq_sha256)):
+        report = json.loads(offline_atr_report(raw, expected_sha256=expected))
+        indexed = {}
+        for session in report["sessions"]:
+            if session["identity"]["symbol"] != symbol:
+                raise CompletedContextError("BENCHMARK_ALIGNMENT_SYMBOL_CONFLICT")
+            day = session["calendar"]["target_session"]
+            if day in indexed:
+                raise CompletedContextError("BENCHMARK_ALIGNMENT_DUPLICATE_SESSION")
+            indexed[day] = session
+        reports[symbol] = report
+        sessions[symbol] = indexed
+
+    classification = reports["SPY"]["classification"]
+    if reports["QQQ"]["classification"] != classification:
+        raise CompletedContextError("BENCHMARK_ALIGNMENT_CLASSIFICATION_CONFLICT")
+    if sessions["SPY"].keys() != sessions["QQQ"].keys():
+        raise CompletedContextError("BENCHMARK_ALIGNMENT_SESSIONS_CONFLICT")
+
+    aligned = []
+    for day, spy in sorted(sessions["SPY"].items()):
+        qqq = sessions["QQQ"][day]
+        if spy["identity"]["con_id"] == qqq["identity"]["con_id"]:
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_SECURITY_CONFLICT")
+        if spy["calendar"] != qqq["calendar"]:
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_CALENDAR_CONFLICT")
+        left, right = spy["measurement"], qqq["measurement"]
+        count = min(len(left["member_starts"]), len(right["member_starts"]))
+        minutes = left["member_starts"][:count]
+        if minutes != right["member_starts"][:count]:
+            raise CompletedContextError("BENCHMARK_ALIGNMENT_MINUTES_CONFLICT")
+        covered_until = min(spy["coverage"]["end"], qqq["coverage"]["end"])
+        members = {}
+        for symbol, session in (("SPY", spy), ("QQQ", qqq)):
+            measurement = session["measurement"]
+            members[symbol] = dict(
+                con_id=session["identity"]["con_id"], source_sha256=measurement["source_sha256"],
+                derived_sha256=measurement["derived_sha256"], assessed_at=session["assessed_at"],
+                excluded_later_minutes=len(measurement["member_starts"]) - count,
+                closes=[bar["close"] for bar in session["source_facts"]["history"]["bars"][:count]],
+                atr_pct_by_end={end: value for end, value in zip(measurement["update_at"], measurement["atr_pct"],
+                                                                strict=True) if end <= covered_until},
+            )
+        aligned.append(dict(trading_date=day, covered_until_utc=covered_until,
+                            minute_starts_utc=minutes, members=members))
+
+    return json.dumps(dict(
+        schema="P02_BENCHMARK_ALIGNMENT_V1", classification=classification,
+        input_sha256={symbol: report["input_sha256"] for symbol, report in reports.items()},
+        approved_dataset=False, performance_claims=False, costs_availability="UNAVAILABLE",
+        admission="UNKNOWN", eligible=False, sessions=aligned,
+    ), sort_keys=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
