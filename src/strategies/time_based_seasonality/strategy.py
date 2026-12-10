@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 from math import isfinite
 from typing import List
 
+from .signal import SeasonalCandidate, seasonal_signal
 from src.config.runtime_config import RunMode
 from src.ibkr.market_data_client import HistoricalDataResult
 from src.models.data_models import PatternResult, TradeIntent
@@ -187,6 +188,29 @@ class TimeBasedSeasonalityStrategy(BaseStrategy):
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
         if mode != RunMode.SIM:
             return []
+        seasonal = [entry for entry in watchlist if isinstance(entry, SeasonalCandidate)]
+        if seasonal:
+            now = aware_time(timestamp_utc)
+            if now is None:
+                return []
+            ranked = []
+            for entry in seasonal:
+                try:
+                    signal = seasonal_signal(entry, snapshots.get(entry.symbol), now)
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    signal = None
+                if signal:
+                    ranked.append(signal)
+            emitted = getattr(self, "_seasonal_expiries", {})
+            emitted = {cid: end for cid, end in emitted.items() if end > now}
+            accepted = []
+            for signal in sorted(ranked, key=lambda idea: (idea.setup_metadata["adjusted_p"], idea.decision_id)):
+                facts = signal.setup_metadata
+                if facts["con_id"] not in emitted:
+                    accepted.append(signal)
+                    emitted[facts["con_id"]] = aware_time(facts["window_end"])
+            self._seasonal_expiries = emitted
+            return accepted
         research = [entry for entry in watchlist if isinstance(entry, _SeasonalReplayCandidate)]
         if research:
             assessed = aware_time(timestamp_utc)
