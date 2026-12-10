@@ -862,6 +862,39 @@ def _volume_witness_record():
     }
 
 
+@pytest.mark.parametrize("old_clocks", [
+    ("market_timestamp_utc",),
+    ("market_timestamp_utc", "received_at_utc"),
+    ("watchlist_observed_at",),
+])
+def test_volume_witness_cannot_move_previous_day_evidence_across_new_york_midnight(old_clocks):
+    from src.ibkr.volume_calibration import validate_paper_volume_calibration
+
+    record = _volume_witness_record()
+    now = datetime.fromisoformat("2026-11-26T05:00:01+00:00")
+    watch = record["probe"]["watchlist"]
+    comparison = record["comparison"]
+    for field in ("market_timestamp_utc", "received_at_utc", "watchlist_observed_at"):
+        source = comparison if field == "watchlist_observed_at" else watch
+        source[field] = "2026-11-26T04:59:59+00:00" if field in old_clocks else now.isoformat()
+    record["probe"]["history"]["completed_at_utc"] = now.isoformat()
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_VOLUME_CALIBRATION_TRADING_DATE_CHANGED"):
+        validate_paper_volume_calibration(record, now=now)
+
+
+def test_volume_witness_can_cross_utc_midnight_within_one_new_york_day():
+    from src.ibkr.volume_calibration import validate_paper_volume_calibration
+
+    record = _volume_witness_record()
+    now = datetime.fromisoformat("2026-11-26T00:00:01+00:00")
+    watch = record["probe"]["watchlist"]
+    watch["market_timestamp_utc"] = "2026-11-25T23:59:59+00:00"
+    watch["received_at_utc"] = now.isoformat()
+    record["comparison"]["watchlist_observed_at"] = now.isoformat()
+    record["probe"]["history"]["completed_at_utc"] = now.isoformat()
+    assert validate_paper_volume_calibration(record, now=now)["trading_date"].isoformat() == "2026-11-25"
+
+
 def test_runtime_rejects_unscoped_fee_terms_before_applying_paper_profile(tmp_path, monkeypatch):
     from hashlib import sha256
     import socket
