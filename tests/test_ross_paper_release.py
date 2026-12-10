@@ -307,7 +307,9 @@ class Client:
         self.callback = callback
 
     def position_snapshot(self):
-        return BrokerPositionResult(self.rows, "COMPLETE", "DU100", datetime.now(timezone.utc))
+        scope = (self.client_id, self._position_connection_epoch,
+                 getattr(self, "_managed_accounts_generation", 0))
+        return BrokerPositionResult(self.rows, "COMPLETE", "DU100", datetime.now(timezone.utc), scope)
 
     def openOrders(self, *, require_complete):
         assert require_complete
@@ -429,6 +431,24 @@ def test_flat_paper_refuses_an_order_from_another_client(engine, monkeypatch, bo
                            datetime.now(timezone.utc), engine)
 
     assert not client.orders and not gate.attempted
+
+
+@pytest.mark.parametrize("scope_identity", [None, (8, 1, 0), (7, 2, 0), (7, 1, 1)], ids=[
+    "missing", "foreign-client", "foreign-connection", "foreign-account-generation",
+])
+def test_flat_paper_requires_position_receipt_from_current_scope(
+        engine, clean_account_observer, monkeypatch, scope_identity):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    monkeypatch.setattr(client, "position_snapshot", lambda: BrokerPositionResult(
+        (), "COMPLETE", "DU100", datetime.now(timezone.utc), scope_identity))
+    request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None, quantity=1,
+                              stop_loss_price=10, take_profit_price=None)
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE"):
+        gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
+                       datetime.now(timezone.utc), engine)
+    assert not gate.attempted
 
 
 @pytest.fixture

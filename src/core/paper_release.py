@@ -285,6 +285,8 @@ class PaperRelease:
             if not matches or managed or positions.scope_identity != scope[1:]:
                 self.rejection = "PAPER_RELEASE_EXTERNAL_INVENTORY_MISMATCH"
                 raise RuntimeError(self.rejection)
+        elif positions.scope_identity != scope[1:]:
+            raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
         elif positions:
             self.rejection = "PAPER_RELEASE_START_NOT_FLAT"
             raise RuntimeError(self.rejection)
