@@ -440,3 +440,47 @@ def test_bull_flag_requires_typed_successful_history(measured_bull_flag, fault):
     assert not _dispatch(runner, replace(bull, history=malformed), quote, now)
     intent, = _dispatch(runner, bull, quote, now)
     assert intent.trigger_id == "XL_FLAG_BREAK" and intent.stop_loss_price == 10.47
+
+
+@pytest.mark.parametrize("fault", [None, "no_test", "no_recovery", "broken_floor", "quiet_recovery", "no_initial_break"])
+def test_flag_reclaim_requires_three_separate_completed_bars(measured_bull_flag, fault):
+    from src.strategies.volatility_contraction_breakout.strategy import VolatilityFlagReclaimReplayCandidate
+
+    original, _, quote, now = measured_bull_flag
+    bars = list(original.history.bars)
+    if fault == "no_initial_break":
+        bars[-1] = replace(bars[-1], high=10.78, close=10.75)
+    test = Candle(10.88, 10.89, 10.76, 10.78, 900, bars[-1].timestamp + timedelta(minutes=1))
+    recovery = Candle(10.78, 10.95, 10.77, 10.93, 1500, test.timestamp + timedelta(minutes=1))
+    if fault == "no_test":
+        test = replace(test, low=10.81, close=10.83)
+    elif fault == "no_recovery":
+        recovery = replace(recovery, close=10.85)
+    elif fault == "broken_floor":
+        recovery = replace(recovery, low=10.74)
+    elif fault == "quiet_recovery":
+        recovery = replace(recovery, volume=850)
+    now += timedelta(minutes=2)
+    history = replace(original.history, bars=tuple([*bars, test, recovery]), completed_at_utc=now.isoformat(),
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat())
+    quote = replace(quote, last=10.93, bid=10.92, ask=10.94, asof_utc=now,
+                    market_timestamp_utc=now - timedelta(seconds=1))
+    entry = VolatilityFlagReclaimReplayCandidate(original.candidate, history, original.target_r,
+                                                 original.maximum_hold, original.reference_bars,
+                                                 original.maximum_compression_ratio)
+    intents = _dispatch(StrategyRunner(), entry, quote, now)
+    if fault:
+        assert not intents
+        return
+    intent, = intents
+    assert (intent.setup_family_id, intent.trigger_id) == ("SF_BULL_FLAG", "XL_FLAG_RECLAIM")
+    assert intent.stop_loss_price == test.low
+    assert intent.setup_metadata["flag_resistance"] == 10.79
+    key = intent.decision_id
+    setup = SimMarketCycle(now, "RTH", "RTH_OPEN", (entry,), {entry.symbol: quote}, {key: 2})
+    bar = Candle(10.82, 10.83, 10.77, 10.78, 800, now + timedelta(minutes=1))
+    exit_cycle = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+                                exit_bars={key: SimReplayExitBar(entry.candidate.con_id, bar)})
+    trade, = ReplayEngine().replay_market_cycles(strategy_key="volatility_contraction_breakout",
+                                                 cycles=(setup, exit_cycle), requested_quantity=4)
+    assert trade.state == PositionState.CLOSED and trade.exit_reason == "REPLAY_FLAG_RECLAIM_FAILED"
