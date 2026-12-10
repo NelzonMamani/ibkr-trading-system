@@ -630,6 +630,38 @@ def test_premarket_reference_incremental_retention_and_conflicting_revision(tmp_
     assert retain(bars,start+timedelta(hours=9))['status']=='CONFLICTED'
 
 
+@pytest.mark.parametrize("initial_count", [1, 330])
+@pytest.mark.parametrize("field,value,conflict", [
+    ("currency", "USD", "EUR"), ("primary_exchange", "NASDAQ", "NYSE"),
+    ("local_symbol", "PRET", "PRET.A"), ("trading_class", "NMS", "ALT"),
+])
+def test_pre_reference_remembers_contract_details_across_sparse_receipts(tmp_path, initial_count, field, value, conflict):
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+    from src.market_data.candidate_identity import CandidateIdentity
+    from src.strategies.common.candles.candle_types import Candle
+
+    identity = CandidateIdentity(symbol="PRET", con_id=123)
+    start = datetime(2026, 7, 6, 8, tzinfo=timezone.utc)
+    bars = [Candle(10., 10.3, 9.9, 10.2, 100, timestamp=start + timedelta(minutes=i)) for i in range(330)]
+
+    def retain(source, rows, end):
+        history = HistoricalDataResult("COMPLETE_BARS", tuple(rows), True, contract_identity=source)
+        return PersistentReferenceCache(tmp_path / "ref.json").retain_premarket(
+            identity, history, observed_at=start + timedelta(minutes=end)
+        )
+
+    retain(identity, bars[:initial_count], initial_count)
+    enriched = replace(identity, **{field: value})
+    retain(enriched, bars[:initial_count], initial_count)
+    sparse = retain(identity, bars, 330)
+    assert sparse["status"] == "COMPLETE_PRE"
+    assert sparse["source_identity"][field] == value
+    changed = retain(replace(identity, **{field: conflict}), bars, 331)
+    assert changed["reason"] == "PRE_REFERENCE_RETAINED_CONTRACT_CONFLICT"
+    assert retain(enriched, bars, 332)["status"] == "CONFLICTED"
+
+
 def test_reference_cache_instances_preserve_other_existing_namespaces(tmp_path):
     path=tmp_path/'ref.json';first=PersistentReferenceCache(path);second=PersistentReferenceCache(path)
     assert first.get('prev-close',trading_date=None) is None
