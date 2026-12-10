@@ -31,6 +31,27 @@ def formation_distance(formation):
     return distance if isfinite(distance) else None
 
 
+def formation_hedge(method, formation):
+    """Right shares per left share, or unit right-dollar exposure per left dollar.
+
+    Level-based estimates presume quote and formation prices share an adjustment
+    basis. Refetch/reform the pair after a corporate action.
+    """
+    if method not in CLASSIC_METHODS or len(formation) < 20 or not _valid(formation):
+        return None
+    if method in ("LOG_RATIO", "ROBUST_LOG_RATIO", "EMPIRICAL_RATIO_TAIL"):
+        return ("DOLLARS", 1.0)
+    if method == "DISTANCE_NORMALIZED":
+        ratio = formation[0][0] / formation[0][1]
+    else:
+        left, right = zip(*formation)
+        try:
+            ratio = linear_regression(right, left).slope
+        except (StatisticsError, OverflowError, ValueError):
+            return None
+    return ("SHARES", ratio) if isfinite(ratio) and ratio > 0 else None
+
+
 def _df_tstat(series, *, intercept):
     """t-stat on the lagged level in a zero-lag Dickey-Fuller regression."""
     lag = series[:-1]

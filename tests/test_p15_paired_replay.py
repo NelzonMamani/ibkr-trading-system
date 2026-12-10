@@ -49,7 +49,7 @@ def test_setup_owns_entry_direction_contracts_and_clock():
     from src.strategies.pairs_divergence_reversion.paired_replay import open_from_setup
     from src.strategies.pairs_divergence_reversion.setup_replay import PairSetup
     setup = PairSetup(1, 2, "LOG_RATIO", "SF_PAIR_DIVERGENCE", "08_XL_RANGE_BREAK",
-                      "LONG_LEFT_SHORT_RIGHT", (-2.1,), T-D, T)
+                      "LONG_LEFT_SHORT_RIGHT", (-2.1,), T-D, T, T, T+D)
     args = dict(left_lots=10, right_lots=20, as_of=T, locate=LOC, fee_per_share=0)
     assert open_from_setup(setup, A, B, **args).right.shares == -20
     assert open_from_setup(replace(setup, outcome_known_at=T+D), A, B, **args) is None

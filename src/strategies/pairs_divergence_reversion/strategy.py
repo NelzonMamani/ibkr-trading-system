@@ -18,7 +18,7 @@ from src.strategies.pairs_divergence_reversion.research import (
 )
 
 
-from .setup_replay import PairSetupRequest, assess_pair_setup
+from .setup_replay import PairSetupRequest, arbitrate_setups, assess_pair_setup
 
 
 class PairsDivergenceReversionStrategy(BaseStrategy):
@@ -47,13 +47,12 @@ class PairsDivergenceReversionStrategy(BaseStrategy):
         if requests:
             assessed = aware_time(timestamp_utc)
             if mode == RunMode.SIM and assessed is not None:
-                for request in requests:
-                    signal = assess_pair_setup(request, assessed_at=assessed)
-                    if signal:
-                        print(f"[PAIRS][SIM_OBSERVATION] left_con_id={signal.left_con_id} "
-                              f"right_con_id={signal.right_con_id} setup={signal.family} method={signal.method} "
-                              f"trigger={signal.trigger} direction={signal.direction} "
-                              f"score={signal.scores[-1]:.6f}")
+                observations = (assess_pair_setup(request, assessed_at=assessed) for request in requests)
+                for signal in arbitrate_setups(observations, as_of=assessed):
+                    print(f"[PAIRS][SIM_OBSERVATION] left_con_id={signal.left_con_id} "
+                          f"right_con_id={signal.right_con_id} setup={signal.family} method={signal.method} "
+                          f"trigger={signal.trigger} direction={signal.direction} "
+                          f"score={signal.scores[-1]:.6f}")
             return []
         research = [entry for entry in watchlist if isinstance(entry, PairedAdjustedCloseCandidate)]
         if research:

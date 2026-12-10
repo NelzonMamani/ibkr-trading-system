@@ -132,12 +132,12 @@ def exit_reason(*, entry_score, score, convergence_band, adverse_limit, relation
 
 def open_from_setup(setup, left, right, *, left_lots, right_lots, as_of, locate, fee_per_share):
     """Bind the simulated entry to its measured setup and externally supplied whole-share sizing."""
-    from .setup_replay import PairSetup
+    from .setup_replay import current_setup
 
-    if (not isinstance(setup, PairSetup) or not isinstance(left, LegQuote) or not isinstance(right, LegQuote)
+    if (not current_setup(setup, as_of) or not isinstance(left, LegQuote) or not isinstance(right, LegQuote)
             or (left.con_id, right.con_id) != (setup.left_con_id, setup.right_con_id)
             or not all(_aware(t) for t in (left.stamp, right.stamp, setup.outcome_known_at, as_of))
-            or min(left.stamp, right.stamp) < setup.outcome_known_at or as_of < setup.outcome_known_at
+            or min(left.stamp, right.stamp) < setup.assessed_at
             or any(type(n) is not int or n <= 0 for n in (left_lots, right_lots))):
         return None
     if setup.direction == "LONG_LEFT_SHORT_RIGHT":
