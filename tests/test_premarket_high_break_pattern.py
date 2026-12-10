@@ -84,6 +84,17 @@ def test_pmh_trigger_requires_event_not_passive_hold() -> None:
     assert passive_hold["trigger_reason"] == "pmh_holding_above_level"
 
 
+def test_pmh_component_without_reference_can_confirm_a_previous_low_reclaim() -> None:
+    evaluator = resolve_trigger_evaluator("PREMARKET_HIGH_BREAK")
+    assert evaluator is not None
+    result = evaluator(
+        {"trigger_level": 10.0},
+        {"candles": _candles([(10.01, 10.05, 9.99, 10.02, 900), (10.02, 10.08, 10.01, 10.03, 1000)])},
+    )
+    assert result["trigger_ready_now"]
+    assert result["trigger_reason"] == "pmh_reclaim_confirmed"
+
+
 def test_registry_contains_pmh_break() -> None:
     assert "P_PREMARKET_HIGH_BREAK" in PATTERN_DETECTORS
     assert "PREMARKET_HIGH_BREAK" in TRIGGER_EVALUATOR_REGISTRY

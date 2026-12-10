@@ -67,6 +67,7 @@ def evaluate_premarket_high_break_trigger(pattern_result, inputs):
     last = candles[-1]
     prev = candles[-2]
     metadata = payload.get("setup_metadata")
+    coverage_end = None
     if canonical and isinstance(metadata, dict) and "premarket_reference" in metadata:
         reference = metadata["premarket_reference"]
         stamp = reference.get("coverage_end") if isinstance(reference, dict) else None
@@ -107,7 +108,11 @@ def evaluate_premarket_high_break_trigger(pattern_result, inputs):
         return {"trigger_type": "XL_PREMARKET_HIGH_BREAK", "trigger_state": "BLOCKED",
                 "trigger_ready_now": False, "trigger_reason": "pmh_execution_cross_history_missing",
                 "trigger_price_reference": trigger_level, "invalidation_price_reference": invalidation_level}
-    reclaim_detected = current_reclaim or (prev_low is not None and prev_low < trigger_level < last_close)
+    # A previous close can establish the baseline for a new cross. Its low
+    # can witness a reclaim only after the referenced measurement ends.
+    previous_reclaim = (prev_low is not None and prev_low < trigger_level < last_close
+                        and (coverage_end is None or _read(prev, "timestamp") >= coverage_end))
+    reclaim_detected = current_reclaim or previous_reclaim
     fire_break = not missing_cross and last_close > trigger_level and prev_close <= trigger_level
     hold_above = last_close >= trigger_level and prev_close >= trigger_level
     fired = fire_break or reclaim_detected

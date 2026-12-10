@@ -229,8 +229,15 @@ def test_pmh_news_isolation_at_real_qualification_focus(reassessment,monkeypatch
     no_effects(h)
 
 
-@pytest.mark.parametrize('confirmation',['before_reference','break_at_boundary','reclaim_at_boundary'])
-def test_pmh_cross_must_follow_its_completed_reference(reassessment,monkeypatch,tmp_path,capsys,confirmation):
+@pytest.mark.parametrize('confirmation,witness_second,ready,reason',[
+    ('before_reference',-10,False,'pmh_execution_precedes_completed_reference'),
+    ('break_at_boundary',0,True,'pmh_break_confirmed'),
+    ('reclaim_at_boundary',0,True,'pmh_reclaim_confirmed'),
+    ('prior_low_inside_reference',0,False,'pmh_holding_above_level'),
+    ('prior_low_at_boundary',10,True,'pmh_reclaim_confirmed'),
+])
+def test_pmh_cross_must_follow_its_completed_reference(
+        reassessment,monkeypatch,tmp_path,capsys,confirmation,witness_second,ready,reason):
     h=pmh_joined(reassessment,monkeypatch,tmp_path,clock_time=(13,30,15))
     # Keep the last completed PRE minute at or below PMH. The independent
     # execution stream must supply the crossing after this measurement ends.
@@ -246,6 +253,10 @@ def test_pmh_cross_must_follow_its_completed_reference(reassessment,monkeypatch,
         # A missing prior 10s bar cannot witness a cross. One later bar can
         # still prove the existing low-below and close-above reclaim.
         execution[-1]=replace(witness,timestamp=boundary,low=10.29)
+    elif confirmation.startswith('prior_low_'):
+        prior_start=boundary+timedelta(seconds=witness_second-10)
+        execution[-1]=replace(witness,timestamp=prior_start,open=10.30,high=10.34,low=10.29,close=10.32)
+        execution.append(replace(witness,timestamp=boundary+timedelta(seconds=witness_second),low=10.31))
     cycles(h,capsys)
     source,results=h.registry_batches[-1]
     native=next(r for r in results if r.setup_id=='P_PREMARKET_HIGH_BREAK')
@@ -256,18 +267,18 @@ def test_pmh_cross_must_follow_its_completed_reference(reassessment,monkeypatch,
     assert witnesses
     coverage_end=datetime.fromisoformat(source.levels.premarket_reference['coverage_end'])
     assert coverage_end==primary[-1].timestamp+timedelta(minutes=1)
-    after_reference=confirmation!='before_reference'
-    reason={'before_reference':'pmh_execution_precedes_completed_reference',
-        'break_at_boundary':'pmh_break_confirmed','reclaim_at_boundary':'pmh_reclaim_confirmed'}[confirmation]
     for payload,inputs,trigger in witnesses:
         witness=inputs['candles'][-1]
-        delta=timedelta(0) if after_reference else timedelta(seconds=10)
-        assert witness.timestamp==coverage_end-delta and witness.close>native.trigger_level
+        assert witness.timestamp==coverage_end+timedelta(seconds=witness_second) and witness.close>native.trigger_level
+        if confirmation.startswith('prior_low_'):
+            previous=inputs['candles'][-2]
+            assert previous.timestamp==witness.timestamp-timedelta(seconds=10)
+            assert previous.low<native.trigger_level<min(previous.close,witness.low)
         assert payload['setup_metadata']['premarket_reference']==source.levels.premarket_reference
-        assert trigger['trigger_ready_now']==after_reference
+        assert trigger['trigger_ready_now']==ready
         assert trigger['trigger_reason']==reason
     intents=[i for batch in h.batches for i in batch if i.setup_family_id=='PREMARKET_HIGH_BREAK']
-    assert bool(intents)==after_reference
+    assert bool(intents)==ready
     no_effects(h)
 
 
