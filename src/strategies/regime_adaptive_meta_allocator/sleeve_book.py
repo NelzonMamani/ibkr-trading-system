@@ -202,9 +202,17 @@ def persist_rebalance(path, decision_id, initial_book, targets, marks, *, permis
         db.execute("DELETE FROM p20_capacity")
         db.execute("DELETE FROM p20_permission")
         db.executemany("INSERT INTO p20_permission VALUES (?,?)",[(s,t.isoformat()) for s,t in permissions.items()])
+        post_cost_equity = new.cash + fsum(v for _,v in new.balances)
         for mark in marks:
+            # Even when the turnover limit delays withdrawing cash, a lower
+            # target immediately caps the child spending authority. Existing
+            # filled equity lots cannot be cancelled.
+            authority = min(max(0.,mark.available+flow.get(mark.sleeve,0)),
+                            post_cost_equity*targets.get(mark.sleeve,0))
+            if committed(db,mark.sleeve) > authority:
+                db.execute("UPDATE p20_child SET remaining=0 WHERE sleeve=?", (mark.sleeve,))
             db.execute("INSERT INTO p20_capacity VALUES (?,?,?,?)",(mark.sleeve,
-                       max(0.,mark.available+flow.get(mark.sleeve,0)),new.last_at.isoformat(),
+                       authority,new.last_at.isoformat(),
                        int(targets.get(mark.sleeve,0)>0)))
         encoded = _encode(new)
         db.execute("INSERT OR REPLACE INTO p20_book VALUES (1,?,?)", (origin,encoded))
