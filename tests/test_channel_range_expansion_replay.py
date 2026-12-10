@@ -84,3 +84,27 @@ def test_expanding_channel_requires_directional_geometry_and_current_receipt(mea
 def test_expanding_channel_is_sim_only(measured_channel_expansion, mode):
     replay, quote, now = measured_channel_expansion
     assert _dispatch(StrategyRunner(), replay, quote, now, mode=mode) == []
+
+
+def test_box_break_uses_measured_rectangle_and_approved_range_trigger(measured_channel_expansion):
+    from src.strategies.support_resistance_channel.strategy import ChannelBoxBreakReplayCandidate
+
+    base, quote, now = measured_channel_expansion
+    replay = ChannelBoxBreakReplayCandidate(base.candidate, base.history, base.target_r, base.maximum_hold)
+    runner = StrategyRunner()
+    intent, = _dispatch(runner, replay, quote, now)
+    assert (intent.setup_family_id, intent.trigger_id) == ("SF_BOX_RANGE", "XL_RANGE_BREAK")
+    assert intent.setup_metadata["channel_branch"] == "LONG_BOX_BREAK"
+    assert intent.stop_loss_price == intent.setup_metadata["channel_support"]
+    assert not _dispatch(runner, replay, quote, now)
+    unbroken = replace(replay.history.bars[-1], close=intent.setup_metadata["channel_resistance"])
+    history = replace(replay.history, bars=(*replay.history.bars[:-1], unbroken))
+    assert not _dispatch(StrategyRunner(), replace(replay, history=history), quote, now)
+    entered = SimMarketCycle(now, "RTH", "RTH_OPEN", (replay,), {quote.symbol: quote}, {intent.decision_id: 2})
+    bar = Candle(10.47, 10.52, 10.35, 10.43, 1300, now + timedelta(minutes=1))
+    exited = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+                            exit_bars={intent.decision_id: SimReplayExitBar(replay.candidate.con_id, bar)})
+    trade, = ReplayEngine().replay_market_cycles(strategy_key="support_resistance_channel",
+                                                 cycles=(entered, exited), requested_quantity=4)
+    assert trade.entry_filled == trade.initial_protection == 2
+    assert trade.state == PositionState.CLOSED and trade.exit_reason == "REPLAY_CHANNEL_RESISTANCE_LOSS"

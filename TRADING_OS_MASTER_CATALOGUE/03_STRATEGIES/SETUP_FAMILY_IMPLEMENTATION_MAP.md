@@ -76,3 +76,7 @@ The integration candidate reviewed on 10 December 2026 (`a39062a2250d38c83a2b09b
 The integration tests exercise the standalone Runner path, including malformed evidence, repeated breaks, risk approval, zero and partial fills, protection sized from owned quantity, and target, invalidation and time exits. Targets and holding periods remain replay parameters. Any expansion to the other catalogue families or to supervised Paper needs its own evidence. The Ross release remains tracked in [#1257](https://github.com/NelzonMamani/ibkr-trading-system/pull/1257). The historical P05 starting point is [#1304](https://github.com/NelzonMamani/ibkr-trading-system/pull/1304).
 
 **END**
+
+### P10 channel family replay coverage
+
+The long-side opening-session SIM runner accepts explicitly typed candidates for all five catalogue families. Weekly interaction measures the previous completed calendar week's regular-session traded high on the same contract. The weekly history receipt must precede the current open. The intraday resistance breakout must occur near that level, followed by a separate completed weekly-high retest. The price target uses channel height and exits include loss of either reclaimed level, stop, target or expiry. BOX_RANGE also has an approved range-break trigger alongside the shelf-hold experiment. See [weekly tests](../../tests/test_channel_weekly_level_replay.py) and [box tests](../../tests/test_channel_range_expansion_replay.py). Production candidate selection, short-side evidence and broker execution remain unverified.
