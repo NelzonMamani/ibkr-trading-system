@@ -81,6 +81,7 @@ def test_cli_round_trip_and_reject_unlabelled_input(tmp_path):
     path = tmp_path / "input.json"
     path.write_text(example.stdout, encoding="utf-8-sig")
     result = subprocess.run(command+["--input",str(path)],check=True,capture_output=True,text=True)
+    assert not result.stderr
     report = json.loads(result.stdout)
     assert report["evidence"] == "SYNTHETIC_OFFLINE_ONLY_NO_EMPIRICAL_PERFORMANCE"
     assert report["broker_orders"] == 0 and report["folds"][0]["status"] == "CLOSED"

@@ -1,14 +1,21 @@
 """Run an explicitly synthetic P15 walk-forward scenario in an isolated CLI process."""
 import argparse
-from contextlib import redirect_stdout
-import sys
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
+import os
 from dataclasses import asdict, fields, replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-with redirect_stdout(sys.stderr):
+@contextmanager
+def _quiet_config():
+    """Library startup diagnostics are unrelated to this synthetic-only command."""
+    with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+        yield
+
+
+with _quiet_config():
     from src.config.config_resolver import set_config_overrides
     from src.ibkr.market_data_client import HistoricalDataResult, historical_request_spec
     from src.market_data.candidate_identity import CandidateIdentity
@@ -107,7 +114,7 @@ def main(argv=None):
         coverage = dict(schema="market.session_coverage.v1",authority="NYSE",
                         source_url="https://www.nyse.com/markets/hours-calendars",version="synthetic-v1",
                         review_reference="offline synthetic scenario only",days=data["calendar"])
-        with redirect_stdout(sys.stderr):
+        with _quiet_config():
             set_config_overrides(dict(RUN_MODE="SIM", MARKET_SESSION_COVERAGE=json.dumps(coverage),
                                       MARKET_HOLIDAYS=set(), MARKET_HALF_DAYS=set(), SESSION_PHASE_OVERRIDE=""))
             results = evaluate_folds(map(_fold,data["folds"]), method=data["method"], family=data["family"],
@@ -116,7 +123,8 @@ def main(argv=None):
     except (ValueError,TypeError,KeyError,OSError) as exc:
         parser.exit(2, f"{LABEL}: {exc}\n")
     finally:
-        set_config_overrides(None)
+        with _quiet_config():
+            set_config_overrides(None)
     print(json.dumps(dict(evidence=LABEL,broker_orders=0,folds=[asdict(r) for r in results]),default=str))
     return 0
 
