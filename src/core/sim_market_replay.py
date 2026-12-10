@@ -14,7 +14,9 @@ from src.models.data_models import TradeIntent
 from src.risk.risk_engine import RiskEngine, SimulationRiskExposure
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
-from src.strategies.common.intraday_replay import IntradayReplayCandidate, aware_time, positive_number
+from src.strategies.common.intraday_replay import (
+    IntradayReplayCandidate, aware_time, covered_regular_session_window, positive_number,
+)
 from src.utils.time_utils import to_ny_time
 
 
@@ -71,6 +73,7 @@ class _OwnedReplay:
     contract_id: int
     entered_at: datetime
     expires_at: datetime
+    session_close: datetime
     entry_filled: int
     initial_protection: int
     expired_entry_quantity: int = 0
@@ -105,9 +108,10 @@ def _open_trade(intent: TradeIntent, cycle: SimMarketCycle, requested_quantity: 
     metadata = intent.setup_metadata or {}
     contract_id = metadata.get("con_id")
     expires_at = aware_time(metadata.get("opening_cutoff_utc") or metadata.get("session_close_utc"))
+    session_window = covered_regular_session_window(cycle.assessed_at)
     if (intent.synthetic is not True or intent.direction != "LONG" or not intent.decision_id
             or not intent.setup_family_id or not intent.trigger_id or type(contract_id) is not int or contract_id <= 0
-            or expires_at is None or expires_at <= cycle.assessed_at
+            or session_window is None or expires_at is None or expires_at <= cycle.assessed_at
             or not all(positive_number(price) for price in
                        (intent.stop_loss_price, getattr(intent, "entry_price", None), intent.take_profit_price))
             or not intent.stop_loss_price < intent.entry_price < intent.take_profit_price):
@@ -126,7 +130,8 @@ def _open_trade(intent: TradeIntent, cycle: SimMarketCycle, requested_quantity: 
         raise RuntimeError("SIM position owner refused a qualified replay entry")
 
     protection = _install_protection(intent, position, intent.entry_price, post_fill) if filled else 0
-    return _OwnedReplay(intent, position, contract_id, cycle.assessed_at, expires_at, filled, protection)
+    return _OwnedReplay(intent, position, contract_id, cycle.assessed_at, expires_at,
+                        session_window.current_close, filled, protection)
 
 
 def _install_protection(intent, position, fill_price, post_fill):
@@ -196,7 +201,10 @@ def _manage_trade(trade, cycle, exit_decision, positions, post_fill):
     bar = source.bar
     started_at = aware_time(bar.timestamp)
     minute = timedelta(minutes=1)
-    if started_at is None or not started_at + minute <= cycle.assessed_at < started_at + minute * 2:
+    if started_at is None:
+        return
+    ended_at = started_at + minute
+    if ended_at > trade.session_close or not ended_at <= cycle.assessed_at < ended_at + minute:
         return
     reason = exit_decision(intent, bar=bar, assessed_at=cycle.assessed_at, filled_at=trade.entered_at)
     if reason is None:

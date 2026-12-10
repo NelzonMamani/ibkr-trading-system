@@ -103,6 +103,29 @@ def test_power_hour_uses_early_exchange_close_in_shared_replay(measured_opening,
     assert trade.remaining == 0 and trade.exit_reason == "REPLAY_SESSION_CLOSE"
 
 
+@pytest.mark.parametrize("offset", [
+    pytest.param(timedelta(seconds=-30), id="straddles-regular-close"),
+    pytest.param(timedelta(0), id="after-hours-first-bar"),
+    pytest.param(timedelta(days=2, hours=17, minutes=30), id="next-session-open"),
+])
+def test_intraday_replay_does_not_settle_using_bars_beyond_the_entry_session(measured_opening, offset):
+    decision_id, entry = _opening_order(measured_opening, fill=4)
+    replay, _, _ = measured_opening
+    regular_close = datetime.fromisoformat("2026-11-13T21:00:00+00:00")
+    started_at = regular_close + offset
+    bar = Candle(10.30, 10.37, 10.03, 10.07, 1300, started_at)
+    exit_cycle = SimMarketCycle(
+        started_at + timedelta(minutes=1), "RTH", "RTH_MID",
+        exit_bars={decision_id: SimReplayExitBar(replay.candidate.con_id, bar)},
+    )
+
+    unresolved, = _run([entry, exit_cycle])
+    assert unresolved.state == PositionState.OPEN and unresolved.remaining == 4
+    assert unresolved.working_protection == 4
+    assert unresolved.exit_reason is None and unresolved.gross_realised_pnl is None
+    assert unresolved.exit_fill_price is None and unresolved.exit_filled_at is None
+
+
 @pytest.mark.parametrize("mode", ["PAPER", "READ_ONLY", "LIVE"])
 def test_measured_market_replay_refuses_other_modes(measured_opening, monkeypatch, mode):
     _, entry = _opening_order(measured_opening, fill=2)
