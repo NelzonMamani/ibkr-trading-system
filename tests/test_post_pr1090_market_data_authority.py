@@ -1081,10 +1081,11 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
     previous = (datetime.now().date() - timedelta(days=2)).strftime("%Y%m%d")
     volume = [1_500_000]
     def send_quote(self, req, *args):
+        trade_time = str(datetime.now(timezone.utc).timestamp())
         self.marketDataType(req, 1)
         self.tickPrice(req, 4, 5.05, None)
         self.tickSize(req, 8, volume[0])
-        self.tickString(req, 45, str(datetime.now(timezone.utc).timestamp()))
+        self.tickString(req, 45, trade_time)
         self.tickSnapshotEnd(req)
     def send_history(self, req, *args):
         self.historicalData(req, SimpleNamespace(date=previous, volume=86_400))
