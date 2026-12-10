@@ -10,7 +10,10 @@ from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimRe
 from src.news.news_intelligence_contract import NewsEvidence
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
-from src.strategies.event_news_shock_continuation.strategy import NewsShockReplayCandidate
+from src.strategies.event_news_shock_continuation.strategy import (
+    NewsShockReplayCandidate,
+    NewsVwapReclaimReplayCandidate,
+)
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 from test_sim_market_replay import forbid_broker
 from test_volatility_expansion_coil_replay import measured_local_coil
@@ -123,3 +126,109 @@ def test_confirmed_news_rectangle_runs_through_the_shared_replay_owner(news_rect
     closed = run(entry, fill, exit_cycle)
     assert closed.state == PositionState.CLOSED and closed.remaining == closed.working_protection == 0
     assert closed.exit_reason == "REPLAY_NEWS_RANGE_FAILURE"
+
+
+@pytest.fixture
+def news_vwap_reclaim(measured_opening, monkeypatch):
+    opening, quote, _ = measured_opening
+    configure_measured_replay(monkeypatch, STRATEGY_KEY)
+    start = opening.history.bars[0].timestamp
+    bars = (
+        Candle(10.35, 10.40, 10.30, 10.38, 1000, start),
+        Candle(10.36, 10.37, 10.20, 10.22, 1000, start + timedelta(minutes=1)),
+        Candle(10.25, 10.45, 10.23, 10.40, 2000, start + timedelta(minutes=2)),
+        Candle(10.44, 10.58, 10.39, 10.56, 3000, start + timedelta(minutes=3)),
+    )
+    now = start + timedelta(minutes=4, seconds=2)
+    history = replace(opening.history, bars=bars,
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=now.isoformat())
+    row = replace(opening.candidate, prev_close=10.00)
+    published = start - timedelta(minutes=1)
+    news = NewsEvidence(
+        symbol=row.symbol, evidence_id="news-vwap-fixture", observed_source="replay-source",
+        event_class="GUIDANCE", verified_source=True, is_qualifying_event_class=True,
+        is_generic=False, dilution_or_offering=False, stale=False, published_at=published,
+        first_seen_at=published + timedelta(seconds=2), fetched_at=published + timedelta(seconds=5),
+        heat_score=70.0, retrieval_status="available",
+    )
+    replay = NewsVwapReclaimReplayCandidate(
+        row, history, opening.target_r, opening.maximum_hold, news, history.contract_identity,
+        published + timedelta(seconds=6),
+    )
+    quote = replace(quote, last=10.56, bid=10.55, ask=10.57, asof_utc=now,
+                    market_timestamp_utc=now - timedelta(seconds=1))
+    return replay, quote, now
+
+
+def test_news_vwap_reclaim_requires_continuation_and_owns_the_partial_fill_to_exit(news_vwap_reclaim):
+    replay, quote, now = news_vwap_reclaim
+    runner = StrategyRunner()
+    before_confirmation = now - timedelta(minutes=1)
+    early_history = replace(replay.history, bars=replay.history.bars[:-1],
+                            request_dispatched_at_utc=(before_confirmation - timedelta(seconds=1)).isoformat(),
+                            completed_at_utc=before_confirmation.isoformat())
+    early_quote = replace(quote, last=10.40, bid=10.39, ask=10.41, asof_utc=before_confirmation,
+                          market_timestamp_utc=before_confirmation - timedelta(seconds=1))
+    assert not _process(runner, replace(replay, history=early_history), early_quote, before_confirmation)
+    intent, = _process(runner, replay, quote, now)
+    assert intent.synthetic and (intent.setup_family_id, intent.trigger_id) == ("SF_NEWS_SPIKE", "XL_VWAP_RECLAIM")
+    assert intent.setup_metadata["news_evidence_id"] == replay.news.evidence_id
+    assert intent.setup_metadata["advance_vwap"] == pytest.approx(10.36)
+    assert intent.setup_metadata["vwap"] == pytest.approx(10.311667)
+    assert intent.setup_metadata["reclaim_high"] == 10.45
+    assert intent.stop_loss_price == intent.invalidation_level == 10.20
+    assert not _process(runner, replay, quote, now)
+
+    decision_id = intent.decision_id
+    contract_id = replay.candidate.con_id
+    entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (replay,), {quote.symbol: quote})
+    fill = SimMarketCycle(now + timedelta(minutes=1), "RTH", "RTH_OPEN", later_entry_fills={
+        decision_id: SimReplayEntryFill(contract_id, 2, quote.ask),
+    })
+    bar = Candle(10.45, 10.50, 10.25, 10.29, 1000, now + timedelta(minutes=2))
+    exit_cycle = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN", exit_bars={
+        decision_id: SimReplayExitBar(contract_id, bar),
+    })
+    trade, = ReplayEngine().replay_market_cycles(
+        strategy_key=STRATEGY_KEY, cycles=(entry, fill, exit_cycle), requested_quantity=4,
+    )
+    assert trade.entry_filled == trade.initial_protection == 2
+    assert trade.state == PositionState.CLOSED and trade.remaining == trade.working_protection == 0
+    assert trade.exit_reason == "REPLAY_NEWS_VWAP_LOSS"
+
+
+@pytest.mark.parametrize("fault", ["unverified_event", "late_score", "inside_quote", "lost_vwap",
+                                   "wick_only", "no_volume_confirmation", "advance_below_own_vwap"])
+def test_news_vwap_reclaim_refuses_substitute_evidence(news_vwap_reclaim, fault):
+    replay, quote, now = news_vwap_reclaim
+    bars = list(replay.history.bars)
+    current = bars[-1]
+    valid_replay, valid_quote = replay, quote
+    if fault == "unverified_event":
+        replay = replace(replay, news=replace(replay.news, verified_source=False))
+    elif fault == "late_score":
+        replay = replace(replay, score_assessed_at=replay.history.bars[0].timestamp + timedelta(seconds=1))
+    elif fault == "inside_quote":
+        quote = replace(quote, last=10.45, bid=10.44, ask=10.46)
+    elif fault == "lost_vwap":
+        current = replace(current, low=10.29)
+    elif fault == "wick_only":
+        current = replace(current, close=10.45)
+    elif fault == "no_volume_confirmation":
+        current = replace(current, volume=1000)
+    else:
+        # 10.36 closes below contemporaneous VWAP (10.366667) but
+        # above the later sweep-weighted VWAP (10.315).
+        bars[0] = replace(bars[0], open=10.40, high=10.44, close=10.36)
+    bars[-1] = current
+    replay = replace(replay, history=replace(replay.history, bars=tuple(bars)))
+    runner = StrategyRunner()
+    assert not _process(runner, replay, quote, now)
+    assert len(_process(runner, valid_replay, valid_quote, now)) == 1
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_news_vwap_reclaim_is_sim_only(news_vwap_reclaim, mode):
+    replay, quote, now = news_vwap_reclaim
+    assert not _process(StrategyRunner(), replay, quote, now, mode=mode)

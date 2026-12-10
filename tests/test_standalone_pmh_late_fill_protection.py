@@ -4559,7 +4559,7 @@ def test_micro_post_partial_cost_failure_authoritative_partial_clock_and_entry_t
 
 
 def deliver_native_execution(h, *, native_id, execution_id, side, quantity, cumulative, price, average, timestamp,
-        account='SYNTHETIC_TEST', client_id=None, con_id=123, contract_currency=None):
+        account=None, client_id=None, con_id=123, contract_currency=None):
     """Independent synthetic broker execution, delivered to the real callback/cache."""
     from decimal import Decimal
     from ibapi.contract import Contract
@@ -4567,7 +4567,8 @@ def deliver_native_execution(h, *, native_id, execution_id, side, quantity, cumu
     contract=Contract();contract.symbol='JPM';contract.conId=con_id;contract.secType='STK'
     contract.exchange='SMART';contract.currency='USD' if contract_currency is None else contract_currency
     execution=Execution();execution.orderId=native_id;execution.execId=execution_id
-    execution.acctNumber=account;execution.clientId=h.native_client.client_id if client_id is None else client_id
+    execution.acctNumber=h.native_account if account is None else account
+    execution.clientId=h.native_client.client_id if client_id is None else client_id
     execution.side=side;execution.shares=Decimal(str(quantity));execution.cumQty=Decimal(str(cumulative))
     execution.price=price;execution.avgPrice=average;execution.time=timestamp.isoformat()
     h.native_client.execDetails(-1,contract,execution)
@@ -5486,10 +5487,9 @@ def positive_fee_native_source(h,monkeypatch,*,currency='USD',connected_native_s
 
 
 def positive_fee_callback(h,*,execution_id,amount,currency='USD'):
-    from ibapi.commission_report import CommissionReport
-    report=CommissionReport();report.execId=execution_id;report.commission=amount;report.currency=currency
-    h.native_client.commissionReport(report)
-    return report
+    from test_trade_lifecycle_engine import _deliver_native_fee_report
+
+    _deliver_native_fee_report(h.native_client, execution_id, amount, currency)
 
 
 def positive_fee_roundtrip_case(reassessment,monkeypatch,tmp_path,capsys,*,report_case='positive',currency='USD',account_currency='USD',
@@ -5791,7 +5791,7 @@ def test_native_positive_fee_reports_do_not_enroll_partial_roundtrip_or_unfinish
         quantity=1 if temporary_flat_partial_entry else 2
         h.life.clock.current+=timedelta(seconds=1)
         deliver_native_execution(h,native_id=71,execution_id='partial-fee-entry',side='BOT',quantity=quantity,
-            cumulative=quantity,price=10.53,average=10.53,contract_currency='USD',
+            cumulative=quantity,price=10.53,average=10.53,contract_currency='USD',account=h.native_account,
             timestamp=datetime(2026,10,20,13,35,42,tzinfo=timezone.utc))
         positive_fee_callback(h,execution_id='partial-fee-entry',amount=.01)
         h.facts[71]=dict(status='Submitted' if temporary_flat_partial_entry else 'Filled',
@@ -5805,7 +5805,7 @@ def test_native_positive_fee_reports_do_not_enroll_partial_roundtrip_or_unfinish
             DAILY_RISK_GOVERNOR_ENABLED=True,DAILY_RISK_INCLUDE_UNREALIZED=False,DAILY_RISK_MAX_LOSS_AMOUNT=.26))
         h.life.clock.current+=timedelta(seconds=1)
         deliver_native_execution(h,native_id=72,execution_id='partial-fee-stop',side='SLD',quantity=1,
-            cumulative=1,price=10.28,average=10.28,contract_currency='USD',
+            cumulative=1,price=10.28,average=10.28,contract_currency='USD',account=h.native_account,
             timestamp=datetime(2026,10,20,13,35,43,tzinfo=timezone.utc))
         positive_fee_callback(h,execution_id='partial-fee-stop',amount=.02)
         h.facts[72]=dict(status='Filled',filled=1,remaining=0,avgFillPrice=10.28,

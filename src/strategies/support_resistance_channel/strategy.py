@@ -54,6 +54,11 @@ class ChannelVwapReclaimReplayCandidate(SupportResistanceReplayCandidate):
     """Replay a completed support rejection with a separate VWAP reclaim."""
 
 
+@dataclass(frozen=True)
+class ChannelSupportHoldReplayCandidate(SupportResistanceReplayCandidate):
+    """Replay a separate bounce from a repeatedly tested channel shelf."""
+
+
 class SupportResistanceChannelStrategy(BaseStrategy):
     name = "SupportResistanceChannelStrategy"
     trader_type = "SUPPORT_RESISTANCE_CHANNEL"
@@ -131,6 +136,8 @@ class SupportResistanceChannelStrategy(BaseStrategy):
         trigger_end = fresh_trigger_bar_end(current, evidence, assessed_at)
         if trigger_end is None or current.volume <= 0:
             return None
+        if isinstance(replay, ChannelSupportHoldReplayCandidate):
+            return self._support_hold(replay, quote, bars, assessed_at, trigger_end, window)
         if isinstance(replay, ChannelVwapReclaimReplayCandidate):
             return self._support_reclaim(replay, quote, bars, assessed_at, trigger_end, window)
 
@@ -241,10 +248,69 @@ class SupportResistanceChannelStrategy(BaseStrategy):
         intent.entry_price = quote.ask
         return intent
 
+    def _support_hold(self, replay, quote, bars, assessed_at, trigger_end, window):
+        row = replay.candidate
+        touch, confirmation = bars[-2:]
+        formation = bars[-(_REPLAY_CHANNEL.formation_bars + 2):-2]
+        box = completed_rectangle(
+            self._range_pattern, bars=formation, symbol=row.symbol,
+            spread=quote.ask - quote.bid, assessed_at=touch.timestamp,
+        )
+        if box is None or any(bar.volume <= 0 for bar in (*formation, touch)):
+            return None
+        # A lower wick needs a completed bar on either side to count as a separate pivot.
+        pivots = [bar for left, bar, right in zip(formation, formation[1:], formation[2:])
+                  if bar.low < min(left.low, right.low)]
+        support, resistance = box.stop_level, box.trigger_level
+        tolerance = box.setup_metadata["boundary_tolerance"]
+        stop, pivot = touch.low, touch.high
+        if (len(pivots) < 2 or not support <= stop <= support + tolerance or touch.close <= touch.open
+                or not pivot < min(confirmation.close, quote.bid) or confirmation.high >= resistance
+                or confirmation.low <= stop or not quote.ask < resistance
+                or (resistance - quote.ask) / (quote.ask - stop) < replay.target_r):
+            return None
+        setup = {
+            "setup_family_id": "SF_BOX_RANGE", "trigger_level": pivot,
+            "stop_level": stop, "invalidation_level": stop, "source": "canonical_pattern_result",
+            "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
+                                 "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
+        }
+        trigger, = TriggerEngine().evaluate_triggers(
+            symbol=row.symbol, candles=[touch, confirmation], levels={}, structure={}, setups=[setup],
+        )
+        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "BREAKOUT_HIGH":
+            return None
+        intent = TradeIntent(
+            symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=box.confidence,
+            rationale="Measured SIM bounce from a channel shelf with separate confirmed support pivots.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="Channel shelf hold",
+            setup_family_id=setup["setup_family_id"], trigger_id=trigger["trigger_type"],
+            decision_id=f"P10:{row.con_id}:{trigger_end.isoformat()}",
+            stop_loss_price=stop, take_profit_price=resistance, invalidation_level=stop,
+            setup_metadata={
+                "con_id": row.con_id, "channel_branch": "LONG_SUPPORT_HOLD",
+                "formation_start_utc": formation[0].timestamp.isoformat(),
+                "support_pivot_starts": [bar.timestamp.isoformat() for bar in pivots],
+                "trigger_completed_at_utc": trigger_end.isoformat(), "bounce_high": pivot,
+                "channel_support": support, "channel_resistance": resistance,
+                "opening_cutoff_utc": window.opening_end.isoformat(),
+                "replay_minimum_target_r": replay.target_r,
+                "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds(),
+            },
+        )
+        intent.entry_price = quote.ask
+        return intent
+
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
         if intent.strategy_name != self.name:
             return None
+        if (intent.setup_family_id, intent.trigger_id) == ("SF_BOX_RANGE", "BREAKOUT_HIGH"):
+            return long_replay_exit_reason(
+                intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
+                failure_level=(intent.setup_metadata or {}).get("bounce_high"),
+                stop_reason="REPLAY_CHANNEL_SHELF_STOP", failure_reason="REPLAY_CHANNEL_SHELF_HOLD_FAILED",
+            )
         if intent.setup_family_id == "SF_KEY_LEVEL_RECLAIM" and intent.trigger_id == "XL_VWAP_RECLAIM":
             return long_replay_exit_reason(
                 intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,

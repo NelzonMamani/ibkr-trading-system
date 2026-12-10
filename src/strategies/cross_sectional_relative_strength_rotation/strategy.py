@@ -52,6 +52,7 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
     def __init__(self) -> None:
         self._replay_session: str | None = None
         self._replay_entered = False
+        self._replay_rank_inputs: dict[int, tuple[str, tuple[float, ...]]] | None = None
 
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
         return []
@@ -113,6 +114,7 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
         if self._replay_session != window.target_session:
             self._replay_session = window.target_session
             self._replay_entered = False
+            self._replay_rank_inputs = None
         if self._replay_entered:
             return []
 
@@ -136,14 +138,14 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
             return None
 
         timestamps = None
-        contract_ids = set()
+        rank_inputs = {}
         symbols = set()
         scores = []
         for replay in replays:
             row = replay.candidate
             symbol = replay.symbol.strip().upper()
             if (not isinstance(row, CandidateMetrics) or not replay.symbol or type(row.con_id) is not int
-                    or row.con_id not in declared or row.con_id in contract_ids or symbol in symbols
+                    or row.con_id not in declared or row.con_id in rank_inputs or symbol in symbols
                     or row.data_quality_ok is not True or row.data_quality_flags or row.data_integrity_flags
                     or type(replay.cohort_contract_ids) is not frozenset or replay.cohort_contract_ids != declared):
                 return None
@@ -165,11 +167,17 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
                 strength = self._score_returns(returns)
             except OverflowError:
                 return None
-            contract_ids.add(row.con_id)
+            rank_inputs[row.con_id] = (row.symbol, tuple(bar.close for bar in history))
             symbols.add(symbol)
             scores.append((replay, strength))
 
         if not covered_replay_close_sessions(timestamps):
+            return None
+        # A later reclaim can change intraday evidence, but the prior-close
+        # prices and membership that defined this month's rank stay fixed.
+        if self._replay_rank_inputs is None:
+            self._replay_rank_inputs = rank_inputs
+        elif self._replay_rank_inputs != rank_inputs:
             return None
         return min(scores, key=lambda item: (-item[1], item[0].symbol))
 

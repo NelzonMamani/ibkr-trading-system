@@ -156,7 +156,7 @@ class TrendFollowingClassicStrategy(BaseStrategy):
 
         high = week.high
         stop = min(previous.low, current.low)
-        if not stop < high < quote.bid or previous.close > high:
+        if not stop < high < quote.bid or any(bar.close > high for bar in bars[:-1]):
             return None
         setup = detect_setup_family(_WEEKLY_BREAKOUT, SetupContext(bars, levels={"LVL_WEEKLY_HIGH": high}))
         if not setup.detected:

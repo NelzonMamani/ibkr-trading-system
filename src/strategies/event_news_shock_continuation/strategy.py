@@ -6,10 +6,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from math import isfinite
+from statistics import mean
 from types import SimpleNamespace
 from typing import List
 
 from src.config.runtime_config import RunMode
+from src.core.engines.level_engine import LevelEngine
+from src.core.engines.trigger_engine import TriggerEngine
 from src.market_data.candidate_identity import CandidateIdentity
 from src.models.data_models import PatternResult, TradeIntent
 from src.news.news_intelligence_contract import NewsEvidence
@@ -38,6 +41,11 @@ class NewsShockReplayCandidate(IntradayReplayCandidate):
     news: NewsEvidence
     news_identity: CandidateIdentity
     score_assessed_at: datetime
+
+
+@dataclass(frozen=True)
+class NewsVwapReclaimReplayCandidate(NewsShockReplayCandidate):
+    """Verified-news advance, VWAP loss, reclaim and subsequent continuation."""
 
 
 class EventNewsShockContinuationStrategy(BaseStrategy):
@@ -149,7 +157,9 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
             return None
 
         bars = contiguous_regular_bars(replay.history, window.current_open)
-        if len(bars) <= SIM_RECTANGLE_MEASUREMENT.formation_bars:
+        vwap_reclaim = isinstance(replay, NewsVwapReclaimReplayCandidate)
+        required_bars = 4 if vwap_reclaim else SIM_RECTANGLE_MEASUREMENT.formation_bars + 1
+        if len(bars) < required_bars:
             return None
         current = bars[-1]
         trigger_end = fresh_trigger_bar_end(current, evidence, assessed_at)
@@ -170,13 +180,27 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
         if (last_trade - previous_close) / previous_close * 100 < _MIN_CHANGE_PCT:
             return None
 
-        rectangle = confirmed_rectangle_break(
-            self._rectangle_pattern, bars=bars, symbol=row.symbol,
-            spread=quote.ask - quote.bid, assessed_at=assessed_at,
-        )
-        if rectangle is None:
-            return None
-        anchor, stop = rectangle.trigger_level, rectangle.stop_level
+        if vwap_reclaim:
+            if scored > bars[-4].timestamp:
+                return None
+            structure = self._confirmed_vwap_reclaim(row.symbol, bars, assessed_at)
+            if structure is None:
+                return None
+            anchor, stop, vwap, advance_vwap = structure
+            name, trigger_id = "News spike VWAP reclaim", "XL_VWAP_RECLAIM"
+            structure_metadata = {"advance_vwap": advance_vwap, "vwap": vwap,
+                                  "reclaim_high": anchor, "sweep_low": stop,
+                                  "vwap_reclaimed_at_utc": current.timestamp.isoformat()}
+        else:
+            rectangle = confirmed_rectangle_break(
+                self._rectangle_pattern, bars=bars, symbol=row.symbol,
+                spread=quote.ask - quote.bid, assessed_at=assessed_at,
+            )
+            if rectangle is None:
+                return None
+            anchor, stop = rectangle.trigger_level, rectangle.stop_level
+            name, trigger_id = "News spike rectangle break", "XL_RANGE_BREAK"
+            structure_metadata = {"range_high": anchor, "range_low": stop}
         if not stop < anchor < quote.bid or current.low <= stop:
             return None
         target = quote.ask + replay.target_r * (quote.ask - stop)
@@ -184,16 +208,17 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
             return None
         self._replay_entries.add(row.con_id)
         trigger_at = trigger_end.isoformat()
+        structure_name = "VWAP reclaim" if vwap_reclaim else "rectangle break"
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.76,
-            rationale="Measured SIM news-driven rectangle break with replay target and holding time.",
-            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name="News spike rectangle break",
-            setup_family_id="SF_NEWS_SPIKE", trigger_id="XL_RANGE_BREAK",
+            rationale=f"Measured SIM news-driven {structure_name} with replay target and holding time.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol, pattern_name=name,
+            setup_family_id="SF_NEWS_SPIKE", trigger_id=trigger_id,
             decision_id=f"P12:{row.con_id}:{trigger_at}", stop_loss_price=stop,
             take_profit_price=target, invalidation_level=stop,
             setup_metadata={
                 "con_id": row.con_id, "opening_cutoff_utc": deadline.isoformat(),
-                "range_high": anchor, "range_low": stop, "trigger_completed_at_utc": trigger_at,
+                **structure_metadata, "trigger_completed_at_utc": trigger_at,
                 "news_evidence_id": news.evidence_id, "news_source": news.observed_source,
                 "news_class": news.event_class, "published_at_utc": published.isoformat(),
                 "news_fetched_at_utc": fetched.isoformat(), "news_scored_at_utc": scored.isoformat(),
@@ -204,13 +229,50 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
         intent.entry_price = quote.ask
         return intent
 
+    @staticmethod
+    def _confirmed_vwap_reclaim(symbol: str, bars: list[Candle],
+                               assessed_at: datetime) -> tuple[float, float, float, float] | None:
+        advance, sweep, reclaim, current = bars[-4:]
+        if any(bar.volume <= 0 for bar in bars[:-1]) or current.volume <= mean(bar.volume for bar in bars[:-1]):
+            return None
+        level_engine = LevelEngine()
+        advance_vwap = level_engine.compute_levels(symbol, bars[:-3], {"session": "RTH"}, {})["vwap"]
+        if not positive_number(advance_vwap) or advance.close <= advance_vwap:
+            return None
+        # Freeze the reclaim level after the sweep, before the reclaim bar.
+        levels = level_engine.compute_levels(symbol, bars[:-2], {"session": "RTH"}, {})
+        vwap = levels["vwap"]
+        if (not positive_number(vwap) or reclaim.close <= reclaim.open
+                or current.low < vwap or current.close <= reclaim.high):
+            return None
+        setup = {
+            "setup_family_id": "SF_VWAP_RECLAIM",
+            "trigger_level": vwap,
+            "stop_level": sweep.low,
+            "invalidation_level": sweep.low,
+            "source": "canonical_pattern_result",
+            "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
+                                 "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
+        }
+        trigger, = TriggerEngine().evaluate_triggers(
+            symbol=symbol, candles=bars[:-1], levels=levels, structure={}, setups=[setup],
+        )
+        if not trigger["trigger_ready_now"] or trigger["trigger_type"] != "XL_VWAP_RECLAIM":
+            return None
+        return reclaim.high, sweep.low, vwap, advance_vwap
+
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if (intent.strategy_name != self.name or intent.setup_family_id != "SF_NEWS_SPIKE"
-                or intent.trigger_id != "XL_RANGE_BREAK"):
+        if intent.strategy_name != self.name or intent.setup_family_id != "SF_NEWS_SPIKE":
+            return None
+        if intent.trigger_id == "XL_VWAP_RECLAIM":
+            failure_key, stop_reason, failure_reason = "vwap", "REPLAY_NEWS_SWEEP_LOW_STOP", "REPLAY_NEWS_VWAP_LOSS"
+        elif intent.trigger_id == "XL_RANGE_BREAK":
+            failure_key, stop_reason, failure_reason = "range_high", "REPLAY_RANGE_LOW_STOP", "REPLAY_NEWS_RANGE_FAILURE"
+        else:
             return None
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
-            failure_level=(intent.setup_metadata or {}).get("range_high"),
-            stop_reason="REPLAY_RANGE_LOW_STOP", failure_reason="REPLAY_NEWS_RANGE_FAILURE",
+            failure_level=(intent.setup_metadata or {}).get(failure_key),
+            stop_reason=stop_reason, failure_reason=failure_reason,
         )

@@ -9,7 +9,8 @@ from src.config.runtime_config import RunMode
 from src.market_data.candidate_identity import CandidateIdentity
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.long_horizon_quality_compounder.strategy import (
-    AnnualFilingFact, IssuerProfitabilityReplayCandidate, measure_issuer_profitability,
+    AnnualFilingFact, IssuerProfitabilityComparisonCandidate, IssuerProfitabilityReplayCandidate,
+    compare_issuer_profitability, measure_issuer_profitability,
 )
 from test_sim_market_replay import forbid_broker
 
@@ -35,12 +36,12 @@ def annual_filing():
                                                CIK, "AAPL", gross, assets)
 
 
-def _process(replay, *, mode=RunMode.SIM, as_of=AFTER_PUBLIC_FILING):
+def _process(replay, *, others=(), mode=RunMode.SIM, as_of=AFTER_PUBLIC_FILING):
     set_config_overrides({"SELECTED_STRATEGY": STRATEGY_KEY, "RUN_MODE": mode.value,
                           "LIVE_EXECUTION_PROBE_MODE": False})
     try:
         return StrategyRunner().process(
-            strategy_key=STRATEGY_KEY, watchlist=[replay, {"symbol": "F"}], snapshots={},
+            strategy_key=STRATEGY_KEY, watchlist=[replay, *others, {"symbol": "F"}], snapshots={},
             mode=mode, session_label="RTH", session_phase="RTH_OPEN", timestamp_utc=as_of.isoformat(),
         )
     finally:
@@ -87,3 +88,74 @@ def test_p19_requires_the_filing_symbol_and_selected_contract_to_agree(annual_fi
 def test_p19_research_observations_are_sim_only(annual_filing, mode, capsys):
     assert _process(annual_filing, mode=mode) == []
     assert "[QUALITY][SIM_OBSERVATION]" not in capsys.readouterr().out
+
+
+@pytest.fixture
+def contiguous_filings(annual_filing):
+    # The earlier facts are synthetic inputs for testing fiscal continuity.
+    prior_fiscal_end = date(2023, 9, 30)
+    prior_accession = "0000320193-23-000001"
+    prior_filed_on = date(2023, 11, 3)
+    previous = replace(
+        annual_filing,
+        gross_profit=replace(
+            annual_filing.gross_profit, accession=prior_accession, value=150_000_000_000,
+            filed_on=prior_filed_on, period_start=date(2022, 9, 25), period_end=prior_fiscal_end,
+        ),
+        assets=replace(
+            annual_filing.assets, accession=prior_accession, value=350_000_000_000,
+            filed_on=prior_filed_on, period_end=prior_fiscal_end,
+        ),
+    )
+    return IssuerProfitabilityComparisonCandidate(previous, annual_filing)
+
+
+def test_p19_registered_strategy_compares_contiguous_asof_fiscal_years(contiguous_filings, capsys):
+    result = compare_issuer_profitability(contiguous_filings, assessed_at=AFTER_PUBLIC_FILING)
+    assert result.previous.gross_profit_to_assets == Fraction(3, 7)
+    assert result.latest.gross_profit_to_assets == Fraction(180683, 364980)
+    assert result.profitability_change == Fraction(180683, 364980) - Fraction(3, 7)
+    assert _process(contiguous_filings) == []
+    assert f"latest_accession={ACCESSION}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault", ["gap", "overlap", "different_contract", "same_accession", "future"])
+def test_p19_profitability_comparison_refuses_unmatched_periods_or_future_filings(contiguous_filings, fault, capsys):
+    previous, latest = contiguous_filings.previous, contiguous_filings.latest
+    assessed = AFTER_PUBLIC_FILING
+    if fault == "gap":
+        latest = replace(latest, gross_profit=replace(latest.gross_profit, period_start=date(2023, 10, 2)))
+    elif fault == "overlap":
+        latest = replace(latest, gross_profit=replace(latest.gross_profit, period_start=date(2023, 9, 30)))
+    elif fault == "different_contract":
+        previous = replace(previous, identity=replace(previous.identity, con_id=55))
+    elif fault == "same_accession":
+        previous = replace(previous, gross_profit=replace(previous.gross_profit, accession=ACCESSION),
+                           assets=replace(previous.assets, accession=ACCESSION))
+    else:
+        assessed = datetime(2024, 10, 30, 14, 40, tzinfo=timezone.utc)
+    invalid = IssuerProfitabilityComparisonCandidate(previous, latest)
+    assert compare_issuer_profitability(invalid, assessed_at=assessed) is None
+    assert _process(invalid, as_of=assessed) == []
+    assert "[QUALITY][SIM_COMPARISON]" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE, RunMode.READ_ONLY])
+def test_p19_profitability_comparison_is_only_available_to_sim(contiguous_filings, capsys, mode):
+    assert _process(contiguous_filings, mode=mode) == []
+    assert "[QUALITY][SIM_COMPARISON]" not in capsys.readouterr().out
+
+
+def test_p19_conflicting_copies_of_one_filing_suppress_its_observation_and_comparison(contiguous_filings, capsys):
+    filing = contiguous_filings.latest
+    conflict = replace(filing, gross_profit=replace(filing.gross_profit, value=1))
+    assert _process(contiguous_filings, others=(filing, conflict, contiguous_filings.previous)) == []
+    output = capsys.readouterr().out
+    assert "[QUALITY][SIM_COMPARISON]" not in output
+    assert f"accession={ACCESSION}" not in output
+    assert f"accession={contiguous_filings.previous.gross_profit.accession}" in output
+
+
+def test_p19_identical_copies_of_one_filing_are_observed_once(annual_filing, capsys):
+    assert _process(annual_filing, others=(replace(annual_filing),)) == []
+    assert capsys.readouterr().out.count("[QUALITY][SIM_OBSERVATION]") == 1

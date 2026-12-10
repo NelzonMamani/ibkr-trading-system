@@ -275,6 +275,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 
 database_path, facts_path, report_path, fault = sys.argv[1:]
+progress_path = Path(report_path).with_name('child-progress.json')
 facts = json.loads(Path(facts_path).read_text(encoding='utf-8'))
 observe_pristine_cycle = bool(facts.get('observe_pristine_readonly_cycle')
                               or facts.get('observe_pristine_paper_cycle'))
@@ -290,9 +291,28 @@ report = {'pid': os.getpid(), 'parent_pid': os.getppid(), 'fault': fault,
           'external_provider_calls': [], 'external_history_calls': [],
           'availability_witness_calls': [],
           'stage': 'BOOTSTRAP'}
-# Establish the child/supervisor binding before importing the application.  A
-# killed child cannot write terminal evidence, so timeout evidence stays partial.
-Path(report_path).write_text(json.dumps(report), encoding='utf-8')
+def write_child_json(destination, payload):
+    destination = Path(destination)
+    staged = destination.with_suffix('.partial')
+    staged.write_text(json.dumps(payload, sort_keys=True, default=str), encoding='utf-8')
+    staged.replace(destination)
+
+def record_phase(stage, *, progress_only=False):
+    if not progress_only:
+        report['stage'] = stage
+    try:
+        write_child_json(progress_path, {
+            'pid': report['pid'], 'parent_pid': report['parent_pid'], 'stage': stage,
+        })
+    except OSError:
+        # Progress is diagnostic. The same constructor, cleanup and evidence
+        # assertions must run if the optional checkpoint cannot be saved.
+        pass
+
+# Publish a bounded checkpoint separately from the evidence that assertions use.
+# If supervision interrupts the child, the last completed write stays readable.
+write_child_json(report_path, report)
+record_phase('BOOTSTRAP')
 core = None
 client = None
 manager = None
@@ -1269,6 +1289,7 @@ try:
     # This check runs before application imports/cache setup/constructor. The
     # startup guard also blocks native curl transfers, which socket patches do
     # not observe. Missing guard inheritance must fail before any acquisition.
+    record_phase('OFFLINE_GUARD')
     startup_guard = sys.modules.get('sitecustomize')
     guard_path = Path(getattr(startup_guard, '__file__', '')).resolve()
     if str(guard_path) != os.environ.get('COLD_CORE_EXPECTED_OFFLINE_GUARD'):
@@ -1313,6 +1334,7 @@ try:
                 or AsyncCurl.add_handle is not startup_guard._deny_native_transfer):
             raise ForbiddenExternalIO('COLD_CORE_NATIVE_CURL_GUARD_MISSING')
         report['offline_guard']['native_curl_checked'] = True
+    record_phase('APPLICATION_IMPORTS')
     from ibapi.client import EClient
     from ibapi.contract import Contract, ContractDetails
     from ibapi.order import Order
@@ -1333,6 +1355,7 @@ try:
     from src.strategies.common.candles.candle_types import Candle
     from src.strategies.ross_momentum.patterns import pattern_trace
 
+    record_phase('FIXTURE_PREPARATION')
     overrides = dict(RUN_MODE='PAPER', RUN_MODE_EFFECTIVE='PAPER',
         EXECUTION_ENABLED=True, RISK_PROFILE='SMALL',
         IBKR_READONLY_ENABLED=False, IBKR_ORDER_SUBMISSION_ENABLED=True,
@@ -2185,10 +2208,10 @@ try:
     if fault == 'timeout':
         # Supervision-only adversity at a controlled external setup boundary.
         # No startup/recovery/admission owner or constructor outcome is replaced.
-        report['stage'] = 'SUPERVISION_TIMEOUT_BEFORE_CORE_CONSTRUCTION'
-        Path(report_path).write_text(json.dumps(plain(report), default=str), encoding='utf-8')
+        record_phase('SUPERVISION_TIMEOUT_BEFORE_CORE_CONSTRUCTION')
+        write_child_json(report_path, plain(report))
         threading.Event().wait(30)
-    report['stage'] = 'CORE_CONSTRUCTION'
+    record_phase('CORE_CONSTRUCTION')
     # Invoke the ordinary constructor, including every actual startup owner.
     # If construction fails, process exit closes otherwise unreachable handles.
     try:
@@ -2290,7 +2313,7 @@ try:
             if index > 26:
                 raise ValueError('COLD_CORE_TOTAL_CYCLE_LIMIT_IS_TWENTY_SIX')
             active_cycle[0] = index
-            report['stage'] = 'CORE_CYCLE_' + str(index)
+            record_phase('CORE_CYCLE_' + str(index))
             cycle = {'index': index, 'scenario': scenario_name,
                      'scenario_cycle': scenario_cycle,
                      'cached_reads_before': len(report['cached_order_status_reads'])}
@@ -2433,7 +2456,7 @@ try:
         from decimal import Decimal
         from ibapi.execution import Execution
 
-        report['stage'] = 'CONTROLLED_PENDING_ENTRY_SHUTDOWN'
+        record_phase('CONTROLLED_PENDING_ENTRY_SHUTDOWN')
         case = facts['paper_pending_shutdown']
         entry, = report['synthetic_memory_dispatches']
         entry_id = entry['native_id']
@@ -2624,12 +2647,13 @@ try:
         shutdown['disconnected'] = manager.existing_client is None
     if (facts.get('observe_pristine_native_graceful_shutdown')
             or facts.get('observe_pristine_native_ack_graceful_shutdown')):
-        report['stage'] = 'NATIVE_PAPER_GRACEFUL_SHUTDOWN'
+        record_phase('NATIVE_PAPER_GRACEFUL_SHUTDOWN')
         observe_pristine_native_graceful_shutdown(core,positions,orders)
     report['stage'] = 'COMPLETE'
 except BaseException as exc:
     report['harness_exception'] = exception_record(exc)
 finally:
+    record_phase('CLEANUP', progress_only=True)
     sys.setprofile(globals().get('previous_profile'))
     threading.setprofile(globals().get('previous_thread_profile'))
     if core is not None and facts.get('observe_pristine_readonly_cycle'):
@@ -2704,7 +2728,7 @@ finally:
         report['database_final'] = database_snapshot()
     except BaseException as exc:
         report['snapshot_exception'] = exception_record(exc)
-    Path(report_path).write_text(json.dumps(plain(report), sort_keys=True, default=str), encoding='utf-8')
+    write_child_json(report_path, plain(report))
 '''
 
 
@@ -2714,6 +2738,8 @@ def native_child_supervisor_summary(report):
         "returncode": supervisor.get("returncode"),
         "timed_out": supervisor.get("timed_out"),
         "reaped": supervisor.get("reaped"),
+        "timeout_seconds": supervisor.get("timeout_seconds"),
+        "last_checkpoint": supervisor.get("last_checkpoint"),
         "errors": [(error["stage"], error["type"]) for error in supervisor.get("errors", ())],
     }
 
@@ -2781,6 +2807,8 @@ def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,
     prep.write_text(json.dumps({'symbols': [], 'source': 'OFFLINE_EMPTY_FIXTURE'}), encoding='utf-8')
     report_path = evidence_dir / 'child-report.json'
     report_path.unlink(missing_ok=True)
+    progress_path = evidence_dir / 'child-progress.json'
+    progress_path.unlink(missing_ok=True)
     repository_root = Path(__file__).resolve().parents[1]
     offline_root = repository_root / 'tests' / 'offline'
     env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(offline_root), str(repository_root))),
@@ -2837,9 +2865,18 @@ def run_native_core_cold_start(database_path, facts_path, evidence_dir, *,
                 if pipe is not None:
                     pipe.close()
     report = json.loads(report_path.read_text(encoding='utf-8')) if report_path.exists() else {}
+    checkpoint = None
+    try:
+        progress = json.loads(progress_path.read_text(encoding='utf-8'))
+        if (isinstance(progress, dict) and progress.get('pid') == process.pid
+                and progress.get('parent_pid') == os.getpid()):
+            checkpoint = progress.get('stage')
+    except (OSError, ValueError):
+        pass
     report['evidence_dir'] = str(evidence_dir)
     report['supervisor'] = {'pid': process.pid, 'returncode': process.returncode,
         'timed_out': timed_out, 'reaped': process.poll() is not None,
+        'timeout_seconds': timeout, 'last_checkpoint': checkpoint,
         'distinct_process': process.pid != os.getpid(),
         'child_pid_matched': report.get('pid') == process.pid,
         'child_parent_matched': report.get('parent_pid') == os.getpid(),

@@ -403,6 +403,7 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
     )
     if external_inventory is not None:
         os.environ["ROSS_PAPER_EXTERNAL_INVENTORY_PATH"] = str(inventory_path)
+        os.environ["ROSS_PAPER_EXTERNAL_INVENTORY_SHA256"] = external_inventory.receipt_sha256
     try:
         start = _opening_envelope(now, covered_opening_window)
     except _ReleaseInputError as exc:

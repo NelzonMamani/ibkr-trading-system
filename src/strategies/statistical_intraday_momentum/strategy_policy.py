@@ -13,6 +13,7 @@ from src.core.take_profit_authority import TakeProfitAuthority
 from src.domain.market_snapshot import MarketSnapshot
 from src.domain.quote_freshness import (
     TIME_REJECTIONS,
+    confirmed_live_snapshot_feed,
     evidence_rejection,
     quote_time_rejection,
     snapshot_completion_consistent,
@@ -210,10 +211,18 @@ def decide_trade_intent(
                 return None, ["UNVERIFIED_QUOTE_SECURITY"]
             if candidate_con_id != snapshot_con_id:
                 return None, ["FOREIGN_QUOTE_SECURITY"]
-        if not snapshot_completion_consistent(
-                snapshot.snapshot_complete, snapshot_end=snapshot.snapshot_completed_at_utc,
-                reason=snapshot.completion_reason, broker_errors=snapshot.broker_errors):
+        if ((snapshot.snapshot_complete is True and snapshot.snapshot_completed_at_utc is None)
+                or not snapshot_completion_consistent(
+                    snapshot.snapshot_complete, snapshot_end=snapshot.snapshot_completed_at_utc,
+                    reason=snapshot.completion_reason, broker_errors=snapshot.broker_errors)):
             return None, ["UNVERIFIED_SNAPSHOT_COMPLETION"]
+        omitted_feed = (
+            snapshot.market_data_type == "UNKNOWN"
+            and snapshot.returned_market_data_type == "UNKNOWN"
+            and snapshot.market_data_type_confirmed is False
+        )
+        if not (omitted_feed or confirmed_live_snapshot_feed(snapshot)):
+            return None, ["UNVERIFIED_SNAPSHOT_MARKET_DATA_TYPE"]
         if snapshot.market_timestamp_utc is not None or snapshot.timestamp_source != "UNKNOWN":
             rejection = quote_time_rejection(
                 snapshot.market_timestamp_utc, snapshot.timestamp_source, now=assessed_at,

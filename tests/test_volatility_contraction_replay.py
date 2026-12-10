@@ -4,6 +4,7 @@ from datetime import timedelta
 import pytest
 
 from src.config.runtime_config import RunMode
+from src.core.engines.trigger_engine import TriggerEngine
 from src.core.position_lifecycle_engine import LifecycleIntent, PositionLifecycle, PositionLifecycleEngine, PositionState
 from src.core.replay_engine import ReplayEngine
 from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimReplayExitBar
@@ -12,7 +13,10 @@ from src.risk.risk_engine import RiskEngine
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.volatility_contraction_breakout.strategy import (
-    VolatilityBullFlagReplayCandidate, VolatilityContractionReplayCandidate, VolatilityTightFlagReplayCandidate,
+    VolatilityBullFlagReplayCandidate,
+    VolatilityContractionReplayCandidate,
+    VolatilityInsideBarReplayCandidate,
+    VolatilityTightFlagReplayCandidate,
 )
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 
@@ -152,6 +156,124 @@ def test_coil_replays_a_protected_fill_and_loss_of_expansion(measured_coil, requ
     assert positions.apply_intent(position, LifecycleIntent.FULL_EXIT, run_mode=RunMode.SIM,
                                   requested_quantity=filled, reason=reason).accepted
     assert position.state == PositionState.CLOSED and position.current_size == 0
+
+
+@pytest.fixture
+def measured_inside_bars(measured_coil):
+    replay, _, quote, now = measured_coil
+    data = (
+        (10.34, 10.60, 10.00, 10.40, 1000),
+        (10.40, 10.55, 10.06, 10.35, 1000),
+        (10.35, 10.49, 10.10, 10.38, 1000),
+        (10.38, 10.45, 10.14, 10.34, 1000),
+        (10.34, 10.42, 10.20, 10.36, 1000),
+        (10.36, 10.39, 10.25, 10.35, 1000),
+        (10.35, 10.70, 10.34, 10.68, 1600),
+    )
+    bars = (*replay.history.bars[:3], *(
+        Candle(*values, old.timestamp) for values, old in zip(data, replay.history.bars[3:])
+    ))
+    entry = VolatilityInsideBarReplayCandidate(
+        replay.candidate, replace(replay.history, bars=bars), replay.target_r, replay.maximum_hold,
+        replay.reference_bars, replay.maximum_compression_ratio,
+    )
+    return entry, replace(quote, last=10.68, bid=10.67, ask=10.69), now
+
+
+def test_inside_bar_sequence_breaks_the_frozen_mother_range_and_replays_its_exit(measured_inside_bars):
+    entry, quote, now = measured_inside_bars
+    runner = StrategyRunner()
+    intent, = _dispatch(runner, entry, quote, now)
+    assert intent.synthetic and (intent.setup_family_id, intent.trigger_id) == (
+        "SF_VOLATILITY_CONTRACTION", "XL_RANGE_BREAK",
+    )
+    assert intent.setup_metadata["replay_pattern_id"] == "MCP_INSIDE_BAR_SEQUENCE"
+    assert intent.setup_metadata["inside_bar_count"] == 5
+    assert intent.setup_metadata["coil_resistance"] == 10.60
+    assert intent.setup_metadata["compression_ratio"] == pytest.approx(0.3875)
+    assert intent.stop_loss_price == intent.invalidation_level == 10.00
+    assert not _dispatch(runner, entry, quote, now)
+    rectangle = VolatilityContractionReplayCandidate(
+        entry.candidate, entry.history, entry.target_r, entry.maximum_hold,
+        entry.reference_bars, entry.maximum_compression_ratio,
+    )
+    assert not _dispatch(StrategyRunner(), rectangle, quote, now)
+
+    decision_id = intent.decision_id
+    contract_id = entry.candidate.con_id
+    signal = SimMarketCycle(now, "RTH", "RTH_OPEN", (entry,), {entry.symbol: quote})
+    fill = SimMarketCycle(
+        now + timedelta(minutes=1), "RTH", "RTH_OPEN",
+        later_entry_fills={decision_id: SimReplayEntryFill(contract_id, 2, quote.ask)},
+    )
+    bar = Candle(10.64, 10.66, 10.50, 10.58, 900, now + timedelta(minutes=2))
+    exit_cycle = SimMarketCycle(
+        bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+        exit_bars={decision_id: SimReplayExitBar(contract_id, bar)},
+    )
+    trade, = ReplayEngine().replay_market_cycles(
+        strategy_key="volatility_contraction_breakout", cycles=(signal, fill, exit_cycle), requested_quantity=4,
+    )
+    assert trade.state == PositionState.CLOSED and trade.remaining == trade.working_protection == 0
+    assert trade.entry_filled == trade.initial_protection == 2
+    assert trade.exit_reason == "REPLAY_COIL_BREAK_FAILED"
+
+
+@pytest.mark.parametrize("index, changes", [
+    (-3, {"high": 10.46}),  # Inside the mother’s range but outside the immediate parent.
+    (-2, {"high": 10.42, "low": 10.20}),  # Inside with unchanged width.
+    (-1, {"close": 10.60}),  # Wick above resistance without a confirming close.
+    (-1, {"low": 10.00}),
+    (-1, {"volume": 1000}),
+])
+def test_inside_bar_sequence_requires_nested_compression_and_confirmation(measured_inside_bars, index, changes):
+    entry, quote, now = measured_inside_bars
+    bars = list(entry.history.bars)
+    bars[index] = replace(bars[index], **changes)
+    bad = replace(entry, history=replace(entry.history, bars=tuple(bars)))
+    runner = StrategyRunner()
+    assert not _dispatch(runner, bad, quote, now)
+    assert len(_dispatch(runner, entry, quote, now)) == 1
+
+
+def test_inside_bar_sequence_cannot_trade_under_its_mother_high(measured_inside_bars):
+    entry, quote, now = measured_inside_bars
+    inside_quote = replace(quote, bid=10.59, last=10.60, ask=10.61)
+    assert not _dispatch(StrategyRunner(), entry, inside_quote, now)
+
+
+def test_inside_bar_sequence_requires_the_canonical_range_trigger(measured_inside_bars, monkeypatch):
+    entry, quote, now = measured_inside_bars
+    dispatch = TriggerEngine.evaluate_triggers
+    checked = []
+    veto = True
+
+    def observe(engine, **inputs):
+        setup, = inputs["setups"]
+        result, = dispatch(engine, **inputs)
+        checked.append((setup, result))
+        return [{**result, "trigger_ready_now": False}] if veto else [result]
+
+    monkeypatch.setattr(TriggerEngine, "evaluate_triggers", observe)
+    runner = StrategyRunner()
+    assert not _dispatch(runner, entry, quote, now)
+    (setup, result), = checked
+    mother = entry.history.bars[3]
+    assert setup["setup_family_id"] == "RANGE_BREAK"
+    assert setup["trigger_level"] == result["trigger_price_reference"] == mother.high
+    assert setup["invalidation_level"] == result["invalidation_price_reference"] == mother.low
+    assert result["trigger_ready_now"] and result["trigger_type"] == "BREAKOUT_HIGH"
+    assert result["execution_stream"]["volume_baseline_candle_count"] == 5
+    assert result["execution_stream"]["volume_baseline_start"] == entry.history.bars[4].timestamp.isoformat()
+    veto = False
+    intent, = _dispatch(runner, entry, quote, now)
+    assert intent.trigger_id == "XL_RANGE_BREAK" and intent.stop_loss_price == mother.low
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_inside_bar_sequence_is_sim_only(measured_inside_bars, mode):
+    entry, quote, now = measured_inside_bars
+    assert not _dispatch(StrategyRunner(), entry, quote, now, mode=mode)
 
 
 @pytest.fixture

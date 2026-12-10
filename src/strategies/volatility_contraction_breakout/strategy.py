@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import isfinite
 from types import SimpleNamespace
 from typing import List
 
 from src.config.runtime_config import RunMode
+from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
 from src.setup_engine.setup_families.bull_flag import BullFlagPattern
 from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
@@ -16,6 +17,7 @@ from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.candles.functional import average_range
+from src.strategies.common.candles.multi_candle import detect_inside_bar
 from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate,
@@ -49,6 +51,11 @@ class VolatilityContractionReplayCandidate(IntradayReplayCandidate):
 @dataclass(frozen=True)
 class VolatilityCoilExpansionReplayCandidate(VolatilityContractionReplayCandidate):
     """Require a directional range expansion on the measured coil's breakout."""
+
+
+@dataclass(frozen=True)
+class VolatilityInsideBarReplayCandidate(VolatilityContractionReplayCandidate):
+    """Measure successive nested bars before a break of their mother candle."""
 
 
 @dataclass(frozen=True)
@@ -152,6 +159,7 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         bars = contiguous_regular_bars(replay.history, window.current_open)
         flag = isinstance(replay, VolatilityBullFlagReplayCandidate)
         tight_flag = isinstance(replay, VolatilityTightFlagReplayCandidate)
+        inside_bars = isinstance(replay, VolatilityInsideBarReplayCandidate)
         formation_length = 5 if flag else _REPLAY_COIL.formation_bars
         if len(bars) < length + formation_length + 1:
             return None
@@ -161,8 +169,9 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
 
         formation = bars[-(formation_length + 1):-1]
         reference = bars[-(length + formation_length + 1):-(formation_length + 1)]
+        measured_bars = formation[1:] if inside_bars else formation
         reference_range = average_range(reference)
-        formation_range = average_range(formation)
+        formation_range = average_range(measured_bars)
         if (not positive_number(reference_range) or not positive_number(formation_range)
                 or any(bar.volume <= 0 for bar in reference) or any(bar.volume <= 0 for bar in formation)):
             return None
@@ -178,7 +187,8 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         else:
             family = "SF_VOLATILITY_CONTRACTION"
             setup_context = SetupContext(candles=formation)
-        if not detect_setup_family(family, setup_context).detected:
+        setup = detect_setup_family(family, setup_context)
+        if not setup.detected:
             return None
 
         current = bars[-1]
@@ -191,31 +201,39 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
             if not measured.detected or current.close <= current.open:
                 return None
 
-        if flag:
-            pattern = confirmed_flag_break(
-                self._flag_pattern, symbol=row.symbol, bars=bars, formation=formation,
-                spread=quote.ask - quote.bid, assessed_at=assessed_at,
-            )
-            trigger_id, structure_key = "XL_FLAG_BREAK", "flag"
-            name = "Tight Flag Breakout" if tight_flag else "Bull Flag Breakout"
+        if inside_bars:
+            if not self._confirmed_inside_bar_break(row.symbol, bars, formation, assessed_at):
+                return None
+            resistance, stop = formation[0].high, formation[0].low
+            confidence = setup.confidence
+            trigger_id, structure_key, name = "XL_RANGE_BREAK", "coil", "Inside Bar Sequence Breakout"
         else:
-            pattern = confirmed_rectangle_break(
-                self._range_pattern, bars=bars, symbol=row.symbol, spread=quote.ask - quote.bid,
-                assessed_at=assessed_at,
-            )
-            trigger_id = "XL_RANGE_BREAK"
-            name = "Coil Range Expansion" if expansion else "Volatility Contraction Breakout"
-            structure_key = "coil"
-        if pattern is None or quote.bid <= pattern.trigger_level:
+            if flag:
+                pattern = confirmed_flag_break(
+                    self._flag_pattern, symbol=row.symbol, bars=bars, formation=formation,
+                    spread=quote.ask - quote.bid, assessed_at=assessed_at,
+                )
+                trigger_id, structure_key = "XL_FLAG_BREAK", "flag"
+                name = "Tight Flag Breakout" if tight_flag else "Bull Flag Breakout"
+            else:
+                pattern = confirmed_rectangle_break(
+                    self._range_pattern, bars=bars, symbol=row.symbol, spread=quote.ask - quote.bid,
+                    assessed_at=assessed_at,
+                )
+                trigger_id, structure_key = "XL_RANGE_BREAK", "coil"
+                name = "Coil Range Expansion" if expansion else "Volatility Contraction Breakout"
+            if pattern is None:
+                return None
+            resistance, stop, confidence = pattern.trigger_level, pattern.stop_level, pattern.confidence
+        if quote.bid <= resistance:
             return None
-        resistance, stop = pattern.trigger_level, pattern.stop_level
         target = quote.ask + replay.target_r * (quote.ask - stop)
         if not isfinite(target) or target <= quote.ask:
             return None
 
         self._replay_entries.add(row.con_id)
         intent = TradeIntent(
-            symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=pattern.confidence,
+            symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=confidence,
             rationale=f"Measured SIM break above a completed {structure_key} that contracted against earlier bars.",
             trader_type=self.trader_type, synthetic=True, rvol=row.rvol,
             pattern_name=name,
@@ -230,6 +248,8 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                 "reference_mean_range": reference_range,
                 f"{structure_key}_mean_range": formation_range,
                 **({"breakout_range": current.range} if expansion else {}),
+                **({"replay_pattern_id": "MCP_INSIDE_BAR_SEQUENCE",
+                    "inside_bar_count": len(measured_bars), "mother_low": stop} if inside_bars else {}),
                 "compression_ratio": contraction_ratio,
                 "maximum_compression_ratio": ratio_limit,
                 f"{structure_key}_resistance": resistance,
@@ -240,6 +260,41 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         )
         intent.entry_price = quote.ask
         return intent
+
+    @staticmethod
+    def _confirmed_inside_bar_break(symbol: str, bars: list[Candle], formation: list[Candle],
+                                    assessed_at: datetime) -> bool:
+        mother, current = formation[0], bars[-1]
+        if current.close <= current.open:
+            return False
+        if any(inner.range >= outer.range or detect_inside_bar([outer, inner]) is None
+               for outer, inner in zip(formation, formation[1:])):
+            return False
+        # The mother candle owns the levels. Use only its nested bars for the
+        # canonical range trigger's execution-volume baseline.
+        confirmation_start = formation[-1].timestamp + timedelta(minutes=1)
+        setup = {
+            "setup_family_id": "RANGE_BREAK",
+            "trigger_level": mother.high,
+            "stop_level": mother.low,
+            "invalidation_level": mother.low,
+            "source": "canonical_pattern_result",
+            "setup_metadata": {
+                "range_high": mother.high,
+                "range_low": mother.low,
+                "formation_start_timestamp": formation[1].timestamp,
+                "confirmation_start_timestamp": confirmation_start,
+                "confirmation_expiry_timestamp": confirmation_start + timedelta(
+                    minutes=_REPLAY_COIL.confirmation_window_bars,
+                ),
+            },
+            "execution_stream": {"observed_at_utc": assessed_at.isoformat(),
+                                 "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT"},
+        }
+        trigger, = TriggerEngine().evaluate_triggers(
+            symbol=symbol, candles=bars, setups=[setup], levels={}, structure={},
+        )
+        return trigger["trigger_ready_now"] is True and trigger["trigger_type"] == "BREAKOUT_HIGH"
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:

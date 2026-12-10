@@ -9,7 +9,9 @@ from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
 from src.risk.risk_engine import RiskEngine
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
-from src.strategies.volatility_expansion.strategy import VolatilityExpansionReplayCandidate
+from src.strategies.volatility_expansion.strategy import (
+    VolatilityExpansionAccelerationReplayCandidate, VolatilityExpansionReplayCandidate,
+)
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 
 
@@ -57,6 +59,48 @@ def measured_expansion(expansion_evidence):
 def test_measured_expansion_has_no_non_sim_runner_path(measured_expansion, mode):
     replay, quote, now = measured_expansion
     assert _dispatch(StrategyRunner(), replay, quote, now, mode=mode) == []
+
+
+@pytest.fixture
+def acceleration_expansion(measured_expansion):
+    entry, quote, now = measured_expansion
+    first, second, third, current = entry.history.bars
+    third = replace(third, high=10.36, low=10.20)
+    history = replace(entry.history, bars=(first, second, third, current))
+    return VolatilityExpansionAccelerationReplayCandidate(
+        entry.candidate, history, entry.target_r, entry.maximum_hold, entry.baseline_bars,
+    ), quote, now
+
+
+def test_positive_volatility_acceleration_keeps_the_frozen_session_high(acceleration_expansion):
+    entry, quote, now = acceleration_expansion
+    runner = StrategyRunner()
+    intent, = _dispatch(runner, entry, quote, now)
+    assert intent.synthetic and intent.pattern_name == "Multi-bar Acceleration"
+    assert intent.setup_family_id == "SF_VOLATILITY_EXPANSION" and intent.trigger_id == "XL_HOD_BREAK"
+    assert intent.setup_metadata["acceleration_ranges"] == pytest.approx([0.12, 0.16, 0.28])
+    assert intent.setup_metadata["prior_hod"] == 10.36 and intent.stop_loss_price == 10.20
+    assert _dispatch(runner, entry, quote, now) == []
+
+
+@pytest.mark.parametrize("fault", ["equal_ranges", "contraction", "nonrising_closes"])
+def test_single_bar_expansion_is_insufficient_for_the_acceleration_family(acceleration_expansion, fault):
+    entry, quote, now = acceleration_expansion
+    first, second, third, current = entry.history.bars
+    if fault == "equal_ranges":
+        third = replace(third, high=second.high, low=second.low)
+    elif fault == "contraction":
+        third = replace(third, high=10.34, low=10.25)
+    else:
+        third = replace(third, close=second.close)
+    history = replace(entry.history, bars=(first, second, third, current))
+    ordinary = VolatilityExpansionReplayCandidate(
+        entry.candidate, history, entry.target_r, entry.maximum_hold, entry.baseline_bars,
+    )
+    assert len(_dispatch(StrategyRunner(), ordinary, quote, now)) == 1
+    runner = StrategyRunner()
+    assert _dispatch(runner, replace(entry, history=history), quote, now) == []
+    assert len(_dispatch(runner, entry, quote, now)) == 1
 
 
 @pytest.mark.parametrize("fault", ["flat_range", "wick_only", "contained", "volume", "forming", "history_gap",

@@ -1495,12 +1495,15 @@ def test_full_core_child_failure_and_timeout_are_owned_and_reaped(
     failed=run_native_core_cold_start(database,path,tmp_path/'failed-child',fault='constructor_failure')
     assert not failed['constructor_complete'] and 'SYNTHETIC_EXTERNAL_MANAGER_FACTORY_FAILURE' in str(failed['constructor_exception'])
     assert failed['supervisor']['reaped'] and failed['supervisor']['pipes_closed']
+    assert failed['supervisor']['last_checkpoint'] == 'CLEANUP'
     # The official SDK may take longer to import on the Windows runner. The
     # child's deliberate 30-second timeout still exceeds either budget.
     timeout = 12 if official_cold_start_transport else 3
     timed = run_native_core_cold_start(database, path, tmp_path / "timed-child", fault="timeout", timeout=timeout)
     if official_cold_start_transport:
         assert timed["stage"] == "SUPERVISION_TIMEOUT_BEFORE_CORE_CONSTRUCTION"
+        assert timed["supervisor"]["last_checkpoint"] == timed["stage"]
+    assert timed["supervisor"]["timeout_seconds"] == timeout
     assert not timed["network_attempts"] and not failed["network_attempts"]
     assert not failed["sdk_attempts"] and not failed["wire_attempts"]
     assert timed['supervisor']['timed_out'] and timed['supervisor']['reaped'] and timed['supervisor']['pipes_closed']

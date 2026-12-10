@@ -9,8 +9,11 @@ import math
 from typing import Iterable
 
 from src.config.runtime_config import RunMode
+from src.market_data.session_pct_change import resolve_market_session_context
 from src.models.data_models import TradeIntent
+from src.strategies.common.intraday_replay import aware_time
 from src.strategies.long_horizon_value.contracts.watchlist import normalize_watchlist_symbol, watchlist_symbol_value
+from src.strategies.long_horizon_value.deep_value_research import DeepValueReplayCandidate, observe_deep_value
 from src.strategies.long_horizon_value.strategy_policy_v2 import POLICY_V2
 from src.strategies.long_horizon_value.valuation_engine import ValuationSnapshot, compute_valuation_snapshot
 
@@ -22,6 +25,7 @@ class LongHorizonValueRunner:
         mode = self._resolve_mode(context)
         mode_label = mode.value if mode is not None else "UNKNOWN"
         session_label = self._resolve_session_label(context)
+        replay_candidates = [row for row in watchlist if isinstance(row, DeepValueReplayCandidate)]
         reports = [
             {
                 "status": "DIAGNOSTIC_ONLY",
@@ -36,6 +40,9 @@ class LongHorizonValueRunner:
             context=context,
         )
         reports.append(underwriting_report)
+        if replay_candidates:
+            reports.extend(self._observe_deep_value(replay_candidates, context, mode, session_label))
+        preview_rows = [row for row in watchlist if not isinstance(row, DeepValueReplayCandidate)]
 
         candidates: list[TradeIntent] = []
         fallback_allowed = mode in {RunMode.SIM, RunMode.PAPER}
@@ -49,7 +56,7 @@ class LongHorizonValueRunner:
             )
 
         found_symbol = False
-        for row in watchlist:
+        for row in preview_rows:
             if not fallback_allowed:
                 break
             symbol = self._symbol_of(row)
@@ -78,7 +85,7 @@ class LongHorizonValueRunner:
             # Keep the preview deterministic: one candidate per cycle.
             break
 
-        if fallback_allowed and not found_symbol and watchlist:
+        if fallback_allowed and not found_symbol and preview_rows:
             reports.append(
                 {
                     "status": "NO_SYMBOLS",
@@ -90,7 +97,7 @@ class LongHorizonValueRunner:
         reports.extend(approval_reports)
         candidates, allocation_reports = self._apply_capital_allocation_layer(intents=candidates, context=context)
         reports.extend(allocation_reports)
-        candidates, valuation_reports = self._apply_valuation_scenario_layer(watchlist=watchlist, intents=candidates, context=context)
+        candidates, valuation_reports = self._apply_valuation_scenario_layer(watchlist=preview_rows, intents=candidates, context=context)
         reports.extend(valuation_reports)
         reports.extend({
             "status": "FALLBACK_DIAGNOSTIC",
@@ -111,6 +118,24 @@ class LongHorizonValueRunner:
             }
         )
         return {"trade_intents": [], "reports": reports, "metrics": {"watchlist_k": len(watchlist)}}
+
+    @staticmethod
+    def _observe_deep_value(
+        candidates: list[DeepValueReplayCandidate], context, mode: RunMode | None, session_label: str,
+    ) -> list[dict]:
+        timestamp = context.get("timestamp_utc") if isinstance(context, dict) else getattr(context, "timestamp_utc", None)
+        assessed_at = aware_time(timestamp)
+        allowed = POLICY_V2.long_horizon_underwriting_batch.allowed_sessions
+        skipped = {"status": "SIM_DEEP_VALUE_SKIPPED", "reason": "SIM_CLOSED_OR_OVN_REQUIRED"}
+        if mode != RunMode.SIM or assessed_at is None or session_label not in allowed:
+            return [skipped]
+        try:
+            actual_session = resolve_market_session_context(assessed_at).coarse
+        except (OverflowError, ValueError):
+            return [skipped]
+        if actual_session not in (*allowed, "WEEKEND"):
+            return [skipped]
+        return [observe_deep_value(candidate, assessed_at=assessed_at) for candidate in candidates]
 
     def _enforce_manual_approval_gate(
         self,

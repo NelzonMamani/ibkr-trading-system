@@ -10,7 +10,7 @@ from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimRe
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.event_earnings_reaction.strategy import (
-    EarningsReactionReplayCandidate, EarningsReplayRelease,
+    EarningsOpeningRangeRetestReplayCandidate, EarningsReactionReplayCandidate, EarningsReplayRelease,
 )
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 from test_sim_market_replay import forbid_broker
@@ -126,3 +126,71 @@ def test_earnings_break_runs_through_later_fill_protection_and_exit(earnings_ope
     closed = run(entry, filled, exit_cycle)
     assert closed.state == PositionState.CLOSED and closed.working_protection == closed.remaining == 0
     assert closed.exit_reason == "REPLAY_RANGE_FAILURE"
+
+
+@pytest.fixture
+def earnings_retest(earnings_opening):
+    replay, quote, initial_time = earnings_opening
+    now = initial_time + timedelta(minutes=1)
+    retest_start = replay.history.bars[-1].timestamp + timedelta(minutes=1)
+    retest = Candle(10.38, 10.44, 10.29, 10.41, 1400, retest_start)
+    history = replace(replay.history, bars=(*replay.history.bars, retest),
+                      request_dispatched_at_utc=(now - timedelta(seconds=1)).isoformat(),
+                      completed_at_utc=now.isoformat())
+    entry = EarningsOpeningRangeRetestReplayCandidate(
+        replay.candidate, history, replay.target_r, replay.maximum_hold, replay.release,
+    )
+    quote = replace(quote, last=10.41, bid=10.40, ask=10.42, asof_utc=now,
+                    market_timestamp_utc=now - timedelta(seconds=1))
+    return entry, quote, now
+
+
+def test_earnings_opening_retest_waits_then_replays_later_owned_fill_and_exit(earnings_retest, earnings_opening):
+    retest, quote, now = earnings_retest
+    initial, early_quote, early_time = earnings_opening
+    runner = StrategyRunner()
+    assert not _process(runner, replace(retest, history=initial.history), early_quote, early_time)
+    intent, = _process(runner, retest, quote, now)
+    assert intent.synthetic and (intent.setup_family_id, intent.trigger_id) == ("SF_EARNINGS_REACTION", "XL_ORB_RETEST")
+    assert intent.setup_metadata["earnings_event_id"] == retest.release.event_id
+    assert intent.setup_metadata["breakout_completed_at_utc"] < intent.setup_metadata["trigger_completed_at_utc"]
+    assert intent.stop_loss_price == intent.invalidation_level == 10.10
+    assert not _process(runner, retest, quote, now)
+
+    decision_id = intent.decision_id
+    contract_id = retest.candidate.con_id
+    entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (retest,), {quote.symbol: quote})
+    fill = SimMarketCycle(now + timedelta(minutes=1), "RTH", "RTH_OPEN", later_entry_fills={
+        decision_id: SimReplayEntryFill(contract_id, 2, quote.ask),
+    })
+    bar = Candle(10.40, 10.43, 10.25, 10.28, 1400, now + timedelta(minutes=2))
+    exit_cycle = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN", exit_bars={
+        decision_id: SimReplayExitBar(contract_id, bar),
+    })
+    trade, = ReplayEngine().replay_market_cycles(
+        strategy_key=STRATEGY_KEY, cycles=(entry, fill, exit_cycle), requested_quantity=4,
+    )
+    assert trade.entry_filled == trade.initial_protection == 2
+    assert trade.state == PositionState.CLOSED and trade.remaining == trade.working_protection == 0
+    assert trade.exit_reason == "REPLAY_RANGE_FAILURE"
+
+
+@pytest.mark.parametrize("changes", [
+    {"low": 10.31},  # Continuation without a retest of range resistance.
+    {"low": 10.10},  # A break of the original range low.
+    {"close": 10.30},
+    {"volume": 1000},
+])
+def test_earnings_opening_retest_refuses_unqualified_retest_bars(earnings_retest, changes):
+    valid, quote, now = earnings_retest
+    retest = replace(valid.history.bars[-1], **changes)
+    malformed = replace(valid, history=replace(valid.history, bars=(*valid.history.bars[:-1], retest)))
+    runner = StrategyRunner()
+    assert not _process(runner, malformed, quote, now)
+    assert len(_process(runner, valid, quote, now)) == 1
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
+def test_earnings_opening_retest_is_sim_only(earnings_retest, mode):
+    retest, quote, now = earnings_retest
+    assert not _process(StrategyRunner(), retest, quote, now, mode=mode)

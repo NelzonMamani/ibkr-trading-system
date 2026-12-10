@@ -361,6 +361,8 @@ class MeanReversionStrategyPolicy:
             or (facts.hod is not None and facts.lod is not None and facts.lod > facts.hod)
         ):
             return self._deny(facts, "INVALID_SESSION_RANGE")
+        if self.cfg.require_hod_lod and (facts.hod is None or facts.lod is None):
+            return self._deny(facts, "SESSION_RANGE_REQUIRED")
 
         for value in (facts.volume_deceleration_flag, facts.failed_breakout_up_flag,
                       facts.failed_breakout_down_flag, facts.rejection_wick_up_flag,
@@ -713,7 +715,8 @@ class MeanReversionStrategyPolicy:
             return SetupName.EMA_STRETCH_REVERSION.value
 
         # Exhaustion spike / time reversion
-        if self.cfg.enable_exhaustion_spike_time_reversion and facts.volume_deceleration_flag:
+        aligned_wick = facts.rejection_wick_up_flag if side == Side.SHORT else facts.rejection_wick_down_flag
+        if self.cfg.enable_exhaustion_spike_time_reversion and facts.volume_deceleration_flag and aligned_wick:
             return SetupName.EXHAUSTION_SPIKE_TIME_REVERSION.value
 
         # Default fallback label (still valid)
