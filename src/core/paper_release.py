@@ -124,6 +124,7 @@ class PaperRelease:
         self.lock = Lock()
         self.external_inventory = external_inventory
         self.position_revision = 0
+        self._exclusive_position_revisions = {}
         self.external_activity = False
         self._account_orders_observed_at = None
         self._entry_con_id = None
@@ -164,8 +165,8 @@ class PaperRelease:
         if event_type not in {"openOrder", "orderStatus", "execDetails", "position"}:
             return
         with self.lock:
-            if event_type == "position" and self.external_inventory is not None:
-                expected = dict(self.external_inventory.quantities)
+            if event_type == "position" and (self.external_inventory is not None or self.attempted):
+                expected = dict(self.external_inventory.quantities) if self.external_inventory is not None else {}
                 con_id = getattr(event.get("contract"), "conId", None)
                 try:
                     quantity = Decimal(str(event.get("position")))
@@ -175,6 +176,18 @@ class PaperRelease:
                 known_contract = type(con_id) is int and 0 < con_id < 2**31 - 1
                 is_external = known_contract and con_id in expected
                 correct_account = event.get("account") == self.expected_account
+                if self.external_inventory is None:
+                    # Only three observations matter for an exclusive one-share release:
+                    # the owned contract is flat, owns one share, or the inventory conflicts.
+                    if correct_account and known_contract and valid_quantity:
+                        if con_id != self._entry_con_id and quantity == 0:
+                            return
+                        owned = con_id == self._entry_con_id and quantity in (0, 1)
+                    else:
+                        owned = False
+                    self.position_revision += 1
+                    self._exclusive_position_revisions[int(quantity) if owned else "conflict"] = self.position_revision
+                    return
                 if (correct_account and known_contract and valid_quantity
                         and (is_external or not self.attempted) and quantity == expected.get(con_id, 0)):
                     return
@@ -214,8 +227,12 @@ class PaperRelease:
     def shutdown_inventory_guard(self, client, positions, matches, revision, *, owned_stop=None):
         if self.external_inventory is None:
             def recheck_flat_positions():
-                if not _fresh(positions.completed_at):
-                    raise RuntimeError("PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE")
+                with self.lock:
+                    expected = 1 if positions else 0
+                    if (not _fresh(positions.completed_at) or type(revision) is not int
+                            or any(seq > revision and observed != expected
+                                   for observed, seq in self._exclusive_position_revisions.items())):
+                        raise RuntimeError("PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE")
 
             recheck_flat_positions()
             return recheck_flat_positions

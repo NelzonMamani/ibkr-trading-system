@@ -571,10 +571,56 @@ def test_flat_paper_shutdown_requires_fresh_positions(engine, monkeypatch, bound
     monkeypatch.setattr(paper_release, "datetime", SimpleNamespace(now=lambda _: now))
 
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE"):
-        finalize = gate.shutdown_inventory_guard(client, positions, matches=True, revision=None)
+        finalize = gate.shutdown_inventory_guard(client, positions, matches=True, revision=gate.position_revision)
         now = expired
         if finalize is not None:
             finalize()
+
+
+@pytest.mark.parametrize("con_id,quantity,expected", [
+    (72, 1, False), (72, Decimal("-0.4"), False), (71, 2, False),
+    (71, 1, False), (71, 0, True), (72, 0, True),
+])
+def test_exclusive_shutdown_rechecks_position_callbacks_before_disconnect(engine, con_id, quantity, expected):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    positions = gate.check_start(client, engine, datetime.now(timezone.utc))
+    gate._entry_con_id = 71
+    gate.attempted = True
+    revision = gate.position_revision
+    finalize = gate.shutdown_inventory_guard(client, positions, matches=True, revision=revision)
+    client.callback(dict(event_type="position", account="DU100", contract=SimpleNamespace(conId=con_id),
+                         position=quantity))
+    if expected:
+        finalize()
+    else:
+        with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE"):
+            finalize()
+        with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE"):
+            gate.shutdown_inventory_guard(client, positions, matches=True, revision=revision)
+
+
+def test_exclusive_protected_share_requires_new_snapshot_after_flat_callback(engine):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    positions = gate.check_start(client, engine, datetime.now(timezone.utc))
+    positions["OWNED"] = SimpleNamespace(con_id=71, quantity=1)
+    gate._entry_con_id = 71
+    gate.attempted = True
+    event = dict(event_type="position", account="DU100", contract=SimpleNamespace(conId=71))
+    finalize = gate.shutdown_inventory_guard(client, positions, matches=True, revision=gate.position_revision)
+    client.callback({**event, "position": 1})
+    finalize()
+    client.callback({**event, "position": 0})
+    client.callback({**event, "position": 1})
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE"):
+        finalize()
+    revision = gate.position_revision
+    from src.execution.position_truth import collect_broker_position_snapshot, PositionTruthConfig
+    fresh = collect_broker_position_snapshot(client, as_of=datetime.now(timezone.utc),
+        config=PositionTruthConfig(broker_required=True, run_mode=RunMode.PAPER))
+    assert not fresh and fresh.status == "COMPLETE"
+    gate.shutdown_inventory_guard(client, fresh, matches=True, revision=revision)()
 
 
 def test_external_paper_shutdown_refuses_residual_drift_or_foreign_order(engine, external_release):
