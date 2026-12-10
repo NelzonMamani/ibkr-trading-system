@@ -22,6 +22,7 @@ from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate,
     SIM_RECTANGLE_MEASUREMENT,
     aware_time,
+    covered_regular_session_window,
     confirmed_flag_break,
     confirmed_rectangle_break,
     contiguous_regular_bars,
@@ -42,8 +43,29 @@ class VolatilityExpansionReplayCandidate(IntradayReplayCandidate):
 
 
 @dataclass(frozen=True)
+class ExpansionResearchCandidate(VolatilityExpansionReplayCandidate):
+    """Observe one explicitly selected directional expansion hypothesis in SIM."""
+
+    method: str
+    side: str
+    previous_history: object = None
+
+
+@dataclass(frozen=True)
+class ExpansionDiscoveryCandidate(VolatilityExpansionReplayCandidate):
+    """Discover the admissible expansion entries from supplied market observations."""
+
+    previous_history: object = None
+
+
+@dataclass(frozen=True)
 class VolatilityExpansionCoilReplayCandidate(VolatilityExpansionReplayCandidate):
     """Measure a six-bar compression coil before confirming a local expansion break."""
+
+
+@dataclass(frozen=True)
+class VolatilityExpansionSqueezeReplayCandidate(VolatilityExpansionReplayCandidate):
+    """Require measured contraction before expansion above the prior session high."""
 
 
 @dataclass(frozen=True)
@@ -114,17 +136,34 @@ class VolatilityExpansionStrategy(BaseStrategy):
 
     def _evaluate_replay(self, candidates, snapshots, session_label, timestamp_utc):
         assessed_at = aware_time(timestamp_utc)
-        window = opening_replay_window(assessed_at, session_label)
+        if assessed_at is None or session_label not in {"RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE"}:
+            return []
+        window = covered_regular_session_window(assessed_at)
         if window is None or (self._replay_session is not None and window.target_session < self._replay_session):
             return []
         if self._replay_session != window.target_session:
             self._replay_session = window.target_session
             self._replay_entries.clear()
-        intents = []
+        accepted = {}
         for replay in candidates:
-            intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
+            quote = snapshots.get(replay.symbol)
+            if isinstance(replay, (ExpansionResearchCandidate, ExpansionDiscoveryCandidate)):
+                from .research_entry import measured_expansion_entry
+                intent = measured_expansion_entry(self, replay, quote, assessed_at, window,
+                                                 discover=isinstance(replay, ExpansionDiscoveryCandidate))
+            elif opening_replay_window(assessed_at, session_label) is not None:
+                intent = self._replay_entry(replay, quote, assessed_at, window)
+            else:
+                continue
             if intent is not None:
-                intents.append(intent)
+                accepted.setdefault(replay.candidate.con_id, []).append(intent)
+        intents = []
+        for contract, choices in accepted.items():
+            first = choices[0]
+            if contract in self._replay_entries or any(choice != first for choice in choices[1:]):
+                continue
+            self._replay_entries.add(contract)
+            intents.append(first)
         return intents
 
     def _replay_entry(self, replay, quote, assessed_at, window):
@@ -215,6 +254,12 @@ class VolatilityExpansionStrategy(BaseStrategy):
             pattern_name = "Compression Coil Expansion" if coil else "Local Range Expansion"
             structural_levels = {"coil_high" if coil else "range_high": anchor}
         else:
+            if isinstance(replay, VolatilityExpansionSqueezeReplayCandidate):
+                family = "SF_VOLATILITY_SQUEEZE"
+                contraction = detect_setup_family(family, SetupContext(candles=baseline))
+                if not contraction.detected or current.close <= current.open:
+                    return None
+                pattern_name = "Volatility Squeeze Release"
             anchor, stop = prior_hod, min(bar.low for bar in baseline)
             setup = {
                 "setup_family_id": "HOD_BREAK", "trigger_level": anchor,
@@ -238,7 +283,6 @@ class VolatilityExpansionStrategy(BaseStrategy):
         if not isfinite(target) or target <= quote.ask:
             return None
 
-        self._replay_entries.add(row.con_id)
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=detected.confidence,
             rationale="Measured SIM volatility expansion above the frozen level. Exit settings are replay hypotheses.",
@@ -269,6 +313,9 @@ class VolatilityExpansionStrategy(BaseStrategy):
         if intent.strategy_name != self.name:
             return None
         metadata = intent.setup_metadata or {}
+        if "expansion_method" in metadata:
+            from .research_entry import expansion_exit
+            return expansion_exit(intent, bar, assessed_at, filled_at)
         if intent.setup_family_id in {"SF_BULL_FLAG", "SF_TIGHT_FLAG"} and intent.trigger_id == "XL_FLAG_BREAK":
             failure_level = metadata.get("flag_resistance")
             failure_reason = "REPLAY_FLAG_RESISTANCE_LOSS"
@@ -278,7 +325,7 @@ class VolatilityExpansionStrategy(BaseStrategy):
         elif (intent.setup_family_id, intent.trigger_id) == ("SF_RANGE_EXPANSION", "XL_RANGE_BREAK"):
             failure_level = metadata.get("range_high")
             failure_reason = "REPLAY_LOCAL_RANGE_RESISTANCE_LOSS"
-        elif (intent.setup_family_id, intent.trigger_id) == ("SF_VOLATILITY_EXPANSION", "XL_HOD_BREAK"):
+        elif intent.setup_family_id in {"SF_VOLATILITY_EXPANSION", "SF_VOLATILITY_SQUEEZE"} and intent.trigger_id == "XL_HOD_BREAK":
             failure_level = metadata.get("prior_hod")
             failure_reason = "REPLAY_EXPANSION_FAILURE"
         else:
