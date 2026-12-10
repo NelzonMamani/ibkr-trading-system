@@ -520,9 +520,10 @@ class GapFillReversalPattern(PatternBase):
         if _timeframe_provenance(recent, inputs.primary_timeframe,
                 PatternInputPolicy.from_policy_v2(), symbol=inputs.symbol, now_utc=clock)!="PRESENT":
             return reject("gap_fill_stale_reversal_window")
-        # A completed test must precede the completed confirmation; no claim of
-        # first-ever fill/retest status and no intrabar ordering invention.
-        tests = [c for c in recent[:-1] if c.low<=prior_close<=c.high]
+        # A test must start after the opening candle and finish before confirmation.
+        opening_complete_at = opening + step
+        tests = [c for c in recent[:-1]
+                 if c.timestamp >= opening_complete_at and c.low <= prior_close <= c.high]
         if not tests:
             return reject("gap_fill_level_not_tested_before_confirmation")
         last, prev = recent[-1], recent[-2]
