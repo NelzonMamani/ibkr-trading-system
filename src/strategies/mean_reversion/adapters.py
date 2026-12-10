@@ -15,7 +15,7 @@ from src.regime.contracts import RegimeSnapshot
 from src.scanner.result_models import CandidateMetrics
 from src.market_data.session_pct_change import normalize_session_label, resolve_market_session_context
 from src.config.config_resolver import get_config
-from src.domain.quote_freshness import evidence_rejection, quote_evidence
+from src.domain.quote_freshness import evidence_rejection, snapshot_quote_evidence
 from src.strategies.mean_reversion.mean_reversion_strategy_policy import (
     MarketRegimeFacts,
     PolicyDecision,
@@ -112,7 +112,8 @@ def build_scanner_facts(
         errors.append("INVALID_CANDIDATE_INTEGRITY_FLAGS")
     # A supplied snapshot owns its entire quote. Never hide a bad/missing field
     # by falling through to a different acquisition's candidate price.
-    quote = snapshot if snapshot is not None else candidate
+    invalid_snapshot = snapshot is not None and not isinstance(snapshot, MarketSnapshot)
+    quote = None if invalid_snapshot else snapshot if snapshot is not None else candidate
     last = _safe_float(getattr(quote, "last" if snapshot is not None else "last_price", None))
     bid = _safe_float(getattr(quote, "bid", None))
     ask = _safe_float(getattr(quote, "ask", None))
@@ -123,6 +124,9 @@ def build_scanner_facts(
     if snapshot is None:
         if candidate_id is not None and (type(candidate_id) is not int or candidate_id <= 0):
             errors.append("UNVERIFIED_QUOTE_SECURITY")
+    elif invalid_snapshot:
+        errors.append("INVALID_SNAPSHOT")
+        evidence = None
     else:
         if snapshot.symbol != getattr(candidate, "symbol", None):
             errors.append("FOREIGN_QUOTE_SYMBOL")
@@ -133,9 +137,11 @@ def build_scanner_facts(
                 errors.append("UNVERIFIED_QUOTE_SECURITY")
             elif candidate_id != snapshot_id:
                 errors.append("FOREIGN_QUOTE_SECURITY")
+        if (type(snapshot.snapshot_complete) is not bool
+                or (snapshot.snapshot_complete and snapshot.snapshot_completed_at_utc is None)):
+            errors.append("UNVERIFIED_SNAPSHOT_COMPLETION")
         if _valid_quality_flags(snapshot.data_quality_flags):
-            evidence = quote_evidence(snapshot.market_timestamp_utc, snapshot.timestamp_source,
-                                      snapshot.data_quality_flags)
+            evidence = snapshot_quote_evidence(snapshot)
         else:
             errors.append("INVALID_SNAPSHOT_QUALITY_FLAGS")
             evidence = None
@@ -218,7 +224,7 @@ def build_scanner_facts(
         ssr_flag=status("ssr"),
         bid=bid,
         ask=ask,
-        data_quality_ok=(getattr(candidate, "data_quality_ok", None) is True and
+        data_quality_ok=(not invalid_snapshot and getattr(candidate, "data_quality_ok", None) is True and
                          not quality_flags and not integrity_flags and
                          not getattr(snapshot, "data_quality_flags", ())),
         quote_time_valid=quote_time_valid,

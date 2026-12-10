@@ -77,6 +77,28 @@ def test_genuine_complete_policy_approval_and_mapping_retains_own_contract():
     assert not intent.synthetic
 
 
+@pytest.mark.parametrize("value", [True, [], {}, "duck"])
+def test_runner_rejects_non_snapshot_without_consuming_valid_row(value, capsys):
+    set_config_overrides({"SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "LIVE_EXECUTION_PROBE_MODE": False})
+    if value == "duck":
+        value = SimpleNamespace(**vars(MarketSnapshot(symbol="BAD", bid=109.99, ask=110.01, last=110.,
+            asof_utc=NOW, market_timestamp_utc=NOW, timestamp_source="LAST_TRADE")))
+    invalid = facts(candidate(symbol="BAD"), snapshot=value)
+    assert invalid.source_fact_errors == ("INVALID_SNAPSHOT",)
+    assert invalid.last == 0.0 and not invalid.quote_time_valid
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[candidate(symbol="BAD"), candidate(symbol="GOOD")],
+        snapshots={"BAD": value}, session_label="RTH", timestamp_utc=NOW.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert intents == []
+    output = capsys.readouterr().out
+    assert "symbol=BAD decision=SKIP reason=INVALID_PRICE_OR_SYMBOL" in output
+    assert "symbol=GOOD decision=SKIP reason=MACRO_EVENT_STATE_UNKNOWN" in output
+
+
 def long_candidate(**changes):
     values = dict(last_price=90., bid=89.99, ask=90.01, rejection_wick_up_flag=False,
                   failed_breakout_up_flag=False, rejection_wick_down_flag=True)
@@ -499,3 +521,46 @@ def test_p03_runner_skips_a_malformed_symbol_before_snapshot_lookup(monkeypatch,
         session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM, session_phase="RTH_MID",
     )
     assert [intent.symbol for intent in result] == ["MRV"]
+
+
+@pytest.mark.parametrize(("changes", "admitted"), [
+    ({"asof_utc": NOW + timedelta(seconds=1)}, False),
+    ({"asof_utc": NOW - timedelta(seconds=3)}, False),
+    ({"asof_utc": NOW.replace(tzinfo=None)}, False),
+    ({"asof_utc": "unverified"}, False),
+    ({"asof_utc": None}, False),
+    ({"request_completed_at_utc": NOW - timedelta(seconds=2)}, False),
+    ({"request_started_at_utc": NOW + timedelta(seconds=1)}, False),
+    ({"field_received_at_utc": {"ask": NOW + timedelta(seconds=1)}}, False),
+    ({"field_received_at_utc": ["unverified"]}, False),
+    ({"snapshot_complete": True, "request_completed_at_utc": NOW}, False),
+    ({"snapshot_complete": "true", "snapshot_completed_at_utc": NOW}, False),
+    ({"snapshot_complete": True, "snapshot_completed_at_utc": NOW - timedelta(seconds=2),
+      "request_completed_at_utc": NOW}, False),
+    ({"snapshot_complete": True, "snapshot_completed_at_utc": NOW - timedelta(milliseconds=500),
+      "request_completed_at_utc": NOW, "field_received_at_utc": {"ask": NOW}}, False),
+    ({"snapshot_complete": True, "snapshot_completed_at_utc": NOW,
+      "request_completed_at_utc": NOW, "field_received_at_utc": {"ask": NOW}}, True),
+    ({"request_started_at_utc": NOW - timedelta(seconds=2),
+      "request_completed_at_utc": NOW, "field_received_at_utc": {"ask": NOW}}, True),
+])
+def test_p03_runner_checks_snapshot_acquisition_clock(changes, admitted, monkeypatch):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    snapshot = MarketSnapshot(
+        symbol="MRV", con_id=123, last=110., bid=109.99, ask=110.01,
+        asof_utc=NOW, market_timestamp_utc=NOW - timedelta(seconds=1), timestamp_source="LAST_TRADE",
+    )
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[candidate(con_id=123), candidate(symbol="NEXT")],
+        snapshots={"MRV": replace(snapshot, **changes)}, session_label="RTH", timestamp_utc=NOW.isoformat(),
+        mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == (["MRV", "NEXT"] if admitted else ["NEXT"])
