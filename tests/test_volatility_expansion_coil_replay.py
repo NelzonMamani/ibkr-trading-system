@@ -96,3 +96,34 @@ def test_local_coil_needs_compression_expansion_and_current_contract(measured_lo
 def test_local_coil_is_sim_only(measured_local_coil, mode):
     candidate, quote, now = measured_local_coil
     assert not _dispatch(StrategyRunner(), candidate, quote, now, mode=mode)
+
+
+def test_squeeze_requires_completed_contraction_then_session_high_break(measured_local_coil):
+    from src.strategies.volatility_expansion.strategy import VolatilityExpansionSqueezeReplayCandidate
+
+    coil, quote, now = measured_local_coil
+    squeeze = VolatilityExpansionSqueezeReplayCandidate(
+        coil.candidate, coil.history, coil.target_r, coil.maximum_hold, coil.baseline_bars,
+    )
+    # A local coil breakout below a prior session high is insufficient for this variant.
+    assert not _dispatch(StrategyRunner(), squeeze, quote, now)
+    bars = list(squeeze.history.bars)
+    bars[0] = replace(bars[0], high=10.43)
+    squeeze = replace(squeeze, history=replace(squeeze.history, bars=tuple(bars)))
+    intent, = _dispatch(StrategyRunner(), squeeze, quote, now)
+    assert (intent.setup_family_id, intent.trigger_id) == ("SF_VOLATILITY_SQUEEZE", "XL_HOD_BREAK")
+    assert intent.setup_metadata["prior_hod"] == 10.44
+    assert intent.stop_loss_price == 10.10
+    for mode in (RunMode.PAPER, RunMode.LIVE, RunMode.READ_ONLY):
+        assert not _dispatch(StrategyRunner(), squeeze, quote, now, mode=mode)
+    bars[-2] = replace(bars[-2], high=10.44)
+    assert not _dispatch(StrategyRunner(), replace(squeeze, history=replace(squeeze.history, bars=tuple(bars))), quote, now)
+
+    entered = SimMarketCycle(now, "RTH", "RTH_OPEN", (squeeze,), {quote.symbol: quote}, {intent.decision_id: 2})
+    bar = Candle(10.51, 10.56, 10.35, 10.42, 1300, now + timedelta(minutes=1))
+    exited = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+                            exit_bars={intent.decision_id: SimReplayExitBar(squeeze.candidate.con_id, bar)})
+    trade, = ReplayEngine().replay_market_cycles(strategy_key="volatility_expansion",
+                                                 cycles=(entered, exited), requested_quantity=4)
+    assert trade.entry_filled == trade.initial_protection == 2
+    assert trade.state == PositionState.CLOSED and trade.exit_reason == "REPLAY_EXPANSION_FAILURE"

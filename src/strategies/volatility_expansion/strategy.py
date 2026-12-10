@@ -47,6 +47,11 @@ class VolatilityExpansionCoilReplayCandidate(VolatilityExpansionReplayCandidate)
 
 
 @dataclass(frozen=True)
+class VolatilityExpansionSqueezeReplayCandidate(VolatilityExpansionReplayCandidate):
+    """Require measured contraction before expansion above the prior session high."""
+
+
+@dataclass(frozen=True)
 class VolatilityExpansionAccelerationReplayCandidate(VolatilityExpansionReplayCandidate):
     """Require successive expanding ranges into the same SIM high break."""
 
@@ -215,6 +220,12 @@ class VolatilityExpansionStrategy(BaseStrategy):
             pattern_name = "Compression Coil Expansion" if coil else "Local Range Expansion"
             structural_levels = {"coil_high" if coil else "range_high": anchor}
         else:
+            if isinstance(replay, VolatilityExpansionSqueezeReplayCandidate):
+                family = "SF_VOLATILITY_SQUEEZE"
+                contraction = detect_setup_family(family, SetupContext(candles=baseline))
+                if not contraction.detected or current.close <= current.open:
+                    return None
+                pattern_name = "Volatility Squeeze Release"
             anchor, stop = prior_hod, min(bar.low for bar in baseline)
             setup = {
                 "setup_family_id": "HOD_BREAK", "trigger_level": anchor,
@@ -278,7 +289,7 @@ class VolatilityExpansionStrategy(BaseStrategy):
         elif (intent.setup_family_id, intent.trigger_id) == ("SF_RANGE_EXPANSION", "XL_RANGE_BREAK"):
             failure_level = metadata.get("range_high")
             failure_reason = "REPLAY_LOCAL_RANGE_RESISTANCE_LOSS"
-        elif (intent.setup_family_id, intent.trigger_id) == ("SF_VOLATILITY_EXPANSION", "XL_HOD_BREAK"):
+        elif intent.setup_family_id in {"SF_VOLATILITY_EXPANSION", "SF_VOLATILITY_SQUEEZE"} and intent.trigger_id == "XL_HOD_BREAK":
             failure_level = metadata.get("prior_hod")
             failure_reason = "REPLAY_EXPANSION_FAILURE"
         else:
