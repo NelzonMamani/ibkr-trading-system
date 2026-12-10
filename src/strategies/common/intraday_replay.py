@@ -9,7 +9,9 @@ from statistics import mean
 from src.core.engines.level_engine import LevelEngine
 from src.core.engines.trigger_engine import TriggerEngine
 from src.domain.market_snapshot import MarketSnapshot
-from src.domain.quote_freshness import confirmed_live_snapshot_feed, evidence_rejection, snapshot_quote_evidence
+from src.domain.quote_freshness import (
+    confirmed_live_snapshot_feed, evidence_rejection, snapshot_completion_consistent, snapshot_quote_evidence,
+)
 from src.ibkr.market_data_client import HistoricalDataResult, HistoricalRequestSpec
 from src.market_data.candidate_identity import CandidateIdentity
 from src.market_data.session_pct_change import (
@@ -183,9 +185,14 @@ def validate_replay_evidence(
             or not positive_number(row.rvol) or not positive_number(replay.target_r)
             or not isinstance(replay.maximum_hold, timedelta) or replay.maximum_hold <= timedelta(0)):
         return None
+    # In-memory fixtures can omit the broker outcome. A supplied end must be backed by its callback.
     if (not isinstance(snapshot, MarketSnapshot) or snapshot.symbol != row.symbol
             or type(snapshot.con_id) is not int or snapshot.con_id != con_id
             or snapshot.snapshot_complete is not True or not confirmed_live_snapshot_feed(snapshot)
+            or not snapshot_completion_consistent(
+                snapshot.snapshot_complete, snapshot_end=snapshot.snapshot_completed_at_utc,
+                reason=snapshot.completion_reason, broker_errors=snapshot.broker_errors,
+            )
             or snapshot.data_quality_flags
             or not all(positive_number(value) for value in (snapshot.last, snapshot.bid, snapshot.ask))
             or snapshot.ask <= snapshot.bid

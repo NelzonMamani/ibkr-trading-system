@@ -76,11 +76,13 @@ def validate_paper_volume_calibration(record, *, now=None):
     _require(type(watch) is dict and type(history) is dict, "NATIVE_PROBE_REQUIRED")
     observed = _time(comparison["watchlist_observed_at"])
     received = _time(watch.get("received_at_utc"))
-    captured = max(observed, received, _time(watch.get("market_timestamp_utc")))
+    market_timestamp = _time(watch.get("market_timestamp_utc"))
+    captured = max(observed, received)
     symbol = watch.get("symbol")
     _require(isinstance(symbol, str) and symbol and symbol == symbol.strip().upper()
              and isinstance(watch.get("sdk_distribution"), str)
              and isinstance(watch.get("primary_exchange"), str)
+             and market_timestamp <= received
              and native_stock_volume_rejection(watch, now=captured) is None
              and type(comparison["con_id"]) is int and comparison["con_id"] == watch["con_id"]
              and quote_time_rejection(observed, "LAST_TRADE", now=captured) is None

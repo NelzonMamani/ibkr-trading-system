@@ -11,7 +11,12 @@ from typing import Iterable
 from src.config.runtime_config import RunMode
 from src.core.take_profit_authority import TakeProfitAuthority
 from src.domain.market_snapshot import MarketSnapshot
-from src.domain.quote_freshness import TIME_REJECTIONS, evidence_rejection, quote_time_rejection
+from src.domain.quote_freshness import (
+    TIME_REJECTIONS,
+    evidence_rejection,
+    quote_time_rejection,
+    snapshot_completion_consistent,
+)
 from src.models.data_models import TradeIntent
 from src.scanner.result_models import CandidateMetrics
 from src.strategy_portfolio.contracts import StrategyIdentity
@@ -205,6 +210,10 @@ def decide_trade_intent(
                 return None, ["UNVERIFIED_QUOTE_SECURITY"]
             if candidate_con_id != snapshot_con_id:
                 return None, ["FOREIGN_QUOTE_SECURITY"]
+        if not snapshot_completion_consistent(
+                snapshot.snapshot_complete, snapshot_end=snapshot.snapshot_completed_at_utc,
+                reason=snapshot.completion_reason, broker_errors=snapshot.broker_errors):
+            return None, ["UNVERIFIED_SNAPSHOT_COMPLETION"]
         if snapshot.market_timestamp_utc is not None or snapshot.timestamp_source != "UNKNOWN":
             rejection = quote_time_rejection(
                 snapshot.market_timestamp_utc, snapshot.timestamp_source, now=assessed_at,

@@ -98,9 +98,11 @@ class _OwnedReplay:
         )
 
 
-def _require_sim() -> None:
+def _require_selected_sim_strategy(strategy_key: str) -> None:
     if get_run_mode() != RunMode.SIM:
         raise RuntimeError("Measured market replay requires SIM mode")
+    if get_config("SELECTED_STRATEGY") != strategy_key:
+        raise ValueError("Market replay requires the selected strategy")
 
 
 def _open_trade(intent: TradeIntent, cycle: SimMarketCycle, requested_quantity: int,
@@ -264,9 +266,7 @@ def _risk_exposure(
 def run_sim_market_cycles(*, strategy_key: str, cycles: Iterable[SimMarketCycle],
                           requested_quantity: int) -> tuple[SimReplayTrade, ...]:
     """Accept decision-cycle fills and one later receipt for an open pending entry."""
-    _require_sim()
-    if get_config("SELECTED_STRATEGY") != strategy_key:
-        raise ValueError("Market replay requires the selected strategy")
+    _require_selected_sim_strategy(strategy_key)
     if type(requested_quantity) is not int or requested_quantity <= 0:
         raise ValueError("Requested simulation quantity must be a positive integer")
 
@@ -281,7 +281,7 @@ def run_sim_market_cycles(*, strategy_key: str, cycles: Iterable[SimMarketCycle]
     positions = PositionLifecycleEngine(now_fn=lambda: cycle_time)
     trades: dict[str, _OwnedReplay] = {}
     for cycle in cycles:
-        _require_sim()
+        _require_selected_sim_strategy(strategy_key)
         if (not isinstance(cycle, SimMarketCycle) or not isinstance(cycle.assessed_at, datetime)
                 or aware_time(cycle.assessed_at) is None or (cycle_time is not None and cycle.assessed_at <= cycle_time)):
             raise ValueError("Market cycles require strictly increasing timezone-aware times")

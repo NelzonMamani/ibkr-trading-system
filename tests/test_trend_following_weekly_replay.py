@@ -8,6 +8,7 @@ from src.config.runtime_config import RunMode
 from src.core.position_lifecycle_engine import PositionState
 from src.core.replay_engine import ReplayEngine
 from src.core.sim_market_replay import SimMarketCycle, SimReplayEntryFill, SimReplayExitBar
+from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.trend_following_classic.strategy import WeeklyBreakoutReplayCandidate
@@ -117,3 +118,27 @@ def test_p18_measured_breakout_uses_shared_owned_lifecycle(weekly_breakout):
     closed = run(entry, fill, close)
     assert closed.state == PositionState.CLOSED and closed.remaining == closed.working_protection == 0
     assert closed.exit_reason == "REPLAY_WEEKLY_BREAKOUT_FAILURE"
+
+
+def test_p18_replay_refuses_switch_to_allocator_after_its_entry(weekly_breakout, monkeypatch):
+    replay, quote, now = weekly_breakout
+    intent, = _process(StrategyRunner(), replay, quote, now)
+    entry = SimMarketCycle(
+        now, "RTH", "RTH_OPEN", (replay,), {quote.symbol: quote}, entry_fills={intent.decision_id: 2},
+    )
+    bar = Candle(10.43, 10.46, 10.25, 10.28, 1000, now + timedelta(minutes=1))
+    close = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN", exit_bars={
+        intent.decision_id: SimReplayExitBar(replay.candidate.con_id, bar),
+    })
+
+    def reject_exit(*args, **kwargs):
+        pytest.fail("Switching strategies must leave the previous owner's fill untouched")
+
+    def switched_cycles():
+        yield entry
+        configure_measured_replay(monkeypatch, "regime_adaptive_meta_allocator")
+        monkeypatch.setattr(PostFillLifecycleEngine, "record_exit_fill", reject_exit)
+        yield close
+
+    with pytest.raises(ValueError, match="requires the selected strategy"):
+        ReplayEngine().replay_market_cycles(strategy_key=STRATEGY_KEY, cycles=switched_cycles(), requested_quantity=4)

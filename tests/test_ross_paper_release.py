@@ -347,6 +347,7 @@ def test_release_default_and_attestation(monkeypatch):
 
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
 def test_release_fee_ceiling_requires_applicable_private_broker_receipt(tmp_path, encoding):
+    from hashlib import sha256
     import json
     from decimal import Decimal
 
@@ -362,9 +363,10 @@ def test_release_fee_ceiling_requires_applicable_private_broker_receipt(tmp_path
         "side": "BUY", "quantity": 1, "max_limit_price": "20", "max_fee": "0",
         "valid_until_utc": "2026-11-23T15:00:00Z", "broker_reference": "inert receipt",
     }
-    path.write_text(json.dumps(receipt), encoding=encoding)
+    path.write_text(json.dumps(receipt) + "\r\n", encoding=encoding, newline="")
     ceiling = PaperEntryFeeCeiling.load(path, expected_account="DU123", now=stamp)
     assert ceiling.max_fee == Decimal("0")
+    assert ceiling.receipt_sha256 == sha256(path.read_bytes()).hexdigest()
     ceiling.require_rth_close(ceiling.valid_until_utc - timedelta(seconds=1))
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_COST_AUTHORITY_BEFORE_SESSION_CLOSE"):
         ceiling.require_rth_close(ceiling.valid_until_utc)
@@ -826,6 +828,7 @@ def test_runtime_rejects_unscoped_fee_terms_before_applying_paper_profile(tmp_pa
     ("no_trade", ("PAPER_RELEASE_NO_TRADE", 0)),
     ("attempted", ("PAPER_RELEASE_ENTRY_ATTEMPT_REQUIRES_LOCAL_REVIEW", 0)),
     ("cash_blocker", ("PAPER_RELEASE_NO_TRADE__PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT", 2)),
+    ("fee_changed", ("PAPER_RELEASE_ENTRY_COST_AUTHORITY_CHANGED", 2)),
     ("first_flush", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
     ("missing", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
     ("malformed", ("PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2)),
@@ -851,6 +854,7 @@ def test_paper_launcher_reports_only_current_durable_shutdown(tmp_path, monkeypa
                         lambda *_: SimpleNamespace(current_close=now + timedelta(hours=8)))
     monkeypatch.setattr(release_operator.os, "environ", release_operator.os.environ.copy())
     monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", "DU123")
+    monkeypatch.setenv("ROSS_PAPER_EXCLUSIVE_START_ATTESTED", "1")
 
     def forbidden(*args, **kwargs):
         pytest.fail("Paper launcher report attempted to connect")
@@ -859,12 +863,23 @@ def test_paper_launcher_reports_only_current_durable_shutdown(tmp_path, monkeypa
     state = tmp_path / "private-state"
     _create_private_state(state)
     (state / "volume-witness.json").write_text(json.dumps(_volume_witness_record()), encoding="utf-8")
-    (state / "entry-fee-ceiling.json").write_text(json.dumps(_fee_ceiling_record("DU123")), encoding="utf-8")
+    fee_path = state / "entry-fee-ceiling.json"
+    fee_record = _fee_ceiling_record("DU123")
+    fee_path.write_text(json.dumps(fee_record), encoding="utf-8")
     calendar = tmp_path / "calendar.json"
     calendar.write_text('{"coverage":{},"holidays":"","half_days":"","early_close":"13:00"}', encoding="utf-8")
     shutdown_path = tmp_path / "shutdown_evidence.json"
 
     def core_main():
+        if case in {"no_trade", "fee_changed"}:
+            if case == "fee_changed":
+                fee_record["max_fee"] = "4"
+                fee_path.write_text(json.dumps(fee_record), encoding="utf-8")
+            monkeypatch.setattr(paper_release, "datetime", SimpleNamespace(now=lambda _: now))
+            monkeypatch.setattr(paper_release, "get_config",
+                                lambda key: {"RISK_PROFILE": "MICRO", "SCANNER_DATA_SOURCE": "IBKR"}.get(key))
+            release = paper_release.PaperRelease.from_environment(RunMode.PAPER, True, ["ross_momentum"])
+            assert release.entry_fee_ceiling.max_fee == Decimal(fee_record["max_fee"])
         proof = ShutdownEvidence()
         proof.record("SHUTDOWN_STARTED", completed=True, **({"mode": "PANIC"} if case == "panic" else {}))
         proof.attempt("storage_engine.shutdown", lambda: True)
@@ -898,7 +913,11 @@ def test_paper_launcher_reports_only_current_durable_shutdown(tmp_path, monkeypa
                                      sha256(calendar.read_bytes()).hexdigest()])
 
     reason, code = expected
-    assert release_operator.cli() == code
+    if case == "fee_changed":
+        with pytest.raises(RuntimeError, match=reason):
+            release_operator.cli()
+    else:
+        assert release_operator.cli() == code
     receipt = json.loads((tmp_path / "sanitized-result.json").read_text(encoding="utf-8"))
     assert receipt == {"status": reason, "paper_ready": False}
 
@@ -907,6 +926,7 @@ def test_paper_launcher_reports_only_current_durable_shutdown(tmp_path, monkeypa
     ("boolean_epoch", "HISTORICAL_PROBE_UNVERIFIED"),
     ("float_contract", "HISTORICAL_PROBE_UNVERIFIED"),
     ("impossible_date", "HISTORICAL_COMPARISON_DATE"),
+    ("trade_after_volume_receipt", "WATCHLIST_COMPARISON_MISMATCH"),
     ("duplicate_contract", "CALIBRATION_FORMAT"),
     ("nested_json", "CALIBRATION_FORMAT"),
     ("missing_symbol", "WATCHLIST_COMPARISON_MISMATCH"),
@@ -930,6 +950,8 @@ def test_offline_preflight_refuses_ambiguous_volume_witness(tmp_path, monkeypatc
     elif fault == "impossible_date":
         record["comparison"]["historical_bar_date"] = "20261100"
         history["bars"][0][0] = "20261100"
+    elif fault == "trade_after_volume_receipt":
+        watchlist["market_timestamp_utc"] = "2026-11-25T11:00:00+00:00"
     elif fault == "missing_symbol":
         del watchlist["symbol"]
     elif fault == "blank_symbol":

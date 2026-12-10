@@ -118,6 +118,21 @@ def test_p16_fails_closed_on_a_broken_ranking_cohort(rotation, fault):
     assert _process(StrategyRunner(), [leader, peer, {"symbol": "AAPL"}], quotes, now) == []
 
 
+@pytest.mark.parametrize("peer_quality", [
+    pytest.param({"data_quality_ok": False}, id="unqualified"),
+    pytest.param({"data_quality_flags": ["STALE_HISTORY"]}, id="quality-flag"),
+    pytest.param({"data_integrity_flags": ["CONTRACT_CONFLICT"]}, id="integrity-flag"),
+])
+def test_p16_refuses_a_cohort_with_an_unqualified_nonleader(rotation, peer_quality):
+    leader, peer, quotes, now = rotation
+    rejected_peer = replace(peer, candidate=replace(peer.candidate, **peer_quality))
+    runner = StrategyRunner()
+
+    assert _process(runner, [leader, rejected_peer], quotes, now) == []
+    intent, = _process(runner, [leader, peer], quotes, now)
+    assert intent.synthetic and intent.symbol == leader.symbol
+
+
 @pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE, RunMode.READ_ONLY])
 def test_p16_measured_ranking_retains_the_sim_boundary(rotation, mode):
     leader, peer, quotes, now = rotation

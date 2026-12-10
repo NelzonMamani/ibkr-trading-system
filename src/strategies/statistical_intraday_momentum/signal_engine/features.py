@@ -282,7 +282,7 @@ def _benchmark_companion_volume(source, identity, window, assessed_at, history_c
 
 def _completed_context_values(source, *, assessed_at, benchmark_companion=False):
     from src.market_data.session_pct_change import covered_opening_window
-    from src.domain.quote_freshness import quote_evidence, evidence_rejection
+    from src.domain.quote_freshness import quote_evidence, evidence_rejection, snapshot_completion_consistent
     from src.risk.data_quality_contract import data_quality_blocking_causes
     from src.market_data.reference_resolver import _parse_trading_date
     from src.adapters.data.historical_data_provider import normalize_intraday_bar_timestamp
@@ -337,7 +337,11 @@ def _completed_context_values(source, *, assessed_at, benchmark_companion=False)
             or reference["reference_failure_reason"]):
         raise CompletedContextError("REFERENCE_UNVERIFIED")
     _context_number(reference["reference_price"], positive=True)
-    if (quote["snapshot_complete"] is not True or quote["market_data_type_confirmed"] is not True
+    if (quote["snapshot_complete"] is not True or quote["snapshot_completed_at_utc"] is None
+            or not snapshot_completion_consistent(
+                quote["snapshot_complete"], snapshot_end=quote["snapshot_completed_at_utc"],
+                reason=quote["completion_reason"], broker_errors=quote["broker_errors"])
+            or quote["market_data_type_confirmed"] is not True
             or quote["returned_market_data_type"] != "LIVE" or quote["market_data_type"] != "LIVE"
             or quote["requested_market_data_type"] != "LIVE"
             or type(quote["request_id"]) is not int or quote["request_id"] <= 0

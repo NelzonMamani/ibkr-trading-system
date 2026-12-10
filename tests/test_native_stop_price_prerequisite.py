@@ -3250,6 +3250,7 @@ def supply_paper_release_volume_comparison(facts):
 
 def _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch, *, cash="10000", fee="0.50",
                                        valid_until="2026-10-20T20:01:00Z"):
+    from hashlib import sha256
     import json
 
     fee_file = tmp_path / 'entry-fee-ceiling.json'
@@ -3259,6 +3260,7 @@ def _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch, *, cash="10
         valid_until_utc=valid_until, broker_reference='INERT BROKER REPLY FIXTURE')),
         encoding='utf-8')
     monkeypatch.setenv('ROSS_PAPER_ENTRY_FEE_CEILING_PATH', str(fee_file))
+    monkeypatch.setenv('ROSS_PAPER_ENTRY_FEE_CEILING_SHA256', sha256(fee_file.read_bytes()).hexdigest())
     facts['paper_settled_cash_rows'] = [] if cash is None else [
         dict(tag='SettledCashByDate-S', value='20261020:' + cash, currency='USD')]
 

@@ -119,6 +119,25 @@ def test_p05_runner_refuses_conflicting_actual_quote_feed(measured_opening, mark
     assert intent.synthetic and intent.trigger_id == "XL_ORB_BREAK"
 
 
+@pytest.mark.parametrize("fault", ["broker_error", "malformed_errors", "timeout", "missing_end_receipt"])
+def test_p05_runner_refuses_contradictory_quote_completion(measured_opening, fault):
+    entry, quote, now = measured_opening
+    completed = replace(quote, completion_reason="snapshot_end", snapshot_completed_at_utc=now.isoformat())
+    if fault == "broker_error":
+        invalid = replace(completed, broker_errors=[{"code": 10167, "req_id": 118}])
+    elif fault == "malformed_errors":
+        invalid = replace(completed, broker_errors=None)
+    elif fault == "timeout":
+        invalid = replace(completed, completion_reason="timeout")
+    else:
+        invalid = replace(completed, snapshot_completed_at_utc=None)
+
+    runner = StrategyRunner()
+    assert _run_replay(runner, entry, invalid, now) == []
+    intent, = _run_replay(runner, entry, completed, now)
+    assert intent.synthetic and intent.trigger_id == "XL_ORB_BREAK"
+
+
 @pytest.mark.parametrize("fault", ["incomplete_range", "previous_session", "forming", "foreign_history",
                                   "foreign_quote", "stale_quote", "wide_spread", "touch", "entered_range"])
 def test_runner_refuses_unqualified_measured_opening_drive_without_scaffold_fallback(measured_opening, fault):
