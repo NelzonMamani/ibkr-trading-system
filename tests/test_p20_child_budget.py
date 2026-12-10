@@ -1,0 +1,114 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
+import sqlite3
+
+import pytest
+from test_p19_compounder_watchlist import compounder
+from src.config.runtime_config import RunMode
+from src.strategy.strategy_runner import StrategyRunner
+from src.strategies.regime_adaptive_meta_allocator.child_budget import ChildBudget
+from src.strategies.regime_adaptive_meta_allocator.sleeve_book import SleeveBook, SleeveMark, persist_rebalance
+
+
+def test_normal_runner_child_budget_partial_fill_and_release(compounder,tmp_path):
+    candidate,q,now=compounder
+    path=tmp_path/'fund.db'
+    capital=SleeveBook(1000)
+    stamp=now-timedelta(seconds=1)
+    persist_rebalance(path,'allocation',capital,{'P19':.2},[SleeveMark('P19',0,0,stamp,'P19')],as_of=stamp)
+    def run(budget):
+        return StrategyRunner().process(strategy_key='long_horizon_quality_compounder',watchlist=[candidate],
+                  snapshots={candidate.symbol:q},mode=RunMode.SIM,session_label='RTH',session_phase='RTH_OPEN',
+                  timestamp_utc=now.isoformat(),sleeve_budget=budget)
+    budget=ChildBudget(str(path),'P19',8,.01)
+    assert not run(replace(budget,sleeve='P01'))
+    assert not run(replace(budget,shares=10))
+    idea, = run(budget)
+    assert idea.setup_metadata['p20_reserved_shares']==8
+    q=replace(q,ask_size=3)
+    assert budget.update(idea.decision_id,'first-part',quote=q,as_of=now)==3
+    assert budget.update(idea.decision_id,'first-part',quote=q,as_of=now)==3
+    assert budget.update(idea.decision_id,'same-depth',quote=q,as_of=now)==0
+    assert budget.update(idea.decision_id,'release',release=True,as_of=now)==0
+    later=now+timedelta(days=1)
+    state,moves=persist_rebalance(path,'recall',capital,{},[SleeveMark('P19',200,200,later,'P19')],
+                                  forced_exit=('P19',),as_of=later)
+    assert dict(state.balances)['P19']==pytest.approx(3*(q.ask+.01))
+    assert -moves[0].amount==pytest.approx(200-3*(q.ask+.01))
+
+
+def test_concurrent_distinct_intents_cannot_spend_same_budget(compounder,tmp_path):
+    row,q,now=compounder
+    idea,=StrategyRunner().process(strategy_key='long_horizon_quality_compounder',watchlist=[row],
+            snapshots={row.symbol:q},mode=RunMode.SIM,session_label='RTH',session_phase='RTH_OPEN',
+            timestamp_utc=now.isoformat())
+    path=tmp_path/'two.db'
+    persist_rebalance(path,'allocate',SleeveBook(1000),{'P19':.2},[SleeveMark('P19',0,0,now,'P19')],as_of=now)
+    budget=ChildBudget(str(path),'P19',8)
+    def reserve(key):
+        return budget.admit('long_horizon_quality_compounder',replace(idea,decision_id=key),q,now)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(reserve,['a','b']))
+    assert sum(r is not None for r in results)==1
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT COUNT(*) FROM p20_child').fetchone()==(1,)
+
+
+def test_owned_liquidation_cannot_recall_before_settlement(compounder,tmp_path):
+    candidate,q,now=compounder
+    path=tmp_path/'sale.db'
+    initial=SleeveBook(1000)
+    persist_rebalance(path,'open',initial,{'P19':.2},[SleeveMark('P19',0,0,now,'P19')],as_of=now)
+    budget=ChildBudget(str(path),'P19',3)
+    idea,=StrategyRunner().process(strategy_key='long_horizon_quality_compounder',watchlist=[candidate],
+            snapshots={candidate.symbol:q},mode=RunMode.SIM,session_label='RTH',session_phase='RTH_OPEN',
+            timestamp_utc=now.isoformat(),sleeve_budget=budget)
+    assert budget.update(idea.decision_id,'buy',as_of=now,quote=q)==3
+    sold=now+timedelta(seconds=1)
+    sell=replace(q,bid=19.,ask=19.02,asof_utc=sold,market_timestamp_utc=sold)
+    due=sold+timedelta(days=1)
+    assert budget.close(idea.decision_id,'sell',shares=3,quote=sell,as_of=sold,settles_at=due)==3
+    assert budget.close(idea.decision_id,'sell',shares=3,quote=sell,as_of=sold,settles_at=due)==3
+    with pytest.raises(ValueError):
+        budget.close(idea.decision_id,'oversell',shares=1,quote=sell,as_of=sold,settles_at=due)
+    m=SleeveMark('P19',200,200,sold,'P19')
+    first,_=persist_rebalance(path,'before',initial,{},[m],as_of=sold,forced_exit=('P19',))
+    assert dict(first.balances)['P19']==pytest.approx(3*q.ask)
+    # P&L on these sales is reconciled by the journal. Ordinary mark.pnl is for other sleeve activity.
+    final,_=persist_rebalance(path,'settled',initial,{},[replace(m,nav=57,available=57,as_of=due)],
+                              as_of=due,forced_exit=('P19',))
+    assert final.balances==() and final.cash==pytest.approx(1000+3*(19-q.ask))
+
+
+def test_permission_expiry_blocks_previously_reserved_buy(compounder,tmp_path):
+    candidate,q,now=compounder
+    due=now+timedelta(seconds=2)
+    path=tmp_path/'expiry.db'
+    persist_rebalance(path,'open',SleeveBook(1000),{'P19':.2},[SleeveMark('P19',0,0,now,'P19')],
+                      as_of=now,permission_ends={'P19':due})
+    budget=ChildBudget(str(path),'P19',3)
+    idea,=StrategyRunner().process(strategy_key='long_horizon_quality_compounder',watchlist=[candidate],
+            snapshots={candidate.symbol:q},mode=RunMode.SIM,session_label='RTH',session_phase='RTH_OPEN',
+            timestamp_utc=now.isoformat(),sleeve_budget=budget)
+    q=replace(q,asof_utc=due,market_timestamp_utc=due)
+    with pytest.raises(ValueError):
+        budget.update(idea.decision_id,'too-late',as_of=due,quote=q)
+    assert budget.update(idea.decision_id,'cancel',as_of=due,release=True)==0
+
+
+def test_recall_releases_unfilled_reservations_in_same_decision(compounder,tmp_path):
+    candidate,q,now=compounder
+    path=tmp_path/'recall.db'
+    initial=SleeveBook(1000)
+    persist_rebalance(path,'open',initial,{'P19':.2},[SleeveMark('P19',0,0,now,'P19')],as_of=now)
+    budget=ChildBudget(str(path),'P19',3)
+    idea,=StrategyRunner().process(strategy_key='long_horizon_quality_compounder',watchlist=[candidate],
+            snapshots={candidate.symbol:q},mode=RunMode.SIM,session_label='RTH',session_phase='RTH_OPEN',
+            timestamp_utc=now.isoformat(),sleeve_budget=budget)
+    later=now+timedelta(seconds=1)
+    flat,moves=persist_rebalance(path,'recall',initial,{},[SleeveMark('P19',200,200,later,'P19')],
+                                 forced_exit=('P19',),as_of=later)
+    assert flat.cash==1000 and not flat.balances
+    with pytest.raises(ValueError):
+        budget.update(idea.decision_id,'revoked',as_of=later,quote=q)
