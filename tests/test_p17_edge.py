@@ -95,3 +95,27 @@ def test_calendar_event_and_control_must_have_actual_matching_dates():
                   holdout=tuple(map(month_control,row.holdout)))
     assert match_trade_window(row, start=win.start, end=win.end,
                               calendar_rule=SimpleNamespace(name="JANUARY", value=0))
+
+
+@pytest.mark.parametrize("name,event_day,control_day", [
+    ("FIRST_HALF_MONTH", 15, 16),
+    ("SECOND_HALF_MONTH", 16, 15),
+])
+def test_half_month_dates_and_controls(name, event_day, control_day):
+    from types import SimpleNamespace
+    from src.strategies.time_based_seasonality.edge import match_trade_window
+
+    def window(day):
+        # 01:00 UTC on the next civil date is still the specified NY date.
+        start = datetime(2012, 1, day + 1, 1, tzinfo=timezone.utc)
+        end = start + timedelta(minutes=30)
+        return ReturnWindow(start, end, 100, 103, end)
+
+    event = window(event_day)
+    control = window(control_day)
+    pair = MatchedOccurrence(event, control)
+    row = replace(study(), training=(pair,), holdout=(pair,))
+    args = dict(start=event.start, end=event.end, calendar_rule=SimpleNamespace(name=name))
+    assert match_trade_window(row, **args)
+    assert not match_trade_window(replace(row, training=(replace(pair, event=control),)), **args)
+    assert not match_trade_window(replace(row, holdout=(replace(pair, control=event),)), **args)

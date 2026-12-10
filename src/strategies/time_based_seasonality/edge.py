@@ -154,6 +154,8 @@ def match_trade_window(study, *, start, end, calendar_rule=None):
             return day.weekday() == value
         if name in {"MONTH_OF_YEAR", "JANUARY"}:
             return day.month == (1 if name == "JANUARY" else value)
+        if name in {"FIRST_HALF_MONTH", "SECOND_HALF_MONTH"}:
+            return (day.day <= 15) == (name == "FIRST_HALF_MONTH")
         if name == "SUMMER_MAY_OCT":
             return 5 <= day.month <= 10
         if name == "HALLOWEEN_NOV_APR":
