@@ -87,14 +87,16 @@ def validate_paper_volume_calibration(record, *, now=None):
              and type(comparison["con_id"]) is int and comparison["con_id"] == watch["con_id"]
              and quote_time_rejection(observed, "LAST_TRADE", now=captured) is None
              and _same_number(watch.get("raw_value"), comparison["watchlist_shares"]), "WATCHLIST_COMPARISON_MISMATCH")
-    _require(captured <= now and captured.astimezone(_NY).date() == now.astimezone(_NY).date(),
+    trading_date = now.astimezone(_NY).date()
+    _require(captured <= now and all(stamp.astimezone(_NY).date() == trading_date
+                                     for stamp in (market_timestamp, received, observed)),
              "CALIBRATION_TRADING_DATE_CHANGED")
     completed = _time(history.get("completed_at_utc"))
     _require(history.get("basis") == HISTORICAL_BASIS and history.get("end_received") is True
              and all(type(history.get(field)) is int and history[field] == watch[field]
                      for field in ("con_id", "connection_epoch", "client_id", "server_version"))
              and received <= completed <= now
-             and completed.astimezone(_NY).date() == captured.astimezone(_NY).date()
+             and completed.astimezone(_NY).date() == trading_date
              and isinstance(history.get("bars"), list), "HISTORICAL_PROBE_UNVERIFIED")
     bar_date = comparison["historical_bar_date"]
     _require(isinstance(bar_date, str) and re.fullmatch(r"[0-9]{8}", bar_date), "HISTORICAL_COMPARISON_DATE")
@@ -102,7 +104,7 @@ def validate_paper_volume_calibration(record, *, now=None):
         historical_date = date.fromisoformat(bar_date)
     except ValueError:
         raise RuntimeError("PAPER_RELEASE_VOLUME_HISTORICAL_COMPARISON_DATE") from None
-    _require(historical_date < captured.astimezone(_NY).date(), "HISTORICAL_COMPARISON_DATE")
+    _require(historical_date < trading_date, "HISTORICAL_COMPARISON_DATE")
     matches = [row for row in history["bars"] if isinstance(row, list)
                and len(row) == 2 and row[0] == bar_date]
     _require(len(matches) == 1 and _same_number(matches[0][1], comparison["historical_bar_shares"]),
@@ -111,7 +113,7 @@ def validate_paper_volume_calibration(record, *, now=None):
         "con_id": watch["con_id"], "symbol": symbol,
         "primary_exchange": watch["primary_exchange"],
         "server_version": watch["server_version"], "sdk_distribution": watch["sdk_distribution"],
-        "trading_date": captured.astimezone(_NY).date(),
+        "trading_date": trading_date,
     }
 
 

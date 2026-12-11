@@ -22,7 +22,7 @@ import time
 import json
 import os
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Dict, List, Mapping, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -434,6 +434,7 @@ class AccountCurrencyResult:
     source: str = "IBKR_ACCOUNT_SUMMARY_LEDGER"
     account_scope_generation: Optional[int] = None
     settled_cash: Optional[Decimal] = None
+    projected_positive_date: Optional[date] = None
 
 
 _CAPITAL_TAGS = ("NetLiquidation", "AvailableFunds", "BuyingPower")
@@ -2621,7 +2622,9 @@ class IbkrClient(EWrapper, EClient):
                     currency, completed_at, tags, cancelled,
                     source="IBKR_ACCOUNT_UPDATES_MULTI_USD_SECURITIES" if settled_usd else "IBKR_ACCOUNT_SUMMARY_LEDGER",
                     account_scope_generation=account_generation,
-                    settled_cash=query.get("settled_cash") if settled_usd and status == "COMPLETE" else None)
+                    settled_cash=query.get("settled_cash") if settled_usd and status == "COMPLETE" else None,
+                    projected_positive_date=query.get("projected_positive_date")
+                    if settled_usd and status == "COMPLETE" else None)
             if (not self.is_connected() or self._stop_event.is_set()
                     or not self._position_transport_available):
                 return result("DISCONNECTED")
@@ -4073,6 +4076,10 @@ class IbkrClient(EWrapper, EClient):
                     if previous is None or previous == rows:
                         query["settled_cash_rows"] = rows
                         query["settled_cash"] = min(amount for _, amount in rows)
+                        # Only report a future credit when later dated debits do not erase it.
+                        if query["settled_cash"] <= 0 < rows[-1][1]:
+                            last_nonpositive = max(i for i, (_, amount) in enumerate(rows) if amount <= 0)
+                            query["projected_positive_date"] = rows[last_nonpositive + 1][0]
                         query["currency"] = currency
                         query["tags"].add(key)
                         return

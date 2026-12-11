@@ -30,6 +30,9 @@ from scripts.certification import capture_ross_paper_external_inventory as inven
     ("mutation_attempt", "PAPER_EXTERNAL_MUTATION_AUDIT_UNVERIFIED"),
     ("account_positive", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_nonpositive", "PAPER_ACCOUNT_READ_ONLY"),
+    ("account_future_credit", "PAPER_ACCOUNT_READ_ONLY"),
+    ("account_future_debit", "PAPER_ACCOUNT_READ_ONLY"),
+    ("account_transient_credit", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_blockers", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_unverified_cash", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_changed_scope", "PAPER_EXTERNAL_POSITIONS_UNVERIFIED"),
@@ -75,14 +78,29 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
             observer.openOrder(*order_row(account=account, client_id=999))
         observer.openOrderEnd()
 
+    expected_positive_date = None
+
     def settled_usd(observer, request_id, requested_account, model, ledger_and_nlv):
         assert requested_account == account and model == "" and ledger_and_nlv is False
         traces.append("settled-cash")
         query = observer._request_context_by_req_id[request_id]["account_currency_query"]
-        current_date = query["cash_as_of_date"].strftime("%Y%m%d")
+        nonlocal expected_positive_date
+        today = query["cash_as_of_date"]
+        current_date = today.strftime("%Y%m%d")
         cash = "10.125" if case == "account_positive" else "-24.315"
         tag = "SettledCashByDate" if case == "account_unverified_cash" else "SettledCashByDate-S"
-        observer.accountUpdateMulti(request_id, account, "", tag, f"{current_date}:{cash}", "USD")
+        schedule = f"{current_date}:{cash}"
+        future = {
+            "account_future_credit": ("10",),
+            "account_future_debit": ("10", "0", "11"),
+            "account_transient_credit": ("10", "-1"),
+        }.get(case, ())
+        for index, value in enumerate(future, start=1):
+            settlement_date = today + timedelta(days=index)
+            schedule += f";{settlement_date:%Y%m%d}:{value}"
+        if case in {"account_future_credit", "account_future_debit"}:
+            expected_positive_date = (today + timedelta(days=len(future))).isoformat()
+        observer.accountUpdateMulti(request_id, account, "", tag, schedule, "USD")
         observer.accountUpdateMultiEnd(request_id)
 
     def capital_summary(observer, request_id, group, tags):
@@ -125,6 +143,8 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
         monkeypatch.setattr(mutation_audit, "snapshot", lambda: {"place": 1, "modify": 0, "cancel": 0})
 
     complete = case in {"fractional", "flat", "account_positive", "account_nonpositive", "account_blockers"}
+    scheduled = case in {"account_future_credit", "account_future_debit", "account_transient_credit"}
+    complete = complete or scheduled
     args = ["--account-only"] if account_only else ["--private-dir", str(tmp_path)]
     previous_umask = os.umask(0o022) if os.name == "posix" else None
     try:
@@ -163,7 +183,9 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
                 "account_blockers": ["PAPER_RELEASE_START_NOT_FLAT", "PAPER_RELEASE_ACCOUNT_ORDERS_PRESENT",
                                      "PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT"],
                 "account_unverified_cash": ["PAPER_CAPITAL_SETTLED_CASH_UNAVAILABLE"],
-            }[case]
+            }["account_nonpositive" if scheduled else case]
+            assert report.get("projected_positive_usd_date") == expected_positive_date
+            assert ("projected_positive_usd_date" in report) == (expected_positive_date is not None)
         assert report["paper_ready"] is False
     elif case == "fractional":
         if os.name == "posix":
@@ -571,10 +593,56 @@ def test_flat_paper_shutdown_requires_fresh_positions(engine, monkeypatch, bound
     monkeypatch.setattr(paper_release, "datetime", SimpleNamespace(now=lambda _: now))
 
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE"):
-        finalize = gate.shutdown_inventory_guard(client, positions, matches=True, revision=None)
+        finalize = gate.shutdown_inventory_guard(client, positions, matches=True, revision=gate.position_revision)
         now = expired
         if finalize is not None:
             finalize()
+
+
+@pytest.mark.parametrize("con_id,quantity,expected", [
+    (72, 1, False), (72, Decimal("-0.4"), False), (71, 2, False),
+    (71, 1, False), (71, 0, True), (72, 0, True),
+])
+def test_exclusive_shutdown_rechecks_position_callbacks_before_disconnect(engine, con_id, quantity, expected):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    positions = gate.check_start(client, engine, datetime.now(timezone.utc))
+    gate._entry_con_id = 71
+    gate.attempted = True
+    revision = gate.position_revision
+    finalize = gate.shutdown_inventory_guard(client, positions, matches=True, revision=revision)
+    client.callback(dict(event_type="position", account="DU100", contract=SimpleNamespace(conId=con_id),
+                         position=quantity))
+    if expected:
+        finalize()
+    else:
+        with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE"):
+            finalize()
+        with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE"):
+            gate.shutdown_inventory_guard(client, positions, matches=True, revision=revision)
+
+
+def test_exclusive_protected_share_requires_new_snapshot_after_flat_callback(engine):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    positions = gate.check_start(client, engine, datetime.now(timezone.utc))
+    positions["OWNED"] = SimpleNamespace(con_id=71, quantity=1)
+    gate._entry_con_id = 71
+    gate.attempted = True
+    event = dict(event_type="position", account="DU100", contract=SimpleNamespace(conId=71))
+    finalize = gate.shutdown_inventory_guard(client, positions, matches=True, revision=gate.position_revision)
+    client.callback({**event, "position": 1})
+    finalize()
+    client.callback({**event, "position": 0})
+    client.callback({**event, "position": 1})
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_SHUTDOWN_POSITION_TRUTH_UNAVAILABLE"):
+        finalize()
+    revision = gate.position_revision
+    from src.execution.position_truth import collect_broker_position_snapshot, PositionTruthConfig
+    fresh = collect_broker_position_snapshot(client, as_of=datetime.now(timezone.utc),
+        config=PositionTruthConfig(broker_required=True, run_mode=RunMode.PAPER))
+    assert not fresh and fresh.status == "COMPLETE"
+    gate.shutdown_inventory_guard(client, fresh, matches=True, revision=revision)()
 
 
 def test_external_paper_shutdown_refuses_residual_drift_or_foreign_order(engine, external_release):
@@ -860,6 +928,39 @@ def _volume_witness_record():
                        "historical_bar_shares": 400000, "watchlist_shares_setting": True,
                        "historical_shares_setting": True},
     }
+
+
+@pytest.mark.parametrize("old_clocks", [
+    ("market_timestamp_utc",),
+    ("market_timestamp_utc", "received_at_utc"),
+    ("watchlist_observed_at",),
+])
+def test_volume_witness_cannot_move_previous_day_evidence_across_new_york_midnight(old_clocks):
+    from src.ibkr.volume_calibration import validate_paper_volume_calibration
+
+    record = _volume_witness_record()
+    now = datetime.fromisoformat("2026-11-26T05:00:01+00:00")
+    watch = record["probe"]["watchlist"]
+    comparison = record["comparison"]
+    for field in ("market_timestamp_utc", "received_at_utc", "watchlist_observed_at"):
+        source = comparison if field == "watchlist_observed_at" else watch
+        source[field] = "2026-11-26T04:59:59+00:00" if field in old_clocks else now.isoformat()
+    record["probe"]["history"]["completed_at_utc"] = now.isoformat()
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_VOLUME_CALIBRATION_TRADING_DATE_CHANGED"):
+        validate_paper_volume_calibration(record, now=now)
+
+
+def test_volume_witness_can_cross_utc_midnight_within_one_new_york_day():
+    from src.ibkr.volume_calibration import validate_paper_volume_calibration
+
+    record = _volume_witness_record()
+    now = datetime.fromisoformat("2026-11-26T00:00:01+00:00")
+    watch = record["probe"]["watchlist"]
+    watch["market_timestamp_utc"] = "2026-11-25T23:59:59+00:00"
+    watch["received_at_utc"] = now.isoformat()
+    record["comparison"]["watchlist_observed_at"] = now.isoformat()
+    record["probe"]["history"]["completed_at_utc"] = now.isoformat()
+    assert validate_paper_volume_calibration(record, now=now)["trading_date"].isoformat() == "2026-11-25"
 
 
 def test_runtime_rejects_unscoped_fee_terms_before_applying_paper_profile(tmp_path, monkeypatch):
