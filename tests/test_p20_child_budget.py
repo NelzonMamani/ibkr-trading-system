@@ -112,3 +112,27 @@ def test_recall_releases_unfilled_reservations_in_same_decision(compounder,tmp_p
     assert flat.cash==1000 and not flat.balances
     with pytest.raises(ValueError):
         budget.update(idea.decision_id,'revoked',as_of=later,quote=q)
+
+
+@pytest.mark.parametrize("sleeve, key, owner", [
+    ("P12", "event_news_shock_continuation", "EventNewsShockContinuationStrategy"),
+    ("P13", "volatility_contraction_breakout", "VolatilityContractionBreakoutStrategy"),
+])
+def test_trigger_completion_can_fund_measured_replay(compounder, tmp_path, sleeve, key, owner):
+    row, quote, now = compounder
+    template, = StrategyRunner().process(
+        strategy_key="long_horizon_quality_compounder", watchlist=[row],
+        snapshots={row.symbol: quote}, mode=RunMode.SIM, session_label="RTH",
+        session_phase="RTH_OPEN", timestamp_utc=now.isoformat(),
+    )
+    path = tmp_path / "trigger.db"
+    mark = SleeveMark(sleeve, 0, 0, now, sleeve)
+    persist_rebalance(path, "allocate", SleeveBook(1000), {sleeve: .2}, [mark], as_of=now)
+    budget = ChildBudget(str(path), sleeve, 1)
+    metadata = dict(template.setup_metadata, trigger_completed_at_utc=now.isoformat())
+    metadata.pop("decision_at", None)
+    idea = replace(template, strategy_name=owner, setup_metadata=metadata)
+    for invalid in ({"decision_at": "invalid"}, {"trigger_completed_at_utc": (now + timedelta(seconds=1)).isoformat()}):
+        rejected = replace(idea, setup_metadata={**metadata, **invalid})
+        assert budget.admit(key, rejected, quote, now) is None
+    assert budget.admit(key, idea, quote, now) is not None

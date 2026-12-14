@@ -58,7 +58,7 @@ class ChildBudget:
                 or not fresh_replay_quote(quote,as_of,intent.symbol,meta.get('con_id'))
                 or not displayed_shares(quote.ask_size)):
             return None
-        decision_at = aware_time(meta.get('decision_at'))
+        decision_at = aware_time(meta.get('decision_at', meta.get('trigger_completed_at_utc')))
         stamp = aware_time(quote.market_timestamp_utc)
         if decision_at is None or not decision_at <= stamp or (as_of-decision_at).total_seconds() > 5:
             return None
