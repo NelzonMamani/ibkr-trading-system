@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from math import isfinite
 
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs
@@ -14,10 +15,13 @@ _VALID_SESSIONS = {SessionContext.PRE, SessionContext.REGULAR}
 
 
 def _safe_float(value: object) -> float | None:
-    try:
-        return None if value is None else float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if isfinite(number) else None
 
 
 def detect_premarket_high_break(inputs: PatternInputs) -> PatternResult:
@@ -60,11 +64,11 @@ def detect_premarket_high_break(inputs: PatternInputs) -> PatternResult:
     if reference is not None and reference.get("status") not in {"COMPLETE_PRE", "COMPLETE_TO_OBSERVATION"}:
         return reject("missing_premarket_reference", reference.get("reason"))
     pmh = _safe_float(reference.get("high") if reference is not None else inputs.levels.premarket_high)
-    if pmh is None:
+    if pmh is None or pmh <= 0:
         return reject("missing_premarket_high")
 
     spread = _safe_float(getattr(inputs.liquidity_context, "spread", None))
-    if spread is None:
+    if spread is None or spread < 0:
         return reject("low_liquidity")
     if spread > 0.08:
         return reject("wide_spread")
