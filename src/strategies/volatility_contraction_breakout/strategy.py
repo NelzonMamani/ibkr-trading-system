@@ -30,6 +30,7 @@ from src.strategies.common.intraday_replay import (
     contiguous_regular_bars,
     fresh_trigger_bar_end,
     long_replay_exit_reason,
+    replay_fill_follows_entry,
     opening_replay_window,
     positive_number,
     validate_replay_evidence,
@@ -368,6 +369,7 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                 **squeeze,
                 "con_id": row.con_id,
                 f"{structure_key}_start_utc": formation[0].timestamp.isoformat(),
+                "entry_assessed_at_utc": assessed_at.isoformat(),
                 "trigger_completed_at_utc": breakout_end.isoformat(),
                 "reference_start_utc": reference[0].timestamp.isoformat(),
                 "reference_mean_range": reference_range,
@@ -454,6 +456,7 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                 "con_id": row.con_id,
                 "daily_setup_close_utc": setup_close.isoformat(), "daily_history_request_id": daily.request_id,
                 "daily_high": pivot, **detail,
+                "entry_assessed_at_utc": assessed_at.isoformat(),
                 "trigger_completed_at_utc": breakout_end.isoformat(), "opening_cutoff_utc": window.opening_end.isoformat(),
                 "replay_target_r": replay.target_r, "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds(),
             },
@@ -498,6 +501,8 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
+        if not replay_fill_follows_entry(intent, filled_at):
+            return None
         if intent.strategy_name != self.name:
             return None
         if (intent.setup_family_id == "SF_VOLATILITY_CONTRACTION" and intent.trigger_id == "XL_RANGE_BREAK"

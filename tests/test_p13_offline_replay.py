@@ -22,3 +22,18 @@ def test_bad_request_rejected_before_runner(measured_coil, variants, message):
     with pytest.raises(ValueError, match=message):
         replay_observation(StrategyRunner(), receipt, quote, now, variants=variants,
                            reference_bars=3, maximum_compression_ratio=0.50)
+
+
+def test_exit_refuses_fill_before_entry_assessment(measured_coil):
+    from datetime import timedelta
+    from src.strategies.common.candles.candle_types import Candle
+    from src.strategies.volatility_contraction_breakout.strategy import VolatilityContractionBreakoutStrategy
+
+    replay, _, quote, now = measured_coil
+    intent, = replay_observation(StrategyRunner(), replay, quote, now, variants=["progressive_vcp", "range_break"], reference_bars=3, maximum_compression_ratio=0.50)
+    strategy = VolatilityContractionBreakoutStrategy()
+    stop = intent.stop_loss_price
+    bar = Candle(stop, stop + .01, stop - .01, stop, 100, now + timedelta(minutes=1))
+    facts = dict(bar=bar, assessed_at=now + timedelta(minutes=2))
+    assert strategy.replay_exit_reason(intent, filled_at=now, **facts)
+    assert strategy.replay_exit_reason(intent, filled_at=now - timedelta(microseconds=1), **facts) is None
