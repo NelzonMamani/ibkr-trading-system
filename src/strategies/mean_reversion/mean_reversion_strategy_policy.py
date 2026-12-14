@@ -356,6 +356,10 @@ class MeanReversionStrategyPolicy:
             if value is not None and not _finite_number(value):
                 return self._deny(facts, "INVALID_SOURCE_FACTS")
 
+        # Missing means can fall back. Supplied stock price averages must be positive.
+        if any(value is not None and value <= 0 for value in (facts.vwap, facts.ema9, facts.ema20)):
+            return self._deny(facts, "INVALID_SOURCE_FACTS")
+
         if (
             any(value is not None and value <= 0 for value in (facts.hod, facts.lod))
             or (facts.hod is not None and facts.lod is not None and facts.lod > facts.hod)

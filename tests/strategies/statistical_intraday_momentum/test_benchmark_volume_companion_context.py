@@ -235,3 +235,17 @@ def test_optional_size_callback_cannot_follow_final_receipt(benchmark_facts, sym
     else:
         with pytest.raises(CompletedContextError, match="BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED"):
             build_benchmark_completed_context(**parts)
+
+
+@pytest.mark.parametrize("symbol", ["SPY", "QQQ"])
+@pytest.mark.parametrize("field", ["market_timestamp", "bid_size"])
+def test_contradictory_callback_cannot_be_both_received_and_missing(benchmark_facts, symbol, field):
+    parts = benchmark_facts(symbol)
+    quote = parts["quote"]
+    missing = dict(quote.missing_fields_observed_at_utc, **{field: quote.missing_fields_observed_at_utc["volume"]})
+    receipts = dict(quote.field_received_at_utc, bid_size=quote.field_received_at_utc["bid"])
+    parts["quote"] = replace(quote, bid_size=100, field_received_at_utc=receipts,
+                             field_availability=dict(quote.field_availability, bid_size=True),
+                             missing_fields_observed_at_utc=missing)
+    with pytest.raises(CompletedContextError):
+        build_benchmark_completed_context(**parts)

@@ -363,3 +363,13 @@ def test_invalid_quality_flags_do_not_abort_or_occupy_the_p04_preview(bad_flags,
     assert result["trade_intents"] == []
     assert [row["symbol"] for row in result["reports"] if row["status"] == "INVALID_WATCHLIST_QUALITY_FLAGS"] == ["BAD"]
     assert [row["symbol"] for row in result["reports"] if row["status"] == "FALLBACK_DIAGNOSTIC"] == ["AAPL"]
+
+
+@pytest.mark.parametrize("weights", [None, {"BASE": 1, "BULL": 1}])
+def test_duplicate_policy_scenario_refuses_ambiguous_weighting(weights):
+    from src.strategies.long_horizon_value.valuation_engine import compute_valuation_snapshot
+    context = {"price_by_symbol": {"AAPL": 100}, "scenario_weights": weights,
+               "intrinsic_value_by_symbol": {"AAPL": {"BASE": 120, "BULL": 150}}}
+    value, missing = compute_valuation_snapshot(symbol="AAPL", context=context,
+                                                default_scenarios=("BASE", "base", "BULL"))
+    assert value is None and missing == ["scenario_set"]
