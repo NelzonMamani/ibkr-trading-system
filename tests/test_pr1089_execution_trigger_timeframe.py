@@ -121,7 +121,7 @@ def test_primary_break_cannot_replace_execution_break(monkeypatch, tmp_path, fam
 
 
 @pytest.mark.parametrize("family", ["THREE_BAR_PULLBACK", "SECOND_PULLBACK"])
-@pytest.mark.parametrize("failure", ["weak", "missing", "stale", "insufficient", "nan", "bad_ohlc", "gap", "no_baseline"])
+@pytest.mark.parametrize("failure", ["weak", "missing", "stale", "insufficient", "nan", "boolean_baseline", "missing_baseline", "overflow_baseline", "bad_ohlc", "gap", "no_baseline"])
 def test_execution_evidence_fails_closed(monkeypatch, tmp_path, family, failure):
     _, data = streams(family)
     ten = data["10s"]
@@ -135,6 +135,10 @@ def test_execution_evidence_fails_closed(monkeypatch, tmp_path, family, failure)
         data["10s"] = ten[-1:]
     elif failure == "nan":
         ten[-1] = replace(ten[-1], volume=float("nan"))
+    elif failure in {"boolean_baseline", "missing_baseline", "overflow_baseline"}:
+        bad = {"boolean_baseline": True, "missing_baseline": None, "overflow_baseline": 10**400}
+        ten[-3] = replace(ten[-3], volume=bad[failure])
+        ten[-1] = replace(ten[-1], volume=100)
     elif failure == "bad_ohlc":
         ten[-1] = replace(ten[-1], high=1)
     elif failure == "gap":
@@ -156,6 +160,9 @@ def test_execution_evidence_fails_closed(monkeypatch, tmp_path, family, failure)
         expected = {"weak":"breakout_volume_confirmation_failed",
                     "insufficient":"execution_stream_insufficient",
                     "nan":"execution_stream_malformed_candle",
+                    "boolean_baseline":"execution_stream_malformed_candle",
+                    "missing_baseline":"execution_stream_malformed_candle",
+                    "overflow_baseline":"execution_stream_malformed_candle",
                     "bad_ohlc":"execution_stream_malformed_candle",
                     "gap":"execution_stream_insufficient",
                     "no_baseline":"execution_volume_history_missing"}[failure]

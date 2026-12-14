@@ -435,6 +435,8 @@ class AccountCurrencyResult:
     account_scope_generation: Optional[int] = None
     settled_cash: Optional[Decimal] = None
     projected_positive_date: Optional[date] = None
+    # Diagnostic only. The spend gate still uses the minimum across all dates.
+    as_of_cash_positive: Optional[bool] = None
 
 
 _CAPITAL_TAGS = ("NetLiquidation", "AvailableFunds", "BuyingPower")
@@ -2623,6 +2625,8 @@ class IbkrClient(EWrapper, EClient):
                     source="IBKR_ACCOUNT_UPDATES_MULTI_USD_SECURITIES" if settled_usd else "IBKR_ACCOUNT_SUMMARY_LEDGER",
                     account_scope_generation=account_generation,
                     settled_cash=query.get("settled_cash") if settled_usd and status == "COMPLETE" else None,
+                    as_of_cash_positive=query["settled_cash_rows"][0][1] > 0
+                    if settled_usd and status == "COMPLETE" and query.get("settled_cash_rows") else None,
                     projected_positive_date=query.get("projected_positive_date")
                     if settled_usd and status == "COMPLETE" else None)
             if (not self.is_connected() or self._stop_event.is_set()
@@ -3967,7 +3971,7 @@ class IbkrClient(EWrapper, EClient):
         with self._lock:
             state = self._historical_states.get(reqId)
             if (state is None or state["status"] != "PENDING" or self._request_id_conflicted(reqId)
-                    or time.monotonic() > state["deadline"]):
+                    or time.monotonic() >= state["deadline"]):
                 return
             state["bars"].append(bar)
 
@@ -3975,7 +3979,7 @@ class IbkrClient(EWrapper, EClient):
         with self._lock:
             state = self._historical_states.get(reqId)
             if (state is None or state["status"] != "PENDING" or self._request_id_conflicted(reqId)
-                    or time.monotonic() > state["deadline"]):
+                    or time.monotonic() >= state["deadline"]):
                 return
             state["end_received"] = True
             state["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
@@ -4296,7 +4300,10 @@ class IbkrClient(EWrapper, EClient):
                     self._market_events[reqId].set()
                     self._market_update_event.set()
                 history = self._historical_states.get(reqId)
-                if history is not None and history["status"] == "PENDING":
+                # Match bar and end callbacks. Expired attempts belong to the
+                # timeout owner even if the wait loop has not resumed yet.
+                if (history is not None and history["status"] == "PENDING"
+                        and time.monotonic() < history["deadline"]):
                     history["status"] = "ERROR"
                     history["error_source"] = "SDK_CALLBACK"
                     history["error_code"] = errorCode

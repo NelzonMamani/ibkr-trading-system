@@ -347,6 +347,12 @@ def test_rank_permutation_reuses_wave_but_changed_selected_issuer_refreshes(monk
     'JPM announces Q3 earnings webcast in Form 8-K',
     'JPM announces earnings release date',
     'JPM announces earnings calendar',
+    'JPM releases earnings transcript in Form 8-K',
+    'JPM announces earnings conference webcast in Form 8-K',
+    'JPM releases earnings conference replay',
+    'JPM releases earnings presentation schedule in Form 8-K',
+    'JPM announces earnings announcement date in Form 8-K',
+    'JPM releases earnings transcript; OTHER reports earnings',
     'JPM releases earnings call transcript',
     'JPM announces earnings-release schedule in Form 8-K',
     'JPM announces earnings call; OTHER reports earnings',
@@ -363,6 +369,7 @@ def test_earnings_schedule_is_not_an_earnings_result(title):
     'JPM reports quarterly earnings in Form 8-K',
     'JPM reports earnings and announces earnings conference call',
     'JPM announces earnings call; JPM reports earnings',
+    'JPM releases earnings transcript; JPM reports earnings in Form 8-K',
 ])
 def test_direct_earnings_assertion_remains_eligible(title):
     decision = assess_issuer_event('JPM', item(title))

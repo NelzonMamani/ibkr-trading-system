@@ -148,7 +148,12 @@ def is_tradeable_entry_candidate(setup: Any, *, policy_key: str | None = None) -
         return False, "not_detected"
     # A serialized setup can bypass the disabled detector. No other Ross
     # identity or caller-supplied trigger can substitute for authoritative tape.
-    if entry_identities(setup) & _HALT_IDENTITIES:
+    # The common stability-confirm marker is not a Ross resumption receipt.
+    halt_claims = {"_".join(str(getattr(setup, field, "")).upper()
+                             .replace("-", " ").replace("_", " ").split())
+                   for field in ("trigger_type", "setup_semantic")}
+    if ((entry_identities(setup) | halt_claims) & _HALT_IDENTITIES
+            or "K_HALT_RESUME_STABILITY_CONFIRM" in halt_claims):
         return False, "disabled_no_halt_tape_in_pattern_inputs"
     if _is_context_only_result(setup):
         return False, "context_non_entry"

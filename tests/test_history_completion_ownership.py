@@ -825,3 +825,25 @@ def test_history_result_attributes_errors_without_message(owner, monkeypatch, ca
     assert expected in lines[0]
     assert 'synthetic detail' not in lines[0]
     retired(owner.client)
+
+
+@pytest.mark.parametrize("delay", [5.0, 5.001])
+@pytest.mark.parametrize("kind", ["bar", "end", "error"])
+def test_expired_history_callback_cannot_beat_owner_timeout(owner, monkeypatch, capsys, delay, kind):
+    def send(client, req, *args):
+        owner.clock.value += delay
+        if kind == "bar":
+            client.historicalData(req, NS(date="20261027", close=10., volume=100))
+        elif kind == "end":
+            client.historicalDataEnd(req, "start", "end")
+        else:
+            client.error(req, 162, "expired history detail")
+
+    monkeypatch.setattr(EClient, "reqHistoricalData", send)
+    result = owner.client.reqHistoricalData(contract())
+    assert result.status == "TIMEOUT"
+    assert not result.end_received and not result.bars and result.partial_count == 0
+    assert owner.cancel == [result.request_id]
+    summary, = [line for line in capsys.readouterr().out.splitlines() if "[HIST_RESULT]" in line]
+    assert "timeout_source=REQUEST_BUDGET error_source=NONE error_code=NONE" in summary
+    retired(owner.client)

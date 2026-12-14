@@ -30,6 +30,7 @@ from scripts.certification import capture_ross_paper_external_inventory as inven
     ("mutation_attempt", "PAPER_EXTERNAL_MUTATION_AUDIT_UNVERIFIED"),
     ("account_positive", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_nonpositive", "PAPER_ACCOUNT_READ_ONLY"),
+    ("account_later_shortfall", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_future_credit", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_future_debit", "PAPER_ACCOUNT_READ_ONLY"),
     ("account_transient_credit", "PAPER_ACCOUNT_READ_ONLY"),
@@ -87,10 +88,11 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
         nonlocal expected_positive_date
         today = query["cash_as_of_date"]
         current_date = today.strftime("%Y%m%d")
-        cash = "10.125" if case == "account_positive" else "-24.315"
+        cash = "10.125" if case in {"account_positive", "account_later_shortfall"} else "-24.315"
         tag = "SettledCashByDate" if case == "account_unverified_cash" else "SettledCashByDate-S"
         schedule = f"{current_date}:{cash}"
         future = {
+            "account_later_shortfall": ("0",),
             "account_future_credit": ("10",),
             "account_future_debit": ("10", "0", "11"),
             "account_transient_credit": ("10", "-1"),
@@ -143,7 +145,7 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
         monkeypatch.setattr(mutation_audit, "snapshot", lambda: {"place": 1, "modify": 0, "cancel": 0})
 
     complete = case in {"fractional", "flat", "account_positive", "account_nonpositive", "account_blockers"}
-    scheduled = case in {"account_future_credit", "account_future_debit", "account_transient_credit"}
+    scheduled = case in {"account_later_shortfall", "account_future_credit", "account_future_debit", "account_transient_credit"}
     complete = complete or scheduled
     args = ["--account-only"] if account_only else ["--private-dir", str(tmp_path)]
     previous_umask = os.umask(0o022) if os.name == "posix" else None
@@ -177,6 +179,10 @@ def test_paper_external_inventory_cli_uses_only_scoped_reads(tmp_path, monkeypat
             assert report["settled_usd_state"] == {
                 "account_positive": "POSITIVE", "account_unverified_cash": "UNVERIFIED",
             }.get(case, "NONPOSITIVE")
+            assert report.get("settled_usd_block_basis") == (
+                "FUTURE_DEBIT" if case == "account_later_shortfall" else
+                None if case in {"account_positive", "account_unverified_cash"} else "AS_OF_DATE"
+            )
             assert report["blocked_checks"] == {
                 "account_positive": [],
                 "account_nonpositive": ["PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT"],

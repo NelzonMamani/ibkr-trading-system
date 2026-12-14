@@ -592,8 +592,8 @@ def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention
         # A call, transcript or release schedule is not reported performance.
         # Keep scanning for a separate, directly attributed results clause.
         if event and event.group().lower() == "earnings" and re.match(
-                r"[\s-]+(?:(?:conference[\s-]+)?call|webcast|calendar|"
-                r"(?:release[\s-]+)?(?:date|schedule|timing))\b", tail, re.I):
+                r"[\s-]+(?:(?:conference[\s-]+)?(?:call|webcast|transcript|replay)|calendar|"
+                r"(?:(?:release|presentation|announcement)[\s-]+)?(?:date|schedule|timing))\b", tail, re.I):
             earnings_notice = True
             continue
         result.update(qualified=not _retention_attribution, catalyst_type=clause_kind, reason='issuer_subject_event_attributed')

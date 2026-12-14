@@ -469,3 +469,22 @@ def test_runtime_phase_preserves_coarse_session_and_own_opening_permission(
         result = detect_opening_drive(inputs)
         assert not result.detected and result.rejection_reason == 'invalid_phase'
         assert result.target_suggestion is None
+
+
+@pytest.mark.parametrize("bad", [None, "", True, 10**400, "absent"])
+def test_intraday_provider_keeps_bad_volume_out_of_execution_baseline(monkeypatch, bad):
+    bars = _raw_bars(3, step_seconds=10)
+    bars[0].volume = 0
+    if bad == "absent":
+        del bars[1].volume
+    else:
+        bars[1].volume = bad
+    client = _HistoricalProviderClient(bars)
+    monkeypatch.setattr(historical_data_provider, "get_shared_ibkr_connection_manager",
+                        lambda **kw: _Manager(client))
+    result = historical_data_provider.get_intraday_bars(symbol="AREN", timeframe="10s", limit=3)
+    assert result.normalization_selected_count == 3
+    assert result.normalization_rejected_count == 1
+    assert [bar.volume for bar in result] == [0, 1002]
+    assert result.normalized_raw_bar_timestamps == (bars[0].date, bars[2].date)
+    assert result.normalization_source_bars[1]["volume"] == getattr(bars[1], "volume", None)

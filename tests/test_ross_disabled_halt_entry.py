@@ -15,6 +15,9 @@ from src.strategies.ross_momentum.patterns.pattern_types import Direction, Patte
     {"setup_family_id": "SF_HALT_RESUME"},
     {"pattern_name": "Halt Resume"},
     {"pattern_name": "Halt  Resume"},
+    {"trigger_type": "HALT_RESUME"},
+    {"trigger_type": "K_HALT_RESUME_STABILITY_CONFIRM"},
+    {"setup_semantic": "HALT_RESUME_CONTINUATION"},
     {"setup_metadata": {"canonical_setup_id": "HALT_RESUME"}},
     {"setup_metadata": {"requested_setup_ids": ["HOD_BREAK", "HALT_RESUME"]}},
 ])
