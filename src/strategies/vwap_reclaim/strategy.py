@@ -16,6 +16,7 @@ from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.intraday_replay import (
+    replay_fill_follows_entry,
     IntradayReplayCandidate, aware_time, contiguous_regular_bars, fresh_trigger_bar_end, long_replay_exit_reason,
     opening_replay_window, validate_replay_evidence,
 )
@@ -186,15 +187,7 @@ class VwapReclaimStrategy(BaseStrategy):
                            filled_at: datetime) -> str | None:
         if intent.strategy_name != self.name or intent.trigger_id != "XL_VWAP_RECLAIM":
             return None
-        # History and quote evidence can arrive after the trigger bar closes.
-        metadata = intent.setup_metadata
-        if not isinstance(metadata, dict):
-            return None
-        trigger_end = aware_time(metadata.get("trigger_completed_at_utc"))
-        entry_at = aware_time(metadata.get("entry_assessed_at_utc"))
-        fill = aware_time(filled_at)
-        if (trigger_end is None or entry_at is None or fill is None
-                or not trigger_end <= entry_at <= fill):
+        if not replay_fill_follows_entry(intent, filled_at):
             return None
         stop_reason = "REPLAY_RETEST_LOW_STOP" if intent.pattern_name == "VWAP Reclaim Retest" else "REPLAY_SWEEP_LOW_STOP"
         return long_replay_exit_reason(

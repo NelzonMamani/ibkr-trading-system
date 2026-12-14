@@ -23,6 +23,7 @@ from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.candles.functional import average_range
 from src.strategies.common.foundation_detectors import SetupContext, detect_setup_family
 from src.strategies.common.intraday_replay import (
+    replay_fill_follows_entry,
     IntradayReplayCandidate, aware_time, confirmed_rectangle_break, contiguous_regular_bars,
     covered_regular_session_window,
     fresh_trigger_bar_end, long_replay_exit_reason, validate_replay_evidence,
@@ -268,6 +269,7 @@ class PowerHourStrategy(BaseStrategy):
             decision_id=f"P07:{row.con_id}:{trigger_completed.isoformat()}",
             stop_loss_price=stop, take_profit_price=target, invalidation_level=stop,
             setup_metadata={**setup_metadata, "con_id": row.con_id,
+                            "entry_assessed_at_utc": assessed_at.isoformat(),
                             "trigger_completed_at_utc": trigger_completed.isoformat(),
                             "session_close_utc": window.current_close.isoformat(),
                             "replay_entry_expires_at_utc": entry_expires_at.isoformat(),
@@ -279,7 +281,7 @@ class PowerHourStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if intent.strategy_name != self.name:
+        if intent.strategy_name != self.name or not replay_fill_follows_entry(intent, filled_at):
             return None
         if intent.setup_metadata.get("power_hour_method"):
             from .research_entry import measured_exit
