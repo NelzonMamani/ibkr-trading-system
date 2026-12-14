@@ -64,3 +64,52 @@ def test_tick_integrity(i, changes):
 def test_missing_or_ambiguous_episode(tape):
     with pytest.raises(ValueError):
         measure(tape, received_count=len(tape))
+
+
+def candles(tape, **changes):
+    return HaltResumePattern._offline_resume_candles(
+        tape, **(REQUEST | dict(received_count=len(tape), observed_at=AT + timedelta(minutes=8))
+                 | changes))
+
+
+def replay(seconds):
+    return TAPE + tuple(tick(i, s) for i, s in enumerate(seconds, 4))
+
+
+def test_completed_minute_preserves_trade_order_and_excludes_boundary_print():
+    tape = list(replay([300, 309, 310, 320, 330, 340, 350, 360]))
+    tape[4].update(price=D("9.50"), size=D("1.25"))
+    tape[5].update(price=D("10.50"))
+    tape[-1].update(price=D("99"))
+    bars = candles(tuple(tape))
+    assert [b.timestamp for b in bars] == [AT + timedelta(seconds=s) for s in range(300, 360, 10)]
+    first = bars[0]
+    assert (first.open, first.high, first.low, first.close, first.volume) == (
+        10, 10.5, 9.5, 10.5, 201.25)
+    assert all(b.volume == 100 and b.high == 10 for b in bars[1:])
+
+
+def test_partial_reopening_minute_excluded_even_with_prints():
+    tape = list(replay(range(360, 421, 10)))
+    tape[2].update(time=START + 301)
+    tape[3].update(time=START + 301, price=D("99"))
+    bars = candles(tuple(tape))
+    assert bars[0].timestamp == AT + timedelta(minutes=6)
+    assert all(b.high == 10 for b in bars)
+
+
+@pytest.mark.parametrize("missing", range(310, 361, 10))
+def test_no_interpolation_or_wall_clock_completion(missing):
+    with pytest.raises(ValueError):
+        candles(replay(s for s in range(310, 361, 10) if s != missing))
+
+
+@pytest.mark.parametrize("changes", [
+    {"price": D("1e9999")}, {"size": D("1e-500")},
+    {"price": D("10000000000.000000001")}, {"request_id": 72},
+    {"price": D(0), "size": D(0), "pastLimit": True},
+])
+def test_bad_trade_or_second_halt_invalidates_window(changes):
+    tape = replay(range(310, 361, 10))
+    with pytest.raises(ValueError):
+        candles(tape[:5] + (tape[5] | changes,) + tape[6:])

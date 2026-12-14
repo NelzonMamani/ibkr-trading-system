@@ -884,6 +884,48 @@ class HaltResumePattern(PatternBase):
             raise ValueError("missing halt, resume or subsequent trade")
         return halted, resumed, first_trade
 
+    @classmethod
+    def _offline_resume_candles(cls, ticks, **request) -> tuple[Candle, ...]:
+        """First full clock minute after resumption, in six 10s bars.
+
+        Synthetic completed requests only. A print at or past the right edge
+        witnesses elapsed tape time. Neither callback completion nor wall time
+        establishes coverage. No forward filling across empty intervals.
+        """
+        from decimal import Context, Decimal, localcontext
+
+        _, resumed, _ = cls._offline_halt_episode(ticks, **request)
+        start = int(resumed.timestamp())
+        start += (-start) % 60
+        buckets = [[] for _ in range(6)]
+        if ticks[-1]["time"] < start + 60:
+            raise ValueError("unwitnessed minute end")
+        for tick in ticks:
+            offset = tick["time"] - start
+            # At a minute-aligned resume the marker shares the first bucket.
+            if 0 <= offset < 60 and tick["size"]:
+                buckets[offset // 10].append(tick)
+
+        candles = []
+        with localcontext(Context(prec=50)):
+            for index, bucket in enumerate(buckets):
+                if not bucket:
+                    raise ValueError("missing post-resume trades")
+                prices = [row["price"] for row in bucket]
+                sizes = [row["size"] for row in bucket]
+                for values in (prices, sizes):
+                    if any(v.adjusted() > 15 or v.as_tuple().exponent < -12 for v in values):
+                        raise ValueError("unsupported trade precision")
+                values = (prices[0], max(prices), min(prices), prices[-1],
+                          sum(sizes, Decimal(0)))
+                # Shared Candle uses floats. Reject lossy conversion of evidence.
+                numbers = tuple(map(float, values))
+                if any(Decimal(str(f)) != v for f, v in zip(numbers, values)):
+                    raise ValueError("lossy candle measurement")
+                at = datetime.fromtimestamp(start + index * 10, timezone.utc)
+                candles.append(Candle(*numbers, timestamp=at))
+        return tuple(candles)
+
     def evaluate(self, inputs: PatternInputs) -> PatternResult:
         return self._rejected(
             "disabled_no_halt_tape_in_pattern_inputs",
