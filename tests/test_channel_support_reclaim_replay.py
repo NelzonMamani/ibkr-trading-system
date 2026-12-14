@@ -104,3 +104,14 @@ def test_channel_reclaim_requires_typed_successful_receipts(measured_support_rec
     intent, = _dispatch(runner, replay, quote, now)
     assert intent.trigger_id == "XL_VWAP_RECLAIM" and intent.stop_loss_price == 9.98
     assert intent.take_profit_price == 10.44
+
+
+@pytest.mark.parametrize("high", [10.44, 10.45])
+def test_channel_reclaim_rejects_spent_resistance_before_quote(measured_support_reclaim, high):
+    candidate, quote, now = measured_support_reclaim
+    bars = candidate.history.bars
+    spent = replace(candidate, history=replace(candidate.history, bars=(*bars[:-1], replace(bars[-1], high=high))))
+    runner = StrategyRunner()
+    assert not _dispatch(runner, spent, quote, now)
+    intent, = _dispatch(runner, candidate, quote, now)
+    assert intent.take_profit_price == 10.44

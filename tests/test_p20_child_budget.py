@@ -99,14 +99,26 @@ def test_permission_expiry_blocks_previously_reserved_buy(compounder,tmp_path):
 
 def test_recall_releases_unfilled_reservations_in_same_decision(compounder,tmp_path):
     candidate,q,now=compounder
+    now=now.replace(microsecond=1)
+    q=replace(q,asof_utc=now,market_timestamp_utc=now)
     path=tmp_path/'recall.db'
     initial=SleeveBook(1000)
-    persist_rebalance(path,'open',initial,{'P19':.2},[SleeveMark('P19',0,0,now,'P19')],as_of=now)
+    start=now-timedelta(seconds=1)
+    persist_rebalance(path,'open',initial,{'P19':.2},[SleeveMark('P19',0,0,start,'P19')],as_of=start)
     budget=ChildBudget(str(path),'P19',3)
     idea,=StrategyRunner().process(strategy_key='long_horizon_quality_compounder',watchlist=[candidate],
             snapshots={candidate.symbol:q},mode=RunMode.SIM,session_label='RTH',session_phase='RTH_OPEN',
             timestamp_utc=now.isoformat(),sleeve_budget=budget)
-    later=now+timedelta(seconds=1)
+    # SQLite julianday rounds timestamps to milliseconds. An earlier recall
+    # must leave the later reservation and its journal untouched.
+    early=now-timedelta(microseconds=1)
+    with pytest.raises(ValueError,match="budget predates a child action"):
+        persist_rebalance(path,'recall',initial,{},[SleeveMark('P19',200,200,early,'P19')],
+                          forced_exit=('P19',),as_of=early)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT remaining FROM p20_child").fetchall()==[(3,)]
+        assert db.execute("SELECT decision FROM p20_receipt").fetchall()==[('open',)]
+    later=now
     flat,moves=persist_rebalance(path,'recall',initial,{},[SleeveMark('P19',200,200,later,'P19')],
                                  forced_exit=('P19',),as_of=later)
     assert flat.cash==1000 and not flat.balances

@@ -592,13 +592,19 @@ def test_p03_candidate_only_quote_refuses_invalid_contract_id(contract_id, monke
 
 
 @pytest.mark.parametrize("row", [
+    # Even ordered ranges can exclude the trade. A stop buffer can hide this.
+    candidate(symbol="BAD", hod=109.90, lod=109.),
+    long_candidate(symbol="BAD", hod=91., lod=90.10),
+    candidate(symbol="BAD", lod=110.10),
+    long_candidate(symbol="BAD", hod=89.90),
     candidate(symbol="BAD", hod=110., lod=111.),
     long_candidate(symbol="BAD", hod=89., lod=90.),
     candidate(symbol="BAD", hod=110., lod=0.),
     candidate(symbol="BAD", hod=110., lod=-1.),
     long_candidate(symbol="BAD", hod=0., lod=None),
     long_candidate(symbol="BAD", hod=-1., lod=None),
-], ids=["short-inverted", "long-inverted", "zero-low", "negative-low", "zero-high", "negative-high"])
+], ids=["short-above-high", "long-below-low", "short-below-low", "long-above-high",
+        "short-inverted", "long-inverted", "zero-low", "negative-low", "zero-high", "negative-high"])
 def test_selected_p03_refuses_invalid_session_range(row, monkeypatch, capsys):
     monkeypatch.setattr(
         "src.strategies.mean_reversion.strategy.build_market_regime_facts",

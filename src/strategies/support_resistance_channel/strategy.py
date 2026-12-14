@@ -313,7 +313,7 @@ class SupportResistanceChannelStrategy(BaseStrategy):
             "SF_KEY_LEVEL_RECLAIM", SetupContext(candles=[probe, current], indicators={"key_level": support}),
         )
         stop = probe.low
-        if (not key_reclaim.detected or current.close <= current.open or current.close >= resistance
+        if (not key_reclaim.detected or current.close <= current.open or current.high >= resistance
                 or not stop < support < vwap < quote.bid < quote.ask < resistance
                 or current.volume <= sum(bar.volume / len(baseline) for bar in baseline)
                 or (resistance - quote.ask) / (quote.ask - stop) < replay.target_r):

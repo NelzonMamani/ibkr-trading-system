@@ -459,6 +459,12 @@ class MeanReversionStrategyPolicy:
         if not math.isfinite(stop_price) or stop_price <= 0 or stop_dist <= 0:
             return self._deny(facts, "INVALID_STOP_PRICE")
 
+        # Preserve the specific crossed-stop veto above. A valid buffered stop
+        # still cannot justify a last trade outside a supplied session extreme.
+        if ((facts.hod is not None and facts.last > facts.hod)
+                or (facts.lod is not None and facts.last < facts.lod)):
+            return self._deny(facts, "INVALID_SESSION_RANGE")
+
         # Stop sanity: stop distance must be bounded
         stop_atr = stop_dist / atr if atr > 0 else math.inf
         if stop_atr > self.cfg.max_stop_atr:
