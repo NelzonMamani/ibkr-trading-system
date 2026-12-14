@@ -175,3 +175,6 @@ def test_cross_sleeve_handoff_cannot_backdate_freed_capacity(tmp_path):
     next_idea = replace(other, setup_metadata={"con_id": 73, "decision_at": later.isoformat()})
     assert second.admit("mean_reversion", next_idea, next_quote, later)
     assert all_cash.admit("statistical_intraday_momentum", different, replace(next_quote, con_id=74), later)
+    # An existing decision must not appear funded before its first reservation.
+    assert all_cash.admit("statistical_intraday_momentum", different, replace(quote, con_id=74), now) is None
+    assert all_cash.admit("statistical_intraday_momentum", different, replace(next_quote, con_id=74), later)
