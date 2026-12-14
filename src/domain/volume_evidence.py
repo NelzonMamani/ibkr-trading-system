@@ -71,13 +71,15 @@ def ross_adv20_volume_rejection(evidence, basis):
         return "ROSS_VOLUME_CALIBRATION_UNAVAILABLE"
     if not isinstance(basis, Mapping) or basis.get("unit") != VERIFIED_SHARE_UNIT:
         return "ROSS_RVOL_ADV20_UNIT_UNVERIFIED"
-    if (type(basis.get("average")) is not int or basis["average"] <= 0
+    if (type(basis.get("average")) is not int or not _valid_raw_volume(basis["average"]) or not basis["average"]
             or type(basis.get("sample_count")) is not int or not 1 <= basis["sample_count"] <= 20):
         return "ROSS_RVOL_ADV20_VALUE_UNAVAILABLE"
     if (basis.get("basis") != "IBKR_RTH_TRADES_DAILY" or basis.get("end_received") is not True
-            or type(basis.get("request_id")) is not int
-            or any(basis.get(field) != evidence.get(field) for field in
-                   ("con_id", "client_id", "connection_epoch", "server_version", "calibration_id"))):
+            or type(basis.get("request_id")) is not int or basis["request_id"] < 0
+            or basis.get("calibration_id") != evidence["calibration_id"]
+            or any(type(basis.get(field)) is not int or type(evidence.get(field)) is not int
+                   or basis[field] != evidence[field]
+                   for field in ("con_id", "client_id", "connection_epoch", "server_version"))):
         return "ROSS_RVOL_ADV20_BASIS_MISMATCH"
     return None
 

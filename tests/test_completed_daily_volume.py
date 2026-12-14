@@ -278,3 +278,20 @@ def test_old_cached_average_is_unverified_but_previous_close_survives(monkeypatc
     assert result.reference_price == 10. and result.reference_source == 'PERSISTENT_CACHE_PREV_CLOSE'
     assert result.avg_volume_20d is None and result.average_daily_volume_window_days is None
     assert not result.adv20_resolved
+
+
+@pytest.mark.parametrize("change", [
+    {"con_id": 123.0}, {"connection_epoch": True}, {"server_version": 226.0},
+    {"client_id": 71.0}, {"request_id": -1}, {"average": 2**127 - 1},
+])
+def test_adv20_rejects_mistyped_native_scope_and_unset_average(change):
+    from src.domain.volume_evidence import ross_adv20_volume_rejection
+
+    scope = dict(con_id=123, client_id=71, connection_epoch=1, server_version=226,
+                 calibration_id="synthetic")
+    basis = dict(scope, unit="SHARES", basis="IBKR_RTH_TRADES_DAILY", request_id=17,
+                 end_received=True, average=400000, sample_count=20)
+    assert ross_adv20_volume_rejection(scope, basis) is None
+    expected = ("ROSS_RVOL_ADV20_VALUE_UNAVAILABLE" if "average" in change
+                else "ROSS_RVOL_ADV20_BASIS_MISMATCH")
+    assert ross_adv20_volume_rejection(scope, {**basis, **change}) == expected
