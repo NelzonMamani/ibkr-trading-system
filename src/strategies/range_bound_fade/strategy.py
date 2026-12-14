@@ -22,6 +22,7 @@ from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate,
     SIM_RECTANGLE_MEASUREMENT,
     aware_time,
+    replay_fill_follows_entry,
     completed_rectangle,
     covered_regular_session_window,
     contiguous_regular_bars,
@@ -150,6 +151,7 @@ class RangeBoundFadeStrategy(BaseStrategy):
             else:
                 continue
             if intent is not None:
+                intent.setup_metadata["entry_assessed_at_utc"] = assessed_at.isoformat()
                 by_contract.setdefault(replay.candidate.con_id, []).append(intent)
         intents = []
         for contract, choices in by_contract.items():
@@ -293,7 +295,7 @@ class RangeBoundFadeStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if intent.strategy_name != self.name:
+        if intent.strategy_name != self.name or not replay_fill_follows_entry(intent, filled_at):
             return None
         if (intent.setup_metadata or {}).get("range_method"):
             from .research_entry import measured_fade_exit

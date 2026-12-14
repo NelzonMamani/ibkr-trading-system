@@ -21,7 +21,7 @@ from src.strategies.common.foundation_detectors import SetupContext, detect_setu
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate, aware_time, bound_adjusted_replay_daily_history, bound_replay_history,
     confirmed_ema_pullback, contiguous_regular_bars, covered_replay_close_sessions, fresh_trigger_bar_end,
-    long_replay_exit_reason, opening_replay_window, validate_replay_evidence,
+    long_replay_exit_reason, replay_fill_follows_entry, opening_replay_window, validate_replay_evidence,
 )
 from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbols
 from src.strategies.trend_following_classic.strategy_policy_v2 import POLICY_V2
@@ -212,6 +212,7 @@ class TrendFollowingClassicStrategy(BaseStrategy):
             setup_metadata={
                 "con_id": row.con_id, "prior_week_start": previous_week_start.isoformat(), "prior_week_high": high,
                 "weekly_history_completed_at_utc": completed.isoformat(), "weekly_history_request_id": weekly_history.request_id,
+                "entry_assessed_at_utc": assessed_at.isoformat(),
                 "trigger_completed_at_utc": trigger_at, "opening_cutoff_utc": window.opening_end.isoformat(),
                 "session_close_utc": window.current_close.isoformat(),
                 "replay_target_r": replay.target_r, "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds(),
@@ -259,6 +260,7 @@ class TrendFollowingClassicStrategy(BaseStrategy):
                 "con_id": row.con_id, "route_trigger": reclaim.trigger_type,
                 "daily_setup_close_utc": pullback.timestamp.isoformat(), "daily_history_request_id": daily.request_id,
                 "reclaim_breakout_level": reclaim.trigger_level,
+                "entry_assessed_at_utc": assessed_at.isoformat(),
                 "trigger_completed_at_utc": trigger_at, "opening_cutoff_utc": window.opening_end.isoformat(),
                 "session_close_utc": window.current_close.isoformat(), "replay_target_r": replay.target_r,
                 "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds(),
@@ -269,6 +271,8 @@ class TrendFollowingClassicStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
+        if not replay_fill_follows_entry(intent, filled_at):
+            return None
         if intent.strategy_name != self.name:
             return None
         metadata = intent.setup_metadata or {}

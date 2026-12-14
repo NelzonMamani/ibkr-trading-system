@@ -136,6 +136,10 @@ def test_channel_replays_retest_protection_and_failed_resistance_exit(measured_c
     strategy = runner.strategies[0]
     assert strategy.replay_exit_reason(intent, bar=bar, assessed_at=bar.timestamp, filled_at=now) is None
     exit_at = bar.timestamp + timedelta(minutes=1)
+    # A fill after trigger completion but before assessment cannot support an exit.
+    assert strategy.replay_exit_reason(
+        intent, bar=bar, assessed_at=exit_at, filled_at=now - timedelta(microseconds=1),
+    ) is None
     reason = strategy.replay_exit_reason(intent, bar=bar, assessed_at=exit_at, filled_at=now)
     assert reason == "REPLAY_CHANNEL_RETEST_FAILED"
     assert post_fill.record_exit_fill(trade_id=intent.decision_id, fill_price=bar.close,

@@ -59,6 +59,9 @@ def compute_valuation_snapshot(
         missing.append("intrinsic_value_by_symbol")
         return None, missing
 
+    if (any(not isinstance(s, str) or not s.strip() for s in default_scenarios)
+            or len({s.upper() for s in default_scenarios}) != len(default_scenarios)):
+        return None, ["scenario_set"]
     scenario_set = tuple(s.upper() for s in default_scenarios) or tuple(sorted(normalized_intrinsic.keys()))
 
     filtered_intrinsic = {scenario: normalized_intrinsic[scenario] for scenario in scenario_set if scenario in normalized_intrinsic}

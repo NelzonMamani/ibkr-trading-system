@@ -387,3 +387,16 @@ def test_event_anchored_vwap_excludes_the_mixed_publication_minute(news_vwap_rec
     # The first eligible bar must also be known before the ensuing structure.
     assert not _process(StrategyRunner(), replace(anchored, score_assessed_at=start + shift + timedelta(seconds=1)),
                         quote, now)
+
+
+def test_exit_refuses_fill_before_entry_assessment(news_rectangle):
+    from src.strategies.event_news_shock_continuation.strategy import EventNewsShockContinuationStrategy
+
+    replay, quote, now = news_rectangle
+    intent, = _process(StrategyRunner(), replay, quote, now)
+    strategy = EventNewsShockContinuationStrategy()
+    stop = intent.stop_loss_price
+    bar = Candle(stop, stop + .01, stop - .01, stop, 100, now + timedelta(minutes=1))
+    facts = dict(bar=bar, assessed_at=now + timedelta(minutes=2))
+    assert strategy.replay_exit_reason(intent, filled_at=now, **facts)
+    assert strategy.replay_exit_reason(intent, filled_at=now - timedelta(microseconds=1), **facts) is None

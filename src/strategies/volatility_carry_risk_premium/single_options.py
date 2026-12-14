@@ -125,6 +125,11 @@ def measure_single_carry(variant: str, *, legs: Sequence[OptionQuote], symbol: s
     existing_shares *= package_count
     if loss <= 0 or available_cash < cash or covered_shares < existing_shares:
         return None
+    try:
+        if not all(finite_number(value * units * package_count) for value in (credit, loss, gain)):
+            return None
+    except OverflowError:
+        return None
     return CarryMeasurement(variant, tuple(legs), tuple(s * package_count for s in signs),
                            spot, stock_shares * package_count, credit * units * package_count,
                            loss * units * package_count, gain * units * package_count,

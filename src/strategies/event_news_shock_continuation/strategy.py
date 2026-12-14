@@ -24,6 +24,7 @@ from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.candles.functional import average_range, range_expansion
 from src.strategies.common.intraday_replay import (
+    replay_fill_follows_entry,
     SIM_RECTANGLE_MEASUREMENT, IntradayReplayCandidate, aware_time, confirmed_rectangle_break,
     contiguous_regular_bars, fresh_trigger_bar_end, long_replay_exit_reason, opening_replay_window,
     positive_number, validate_replay_evidence,
@@ -553,6 +554,7 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
             take_profit_price=target, invalidation_level=stop,
             setup_metadata={
                 "con_id": row.con_id, "opening_cutoff_utc": deadline.isoformat(),
+                "entry_assessed_at_utc": assessed_at.isoformat(),
                 **structure_metadata, "trigger_completed_at_utc": trigger_at,
                 "news_evidence_id": news.evidence_id, "news_source": news.observed_source,
                 "news_class": news.event_class, "published_at_utc": published.isoformat(),
@@ -598,6 +600,8 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
+        if not replay_fill_follows_entry(intent, filled_at):
+            return None
         if intent.strategy_name != self.name:
             return None
         if (intent.setup_family_id, intent.trigger_id) == ("SF_NEWS_SPIKE", "XL_VWAP_RECLAIM"):

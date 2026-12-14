@@ -24,6 +24,7 @@ class RotationBook:
     holdings: tuple[tuple[int, int], ...] = ()
     last_ranked_at: datetime | None = None
     unsettled: tuple[tuple[datetime | None, float], ...] = ()  # included in cash
+    last_as_of: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -69,7 +70,10 @@ def rebalance_rotation(book, ranked, quotes, *, ranked_at, as_of, target_count, 
     if (not isinstance(book, RotationBook) or not _cash(book.cash)
             or not _aware(ranked_at) or not _aware(as_of) or ranked_at >= as_of
             or (book.last_ranked_at is not None and
-                (not _aware(book.last_ranked_at) or ranked_at <= book.last_ranked_at))
+                (not _aware(book.last_ranked_at) or ranked_at <= book.last_ranked_at
+                 or not _aware(book.last_as_of) or book.last_as_of <= book.last_ranked_at))
+            or (book.last_as_of is not None and
+                (not _aware(book.last_as_of) or ranked_at < book.last_as_of))
             or (valid_until is not None and (not _aware(valid_until) or as_of >= valid_until))
             or not _positive_id(target_count) or not _positive_id(exit_rank) or exit_rank < target_count
             or not _cash(maximum_weight) or not 0 < maximum_weight <= 1
@@ -162,5 +166,5 @@ def rebalance_rotation(book, ranked, quotes, *, ranked_at, as_of, target_count, 
     positions = tuple(sorted((cid, qty) for cid, qty in holdings.items() if qty))
     if new_unsettled:
         pending.append((sale_settles_at, new_unsettled))
-    return RotationResult(RotationBook(cash, positions, ranked_at, tuple(pending)), tuple(selected), tuple(fills),
+    return RotationResult(RotationBook(cash, positions, ranked_at, tuple(pending), as_of), tuple(selected), tuple(fills),
                           gross, costs, fees, remaining)

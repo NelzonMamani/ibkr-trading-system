@@ -70,6 +70,7 @@ def measured_entry(strategy, replay, quote, assessed, window, expiry, *, discove
         take_profit_price=target, invalidation_level=stop,
         decision_id=f"P07:{row.con_id}:{end.isoformat()}:{side}:{method}",
         setup_metadata={"con_id": row.con_id, "power_hour_method": method, "power_hour_trigger": trigger,
+                        "entry_assessed_at_utc": assessed.isoformat(),
                         "qualifying_choices": tuple(c[1] for c in choices), "trigger_completed_at_utc": end.isoformat(),
                         "opening_cutoff_utc": window.current_close.isoformat(), "session_close_utc": window.current_close.isoformat(),
                         "replay_entry_expires_at_utc": expiry.isoformat(), "replay_minimum_target_r": replay.target_r,

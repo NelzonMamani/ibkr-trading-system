@@ -177,6 +177,10 @@ def test_measured_expansion_replays_stop_and_range_failure(measured_expansion, r
     strategy = runner.strategies[0]
     assert strategy.replay_exit_reason(intent, bar=bar, assessed_at=bar.timestamp, filled_at=now) is None
     exit_at = bar.timestamp + timedelta(minutes=1)
+    # A fill after trigger completion but before assessment cannot support an exit.
+    assert strategy.replay_exit_reason(
+        intent, bar=bar, assessed_at=exit_at, filled_at=now - timedelta(microseconds=1),
+    ) is None
     reason = strategy.replay_exit_reason(intent, bar=bar, assessed_at=exit_at, filled_at=now)
     assert reason == "REPLAY_EXPANSION_FAILURE"
     assert post_fill.record_exit_fill(trade_id=intent.decision_id, fill_price=bar.close,

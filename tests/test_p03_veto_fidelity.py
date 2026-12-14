@@ -708,3 +708,11 @@ def test_no_enabled_setup_families_produces_no_proposal(make_row):
     assert not result.allowed
     assert result.reason == "NO_ENABLED_SETUP_FAMILY"
     assert result.intent is None
+
+
+@pytest.mark.parametrize("name", ["vwap", "ema9", "ema20"])
+@pytest.mark.parametrize("bad", [0., -1.])
+def test_invalid_supplied_mean_cannot_be_hidden_by_fallback(name, bad):
+    assert decision(facts(candidate(**{name: None}))).allowed
+    refused = decision(facts(candidate(**{name: bad})))
+    assert not refused.allowed and refused.intent is None

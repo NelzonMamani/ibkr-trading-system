@@ -68,6 +68,12 @@ def test_p18_daily_pullback_uses_causal_ema_reclaim_and_the_owned_sim_lifecycle(
 
     entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (replay,), {quote.symbol: quote}, {intent.decision_id: 2})
     bar = Candle(10.61, 10.64, 10.47, 10.52, 1100, now + timedelta(minutes=1))
+    from src.strategies.trend_following_classic.strategy import TrendFollowingClassicStrategy
+    exit_reason = TrendFollowingClassicStrategy().replay_exit_reason
+    observed = bar.timestamp + timedelta(minutes=1)
+    assert exit_reason(intent, bar=bar, assessed_at=observed, filled_at=now) is not None
+    assert exit_reason(intent, bar=bar, assessed_at=observed, filled_at=now - timedelta(microseconds=1)) is None
+
     exit_cycle = SimMarketCycle(
         bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
         exit_bars={intent.decision_id: SimReplayExitBar(replay.candidate.con_id, bar)},

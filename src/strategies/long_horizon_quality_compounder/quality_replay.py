@@ -32,6 +32,7 @@ class QualityPosition:
     exit_reason: str | None = None
     method: str | None = None
     entry_accession: str | None = None
+    last_assessed_at: datetime | None = None
 
 
 def _entry_terms(idea, quote, as_of):
@@ -79,7 +80,7 @@ def open_quality(intent, quote, *, cash, max_risk, fee_per_share, as_of, max_wei
     decided, stamp = terms
     pos = QualityPosition(intent.symbol, quote.con_id, intent.setup_metadata['issuer_cik'], stamp, stamp, decided, cash, cash,
                           max_weight, max_risk, fee_per_share, intent.stop_loss_price,
-                          method=intent.setup_metadata.get("method"), entry_accession=intent.setup_metadata.get("accession"))
+                          method=intent.setup_metadata.get("method"), entry_accession=intent.setup_metadata.get("accession"), last_assessed_at=as_of)
     opened = _buy(pos, quote, pos.stop)
     return opened if opened.shares else None
 
@@ -112,9 +113,9 @@ def review_quality(position, quote, *, as_of, idea=None, thesis=None):
     if not position.shares or not fresh_replay_quote(quote, as_of, position.symbol, position.con_id):
         return position
     stamp = aware_time(quote.market_timestamp_utc)
-    if stamp <= position.last_quote_at:
+    if stamp <= position.last_quote_at or (position.last_assessed_at and as_of < position.last_assessed_at):
         return position
-    updated = replace(position,last_quote_at=stamp)
+    updated = replace(position,last_quote_at=stamp, last_assessed_at=as_of)
     reason = position.exit_reason
     if reason is None:
         if quote.bid <= position.stop:

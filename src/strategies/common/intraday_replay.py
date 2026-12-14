@@ -365,6 +365,18 @@ def confirmed_ema_pullback(
     return reclaim if trigger["trigger_ready_now"] and trigger["trigger_type"] == "XL_EMA_PULLBACK_BREAKOUT" else None
 
 
+def replay_fill_follows_entry(intent: TradeIntent, filled_at: datetime) -> bool:
+    """A completed trigger may predate the history and quote used to enter."""
+    metadata = intent.setup_metadata
+    if not isinstance(metadata, dict):
+        return False
+    trigger_end = aware_time(metadata.get("trigger_completed_at_utc"))
+    entry_at = aware_time(metadata.get("entry_assessed_at_utc"))
+    fill = aware_time(filled_at)
+    return (trigger_end is not None and entry_at is not None and fill is not None
+            and trigger_end <= entry_at <= fill)
+
+
 def long_replay_exit_reason(intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                             filled_at: datetime, failure_level: float,
                             stop_reason: str, failure_reason: str,

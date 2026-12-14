@@ -200,6 +200,7 @@ def _benchmark_companion_volume(source, identity, window, assessed_at, history_c
             or type(quote["data_quality_flags"]) not in (tuple, list)
             or tuple(quote["data_quality_flags"]) != ("MD_MISSING_VOLUME",)
             or any(type(fields) is not dict for fields in (availability, field_receipts, absent_fields))
+            or not field_receipts.keys().isdisjoint(absent_fields)
             or availability.get("volume") is not False or "volume" in field_receipts
             or "volume" not in absent_fields
             or any(availability.get(name) is not True or name in absent_fields

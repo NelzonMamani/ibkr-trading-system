@@ -191,3 +191,9 @@ def test_flat_open_mark_then_first_investment_and_fresh_held_marks(tmp_path):
     assert store.book()==invested
     reviewed=store.step({7:quote(next_open,103,104)},as_of=next_open)
     assert reviewed.opening_equity==invested.cash+7*103 and reviewed.campaigns==invested.campaigns
+
+
+def test_delayed_observation_cannot_be_followed_by_a_backdated_stop():
+    seen = review_quality(open_pos(), quote(T+S), as_of=T+3*S)
+    assert review_quality(seen, quote(T+2*S,80,81), as_of=T+2*S) == seen
+    assert review_quality(seen, quote(T+4*S,80,81), as_of=T+4*S).shares == 0

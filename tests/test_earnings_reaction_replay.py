@@ -316,3 +316,16 @@ def test_named_earnings_families_require_structure_and_protect_partial_fill(requ
                                                   requested_quantity=4)
     assert trade.entry_filled == trade.initial_protection == 2
     assert trade.state == PositionState.CLOSED and trade.exit_reason == "REPLAY_TARGET"
+
+
+def test_exit_refuses_fill_before_entry_assessment(earnings_opening):
+    from src.strategies.event_earnings_reaction.strategy import EventEarningsReactionStrategy
+
+    replay, quote, now = earnings_opening
+    intent, = _process(StrategyRunner(), replay, quote, now)
+    strategy = EventEarningsReactionStrategy()
+    stop = intent.stop_loss_price
+    bar = Candle(stop, stop + .01, stop - .01, stop, 100, now + timedelta(minutes=1))
+    facts = dict(bar=bar, assessed_at=now + timedelta(minutes=2))
+    assert strategy.replay_exit_reason(intent, filled_at=now, **facts)
+    assert strategy.replay_exit_reason(intent, filled_at=now - timedelta(microseconds=1), **facts) is None

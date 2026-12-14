@@ -20,6 +20,7 @@ from src.strategies.common.foundation_detectors import SetupContext, detect_setu
 from src.strategies.common.patterns.pattern_first_pullback import detect_first_pullback
 from src.strategies.common.patterns.pattern_orb import completed_opening_range_candles
 from src.strategies.common.intraday_replay import (
+    replay_fill_follows_entry,
     IntradayReplayCandidate, aware_time, confirmed_opening_replay_break, contiguous_regular_bars,
     fresh_trigger_bar_end, long_replay_exit_reason, opening_replay_window, positive_number,
     validate_replay_evidence,
@@ -173,6 +174,7 @@ class OpeningDriveStrategy(BaseStrategy):
                             **({"opening_baseline_range": baseline_range} if is_drive else {}),
                             "range_started_at_utc": frozen[0].timestamp.isoformat(),
                             "range_completed_at_utc": opening_break.range_end.isoformat(),
+                            "entry_assessed_at_utc": assessed_at.isoformat(),
                             "trigger_completed_at_utc": bar_end.isoformat(),
                             "breakout_completed_at_utc": opening_break.breakout_end.isoformat(),
                             "opening_cutoff_utc": window.opening_end.isoformat(),
@@ -228,6 +230,7 @@ class OpeningDriveStrategy(BaseStrategy):
             decision_id=f"P05:{row.con_id}:{completed_at.isoformat()}", stop_loss_price=stop,
             take_profit_price=target, invalidation_level=stop,
             setup_metadata={"con_id": row.con_id, "opening_impulse_high": impulse.high, "pullback_high": pivot,
+                            "entry_assessed_at_utc": assessed_at.isoformat(),
                             "trigger_completed_at_utc": completed_at.isoformat(),
                             "opening_cutoff_utc": window.opening_end.isoformat(),
                             "replay_target_r": replay.target_r,
@@ -239,7 +242,7 @@ class OpeningDriveStrategy(BaseStrategy):
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
         """Choose an offline exit from a completed post-fill minute for this replay."""
-        if intent.strategy_name != self.name:
+        if intent.strategy_name != self.name or not replay_fill_follows_entry(intent, filled_at):
             return None
         if (intent.setup_family_id, intent.trigger_id) == ("FIRST_PULLBACK", "PULLBACK_HIGH_BREAK"):
             return long_replay_exit_reason(

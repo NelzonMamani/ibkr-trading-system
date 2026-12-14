@@ -385,3 +385,18 @@ def test_distinct_late_reference_breaks(measured_opening, monkeypatch, expansion
         fault_bars = (*bars[:-1], replace(bars[-1], **fault))
         broken = replace(entry, history=replace(entry.history, bars=fault_bars))
         assert not _run(StrategyRunner(), broken, quote, now)
+
+
+def test_replay_fill_must_follow_entry_assessment(measured_opening, monkeypatch):
+    entry, quote, now = _replay(measured_opening, monkeypatch)[:3]
+    runner = StrategyRunner()
+    intent, = _run(runner, entry, quote, now)
+    strategy = runner.strategies[0]
+    bar = Candle(10.40, 10.45, intent.stop_loss_price, 10.40, 1200, now + timedelta(minutes=1))
+    kwargs = dict(bar=bar, assessed_at=bar.timestamp + timedelta(minutes=1))
+    early = now - timedelta(microseconds=1)
+    assert datetime.fromisoformat(intent.setup_metadata["trigger_completed_at_utc"]) < early
+    assert strategy.replay_exit_reason(intent, filled_at=early, **kwargs) is None
+    assert strategy.replay_exit_reason(intent, filled_at=now, **kwargs)
+    intent.setup_metadata.pop("entry_assessed_at_utc")
+    assert strategy.replay_exit_reason(intent, filled_at=now, **kwargs) is None

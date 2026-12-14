@@ -26,6 +26,7 @@ from src.strategies.common.intraday_replay import (
     covered_regular_session_window,
     fresh_trigger_bar_end,
     long_replay_exit_reason,
+    replay_fill_follows_entry,
     opening_replay_window,
     positive_number,
     validate_replay_evidence,
@@ -343,6 +344,7 @@ class EventEarningsReactionStrategy(BaseStrategy):
             setup_metadata={
                 "con_id": row.con_id, "opening_cutoff_utc": deadline.isoformat(),
                 "range_high": resistance, "range_low": stop,
+                "entry_assessed_at_utc": assessed_at.isoformat(),
                 "trigger_completed_at_utc": end, "opening_gap_pct": float(gap_pct),
                 **extra_structure,
                 "earnings_event_id": event.event_id, "earnings_source_id": event.source_id,
@@ -374,6 +376,8 @@ class EventEarningsReactionStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
+        if not replay_fill_follows_entry(intent, filled_at):
+            return None
         if intent.strategy_name == self.name and (intent.setup_family_id, intent.trigger_id) == ("SF_EVENT_REVERSAL", "XL_ORB_BREAK"):
             return long_replay_exit_reason(
                 intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,

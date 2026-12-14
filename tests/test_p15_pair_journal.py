@@ -100,3 +100,10 @@ def test_deadline_survives_restart_and_waits_for_terminal_evidence(tmp_path):
     assert j.on_clock("T", until).phase == "CANCEL_PENDING"
     assert j.state("T").unwind == (0, 0)
     assert j.confirm_entry_orders_terminal("T",left_terminal=True,right_terminal=True).unwind == (0,1)
+
+
+def test_overflowing_fill_notional_cannot_corrupt_book(journal):
+    before = journal.state("P")
+    with pytest.raises(ValueError):
+        journal.record_fill("P", "invalid", 11, 4, 1e308, "ENTRY")
+    assert journal.state("P") == before
