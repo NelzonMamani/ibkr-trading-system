@@ -200,7 +200,9 @@ def test_response_cleanup_finishes_before_any_extended_fetch(monkeypatch,tmp_pat
 
 def test_unfinished_primary_deadline_never_starts_fallback_or_admits_late_article(monkeypatch,tmp_path):
     entered=threading.Event();release=threading.Event()
-    calls,responses=transport(monkeypatch)
+    # A refused HTTP response stops at headers. Exercise a successful
+    # primary whose body arrives after the deadline, keeping the barrier real.
+    calls,responses=transport(monkeypatch, failure=None)
     get=fetcher.requests.get
     def blocked(url,**kw):
         response=get(url,**kw)
