@@ -62,6 +62,34 @@ class GapGoPattern(PatternBase):
     direction_bias = Direction.LONG
 
     @staticmethod
+    def _offline_pmh_measurement(pmh, increment, previous, completed):
+        """Measure validated replay fixtures only. Never builds a PatternResult."""
+        from decimal import Context, Decimal as D, localcontext
+
+        # Bounded prices have at most 22 digits. Isolate exact arithmetic from
+        # ambient Decimal rounding that could turn an off-grid stop into a pass.
+        with localcontext(Context(prec=32)):
+            stop = pmh - max(D("0.01"), pmh * D("0.001"))
+            if stop <= 0 or stop % increment or pmh % increment:
+                raise ValueError("off-grid reference or stop")
+        cross = None
+        for bar in completed:
+            prior, previous = previous, bar.close
+            if cross is None:
+                if prior <= pmh < bar.close:
+                    with localcontext(Context(prec=32)):
+                        if bar.close % increment:
+                            raise ValueError("off-grid confirmation")
+                    if bar.low <= stop:
+                        raise ValueError("ambiguous cross and stop")
+                    cross = bar.start + timedelta(seconds=10)
+            elif bar.low <= stop:
+                return ("STOP_TOUCHED", stop, cross)
+            elif bar.close <= pmh:
+                return ("INVALIDATED", stop, cross)
+        return ("CROSSED" if cross else "NO_CROSS", stop, cross)
+
+    @staticmethod
     def validated_candles(candles, *, clock, timeframe, require_clock, completed_only=True):
         rejection = abcd_candle_rejection(candles, observed_at_utc=clock, require_clock=require_clock)
         if rejection:

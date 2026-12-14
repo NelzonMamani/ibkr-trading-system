@@ -75,7 +75,7 @@ def test_strategy_trace_precheck_fields_are_truthful(capsys) -> None:
         risk_flags=["WARN_ONLY"],
         data_quality_flags=[],
         direction=Direction.LONG,
-        pattern_name="P_GAP_GO",
+        pattern_name="OPENING_DRIVE",  # A valid candidate must reach the risk precheck.
         stop_suggestion="pm_low",
         target_suggestion="2R",
         rationale_text="trigger fired",

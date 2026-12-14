@@ -12,7 +12,7 @@ def test_trigger_and_confirmation_always_create_intent_even_when_risk_blocked(ca
         risk_flags=["MAX_RISK_PER_TRADE_EXCEEDED"],
         data_quality_flags=[],
         direction=Direction.LONG,
-        pattern_name="P_GAP_GO",
+        pattern_name="OPENING_DRIVE",
         stop_suggestion="pm_low",
         target_suggestion="2R",
         rationale_text="trigger fired",
@@ -48,10 +48,10 @@ def test_hierarchy_blocks_lower_tier_even_with_higher_confidence(capsys) -> None
         risk_flags=[],
         data_quality_flags=[],
         direction=Direction.LONG,
-        pattern_name="GAP_GO",
+        pattern_name="OPENING_DRIVE",
         stop_suggestion="pm_low",
         target_suggestion="2R",
-        rationale_text="gap go setup",
+        rationale_text="opening drive setup",
     )
     lower_tier = SimpleNamespace(
         detected=True,
@@ -82,10 +82,10 @@ def test_hierarchy_blocks_lower_tier_even_with_higher_confidence(capsys) -> None
     )
 
     assert len(intents) == 1
-    assert "GAP_GO" in intents[0].intent_id
+    assert "OPENING_DRIVE" in intents[0].intent_id
     out = capsys.readouterr().out
     assert "[ROSS][HIERARCHY]" in out
-    assert "selected=GAP_GO" in out
+    assert "selected=OPENING_DRIVE" in out
 
 
 def test_invalid_session_is_blocked_before_intent_creation(capsys) -> None:
@@ -96,7 +96,7 @@ def test_invalid_session_is_blocked_before_intent_creation(capsys) -> None:
         risk_flags=[],
         data_quality_flags=[],
         direction=Direction.LONG,
-        pattern_name="GAP_GO",
+        pattern_name="OPENING_DRIVE",
         stop_suggestion="pm_low",
         target_suggestion="2R",
         rationale_text="valid setup",
@@ -129,7 +129,7 @@ def test_invalid_session_allows_intent_when_validation_override_enabled(capsys) 
         risk_flags=[],
         data_quality_flags=[],
         direction=Direction.LONG,
-        pattern_name="GAP_GO",
+        pattern_name="OPENING_DRIVE",
         stop_suggestion="pm_low",
         target_suggestion="2R",
         rationale_text="valid setup",
@@ -233,10 +233,18 @@ def test_regular_session_behavior_unchanged_with_paper_after_hours_flag(monkeypa
     intents = build_trade_intents(
         strategy_id="RossMomentumStrategyV1",
         symbol="TEST",
-        summary=_after_hours_summary("GAP_GO"),
+        summary=_after_hours_summary("OPENING_DRIVE"),
         session="RTH_OPEN",
         trigger_ready_now=True,
     )
     assert len(intents) == 1
     out = capsys.readouterr().out
     assert "SESSION_POLICY_OVERRIDE" not in out
+
+def test_name_only_gap_cannot_create_unprotected_intent():
+    for identity in ("GAP_GO", "P_GAP_GO", "Gap & Go", "GAP_CONTINUATION"):
+        assert not build_trade_intents(
+            strategy_id="RossMomentumStrategyV1", symbol="TEST",
+            summary=_after_hours_summary(identity), session="RTH_OPEN",
+            trigger_ready_now=True,
+        )
