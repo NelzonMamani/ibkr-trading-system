@@ -6958,3 +6958,34 @@ Focused duration/profile suites154passed/8.75s (overlaps earlier145). Windows
 PowerShell additions require actual changed-head CI; no local native parse claim.
 Exact final review and required automatic CI remain gates before authorized merge.
 PAPER_READY=NO; PAPER_READINESS_GATE=FAIL.
+
+### GAP_GO decision • 14 December 2026 • offline only
+
+Option 1 accepted for synthetic measurement only. The 4 November PMH-only
+proposal above is exercised in tests/offline/gap_go_replay.py. Supply a
+preselected fixture with 1,980 contiguous start-stamped ten-second PRE bars
+and every completed opening bar through the replay clock. Alternatively use
+330 complete one-minute PRE bars plus six matching ten-second bars covering
+the final PRE minute. No ten-second bar is inferred from minute data. The final PRE close
+can witness the first opening cross. A stop touch takes precedence over a
+later close failure on the same bar. Neither event models a fill.
+
+One constant security-specific fixture grid must cover the opening through
+observation. Fixture provenance is synthetic. No external market-rule,
+calendar or feed authentication is implied. Off-grid stops are rejected
+without rounding. The buffer is borrowed from PREMARKET_HIGH_BREAK for
+comparison only. No profitability or optimality result. Before considering
+any promotion measure grid rejection rate, cross frequency and subsequent
+adverse excursion on independent tapes with real tick evidence and costs.
+
+Production GAP_GO and its alias remain blocked. The decision policy also rejects malformed alias routes. No selection,
+risk, order or management changes. Reproduce from repository root with
+`python -m pytest -q tests/offline/test_gap_go_replay.py tests/test_gap_go*.py tests/test_strategy_runtime_setup_binding.py`
+in Bash.
+
+**Grid sensitivity.** Of the 1,000 whole-cent highs from $10.01 through
+$20.00 inclusive on a synthetic penny grid, only $20.00 produces an exact
+permitted stop. At $12.50 the formula produces $12.4875. This is arithmetic,
+not an observed rejection rate. Keep this variant experimental and report
+off-grid exclusions separately from missing evidence and failed crosses.
+No rounding, altered buffer or wider risk has been authorized.

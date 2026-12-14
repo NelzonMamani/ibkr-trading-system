@@ -14,6 +14,9 @@ from src.strategies.ross_momentum.patterns.pattern_types import Direction, Patte
     {"setup_id": "P_HALT_RESUME"},
     {"setup_family_id": "SF_HALT_RESUME"},
     {"pattern_name": "Halt Resume"},
+    {"pattern_name": "Halt  Resume"},
+    {"setup_metadata": {"canonical_setup_id": "HALT_RESUME"}},
+    {"setup_metadata": {"requested_setup_ids": ["HOD_BREAK", "HALT_RESUME"]}},
 ])
 def test_claimed_halt_cannot_create_ross_intent(monkeypatch, changes):
     monkeypatch.setenv("RUN_MODE_EFFECTIVE", "PAPER")

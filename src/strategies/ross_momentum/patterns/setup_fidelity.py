@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -125,6 +126,21 @@ def apply_detected_setup_fidelity(
     return enriched
 
 
+def entry_identities(setup: Any) -> set[str]:
+    """Collect all declared identities for vetoes only, never for authorization."""
+    identities = [getattr(setup, field, None) for field in
+                  ("setup_family_id", "setup_id", "pattern_id", "pattern_name", "canonical_setup_id")]
+    requested = getattr(setup, "requested_setup_ids", ())
+    identities.extend(requested if isinstance(requested, (list, tuple)) else (requested,))
+    metadata = getattr(setup, "setup_metadata", None)
+    if isinstance(metadata, Mapping):
+        identities.append(metadata.get("canonical_setup_id"))
+        requested = metadata.get("requested_setup_ids", ())
+        identities.extend(requested if isinstance(requested, (list, tuple)) else (requested,))
+    return {"_".join(str(value).upper().replace("-", " ").replace("_", " ").split())
+            for value in identities if isinstance(value, str)}
+
+
 def is_tradeable_entry_candidate(setup: Any, *, policy_key: str | None = None) -> tuple[bool, str]:
     if setup is None:
         return False, "missing_setup"
@@ -132,8 +148,7 @@ def is_tradeable_entry_candidate(setup: Any, *, policy_key: str | None = None) -
         return False, "not_detected"
     # A serialized setup can bypass the disabled detector. No other Ross
     # identity or caller-supplied trigger can substitute for authoritative tape.
-    if any(str(getattr(setup, field, "") or "").strip().upper().replace(" ", "_") in _HALT_IDENTITIES
-           for field in ("setup_family_id", "setup_id", "pattern_name")):
+    if entry_identities(setup) & _HALT_IDENTITIES:
         return False, "disabled_no_halt_tape_in_pattern_inputs"
     if _is_context_only_result(setup):
         return False, "context_non_entry"

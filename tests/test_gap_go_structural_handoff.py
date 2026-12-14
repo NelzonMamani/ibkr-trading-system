@@ -394,3 +394,32 @@ def test_gap_go_absent_reference_can_still_use_alias_without_granting_entry():
     assert result.detected and result.trigger_type == "PMH_BREAK" and result.trigger_level == 5.7
     assert validate_entry_contract(result) == (False, "gap_go_structural_stop_authority_missing")
     assert bridge(result) == []
+
+
+@pytest.mark.parametrize("family", ["GAP_CONTINUATION", " gap_go ", " gap_continuation "])
+def test_alias_cannot_escape_structural_veto_in_intent_policy(family):
+    from src.strategies.ross_momentum.decision_policy import build_trade_intents
+    from src.strategies.ross_momentum.patterns.pattern_evaluator import PatternEvaluationSummary
+
+    result = replace(GapGoPattern().evaluate(source()), setup_family_id=family)
+    summary = PatternEvaluationSummary([result], result, None, False, "", [])
+    assert build_trade_intents("ROSS", "GAPX", summary, trigger_ready_now=True) == []
+    assert validate_entry_contract(result) == (False, "gap_go_structural_stop_authority_missing")
+
+
+@pytest.mark.parametrize("metadata", [
+    {"canonical_setup_id": "GAP_GO"},
+    {"requested_setup_ids": ["ORB", "gap-continuation"]},
+])
+def test_serialized_gap_identity_cannot_inherit_other_family_permission(metadata):
+    from dataclasses import asdict
+    result = replace(GapGoPattern().evaluate(source()), setup_family_id="ORB",
+                     pattern_name="ORB", setup_id="P_ORB", setup_metadata=metadata)
+    assert validate_entry_contract(asdict(result)) == (False, "gap_go_structural_stop_authority_missing")
+
+
+def test_gap_display_name_with_conflicting_orb_ids_is_still_blocked():
+    result = replace(GapGoPattern().evaluate(source()), setup_family_id="ORB",
+                     setup_id="P_ORB", setup_metadata={})
+    assert result.pattern_name == "Gap & Go"
+    assert validate_entry_contract(result) == (False, "gap_go_structural_stop_authority_missing")
