@@ -74,6 +74,13 @@ def _safe_float(value: object) -> float | None:
         return None
 
 
+def validated_confidence(value: object) -> float | None:
+    """Shared Ross score domain, independent of mode and admission threshold."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+        return None
+    return float(value)
+
+
 def _target_model_from_setup(setup: Any) -> str | None:
     explicit_target = getattr(setup, "target_suggestion", None)
     if explicit_target is not None:
@@ -163,6 +170,44 @@ def validate_entry_contract(setup: Any) -> tuple[bool, str]:
     return True, "ok"
 
 
+def select_entry_setup(symbol: str, summary: PatternEvaluationSummary, session: str):
+    """Apply the same contract and hierarchy before trigger calculation and intent."""
+    session = normalize_session_label(session) or "RTH_OPEN"
+    detected_setups = []
+    for setup in summary.all_results:
+        if getattr(setup, "detected", None) is not True:
+            continue
+        # Validate before ranking and the early PAPER intent return.
+        if validated_confidence(getattr(setup, "confidence", None)) is None:
+            print(f"[ROSS][SETUP][DROP] symbol={symbol} reason=invalid_confidence")
+            continue
+        entry_ok, drop_reason = validate_entry_contract(setup)
+        if not entry_ok:
+            if "risk_off" in drop_reason:
+                print(
+                    "[ROSS][DECISION][RISK_OFF] "
+                    f"symbol={symbol} setup={getattr(setup, 'pattern_name', None)}"
+                )
+            print(
+                "[ROSS][SETUP][DROP] "
+                f"symbol={symbol} setup={getattr(setup, 'pattern_name', None)} reason={drop_reason}"
+            )
+            continue
+        detected_setups.append(setup)
+    best_setup = select_dominant_setup(session, detected_setups)
+    if best_setup is None and detected_setups:
+        print(
+            "[ROSS][FALLBACK_SELECTION] "
+            f"symbol={symbol} reason=NO_DOMINANT_SETUP_USING_HIGHEST_CONFIDENCE"
+        )
+        best_setup = sorted(
+            detected_setups,
+            key=lambda s: getattr(s, "confidence", 0),
+            reverse=True,
+        )[0]
+    return best_setup
+
+
 def build_trade_intents(
     strategy_id: str,
     symbol: str,
@@ -205,39 +250,8 @@ def build_trade_intents(
     session_is_invalid = session not in ALLOWED_SESSIONS
     effective_session = session
 
-    detected_setups = []
-    for setup in summary.all_results:
-        if setup is None or not bool(getattr(setup, "detected", False)):
-            continue
-        entry_ok, drop_reason = validate_entry_contract(setup)
-        if not entry_ok:
-            if "risk_off" in drop_reason:
-                print(
-                    "[ROSS][DECISION][RISK_OFF] "
-                    f"symbol={symbol} setup={getattr(setup, 'pattern_name', None)}"
-                )
-            print(
-                "[ROSS][SETUP][DROP] "
-                f"symbol={symbol} setup={getattr(setup, 'pattern_name', None)} reason={drop_reason}"
-            )
-            continue
-        detected_setups.append(setup)
-    selection_session = (
-        effective_session
-        if session_is_invalid and validation_session_override_enabled
-        else session
-    )
-    best_setup = select_dominant_setup(selection_session, detected_setups)
-    if best_setup is None and detected_setups:
-        print(
-            "[ROSS][FALLBACK_SELECTION] "
-            f"symbol={symbol} reason=NO_DOMINANT_SETUP_USING_HIGHEST_CONFIDENCE"
-        )
-        best_setup = sorted(
-            detected_setups,
-            key=lambda s: getattr(s, "confidence", 0),
-            reverse=True,
-        )[0]
+    selection_session = effective_session if session_is_invalid and validation_session_override_enabled else session
+    best_setup = select_entry_setup(symbol, summary, selection_session)
     print(
         "[ROSS][DEBUG][SETUP_SELECTION] "
         f"symbol={symbol} "
@@ -255,6 +269,18 @@ def build_trade_intents(
         print(f"[ROSS][INTENT_RESULT] symbol={symbol} outcome=NOT_CREATED reason=NO_TRIGGER_OR_SETUP")
         print(f"[ROSS][BLOCKER] symbol={symbol} blocker=NO_SETUP_DETECTED reason=NO_TRIGGER_OR_SETUP")
         return intents
+
+    if trigger_ready_now is True:
+        # The orchestrator computes this flag for the summary winner. Re-ranking
+        # or dropping that candidate cannot transfer its trigger to a different one.
+        owner = getattr(summary, "best_long_setup", None)
+        if owner is None:
+            owner = getattr(summary, "best_short_setup", None)
+        if owner is None and len(summary.all_results) == 1:
+            owner = summary.all_results[0]
+        if owner is not best_setup:
+            print(f"[ROSS][BLOCKER] symbol={symbol} reason=TRIGGER_OWNER_MISMATCH")
+            return intents
 
     setup_name = str(getattr(best_setup, "pattern_name", "") or "").upper()
     session_is_after = session in {"AH", "AFTER", "AFTER_HOURS"}
@@ -380,7 +406,7 @@ def build_trade_intents(
             continue
         pattern_detected = bool(setup.detected)
         confirmation_passed = setup.confidence >= config.min_confidence
-        trigger_fired = bool(trigger_ready_now) if trigger_ready_now is not None else bool(setup.entry_zone)
+        trigger_fired = trigger_ready_now is True if trigger_ready_now is not None else bool(setup.entry_zone)
         if trigger_fired:
             guaranteed_intent_required = True
         if session_is_after and paper_after_hours_override_active and valid_trade:

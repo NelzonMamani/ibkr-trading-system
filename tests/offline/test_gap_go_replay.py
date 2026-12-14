@@ -165,3 +165,49 @@ def test_tick_band_boundary_uses_each_price_own_increment():
 def test_tick_rule_must_be_unambiguous_and_bound(changes):
     with pytest.raises(ValueError, match="tick"):
         band_run(**changes)
+
+
+@pytest.mark.parametrize("mode", ["READ_ONLY", "PAPER", "LIVE"])
+def test_opening_cross_matches_retained_pmh_without_authorizing_entry(tmp_path, monkeypatch, mode):
+    """Same synthetic tape through the cache, native detector and raw intent gate."""
+    from datetime import timezone
+    from types import SimpleNamespace
+    from src.ibkr.market_data_client import HistoricalDataResult
+    from src.market_data.candidate_identity import CandidateIdentity
+    from src.market_data.reference_resolver import PersistentReferenceCache
+    from src.setup_engine.setup_families.ross_families import GapGoPattern
+    from src.strategies.common.candles.candle_types import Candle
+    from src.strategies.ross_momentum.decision_policy import build_trade_intents
+    from src.strategies.ross_momentum.patterns.pattern_inputs import (
+        IndicatorSet, LevelSet, LiquidityContext, PatternInputs,
+    )
+    from src.strategies.strategy_contracts import SessionContext
+
+    def candle(bar):
+        return Candle(float(bar.open), float(bar.high), float(bar.low), float(bar.close),
+                      1000, timestamp=bar.start.astimezone(timezone.utc))
+
+    minutes = tuple(replace(b, duration=6*STEP) for b in PRE[::6])
+    security = CandidateIdentity("TEST", 42, currency="USD")
+    history = HistoricalDataResult("COMPLETE_BARS", tuple(map(candle, minutes)), True,
+                                   contract_identity=security)
+    cache = PersistentReferenceCache(tmp_path / "pre.json")
+    frozen = cache.retain_premarket(security, history, observed_at=OPEN)
+    assert frozen["status"] == "COMPLETE_PRE"
+    result = run(BREAK, pre=minutes+PRE[-6:])
+    assert result.outcome == "CROSSED" and result.pmh == D(str(frozen["high"]))
+    inputs = PatternInputs(
+        symbol="TEST", timeframe="10s", candles=list(map(candle, PRE[-6:]+(BREAK,))),
+        session_context=SessionContext.REGULAR, session_phase="RTH_OPEN",
+        levels=LevelSet(premarket_high=frozen["high"], prior_close=8.5),
+        indicators=IndicatorSet(), liquidity_context=LiquidityContext(.01, 5., 6.),
+        observed_at_utc=result.cross_end.astimezone(timezone.utc),
+        timeframe_provenance={"10s": "PRESENT"},
+    )
+    detected = GapGoPattern().evaluate(inputs)
+    assert detected.detected and detected.trigger_type == "PMH_BREAK"
+    assert detected.trigger_level == frozen["high"]
+    assert detected.stop_level is None and detected.invalidation_level is None
+    monkeypatch.setenv("RUN_MODE_EFFECTIVE", mode)
+    summary = SimpleNamespace(all_results=[detected], conflict_flag=False, veto_flags=[])
+    assert not build_trade_intents("ROSS", "TEST", summary, session="RTH_OPEN", trigger_ready_now=True)

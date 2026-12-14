@@ -45,7 +45,7 @@ from src.strategies.ross_momentum.policy import (
     log_validation_override_active,
     synthetic_intent_allowed,
 )
-from src.strategies.ross_momentum.decision_policy import _target_model_from_setup, validate_entry_contract
+from src.strategies.ross_momentum.decision_policy import _target_model_from_setup, validate_entry_contract, validated_confidence
 from src.strategies.ross_momentum.patterns.pattern_registry import RossPatternRegistry, resolve_trace_setup_family
 from src.strategies.ross_momentum.patterns.pattern_trace import (
     RossPatternFailureTraceCollector,
@@ -2603,11 +2603,7 @@ class RossMomentumStrategyV1(BaseStrategy):
             return None  # Trace/result correspondence is unknown, never guess.
         return matches[indices.index(selected_candidate_index)]
 
-    @staticmethod
-    def _validated_confidence(value: object) -> float | None:
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
-            return None
-        return float(value)
+    _validated_confidence = staticmethod(validated_confidence)
 
     def evaluate_tradeable_entry(
         self,
