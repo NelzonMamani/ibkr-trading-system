@@ -105,8 +105,11 @@ def validate_paper_volume_calibration(record, *, now=None):
     except ValueError:
         raise RuntimeError("PAPER_RELEASE_VOLUME_HISTORICAL_COMPARISON_DATE") from None
     _require(historical_date < trading_date, "HISTORICAL_COMPARISON_DATE")
-    matches = [row for row in history["bars"] if isinstance(row, list)
-               and len(row) == 2 and row[0] == bar_date]
+    # Validate row structure before filtering so malformed duplicates cannot disappear.
+    _require(all(type(row) is list and len(row) == 2 and type(row[0]) is str
+                 and re.fullmatch(r"[0-9]{8}", row[0]) for row in history["bars"]),
+             "HISTORICAL_COMPARISON_MISMATCH")
+    matches = [row for row in history["bars"] if row[0] == bar_date]
     _require(len(matches) == 1 and _same_number(matches[0][1], comparison["historical_bar_shares"]),
              "HISTORICAL_COMPARISON_MISMATCH")
     return {
