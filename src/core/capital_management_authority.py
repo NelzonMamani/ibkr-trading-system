@@ -120,8 +120,8 @@ class PaperEntryCapital:
         currency_source = ("IBKR_ACCOUNT_UPDATES_MULTI_USD_SECURITIES" if self.require_settled_usd
                            else "IBKR_ACCOUNT_SUMMARY_LEDGER")
         if (not isinstance(currency, AccountCurrencyResult) or currency.status != "COMPLETE"
-                or not currency.cleanup_complete
-                or not currency.cancellation_attempted or not result.cancellation_attempted
+                or currency.cleanup_complete is not True
+                or currency.cancellation_attempted is not True or result.cancellation_attempted is not True
                 or currency.source != currency_source
                 or any(type(req_id) is not int or req_id <= 0 for req_id in (currency.request_id, result.request_id))
                 or currency.request_id == result.request_id):
@@ -195,6 +195,10 @@ class PaperEntryCapital:
             return "PAPER_RELEASE_LIMIT_PRICE_INVALID", None
         if spend > self.result.currency_evidence.settled_cash:
             return "PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT", None
+        # Both risk and submission call inspect() first. Its float projections
+        # can round a sub-cent shortfall up to the exact fee-inclusive debit.
+        if any(spend > fact.value for fact in self.result.facts):
+            return "PAPER_RELEASE_CASH_ONLY_SPEND_UNAVAILABLE", None
         return None, spend
 
 
