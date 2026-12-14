@@ -10,6 +10,7 @@ from typing import Any, List, Mapping
 from types import SimpleNamespace
 
 from src.market_data.session_pct_change import normalize_session_label
+from src.strategies.common.watchlist_measurement import finite_measurement
 
 from src.strategies.ross_momentum.patterns.pattern_evaluator import PatternEvaluationSummary
 from src.strategies.ross_momentum.patterns.pattern_evaluator import PatternEvaluator
@@ -74,11 +75,17 @@ def _safe_float(value: object) -> float | None:
 
 
 def _target_model_from_setup(setup: Any) -> str | None:
-    explicit_target = str(getattr(setup, "target_suggestion", "") or "").strip()
-    if explicit_target:
-        return explicit_target
-    projection = _safe_float(getattr(setup, "d_projection", None))
-    if projection is not None:
+    explicit_target = getattr(setup, "target_suggestion", None)
+    if explicit_target is not None:
+        if not isinstance(explicit_target, str):
+            return None
+        if explicit_target.strip():
+            return explicit_target.strip()
+    if getattr(setup, "setup_family_id", None) != "ABCD":
+        return None
+    projection = finite_measurement(getattr(setup, "d_projection", None))
+    trigger = finite_measurement(getattr(setup, "trigger_level", None))
+    if projection is not None and trigger is not None and 0 < trigger < projection:
         return f"ABCD measured move projection {projection:.4f}"
     return None
 
