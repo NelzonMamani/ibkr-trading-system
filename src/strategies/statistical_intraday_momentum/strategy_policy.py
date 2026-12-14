@@ -313,6 +313,8 @@ def decide_trade_intent(
     )
     if not (_finite_number(take_profit_price) and 0 < stop_loss_price < last_price < take_profit_price):
         return None, ["INVALID_PROTECTION_PRICES"]
+    if not policy.universe.min_price <= last_price <= policy.universe.max_price:
+        return None, ["PRICE_OUTSIDE_UNIVERSE"]
     confidence = _confidence_score(gap_pct, rvol)
     rationale_parts = [
         f"gap_pct={gap_pct}",

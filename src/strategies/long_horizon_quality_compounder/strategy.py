@@ -14,7 +14,8 @@ from src.market_data.candidate_identity import CandidateIdentity
 from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
-from src.strategies.common.intraday_replay import aware_time
+from src.strategies.common.intraday_replay import aware_time, opening_replay_window
+from .quality_signal import CompounderCandidate, compounder_signal
 from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbols
 from src.utils.time_utils import to_ny_time
 
@@ -190,6 +191,45 @@ class LongHorizonQualityCompounderStrategy(BaseStrategy):
     def process_watchlist(self, *, watchlist: List[object], snapshots: dict, session_label: str, timestamp_utc: str, mode: RunMode, session_phase: str) -> List[TradeIntent]:
         if mode != RunMode.SIM:
             return []
+        measured = [entry for entry in watchlist if isinstance(entry, CompounderCandidate)]
+        if measured:
+            now = aware_time(timestamp_utc)
+            window = opening_replay_window(now, session_label)
+            if window is None:
+                return []
+            eligible = []
+            evidence = {}
+            conflicts = set()
+            for entry in measured:
+                try:
+                    signal = compounder_signal(entry, snapshots.get(entry.symbol), window, now)
+                    if signal:
+                        cid = signal.setup_metadata['con_id']
+                        binding = (entry.issuer_cik, entry.symbol, entry.ordinary_shares_per_unit)
+                        observed = evidence.setdefault(cid, {})
+                        if observed.setdefault('binding', binding) != binding:
+                            conflicts.add(cid)
+                        for filing in entry.statements:
+                            if filing.known_at <= now:
+                                facts = tuple(sorted(filing.facts))
+                                if observed.setdefault(filing.accession, facts) != facts:
+                                    conflicts.add(cid)
+                        eligible.append(signal)
+                except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, IndexError):
+                    continue
+            previous = getattr(self, '_quality_session', '')
+            if window.target_session < previous:
+                return []
+            if window.target_session != previous:
+                self._quality_session = window.target_session
+                self._quality_seen = set()
+            accepted = []
+            for signal in sorted(eligible, key=lambda idea: idea.decision_id):
+                con_id = signal.setup_metadata['con_id']
+                if con_id not in conflicts and con_id not in self._quality_seen:
+                    self._quality_seen.add(con_id)
+                    accepted.append(signal)
+            return accepted
         research = [entry for entry in watchlist if isinstance(
             entry, (IssuerProfitabilityReplayCandidate, IssuerProfitabilityComparisonCandidate),
         )]

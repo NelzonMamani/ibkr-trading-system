@@ -106,6 +106,35 @@ def long_candidate(**changes):
     return candidate(**values)
 
 
+@pytest.mark.parametrize(("primary_mean", "family", "mean_price"), [
+    ("VWAP", "VWAP_EXTENSION_SNAPBACK", 100.0),
+    ("EMA9", "EMA_STRETCH_REVERSION", 99.0),
+    ("EMA20", "EMA_STRETCH_REVERSION", 101.0),
+])
+@pytest.mark.parametrize(("make_row", "side", "cushion"), [
+    (long_candidate, "LONG", -0.5),
+    (candidate, "SHORT", 0.5),
+])
+def test_named_snapback_uses_selected_mean_and_preserves_side(
+    primary_mean, family, mean_price, make_row, side, cushion,
+):
+    measured = facts(make_row(
+        vwap=100.0, ema9=99.0, ema20=101.0,
+        failed_breakout_down_flag=False, failed_breakout_up_flag=False,
+    ))
+    policy = MeanReversionStrategyPolicy(MeanReversionPolicyConfig(primary_mean=primary_mean))
+    result = policy.evaluate_symbol(measured, calm())
+
+    assert result.allowed and result.setup == family
+    assert result.intent.entry_type.value == "LIMIT"
+    mapped = policy_decision_to_model_intent(
+        result, facts=measured, strategy_name="MeanReversionStrategy", trader_type="QUANT",
+    )
+    assert mapped.direction == side
+    assert mapped.pattern_name == family
+    assert mapped.take_profit_price == pytest.approx(mean_price + cushion)
+
+
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 @pytest.mark.parametrize("wick_aligned", [False, True])
 def test_exhaustion_spike_setup_requires_side_aligned_wick(side, wick_aligned):
@@ -651,3 +680,21 @@ def test_p03_runner_checks_snapshot_acquisition_clock(changes, admitted, monkeyp
         mode=RunMode.SIM, session_phase="RTH_MID",
     )
     assert [intent.symbol for intent in intents] == (["MRV", "NEXT"] if admitted else ["NEXT"])
+
+
+@pytest.mark.parametrize("make_row", [candidate, long_candidate])
+def test_no_enabled_setup_families_produces_no_proposal(make_row):
+    measured = facts(make_row())
+    assert decision(measured).allowed
+    policy = MeanReversionStrategyPolicy(MeanReversionPolicyConfig(
+        enable_failed_breakout_reversion=False,
+        enable_vwap_extension_snapback=False,
+        enable_ema_stretch_reversion=False,
+        enable_exhaustion_spike_time_reversion=False,
+    ))
+
+    result = policy.evaluate_symbol(measured, calm())
+
+    assert not result.allowed
+    assert result.reason == "NO_ENABLED_SETUP_FAMILY"
+    assert result.intent is None

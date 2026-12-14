@@ -41,8 +41,36 @@ class PowerHourReplayCandidate(IntradayReplayCandidate):
 
 
 @dataclass(frozen=True)
+class PowerHourResearchCandidate(PowerHourReplayCandidate):
+    baseline_bars: int
+    method: str
+    side: str
+    benchmark_history: object | None = None
+    auction: object | None = None
+    previous_history: object | None = None
+
+
+@dataclass(frozen=True)
+class PowerHourDiscoveryCandidate(PowerHourReplayCandidate):
+    baseline_bars: int
+    benchmark_history: object | None = None
+    auction: object | None = None
+    previous_history: object | None = None
+
+
+@dataclass(frozen=True)
 class PowerHourRangeExpansionReplayCandidate(PowerHourReplayCandidate):
     """An explicit SIM input for a late expansion out of a completed rectangle."""
+
+
+@dataclass(frozen=True)
+class PowerHourExpansionReplayCandidate(PowerHourReplayCandidate):
+    """Late acceleration through the final five-minute range before power hour."""
+
+
+@dataclass(frozen=True)
+class PowerHourKeyLevelReplayCandidate(PowerHourReplayCandidate):
+    """A late reclaim and break of the first five regular-session bars' high."""
 
 
 class PowerHourStrategy(BaseStrategy):
@@ -114,11 +142,26 @@ class PowerHourStrategy(BaseStrategy):
         if self._replay_session != window.target_session:
             self._replay_session = window.target_session
             self._replay_entries.clear()
-        intents = []
+        by_contract = {}
         for replay in candidates:
-            intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window, entry_expires_at)
+            if replay.candidate.con_id in self._replay_entries:
+                continue
+            snapshot = snapshots.get(replay.symbol)
+            if isinstance(replay, (PowerHourResearchCandidate, PowerHourDiscoveryCandidate)):
+                from .research_entry import measured_entry
+                intent = measured_entry(self, replay, snapshot, assessed_at, window, entry_expires_at,
+                                        discover=isinstance(replay, PowerHourDiscoveryCandidate))
+            else:
+                intent = self._replay_entry(replay, snapshot, assessed_at, window, entry_expires_at)
             if intent is not None:
-                intents.append(intent)
+                by_contract.setdefault(replay.candidate.con_id, []).append(intent)
+        intents = []
+        for contract, choices in by_contract.items():
+            first = choices[0]
+            if any(other != first for other in choices[1:]):
+                continue
+            self._replay_entries.add(contract)
+            intents.append(first)
         return intents
 
     def _replay_entry(
@@ -163,6 +206,35 @@ class PowerHourStrategy(BaseStrategy):
                 "baseline_mean_range": baseline_range,
                 "trigger_bar_range": current.range,
             }
+        elif isinstance(replay, (PowerHourExpansionReplayCandidate, PowerHourKeyLevelReplayCandidate)):
+            # Both levels are fixed before the final hour starts, including on early closes.
+            expansion = isinstance(replay, PowerHourExpansionReplayCandidate)
+            late_start = window.current_close - timedelta(hours=1)
+            pre_hour = [bar for bar in bars if bar.timestamp < late_start]
+            reference = pre_hour[-5:] if expansion else bars[:5]
+            if len(reference) != 5:
+                return None
+            high, stop = max(bar.high for bar in reference), previous.low
+            recent = bars[-6:-1]
+            mean_volume = sum(bar.volume for bar in recent) / len(recent)
+            if (previous.close > high or current.open > high or current.close <= high
+                    or current.close <= current.open or not 0 < mean_volume < current.volume):
+                return None
+            family = "SF_POWER_HOUR_EXPANSION" if expansion else "SF_KEY_LEVEL_BREAK"
+            measured = detect_setup_family(
+                family, SetupContext(candles=[current], indicators={
+                    "key_level": high, "avg_range": average_range(recent),
+                }),
+            )
+            if not measured.detected:
+                return None
+            trigger_id, confidence = "XL_RANGE_BREAK", measured.confidence
+            name = "Power Hour Expansion" if expansion else "Opening High Key Level Break"
+            setup_metadata = {
+                "reference_high": high, "reference_started_at_utc": reference[0].timestamp.isoformat(),
+                "reference_last_bar_at_utc": reference[-1].timestamp.isoformat(),
+                "prior_mean_volume": mean_volume,
+            }
         else:
             family, trigger_id, name, confidence = "SF_HIGH_OF_DAY_BREAK", "XL_HOD_BREAK", "High of Day Break", 0.70
             levels = LevelEngine().compute_levels(row.symbol, bars[:-1], {"session": "RTH"}, {})
@@ -188,7 +260,6 @@ class PowerHourStrategy(BaseStrategy):
         target = snapshot.ask + replay.target_r * (snapshot.ask - stop)
         if not isfinite(target) or target <= snapshot.ask:
             return None
-        self._replay_entries.add(row.con_id)
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=confidence,
             rationale=f"Measured SIM Power Hour {name.lower()}. Target and holding time are replay hypotheses.",
@@ -210,11 +281,16 @@ class PowerHourStrategy(BaseStrategy):
                            filled_at: datetime) -> str | None:
         if intent.strategy_name != self.name:
             return None
+        if intent.setup_metadata.get("power_hour_method"):
+            from .research_entry import measured_exit
+            return measured_exit(intent, bar, assessed_at, filled_at)
         setup = (intent.setup_family_id, intent.trigger_id)
         if setup == ("SF_HIGH_OF_DAY_BREAK", "XL_HOD_BREAK"):
             level_key, stop_reason, failure_reason = "session_high", "REPLAY_HOD_STRUCTURE_STOP", "REPLAY_HOD_FAILURE"
         elif setup == ("SF_RANGE_EXPANSION", "XL_RANGE_BREAK"):
             level_key, stop_reason, failure_reason = "range_high", "REPLAY_RANGE_LOW_STOP", "REPLAY_RANGE_EXPANSION_FAILED"
+        elif setup in {("SF_POWER_HOUR_EXPANSION", "XL_RANGE_BREAK"), ("SF_KEY_LEVEL_BREAK", "XL_RANGE_BREAK")}:
+            level_key, stop_reason, failure_reason = "reference_high", "REPLAY_LEVEL_STOP", "REPLAY_LEVEL_FAILURE"
         else:
             return None
         return long_replay_exit_reason(

@@ -271,3 +271,48 @@ def test_earnings_gap_base_requires_an_unfilled_gap_and_confirmed_base(earnings_
 def test_earnings_gap_base_is_sim_only(earnings_gap_base, mode):
     candidate, quote, now = earnings_gap_base
     assert not _process(StrategyRunner(), candidate, quote, now, mode=mode)
+
+
+@pytest.mark.parametrize(("fixture", "variant", "family", "trigger"), [
+    ("earnings_opening", "opening", "SF_OPENING_RANGE_BREAKOUT", "XL_ORB_BREAK"),
+    ("earnings_gap_base", "continuation", "SF_EVENT_CONTINUATION", "XL_RANGE_BREAK"),
+    ("earnings_gap_base", "expansion", "SF_RANGE_EXPANSION", "XL_RANGE_BREAK"),
+])
+def test_named_earnings_families_require_structure_and_protect_partial_fill(request, fixture, variant, family, trigger):
+    from src.strategies.event_earnings_reaction.strategy import (
+        EarningsContinuationReplayCandidate, EarningsOpeningBreakReplayCandidate,
+        EarningsRangeExpansionReplayCandidate,
+    )
+    row, quote, now = request.getfixturevalue(fixture)
+    kinds = {"opening": EarningsOpeningBreakReplayCandidate, "continuation": EarningsContinuationReplayCandidate,
+             "expansion": EarningsRangeExpansionReplayCandidate}
+    bars = list(row.history.bars)
+    if variant == "expansion":
+        bars[-1] = replace(bars[-1], high=10.72, close=10.68)
+        quote = replace(quote, last=10.68, bid=10.67, ask=10.69)
+    replay = kinds[variant](row.candidate, replace(row.history, bars=tuple(bars)), row.target_r,
+                            row.maximum_hold, row.release)
+    runner = StrategyRunner()
+    if variant == "opening":
+        bars[4] = replace(bars[4], close=10.18)
+    elif variant == "continuation":
+        bars[5] = replace(bars[5], close=10.29)
+    else:
+        bars[-1] = row.history.bars[-1]
+    rejected = replace(replay, history=replace(row.history, bars=tuple(bars)))
+    assert not _process(StrategyRunner(), rejected, quote, now)
+    assert not _process(runner, replace(replay, release=replace(row.release, consensus_observed_at=now)), quote, now)
+    for mode in (RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE):
+        assert not _process(runner, replay, quote, now, mode=mode)
+    intent, = _process(runner, replay, quote, now)
+    assert (intent.setup_family_id, intent.trigger_id) == (family, trigger)
+    assert not _process(runner, replay, quote, now)
+    entry = SimMarketCycle(now, "RTH", "RTH_OPEN", (replay,), {quote.symbol: quote}, {intent.decision_id: 2})
+    target = intent.take_profit_price
+    bar = Candle(quote.ask, target + 0.02, quote.bid, target, 1400, now + timedelta(minutes=1))
+    exit_cycle = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN",
+                                exit_bars={intent.decision_id: SimReplayExitBar(row.candidate.con_id, bar)})
+    trade, = ReplayEngine().replay_market_cycles(strategy_key=STRATEGY_KEY, cycles=(entry, exit_cycle),
+                                                  requested_quantity=4)
+    assert trade.entry_filled == trade.initial_protection == 2
+    assert trade.state == PositionState.CLOSED and trade.exit_reason == "REPLAY_TARGET"
