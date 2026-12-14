@@ -14,6 +14,8 @@ from .quality_replay import QualityPosition, open_quality, review_quality
 def _restore_position(values):
     for key in ('entered_at', 'last_quote_at', 'last_decision'):
         values[key] = datetime.fromisoformat(values[key])
+    if values.get('last_assessed_at') is not None:
+        values['last_assessed_at'] = datetime.fromisoformat(values['last_assessed_at'])
     return QualityPosition(**values)
 
 

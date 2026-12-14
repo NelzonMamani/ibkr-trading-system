@@ -50,3 +50,9 @@ def test_exit_causes(bid,stamp,invalidate,reason):
                                     dict(intent=replace(intent(),synthetic=False))])
 def test_entry_blockers(changes):
     assert enter(**changes) is None
+
+
+def test_delayed_observation_cannot_be_followed_by_a_backdated_stop():
+    seen = manage_seasonal(enter(), quote(T+S), as_of=T+3*S)
+    assert manage_seasonal(seen, quote(T+2*S,98,99), as_of=T+2*S) == seen
+    assert manage_seasonal(seen, quote(T+4*S,98,99), as_of=T+4*S).shares == 0

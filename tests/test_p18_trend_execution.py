@@ -84,3 +84,9 @@ def test_future_or_missing_signal_cannot_pyramid():
     for signal in (None, T+2*S):
         result = manage_trend(p,q(1,104,104.1),as_of=T+S,add=True,signal_at=signal)
         assert result.units_entered == 1 and result.cash == p.cash
+
+
+def test_delayed_observation_cannot_be_followed_by_a_backdated_stop():
+    seen = manage_trend(enter(), q(1), as_of=T+3*S)
+    assert manage_trend(seen, q(2,97,98), as_of=T+2*S) == seen
+    assert manage_trend(seen, q(4,97,98), as_of=T+4*S).shares == 0

@@ -160,7 +160,11 @@ class ChildBudget:
             row = db.execute("SELECT c.contract,c.symbol,c.fee,c.last_at,l.open_qty,l.basis FROM p20_child c "
                              "JOIN p20_lots l USING(decision) WHERE c.decision=? AND c.sleeve=?",
                              (decision,self.sleeve)).fetchone()
-            if (not row or shares>row[4] or not fresh_replay_quote(quote,as_of,row[1],row[0])
+            # A recall may disable new entries, but owned lots still need exits.
+            # Do not let a new sale rewrite an already reconciled sleeve mark.
+            mark = db.execute("SELECT stamp FROM p20_capacity WHERE sleeve=?", (self.sleeve,)).fetchone()
+            if (not mark or as_of < datetime.fromisoformat(mark[0])
+                    or not row or shares>row[4] or not fresh_replay_quote(quote,as_of,row[1],row[0])
                     or aware_time(quote.market_timestamp_utc)<datetime.fromisoformat(row[3])
                     or quote.bid <= row[2]):
                 raise ValueError('unknown, stale or oversized sale')

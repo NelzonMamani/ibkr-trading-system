@@ -23,6 +23,7 @@ class SeasonalPosition:
     fee_per_share: float
     net_realized: float
     exit_reason: str | None = None
+    last_assessed_at: datetime | None = None
 
 
 def open_seasonal(intent, quote, *, cash, max_risk, fee_per_share, as_of):
@@ -46,7 +47,7 @@ def open_seasonal(intent, quote, *, cash, max_risk, fee_per_share, as_of):
         return None
     return SeasonalPosition(quote.con_id, quote.symbol, as_of, as_of, end, quote.ask,
                             intent.stop_loss_price, intent.take_profit_price, count, count,
-                            fee_per_share, -count*fee_per_share)
+                            fee_per_share, -count*fee_per_share, last_assessed_at=as_of)
 
 
 def manage_seasonal(position, quote, *, as_of, invalidated=False):
@@ -62,7 +63,7 @@ def manage_seasonal(position, quote, *, as_of, invalidated=False):
     if not _known_quote(quote, as_of, position.symbol, position.con_id):
         return position
     stamp = aware_time(quote.market_timestamp_utc)
-    if stamp <= position.last_observation:
+    if stamp <= position.last_observation or (position.last_assessed_at and as_of < position.last_assessed_at):
         return position
     reason = position.exit_reason
     if reason is None:
@@ -75,5 +76,5 @@ def manage_seasonal(position, quote, *, as_of, invalidated=False):
         elif quote.bid >= position.target:
             reason = "TARGET"
     qty = min(position.shares, _depth(quote.bid_size)) if reason else 0
-    return replace(position, last_observation=stamp, exit_reason=reason, shares=position.shares-qty,
+    return replace(position, last_observation=stamp, last_assessed_at=as_of, exit_reason=reason, shares=position.shares-qty,
                    net_realized=position.net_realized + qty*(quote.bid-position.entry_price-position.fee_per_share))

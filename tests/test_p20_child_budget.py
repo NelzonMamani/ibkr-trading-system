@@ -65,6 +65,10 @@ def test_owned_liquidation_cannot_recall_before_settlement(compounder,tmp_path):
             snapshots={candidate.symbol:q},mode=RunMode.SIM,session_label='RTH',session_phase='RTH_OPEN',
             timestamp_utc=now.isoformat(),sleeve_budget=budget)
     assert budget.update(idea.decision_id,'buy',as_of=now,quote=q)==3
+    mark_at=now+timedelta(microseconds=1)
+    persist_rebalance(path,'marked',initial,{'P19':.2},[SleeveMark('P19',200,200,mark_at,'P19')],as_of=mark_at)
+    with pytest.raises(ValueError):
+        budget.close(idea.decision_id,'retroactive',shares=3,quote=q,as_of=now,settles_at=now+timedelta(days=1))
     sold=now+timedelta(seconds=1)
     sell=replace(q,bid=19.,ask=19.02,asof_utc=sold,market_timestamp_utc=sold)
     due=sold+timedelta(days=1)

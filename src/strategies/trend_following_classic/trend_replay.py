@@ -34,6 +34,7 @@ class TrendPosition:
     net_realized: float
     method: str | None = None
     exit_reason: str | None = None
+    last_assessed_at: datetime | None = None
 
 
 def open_trend(intent, quote, *, cash, max_risk, fee_per_share, as_of, atr=None, max_units=1):
@@ -61,7 +62,7 @@ def open_trend(intent, quote, *, cash, max_risk, fee_per_share, as_of, atr=None,
     spent = quantity * (quote.ask + fee_per_share)
     return TrendPosition(quote.symbol, quote.con_id, aware_time(quote.market_timestamp_utc), aware_time(quote.market_timestamp_utc),
                          cash, cash-spent, max_risk, fee_per_share, atr, intent.stop_loss_price,
-                         quantity, max_units, 1, quote.ask, quantity, quote.ask, -quantity*fee_per_share, data.get("method"))
+                         quantity, max_units, 1, quote.ask, quantity, quote.ask, -quantity*fee_per_share, data.get("method"), last_assessed_at=as_of)
 
 
 def manage_trend(position, quote, *, as_of, trail_stop=None, trend_exit=False, add=False, signal_at=None):
@@ -75,14 +76,14 @@ def manage_trend(position, quote, *, as_of, trail_stop=None, trend_exit=False, a
     if not position.shares or not fresh_replay_quote(quote, as_of, position.symbol, position.con_id):
         return position
     stamp = aware_time(quote.market_timestamp_utc)
-    if stamp <= position.last_quote_at:
+    if stamp <= position.last_quote_at or (position.last_assessed_at and as_of < position.last_assessed_at):
         return position
     signal_at = aware_time(signal_at)
     actionable = signal_at is not None and position.entered_at <= signal_at <= stamp
     stop = position.stop
     if actionable and positive_number(trail_stop):
         stop = max(stop, trail_stop)
-    updated = replace(position, last_quote_at=stamp, stop=stop)
+    updated = replace(position, last_quote_at=stamp, last_assessed_at=as_of, stop=stop)
     reason = position.exit_reason
     if reason is None:
         if quote.bid <= stop:
