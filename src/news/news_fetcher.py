@@ -244,7 +244,7 @@ def company_aliases_for_symbol(symbol: str, metadata: Any = None, *, include_leg
         # Recognized broker display decorations only. No arbitrary trailing
         # letters, countries, or words are removed from issuer identities.
         name = re.sub(r"\b(LTD|LIMITED)/BVI(?:-[AB])?$", r"\1", name, flags=re.I)
-        name = re.sub(r"\b(INC|INCORPORATED|CORP|CORPORATION|LTD|LIMITED|PLC)-[AB]$",
+        name = re.sub(r"\b(INC|INCORPORATED|CORP|CORPORATION|LTD|LIMITED|PLC) *- *[AB]$",
                       r"\1", name, flags=re.I)
         words = _normalized_words(name)
         alias = _company_alias_from_words(words, normalized_symbol)
