@@ -185,6 +185,14 @@ class VwapReclaimStrategy(BaseStrategy):
                            filled_at: datetime) -> str | None:
         if intent.strategy_name != self.name or intent.trigger_id != "XL_VWAP_RECLAIM":
             return None
+        # A simulated fill cannot precede the completed reclaim, hold or retest.
+        metadata = intent.setup_metadata
+        if not isinstance(metadata, dict):
+            return None
+        trigger_end = aware_time(metadata.get("trigger_completed_at_utc"))
+        fill = aware_time(filled_at)
+        if trigger_end is None or fill is None or fill < trigger_end:
+            return None
         stop_reason = "REPLAY_RETEST_LOW_STOP" if intent.pattern_name == "VWAP Reclaim Retest" else "REPLAY_SWEEP_LOW_STOP"
         return long_replay_exit_reason(
             intent, bar=bar, assessed_at=assessed_at, filled_at=filled_at,
