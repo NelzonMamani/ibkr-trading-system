@@ -8,6 +8,7 @@ import stat
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from math import isfinite
 from pathlib import Path
 from threading import Lock
 
@@ -341,10 +342,19 @@ class PaperRelease:
         return positions
 
     def authorize(self, request, client, contract, order, now, engine):
+        # The supervised long entry is limit-only. A truthy stop may still
+        # be unrepresentable or already crossed at this entry price.
+        stop = getattr(request, "stop_loss_price", None)
+        limit = getattr(request, "limit_price", None)
+        try:
+            protected = (all(type(v) in (int, float) and isfinite(v) for v in (stop, limit))
+                         and 0 < stop < limit)
+        except OverflowError:
+            protected = False
         if (request.setup_family_id != "ABCD" or request.relationship_context
                 or request.quantity != 1 or order.totalQuantity != 1 or order.action != "BUY"
                 or order.account != self.expected_account or contract.secType != "STK"
-                or not request.stop_loss_price or request.take_profit_price is not None):
+                or not protected or request.take_profit_price is not None):
             raise RuntimeError("PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE")
         positions = self.check_start(client, engine, now, final_entry=True)
         orders_observed_at = self._account_orders_observed_at

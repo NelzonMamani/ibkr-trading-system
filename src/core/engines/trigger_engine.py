@@ -7,6 +7,7 @@ from math import isfinite
 from datetime import datetime
 
 from src.setup_engine.registry import CANONICAL_SETUP_REGISTRY, SetupImplementationStatus
+from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 from src.strategies.common.triggers.trigger_registry import resolve_trigger_evaluator
 
 
@@ -289,6 +290,12 @@ class TriggerEngine:
                     return False, "gap_go_reference_kind_mismatch", ["BLOCKED"], None
                 if metadata.get("trigger_reference_level") != trigger_price_reference:
                     return False, "gap_go_reference_mismatch", ["BLOCKED"], None
+                if trigger_type == "BREAK_AND_HOLD":
+                    # The prior close must be the immediate predecessor, not
+                    # a stale candle or another partial sample of this bar.
+                    rejection = execution_cross_candle_rejection(execution_bars[-2:], stream, canonical=True)
+                    if rejection:
+                        return False, "gap_go_" + rejection.lower(), ["BLOCKED"], None
                 last_close = self._safe_float(self._read(execution_bars[-1], "close"))
                 last_high = self._safe_float(self._read(execution_bars[-1], "high"))
                 prev_close = self._safe_float(self._read(execution_bars[-2], "close")) if len(execution_bars) > 1 else None

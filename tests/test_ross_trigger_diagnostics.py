@@ -398,7 +398,7 @@ def test_tradeable_entry_gate_passes_clean_candidate(capsys) -> None:
     assert "[TRADEABLE][PASS] symbol=TEST" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("family", ["THREE_BAR_PULLBACK", "SECOND_PULLBACK"])
+@pytest.mark.parametrize("family", ["THREE_BAR_PULLBACK", "SECOND_PULLBACK", "RANGE_BREAK", "ASCENDING_TRIANGLE", "PENNANT"])
 @pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE])
 @pytest.mark.parametrize("confidence,blocked", [
     (0.0, True),
@@ -448,6 +448,28 @@ def test_tradeable_entry_rejects_invalid_confidence(mode, confidence, threshold,
         symbol="TEST", mode=mode, setup_family="THREE_BAR_PULLBACK",
         pattern_confidence=confidence, entry_price=10.03,
         input_summary=SimpleNamespace(last_price=10.03, spread=0.02, rvol=2.5, pct_change=8.0),
+        selected_trigger={"trigger_price_reference": 10.0}, levels={},
+    )
+    assert assessment["tradeable"] is False
+    assert assessment["blocking_reasons"] == [reason]
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE])
+@pytest.mark.parametrize("field,bad,reason", [
+    ("rvol", math.nan, "MOMENTUM_CONTEXT_INVALID"),
+    ("pct_change", math.inf, "MOMENTUM_CONTEXT_INVALID"),
+    ("rvol", True, "MOMENTUM_CONTEXT_INVALID"),
+    ("pct_change", 10**400, "MOMENTUM_CONTEXT_INVALID"),
+    ("spread", math.nan, "SPREAD_UNAVAILABLE"),
+    ("spread", -0.01, "SPREAD_UNAVAILABLE"),
+    ("last_price", math.inf, "SPREAD_UNAVAILABLE"),
+])
+def test_orderable_confidence_cannot_override_invalid_context(mode, field, bad, reason):
+    summary = SimpleNamespace(last_price=10.03, spread=0.02, rvol=2.5, pct_change=8.0)
+    setattr(summary, field, bad)
+    assessment = RossMomentumStrategyV1().evaluate_tradeable_entry(
+        symbol="TEST", mode=mode, setup_family="HOD_BREAK",
+        pattern_confidence=0.9, entry_price=10.03, input_summary=summary,
         selected_trigger={"trigger_price_reference": 10.0}, levels={},
     )
     assert assessment["tradeable"] is False

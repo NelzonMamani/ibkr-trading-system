@@ -338,3 +338,59 @@ def test_missing_timestamp_with_runtime_clock_remains_rejected():
     result=GapGoPattern().evaluate(replace(data,candles=bars))
     assert not result.detected
     assert result.rejection_reason == "GAP_GO_INVALID_CANDLE_TIMESTAMPS"
+
+
+@pytest.mark.parametrize("separation", [1, 9, 10, 11, 20, 60])
+def test_gap_go_hold_requires_adjacent_witnesses_but_allows_intrabar_execution(separation):
+    data = source("BREAK_AND_HOLD")
+    clock = data.observed_at_utc
+    setup = bridge(synthetic_complete(GapGoPattern().evaluate(data)))[0]
+    setup["execution_stream"] = {"observed_at_utc": clock.isoformat(),
+                                 "execution_trigger_timeframe": "10s", "stream_provenance": "PRESENT"}
+    current = replace(data.candles[-1], timestamp=clock-timedelta(seconds=1))
+    previous = replace(current, timestamp=current.timestamp-timedelta(seconds=separation))
+    out, = TriggerEngine().evaluate_triggers(symbol="GAPX", candles=[previous, current],
+        setups=[setup], levels={}, structure={})
+    assert out["trigger_event_emitted"] is (separation == 10)
+    if separation != 10:
+        assert out["trigger_state"] == "BLOCKED"
+        assert out["trigger_reason"] == "gap_go_execution_cross_history_missing"
+
+
+@pytest.mark.parametrize("field,alias", [
+    ("premarket_high", "PREMARKET_HIGH"), ("hod", "HOD"), ("prior_close", "PRIOR_CLOSE"),
+])
+@pytest.mark.parametrize("invalid", [True, False, 0, "bad", 10**400])
+def test_gap_go_rejects_malformed_supplied_reference_even_with_valid_alias(field, alias, invalid):
+    data = source()
+    levels = replace(data.levels, **{field: invalid}, key_levels={alias: getattr(data.levels, field)})
+    result = GapGoPattern().evaluate(replace(data, levels=levels))
+    assert not result.detected and result.rejection_reason == "GAP_GO_INVALID_LEVEL_CONTEXT"
+
+
+@pytest.mark.parametrize("field,invalid", [
+    ("rvol", True), ("spread", False), ("float_millions", True),
+    ("float_millions", "bad"), ("rvol", 10**400),
+])
+def test_gap_go_rejects_malformed_supplied_liquidity(field, invalid):
+    data = source()
+    liquidity = replace(data.liquidity_context, **{field: invalid})
+    result = GapGoPattern().evaluate(replace(data, liquidity_context=liquidity))
+    assert not result.detected and result.rejection_reason == "GAP_GO_INVALID_LIQUIDITY_CONTEXT"
+
+
+@pytest.mark.parametrize("bad", [False, 0, "invalid", 10**400])
+def test_invalid_opening_reference_cannot_fall_back_to_generic_range(bad):
+    data = source("BREAK_AND_HOLD")
+    levels = replace(data.levels, key_levels={"OPENING_RANGE_HIGH": bad, "BREAKOUT_RANGE_UPPER": 5.8})
+    result = GapGoPattern().evaluate(replace(data, levels=levels))
+    assert not result.detected and result.rejection_reason == "GAP_GO_INVALID_LEVEL_CONTEXT"
+
+
+def test_gap_go_absent_reference_can_still_use_alias_without_granting_entry():
+    data = source()
+    levels = replace(data.levels, premarket_high=None, key_levels={"PREMARKET_HIGH": 5.7})
+    result = GapGoPattern().evaluate(replace(data, levels=levels))
+    assert result.detected and result.trigger_type == "PMH_BREAK" and result.trigger_level == 5.7
+    assert validate_entry_contract(result) == (False, "gap_go_structural_stop_authority_missing")
+    assert bridge(result) == []

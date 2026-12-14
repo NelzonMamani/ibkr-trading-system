@@ -136,7 +136,14 @@ def _require_state_files(state):
         page_size = 65536
     if (len(header) != 100 or not header.startswith(b"SQLite format 3\x00")
             or not 512 <= page_size <= 65536 or page_size & (page_size - 1) or size < page_size
+            or size % page_size or header[21:24] != bytes((64, 32, 32))
             or header[18] not in {1, 2} or header[19] not in {1, 2}):
+        raise _ReleaseInputError(database_error)
+    # SQLite's in-header page count is authoritative only when nonzero
+    # and version-valid-for matches the file change counter. Do not infer
+    # a missing main-file page from a newer WAL or an obsolete header.
+    pages = int.from_bytes(header[28:32], "big")
+    if pages and header[24:28] == header[92:96] and pages > size // page_size:
         raise _ReleaseInputError(database_error)
 
     order_id_error = "PAPER_RELEASE_ORDER_ID_STATE_INVALID"

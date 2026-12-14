@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from src.strategies.ross_momentum.certification.e2e_harness import (
     build_pr6_positive_cases,
     run_ross_e2e_case,
@@ -164,3 +165,18 @@ def test_pr1030_pr6_positive_cases_have_exit_management_evidence() -> None:
         assert result.exit_evidence["stop_model"]
         assert result.exit_evidence["target_model"]
         assert result.exit_evidence["exit_signal_capture"] == "available_without_live_order"
+
+
+@pytest.mark.parametrize("target,projection", [
+    (True, None), ({"target": "unknown"}, None), (123, None),
+    (None, float("nan")), (None, float("inf")), (None, True), (None, -1),
+    (None, 10.50), (None, 10.49),
+])
+def test_unusable_target_cannot_authorize_long_entry(monkeypatch, target, projection):
+    setup = _entry_setup(pattern_name="ABCD", setup_id="P_ABCD", setup_family_id="ABCD",
+                         target_suggestion=target, d_projection=projection)
+    assert not _build_intents(monkeypatch, setup)
+
+
+def test_other_family_cannot_inherit_abcd_projection(monkeypatch):
+    assert not _build_intents(monkeypatch, _entry_setup(target_suggestion=None, d_projection=11.42))
