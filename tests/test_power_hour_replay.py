@@ -349,3 +349,39 @@ def test_power_hour_pending_boundary_fill_can_close_on_the_last_owned_bar(measur
     assert closed.state == PositionState.CLOSED and closed.remaining == closed.working_protection == 0
     assert closed.entry_filled == closed.initial_protection == closed.expired_entry_quantity == 2
     assert closed.exit_reason == "REPLAY_SESSION_CLOSE" and closed.exit_filled_at == close
+
+
+@pytest.mark.parametrize("expansion", [True, False])
+@pytest.mark.parametrize("early_close", [True, False])
+def test_distinct_late_reference_breaks(measured_opening, monkeypatch, expansion, early_close):
+    from src.strategies.power_hour.strategy import PowerHourExpansionReplayCandidate, PowerHourKeyLevelReplayCandidate
+
+    base, quote, now, close = _range_expansion(measured_opening, monkeypatch, early_close=early_close)
+    bars = list(base.history.bars)
+    bars[0] = replace(bars[0], high=10.35)
+    bars[20] = replace(bars[20], high=11.00)
+    candidate = PowerHourExpansionReplayCandidate if expansion else PowerHourKeyLevelReplayCandidate
+    entry = candidate(base.candidate, replace(base.history, bars=tuple(bars)), base.target_r, base.maximum_hold)
+    runner = StrategyRunner()
+    intent, = _run(runner, entry, quote, now)
+    family = "SF_POWER_HOUR_EXPANSION" if expansion else "SF_KEY_LEVEL_BREAK"
+    assert (intent.setup_family_id, intent.trigger_id) == (family, "XL_RANGE_BREAK")
+    assert intent.setup_metadata["reference_high"] == (10.30 if expansion else 10.35)
+    assert not _run(runner, entry, quote, now)
+    for mode in (RunMode.PAPER, RunMode.LIVE, RunMode.READ_ONLY):
+        assert not _run(StrategyRunner(), entry, quote, now, mode=mode)
+    enter = SimMarketCycle(now, "RTH", "RTH_LATE", (entry,), {entry.symbol: quote}, {intent.decision_id: 2})
+    exit_at = close - timedelta(minutes=1) if early_close else now + timedelta(minutes=1)
+    exit_bar = Candle(10.38, 10.41, 10.25, 10.36 if early_close else 10.29, 1300, exit_at)
+    exit_cycle = SimMarketCycle(exit_at + timedelta(minutes=1), "RTH", "RTH_LATE",
+        exit_bars={intent.decision_id: SimReplayExitBar(base.candidate.con_id, exit_bar)})
+    trade, = ReplayEngine().replay_market_cycles(strategy_key="power_hour", cycles=[enter, exit_cycle],
+                                                requested_quantity=4)
+    assert trade.initial_protection == trade.entry_filled == 2
+    assert trade.state == PositionState.CLOSED and trade.remaining == 0
+    assert trade.exit_reason == ("REPLAY_SESSION_CLOSE" if early_close else "REPLAY_LEVEL_FAILURE")
+
+    for fault in ({"volume": 1000}, {"close": 10.30}, {"low": 10.10}):
+        fault_bars = (*bars[:-1], replace(bars[-1], **fault))
+        broken = replace(entry, history=replace(entry.history, bars=fault_bars))
+        assert not _run(StrategyRunner(), broken, quote, now)

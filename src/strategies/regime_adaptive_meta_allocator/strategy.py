@@ -14,6 +14,8 @@ from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.intraday_replay import aware_time
 from src.utils.time_utils import to_ny_time
+from src.strategies.common.intraday_replay import covered_regular_session_window
+from .meta_policy import MetaRequest, evaluate_meta
 
 if TYPE_CHECKING:
     from src.core.sim_market_replay import SimReplayTrade
@@ -83,6 +85,8 @@ class RegimeAdaptiveMetaAllocatorStrategy(BaseStrategy):
     name = "RegimeAdaptiveMetaAllocatorStrategy"
     trader_type = "META"
 
+    last_allocation = None
+
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
         return []
 
@@ -93,8 +97,23 @@ class RegimeAdaptiveMetaAllocatorStrategy(BaseStrategy):
         self, *, watchlist: List[object], snapshots: dict, session_label: str,
         timestamp_utc: str, mode: RunMode, session_phase: str,
     ) -> List[TradeIntent]:
+        self.last_allocation = None
         assessed = aware_time(timestamp_utc)
         if mode == RunMode.SIM and assessed is not None:
+            requests = [r for r in watchlist if isinstance(r, MetaRequest)]
+            if requests:
+                if (len(watchlist) != 1 or session_label.upper() not in ("RTH", "REG", "RTH_OPEN", "RTH_MID", "RTH_LATE")
+                        or covered_regular_session_window(assessed) is None):
+                    return []
+                try:
+                    self.last_allocation = evaluate_meta(requests[0], assessed)
+                except (ValueError, TypeError, AttributeError, ArithmeticError):
+                    self.last_allocation = None
+                if self.last_allocation is not None:
+                    print(f"[META_ALLOCATOR][SIM_BUDGET] family={self.last_allocation.family} "
+                          f"method={self.last_allocation.method} weights={self.last_allocation.weights} "
+                          f"cash_weight={self.last_allocation.cash_weight}")
+                return []
             cohorts = [entry for entry in watchlist if isinstance(entry, SimSettlementCohort)]
             if len(cohorts) == 1:
                 for result in measure_sim_sleeve_settlements(cohorts[0], assessed_at=assessed):

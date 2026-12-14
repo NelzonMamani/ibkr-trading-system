@@ -246,6 +246,7 @@ class StrategyRunner:
                 "regime_adaptive_meta_allocator",
             ),
         ]
+        self.last_meta_allocation = None
         self.strategies = []
         self.event_collector = event_collector
         self.last_watchlist_symbols: List[str] = []
@@ -316,7 +317,11 @@ class StrategyRunner:
         execution_allowed: bool | None = None,
         execution_ready: bool | None = None,
         prep_only: bool | None = None,
+        sleeve_budget=None,
     ) -> List[TradeIntent]:
+        self.last_meta_allocation = None
+        if sleeve_budget is not None and str(getattr(mode, "value", mode)).upper() != "SIM":
+            raise ValueError("child allocation journal requires SIM mode")
         strategies = list(self.strategies)
         session_norm = canonical_session_label(session_label or "")
         print("[STRATEGY_RUNNER] START")
@@ -481,6 +486,8 @@ class StrategyRunner:
                         session_phase=session_phase,
                     )
                 )
+                if strategy.name == "RegimeAdaptiveMetaAllocatorStrategy":
+                    self.last_meta_allocation = getattr(strategy, "last_allocation", None)
                 continue
             print(
                 "[STRATEGY][PROCESS] "
@@ -585,6 +592,13 @@ class StrategyRunner:
 
         if len(watchlist) > 0 and force_execution_window and len(results) == 0:
             print("[CRITICAL][SYSTEM_FAILURE] NO INTENTS AFTER FORCE")
+        if sleeve_budget is not None:
+            from src.strategies.common.intraday_replay import aware_time
+            from src.strategies.regime_adaptive_meta_allocator.child_budget import ChildBudget
+            if not isinstance(sleeve_budget, ChildBudget):
+                raise ValueError("invalid SIM sleeve budget")
+            return [funded for intent in results if (funded := sleeve_budget.admit(
+                strategy_key,intent,snapshots.get(intent.symbol),aware_time(timestamp_utc))) is not None]
         return results
 
     @staticmethod

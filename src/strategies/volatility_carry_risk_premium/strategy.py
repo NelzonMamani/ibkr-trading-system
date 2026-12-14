@@ -10,11 +10,14 @@ from src.models.data_models import PatternResult, TradeIntent
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.watchlist_measurement import finite_measurement
+from .research import assess_options
 
 
 class VolatilityCarryRiskPremiumStrategy(BaseStrategy):
     name = "VolatilityCarryRiskPremiumStrategy"
     trader_type = "VOLATILITY"
+
+    assess_options_offline = staticmethod(assess_options)
 
     def evaluate(self, pattern_results: List[PatternResult]) -> List[TradeIntent]:
         return []

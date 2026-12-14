@@ -10,6 +10,7 @@ from typing import List
 
 from src.config.runtime_config import RunMode
 from src.core.engines.trigger_engine import TriggerEngine
+from src.ibkr.market_data_client import HistoricalDataResult
 from src.models.data_models import PatternResult, TradeIntent
 from src.setup_engine.setup_families.bull_flag import BullFlagPattern
 from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
@@ -22,6 +23,8 @@ from src.strategies.common.foundation_detectors import SetupContext, detect_setu
 from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate,
     aware_time,
+    bound_adjusted_replay_daily_history,
+    covered_replay_close_sessions,
     confirmed_flag_break,
     confirmed_rectangle_break,
     contiguous_regular_bars,
@@ -34,6 +37,9 @@ from src.strategies.common.intraday_replay import (
 from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbol
 from src.strategies.common.watchlist_measurement import finite_measurement
 from src.strategies.ross_momentum.strategy_policy import RangeMeasurementSpec
+from src.strategies.volatility_contraction_breakout.weekly_base import WEEKLY_VARIANTS, weekly_levels
+from src.strategies.volatility_contraction_breakout.shape_replay import measure_shape
+from src.strategies.volatility_contraction_breakout.bands import measure_squeeze
 from src.strategies.volatility_contraction_breakout.strategy_policy_v2 import POLICY_V2
 
 
@@ -49,8 +55,31 @@ class VolatilityContractionReplayCandidate(IntradayReplayCandidate):
 
 
 @dataclass(frozen=True)
+class VolatilityShapeReplayCandidate(VolatilityContractionReplayCandidate):
+    """One-minute analogues; use a declared formation window and shape."""
+    shape: str
+    formation_bars: int = 6
+
+
+@dataclass(frozen=True)
+class VolatilityBandWidthReplayCandidate(VolatilityContractionReplayCandidate):
+    band_period: int = 20
+    bandwidth_lookback: int = 5
+
+
+@dataclass(frozen=True)
+class VolatilityKeltnerReplayCandidate(VolatilityContractionReplayCandidate):
+    band_period: int = 20
+
+
+@dataclass(frozen=True)
 class VolatilityCoilExpansionReplayCandidate(VolatilityContractionReplayCandidate):
     """Require a directional range expansion on the measured coil's breakout."""
+
+
+@dataclass(frozen=True)
+class VolatilityCompressionCoilReplayCandidate(VolatilityContractionReplayCandidate):
+    """Require a progressively tighter horizontal range before breakout."""
 
 
 @dataclass(frozen=True)
@@ -64,8 +93,58 @@ class VolatilityBullFlagReplayCandidate(VolatilityContractionReplayCandidate):
 
 
 @dataclass(frozen=True)
+class VolatilityFlagReclaimReplayCandidate(VolatilityBullFlagReplayCandidate):
+    """Require a confirmed flag break, separate pivot test, and fresh reclaim."""
+
+
+@dataclass(frozen=True)
 class VolatilityTightFlagReplayCandidate(VolatilityBullFlagReplayCandidate):
     """Measure a narrow completed flag before a separately confirmed flag break."""
+
+
+@dataclass(frozen=True)
+class NarrowDayReplayCandidate(IntradayReplayCandidate):
+    """Prior adjusted daily ranges and a next-session minute close confirmation."""
+
+    daily_history: HistoricalDataResult
+    variant: str
+
+
+@dataclass(frozen=True)
+class DailyVcpReplayCandidate(IntradayReplayCandidate):
+    """Three contracting daily swings followed by a next-session pivot break."""
+
+    daily_history: HistoricalDataResult
+
+
+def _progressive_vcp_levels(days):
+    # With one bar on either side, all swings are confirmed before the open.
+    turns = []
+    for index in range(1, len(days) - 1):
+        left, bar, right = days[index - 1:index + 2]
+        peak = bar.high > max(left.high, right.high)
+        trough = bar.low < min(left.low, right.low)
+        if peak and trough:
+            return None  # The daily candle cannot order two intraday extremes.
+        if peak or trough:
+            turns.append((index, "peak" if peak else "trough"))
+    if [kind for _, kind in turns[-6:]] != ["peak", "trough"] * 3:
+        return None
+    swings = turns[-6:]
+    peaks = [days[index] for index, _ in swings[::2]]
+    lows = [days[index] for index, _ in swings[1::2]]
+    depths = [(peak.high - low.low) / peak.high for peak, low in zip(peaks, lows)]
+    # Replay profile: prior advance, three progressively shallower pullbacks
+    # into rising lows, reduced trough volume and recovery near the pivot.
+    if not (days[0].close < peaks[0].close and lows[0].low < lows[1].low < lows[2].low
+            and depths[0] > depths[1] > depths[2] > 0
+            and lows[0].volume > lows[1].volume > lows[2].volume
+            and days[-1].close > lows[2].close):
+        return None
+    pivot = max(day.high for day in days[swings[0][0]:])
+    if days[-1].close < pivot * 0.95:
+        return None
+    return pivot, lows[2].low, {"daily_swing_depths": depths, "daily_trough_volumes": [low.volume for low in lows]}
 
 
 class VolatilityContractionBreakoutStrategy(BaseStrategy):
@@ -101,7 +180,7 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
             return []
 
         if any(isinstance(entry, IntradayReplayCandidate) for entry in watchlist):
-            replay_candidates = [entry for entry in watchlist if isinstance(entry, VolatilityContractionReplayCandidate)]
+            replay_candidates = [entry for entry in watchlist if isinstance(entry, (VolatilityContractionReplayCandidate, NarrowDayReplayCandidate, DailyVcpReplayCandidate))]
             return self._evaluate_replay(replay_candidates, snapshots, session_label, timestamp_utc)
 
         intents: List[TradeIntent] = []
@@ -151,6 +230,10 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
             replay, quote, assessed_at=assessed_at,
             spread_max_pct=POLICY_V2.liquidity_sanity_model.spread_max_pct,
         )
+        if isinstance(replay, (NarrowDayReplayCandidate, DailyVcpReplayCandidate)):
+            if evidence is None or row.con_id in self._replay_entries:
+                return None
+            return self._multi_session_entry(replay, quote, evidence, assessed_at, window)
         length = replay.reference_bars
         ratio_limit = replay.maximum_compression_ratio
         if (evidence is None or row.con_id in self._replay_entries or type(length) is not int or length < 3
@@ -161,14 +244,21 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         tight_flag = isinstance(replay, VolatilityTightFlagReplayCandidate)
         inside_bars = isinstance(replay, VolatilityInsideBarReplayCandidate)
         formation_length = 5 if flag else _REPLAY_COIL.formation_bars
-        if len(bars) < length + formation_length + 1:
+        shaped = isinstance(replay, VolatilityShapeReplayCandidate)
+        if shaped:
+            formation_length = replay.formation_bars
+            if type(formation_length) is not int or formation_length < 6:
+                return None
+        reclaim = isinstance(replay, VolatilityFlagReclaimReplayCandidate)
+        breakout_bars = bars[:-2] if reclaim else bars
+        if len(breakout_bars) < length + formation_length + 1:
             return None
         breakout_end = fresh_trigger_bar_end(bars[-1], evidence, assessed_at)
         if breakout_end is None:
             return None
 
-        formation = bars[-(formation_length + 1):-1]
-        reference = bars[-(length + formation_length + 1):-(formation_length + 1)]
+        formation = breakout_bars[-(formation_length + 1):-1]
+        reference = breakout_bars[-(length + formation_length + 1):-(formation_length + 1)]
         measured_bars = formation[1:] if inside_bars else formation
         reference_range = average_range(reference)
         formation_range = average_range(measured_bars)
@@ -178,17 +268,23 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         contraction_ratio = formation_range / reference_range
         if contraction_ratio > ratio_limit:
             return None
-        if tight_flag:
+        compression_coil = isinstance(replay, VolatilityCompressionCoilReplayCandidate)
+        if compression_coil:
+            if formation[-1].range >= formation[0].range:
+                return None
+            family = "SF_COMPRESSION_COIL"
+            setup_context = SetupContext(candles=formation)
+        elif tight_flag:
             family = "SF_TIGHT_FLAG"
             setup_context = SetupContext(candles=formation, indicators={"avg_range": reference_range})
         elif flag:
             family = "SF_BULL_FLAG"
-            setup_context = SetupContext(candles=bars[-9:-1])
+            setup_context = SetupContext(candles=breakout_bars[-9:-1])
         else:
             family = "SF_VOLATILITY_CONTRACTION"
             setup_context = SetupContext(candles=formation)
         setup = detect_setup_family(family, setup_context)
-        if not setup.detected:
+        if not shaped and not setup.detected:
             return None
 
         current = bars[-1]
@@ -201,7 +297,21 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
             if not measured.detected or current.close <= current.open:
                 return None
 
-        if inside_bars:
+        squeeze = {}
+        if isinstance(replay, (VolatilityBandWidthReplayCandidate, VolatilityKeltnerReplayCandidate)):
+            variant = "BANDWIDTH" if isinstance(replay, VolatilityBandWidthReplayCandidate) else "KELTNER"
+            squeeze = measure_squeeze(bars, variant, replay.band_period, getattr(replay, "bandwidth_lookback", 1))
+            if squeeze is None:
+                return None
+            family = "SF_VOLATILITY_SQUEEZE"
+
+        if shaped:
+            shape = measure_shape(replay.shape, reference, formation, current)
+            if shape is None:
+                return None
+            resistance, stop, confidence = shape.pivot, shape.stop, 0.70
+            trigger_id, structure_key, name = "XL_RANGE_BREAK", "coil", shape.name
+        elif inside_bars:
             if not self._confirmed_inside_bar_break(row.symbol, bars, formation, assessed_at):
                 return None
             resistance, stop = formation[0].high, formation[0].low
@@ -210,8 +320,8 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         else:
             if flag:
                 pattern = confirmed_flag_break(
-                    self._flag_pattern, symbol=row.symbol, bars=bars, formation=formation,
-                    spread=quote.ask - quote.bid, assessed_at=assessed_at,
+                    self._flag_pattern, symbol=row.symbol, bars=breakout_bars, formation=formation,
+                    spread=quote.ask - quote.bid, assessed_at=(breakout_bars[-1].timestamp + timedelta(minutes=1) if reclaim else assessed_at),
                 )
                 trigger_id, structure_key = "XL_FLAG_BREAK", "flag"
                 name = "Tight Flag Breakout" if tight_flag else "Bull Flag Breakout"
@@ -222,10 +332,24 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                 )
                 trigger_id, structure_key = "XL_RANGE_BREAK", "coil"
                 name = "Coil Range Expansion" if expansion else "Volatility Contraction Breakout"
+                if compression_coil:
+                    name = "Compression Coil Breakout"
+            if squeeze:
+                name = "BandWidth Squeeze Breakout" if variant == "BANDWIDTH" else "Keltner Squeeze Release"
             if pattern is None:
                 return None
             resistance, stop, confidence = pattern.trigger_level, pattern.stop_level, pattern.confidence
-        if quote.bid <= resistance:
+        if reclaim:
+            broken, test, recovery = bars[-3:]
+            if not (stop < test.low <= resistance <= test.high and test.close <= resistance
+                    and test.volume > 0 and test.volume < broken.volume
+                    and recovery.low > stop and recovery.low >= test.low
+                    and recovery.close > max(test.high, recovery.open)
+                    and recovery.volume > test.volume):
+                return None
+            stop = test.low
+            trigger_id, name = "XL_FLAG_RECLAIM", "Bull Flag Breakout Retest and Reclaim"
+        if quote.bid <= (test.high if reclaim else resistance):
             return None
         target = quote.ask + replay.target_r * (quote.ask - stop)
         if not isfinite(target) or target <= quote.ask:
@@ -241,21 +365,97 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
             decision_id=f"P13:{row.con_id}:{breakout_end.isoformat()}",
             stop_loss_price=stop, take_profit_price=target, invalidation_level=stop,
             setup_metadata={
+                **squeeze,
                 "con_id": row.con_id,
                 f"{structure_key}_start_utc": formation[0].timestamp.isoformat(),
                 "trigger_completed_at_utc": breakout_end.isoformat(),
                 "reference_start_utc": reference[0].timestamp.isoformat(),
                 "reference_mean_range": reference_range,
+                **({"replay_pattern_id": replay.shape, "formation_timeframe": "1m"} if shaped else {}),
                 f"{structure_key}_mean_range": formation_range,
                 **({"breakout_range": current.range} if expansion else {}),
                 **({"replay_pattern_id": "MCP_INSIDE_BAR_SEQUENCE",
                     "inside_bar_count": len(measured_bars), "mother_low": stop} if inside_bars else {}),
+                **({"initial_breakout_utc": broken.timestamp.isoformat(), "retest_utc": test.timestamp.isoformat(),
+                    "retest_high": test.high, "retest_low": test.low} if reclaim else {}),
                 "compression_ratio": contraction_ratio,
                 "maximum_compression_ratio": ratio_limit,
                 f"{structure_key}_resistance": resistance,
                 "opening_cutoff_utc": window.opening_end.isoformat(),
                 "replay_target_r": replay.target_r,
                 "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds(),
+            },
+        )
+        intent.entry_price = quote.ask
+        return intent
+
+    def _multi_session_entry(self, replay, quote, evidence, assessed_at, window):
+        lookbacks = {"NR4": 4, "NR7": 7, "INSIDE_DAY": 2, "ID_NR4": 4, "ID_NR7": 7}
+        progressive = isinstance(replay, DailyVcpReplayCandidate)
+        variant = "DAILY_VCP" if progressive else replay.variant
+        if not progressive and (type(variant) is not str or variant not in lookbacks.keys() | WEEKLY_VARIANTS):
+            return None
+        lookback = 20 if progressive else lookbacks.get(variant, 1)
+        row, daily = replay.candidate, replay.daily_history
+        receipt = bound_adjusted_replay_daily_history(daily, row=row, assessed_at=window.current_open)
+        if (receipt is None or len(daily) < lookback or receipt[0] < window.previous_close
+                or daily.contract_identity != replay.history.contract_identity
+                or daily.request_id == replay.history.request_id or daily[-1].timestamp != window.previous_close):
+            return None
+        if variant in WEEKLY_VARIANTS:
+            levels = weekly_levels(daily, window.current_open, variant)
+            if levels is None:
+                return None
+            pivot, stop, setup_close = levels
+            detail = {"weekly_base_variant": variant, "daily_range": pivot - stop}
+        else:
+            days = daily[-lookback:]
+            if not covered_replay_close_sessions(tuple(day.timestamp for day in days)):
+                return None
+            if any(day.volume <= 0 or day.range <= 0 for day in days):
+                return None
+            if progressive:
+                levels = _progressive_vcp_levels(days)
+                if levels is None:
+                    return None
+                pivot, stop, detail = levels
+                detail["daily_vcp_variant"] = variant
+            else:
+                narrow, mother = days[-1], days[-2]
+                if any(narrow.range >= day.range for day in days[:-1]):
+                    return None
+                if variant in {"INSIDE_DAY", "ID_NR4", "ID_NR7"} and not (mother.low < narrow.low and narrow.high < mother.high):
+                    return None
+                pivot, stop = narrow.high, narrow.low
+                detail = {"narrow_day_variant": variant, "daily_range": narrow.range}
+            setup_close = days[-1].timestamp
+        bars = contiguous_regular_bars(replay.history, window.current_open)
+        if len(bars) < 2:
+            return None
+        current = bars[-1]
+        breakout_end = fresh_trigger_bar_end(current, evidence, assessed_at)
+        if (breakout_end is None or min(bar.low for bar in bars) <= stop
+                or any(bar.high > pivot for bar in bars[:-1])
+                or current.open > pivot or current.close <= pivot
+                or quote.bid <= pivot or current.volume <= bars[-2].volume):
+            return None
+        target = quote.ask + replay.target_r * (quote.ask - stop)
+        if not isfinite(target) or target <= quote.ask:
+            return None
+        self._replay_entries.add(row.con_id)
+        intent = TradeIntent(
+            symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.70,
+            rationale="Break of a frozen multi-session high on increasing volume.",
+            trader_type=self.trader_type, synthetic=True, rvol=row.rvol,
+            pattern_name=variant, setup_family_id="SF_VOLATILITY_CONTRACTION", trigger_id="XL_RANGE_BREAK",
+            decision_id=f"P13:{row.con_id}:{breakout_end.isoformat()}",
+            stop_loss_price=stop, take_profit_price=target, invalidation_level=stop,
+            setup_metadata={
+                "con_id": row.con_id,
+                "daily_setup_close_utc": setup_close.isoformat(), "daily_history_request_id": daily.request_id,
+                "daily_high": pivot, **detail,
+                "trigger_completed_at_utc": breakout_end.isoformat(), "opening_cutoff_utc": window.opening_end.isoformat(),
+                "replay_target_r": replay.target_r, "replay_maximum_hold_seconds": replay.maximum_hold.total_seconds(),
             },
         )
         intent.entry_price = quote.ask
@@ -300,13 +500,25 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
                            filled_at: datetime) -> str | None:
         if intent.strategy_name != self.name:
             return None
-        if intent.setup_family_id == "SF_TIGHT_FLAG" and intent.trigger_id == "XL_FLAG_BREAK":
+        if (intent.setup_family_id == "SF_VOLATILITY_CONTRACTION" and intent.trigger_id == "XL_RANGE_BREAK"
+                and (intent.setup_metadata or {}).get("daily_vcp_variant") == "DAILY_VCP"):
+            resistance_key, stop_reason, failure_reason = "daily_high", "REPLAY_DAILY_VCP_STOP", "REPLAY_DAILY_VCP_FAILED"
+        elif (intent.setup_family_id == "SF_VOLATILITY_CONTRACTION" and intent.trigger_id == "XL_RANGE_BREAK"
+                and (intent.setup_metadata or {}).get("narrow_day_variant") in ("NR4", "NR7", "INSIDE_DAY", "ID_NR4", "ID_NR7")):
+            resistance_key, stop_reason, failure_reason = "daily_high", "REPLAY_NARROW_DAY_STOP", "REPLAY_NARROW_DAY_FAILED"
+        elif intent.setup_family_id == "SF_BULL_FLAG" and intent.trigger_id == "XL_FLAG_RECLAIM":
+            resistance_key = "flag_resistance"
+            stop_reason, failure_reason = "REPLAY_FLAG_RETEST_LOW_STOP", "REPLAY_FLAG_RECLAIM_FAILED"
+        elif (intent.setup_family_id == "SF_VOLATILITY_CONTRACTION" and intent.trigger_id == "XL_RANGE_BREAK"
+              and (intent.setup_metadata or {}).get("weekly_base_variant") in WEEKLY_VARIANTS):
+            resistance_key, stop_reason, failure_reason = "daily_high", "REPLAY_WEEKLY_BASE_STOP", "REPLAY_WEEKLY_BASE_FAILED"
+        elif intent.setup_family_id == "SF_TIGHT_FLAG" and intent.trigger_id == "XL_FLAG_BREAK":
             resistance_key = "flag_resistance"
             stop_reason, failure_reason = "REPLAY_TIGHT_FLAG_LOW_STOP", "REPLAY_TIGHT_FLAG_FAILED"
         elif intent.setup_family_id == "SF_BULL_FLAG" and intent.trigger_id == "XL_FLAG_BREAK":
             resistance_key = "flag_resistance"
             stop_reason, failure_reason = "REPLAY_BULL_FLAG_LOW_STOP", "REPLAY_BULL_FLAG_FAILED"
-        elif (intent.setup_family_id in {"SF_VOLATILITY_CONTRACTION", "SF_RANGE_EXPANSION"}
+        elif (intent.setup_family_id in {"SF_VOLATILITY_CONTRACTION", "SF_RANGE_EXPANSION", "SF_COMPRESSION_COIL", "SF_VOLATILITY_SQUEEZE"}
               and intent.trigger_id == "XL_RANGE_BREAK"):
             resistance_key, stop_reason, failure_reason = "coil_resistance", "REPLAY_COIL_LOW_STOP", "REPLAY_COIL_BREAK_FAILED"
         else:

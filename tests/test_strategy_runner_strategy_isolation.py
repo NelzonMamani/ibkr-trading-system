@@ -117,6 +117,27 @@ def test_p02_adapter_rejects_invalid_snapshot_without_borrowing_candidate_price(
     assert "INVALID_LAST_PRICE" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("use_snapshot", [False, True], ids=["candidate", "snapshot"])
+@pytest.mark.parametrize("price, eligible", [(4.99, False), (5., True), (200., True), (200.01, False)])
+def test_p02_adapter_checks_selected_price_against_universe(use_snapshot, price, eligible, capsys):
+    key = "statistical_intraday_momentum"
+    configure(key)
+    candidate = eligible_candidate(last_price=price, bid=price - .01, ask=price + .01)
+    snapshots = {}
+    if use_snapshot:
+        candidate = eligible_candidate()
+        snapshots["TEST"] = MarketSnapshot(
+            symbol="TEST", bid=price - .01, ask=price + .01, last=price,
+            asof_utc=datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc),
+        )
+    intents = dispatch(StrategyRunner(), key, candidate=candidate, snapshots=snapshots)
+    if eligible:
+        assert len(intents) == 1
+    else:
+        assert intents == []
+        assert "PRICE_OUTSIDE_UNIVERSE" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("last_price", [0.005, 0.01, 1.79e308], ids=["stop-above", "stop-equal", "target-overflow"])
 def test_p02_adapter_rejects_invalid_derived_protection_prices(last_price, capsys):
     configure("statistical_intraday_momentum")
