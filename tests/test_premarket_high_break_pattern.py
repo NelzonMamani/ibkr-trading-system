@@ -108,3 +108,31 @@ def test_hierarchy_suppression_under_pmh_break() -> None:
     assert by_family["PREMARKET_HIGH_BREAK"].detected is True
     assert by_family["FIRST_PULLBACK"].detected is False
     assert by_family["FIRST_PULLBACK"].rejection_reason == SUPPRESSION_REASON
+
+
+def test_pmh_rejects_unusable_spread_before_volume_confirmation() -> None:
+    base = _base_inputs()
+    for spread in (False, -0.01, float("nan"), float("-inf"), 10**400):
+        liquidity = replace(base.liquidity_context, spread=spread)
+        result = PremarketHighBreakPattern().evaluate(replace(base, liquidity_context=liquidity))
+        assert not result.detected, spread
+        assert result.rejection_reason == "low_liquidity"
+
+
+def test_pmh_rejects_invalid_reference_without_borrowing_fallback_high() -> None:
+    base = _base_inputs()
+    for high in (True, 0, -1, "nan", float("-inf"), 10**400):
+        reference = {"status": "COMPLETE_TO_OBSERVATION", "high": high}
+        levels = replace(base.levels, premarket_reference=reference)
+        result = PremarketHighBreakPattern().evaluate(replace(base, levels=levels))
+        assert not result.detected, high
+        assert result.rejection_reason == "missing_premarket_high"
+
+
+def test_pmh_infinite_rvol_cannot_confirm_falling_volume() -> None:
+    base = _base_inputs()
+    candles = [base.candles[0], replace(base.candles[-1], volume=100)]
+    liquidity = replace(base.liquidity_context, rvol=float("inf"))
+    result = PremarketHighBreakPattern().evaluate(replace(base, candles=candles, liquidity_context=liquidity))
+    assert not result.detected
+    assert result.rejection_reason == "insufficient_volume_confirmation"
