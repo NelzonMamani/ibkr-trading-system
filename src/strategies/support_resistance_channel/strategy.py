@@ -249,6 +249,11 @@ class SupportResistanceChannelStrategy(BaseStrategy):
         if not direct_break and not resistance - details["boundary_tolerance"] <= stop <= resistance:
             return None
         target = resistance + details["range_height"]
+        # A breakout or its retest may already have traded through the
+        # measured objective before the executable quote arrived.
+        trigger_bars = bars[-1:] if direct_break else bars[-2:]
+        if any(bar.high >= target for bar in trigger_bars):
+            return None
         if not isfinite(target) or (target - quote.ask) / (quote.ask - stop) < replay.target_r:
             return None
         family, pattern_name, branch = "SF_KEY_LEVEL_BREAK", "Channel resistance retest", "LONG_ABOVE_RESISTANCE_RETEST"

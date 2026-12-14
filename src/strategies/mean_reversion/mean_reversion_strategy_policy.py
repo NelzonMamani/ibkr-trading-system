@@ -385,10 +385,15 @@ class MeanReversionStrategyPolicy:
         if atr is None or atr < self.cfg.min_atr_required:
             return self._deny(facts, "NO_VALID_ATR")
 
-        if not any((self.cfg.enable_failed_breakout_reversion,
-                    self.cfg.enable_vwap_extension_snapback,
-                    self.cfg.enable_ema_stretch_reversion,
-                    self.cfg.enable_exhaustion_spike_time_reversion)):
+        enabled = (
+            self.cfg.enable_failed_breakout_reversion,
+            self.cfg.enable_vwap_extension_snapback,
+            self.cfg.enable_ema_stretch_reversion,
+            self.cfg.enable_exhaustion_spike_time_reversion,
+        )
+        if any(type(flag) is not bool for flag in enabled):
+            return self._deny(facts, "INVALID_SETUP_ENABLEMENT")
+        if not any(enabled):
             return self._deny(facts, "NO_ENABLED_SETUP_FAMILY")
 
         # Trade frequency guard (optional, stateful)
@@ -430,8 +435,11 @@ class MeanReversionStrategyPolicy:
                 tags={"mean": mean_name, "side": side.value},
             )
 
-        # Choose setup type (optional but useful for audit and later tuning)
+        # Shared exhaustion evidence cannot authorize an unrelated family.
         setup = self._classify_setup(facts, side, mean_name)
+        if setup is None:
+            return self._deny(facts, "NO_MATCHING_ENABLED_SETUP",
+                              tags={"mean": mean_name, "side": side.value})
 
         # 4) Structural entry (confirmation-based)
         entry_type, entry_price, entry_reason = self._structural_entry(facts, side, atr, setup)
@@ -701,10 +709,10 @@ class MeanReversionStrategyPolicy:
         return True, "OK", score
 
     # =============================================================================
-    # 12) Setup classification (for auditability, not required for correctness)
+    # 12) Enabled setup classification
     # =============================================================================
 
-    def _classify_setup(self, facts: ScannerFacts, side: Side, mean_name: str) -> str:
+    def _classify_setup(self, facts: ScannerFacts, side: Side, mean_name: str) -> Optional[str]:
         # Failed breakout is highest confidence if aligned markers exist
         if self.cfg.enable_failed_breakout_reversion:
             if side == Side.SHORT and facts.failed_breakout_up_flag:
@@ -725,8 +733,7 @@ class MeanReversionStrategyPolicy:
         if self.cfg.enable_exhaustion_spike_time_reversion and facts.volume_deceleration_flag and aligned_wick:
             return SetupName.EXHAUSTION_SPIKE_TIME_REVERSION.value
 
-        # Default fallback label (still valid)
-        return "GENERIC_MEAN_REVERSION"
+        return None
 
     # =============================================================================
     # 13) Structural entry

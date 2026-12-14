@@ -136,3 +136,45 @@ def test_trigger_completion_can_fund_measured_replay(compounder, tmp_path, sleev
         rejected = replace(idea, setup_metadata={**metadata, **invalid})
         assert budget.admit(key, rejected, quote, now) is None
     assert budget.admit(key, idea, quote, now) is not None
+
+
+def test_cross_sleeve_handoff_cannot_backdate_freed_capacity(tmp_path):
+    from datetime import datetime, timezone
+    from src.domain.market_snapshot import MarketSnapshot
+    from src.models.data_models import TradeIntent
+
+    now = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)
+    later = now + timedelta(seconds=1)
+    path = tmp_path / "handoff.db"
+    targets = {"P02": .1, "P03": .1}
+    persist_rebalance(path, "allocate", SleeveBook(1000), targets,
+                      [SleeveMark(s, 0, 0, now, s) for s in targets], as_of=now)
+    quote = MarketSnapshot("DEMO", 9.99, 10, 10, now, con_id=73,
+                           market_timestamp_utc=now, snapshot_complete=True, ask_size=10)
+    intent = TradeIntent("DEMO", "LONG", "StatisticalIntradayMomentum", .8, "fixture",
+                         synthetic=True, decision_id="first",
+                         setup_metadata={"con_id": 73, "decision_at": now.isoformat()})
+    first = ChildBudget(str(path), "P02", 1)
+    assert first.admit("statistical_intraday_momentum", intent, quote, now)
+    other = replace(intent, decision_id="second", strategy_name="MeanReversionStrategy")
+    second = ChildBudget(str(path), "P03", 1)
+    assert second.admit("mean_reversion", other, quote, now) is None
+    first.update("first", "cancel", as_of=later, release=True)
+    # A rejected request cannot learn about a cancellation in its future.
+    assert second.admit("mean_reversion", other, quote, now) is None
+    # Reusing the same sleeve's freed capital for a different contract also
+    # requires the release to have happened by admission time.
+    different = replace(intent, decision_id="third", setup_metadata={
+        "con_id": 74, "decision_at": now.isoformat(),
+    })
+    all_cash = ChildBudget(str(path), "P02", 10)
+    assert all_cash.admit("statistical_intraday_momentum", different, replace(quote, con_id=74), now) is None
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT decision FROM p20_child").fetchall() == [("first",)]
+    next_quote = replace(quote, asof_utc=later, market_timestamp_utc=later)
+    next_idea = replace(other, setup_metadata={"con_id": 73, "decision_at": later.isoformat()})
+    assert second.admit("mean_reversion", next_idea, next_quote, later)
+    assert all_cash.admit("statistical_intraday_momentum", different, replace(next_quote, con_id=74), later)
+    # An existing decision must not appear funded before its first reservation.
+    assert all_cash.admit("statistical_intraday_momentum", different, replace(quote, con_id=74), now) is None
+    assert all_cash.admit("statistical_intraday_momentum", different, replace(next_quote, con_id=74), later)

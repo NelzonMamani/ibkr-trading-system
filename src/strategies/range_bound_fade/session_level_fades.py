@@ -84,13 +84,18 @@ def detect_session(method, side, bars, bounds, replay, assessed_at):
     last_inside = bars[-3].close
     if not low <= last_inside <= high:
         return None
+    # The recovery must leave the nearer midpoint untraded until entry.
+    local_midpoint = (bottom + top) / 2
     if side == "LONG":
+        target = min(midpoint, local_midpoint)
         if (abs(bottom - low) <= tolerance and probe.close < low
                 and recovery.low >= probe.low and low < recovery.close < midpoint
-                and recovery.close > recovery.open):
-            return low, probe.low, min(midpoint, (bottom + top) / 2)
-    elif (abs(top - high) <= tolerance and probe.close > high
-          and recovery.high <= probe.high and midpoint < recovery.close < high
-          and recovery.close < recovery.open):
-        return high, probe.high, max(midpoint, (bottom + top) / 2)
+                and recovery.close > recovery.open and recovery.high < target):
+            return low, probe.low, target
+    else:
+        target = max(midpoint, local_midpoint)
+        if (abs(top - high) <= tolerance and probe.close > high
+                and recovery.high <= probe.high and midpoint < recovery.close < high
+                and recovery.close < recovery.open and recovery.low > target):
+            return high, probe.high, target
     return None

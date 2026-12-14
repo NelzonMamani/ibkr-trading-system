@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, DecimalException, Inexact, InvalidOperation, Overflow
 from enum import Enum
 import json
 import math
@@ -187,7 +187,12 @@ class PaperEntryCapital:
             return "PAPER_RELEASE_ENTRY_COST_AUTHORITY_EXPIRED", None
         if limit > fee.max_limit_price:
             return "PAPER_RELEASE_LIMIT_OUTSIDE_COST_AUTHORITY", None
-        spend = limit + fee.max_fee
+        # Receipt amounts need at most 25 digits including a carry. Never let
+        # ambient precision or an over-precise limit round a debit down.
+        try:
+            spend = Context(prec=28, traps=[Inexact, InvalidOperation, Overflow]).add(limit, fee.max_fee)
+        except DecimalException:
+            return "PAPER_RELEASE_LIMIT_PRICE_INVALID", None
         if spend > self.result.currency_evidence.settled_cash:
             return "PAPER_CAPITAL_SETTLED_CASH_INSUFFICIENT", None
         return None, spend
