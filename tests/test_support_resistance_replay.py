@@ -209,3 +209,15 @@ def test_repeated_channel_shelf_refuses_unseparated_or_unconfirmed_reactions(mea
     runner = StrategyRunner()
     assert _dispatch(runner, invalid, invalid_quote, now) == []
     assert len(_dispatch(runner, entry, quote, now)) == 1
+
+
+@pytest.mark.parametrize("index", [-2, -1])
+@pytest.mark.parametrize("high", [10.85, 11.0])
+def test_channel_rejects_projection_already_spent_before_entry(measured_channel, index, high):
+    replay, _, quote, now = measured_channel
+    bars = list(replay.history.bars)
+    bars[index] = replace(bars[index], high=high)
+    spent = replace(replay, history=replace(replay.history, bars=tuple(bars)))
+    runner = StrategyRunner()
+    assert _dispatch(runner, spent, quote, now) == []
+    assert len(_dispatch(runner, replay, quote, now)) == 1
