@@ -165,6 +165,13 @@ def test_scanner_pipeline_pre_consistency(monkeypatch):
     now_utc = _premarket_utc()
     monkeypatch.setattr(scanner_runner, "_utc_now", lambda: now_utc)
 
+    # Keep PRE context independent of artifacts left by earlier scanner runs.
+    monkeypatch.setattr(
+        scanner_runner,
+        "_load_premarket_prep_candidates",
+        lambda: {"SPY": {}, "QQQ": {}, "GNLN": {}},
+    )
+
     payload = scanner_runner.run_scanner_cycle(
         mode="READONLY",
         policy=_relaxed_policy(),
@@ -175,6 +182,8 @@ def test_scanner_pipeline_pre_consistency(monkeypatch):
 
     assert payload["diagnostics"]["session_phase"] == "PRE"
     assert payload["watchlist_count"] > 0
+    assert payload["prep_context_watchlist_symbols"] == ["GNLN"]
+    assert {"SPY", "QQQ", "GNLN"}.isdisjoint(payload["live_scanner_watchlist_k_symbols"])
 
     first_metric = payload["candidate_metrics"][0]
     assert first_metric.session_label == "PRE"
