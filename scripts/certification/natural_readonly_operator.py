@@ -90,7 +90,7 @@ def reviewed_calendar_environment(checkout, enabled, safe_env, source_head):
     reviewed_hash = 'd487d73d2e0f9ef44a4345dbf4269da9e945589333c10fface07cc393cab99cd'
     holidays, half_days = '2026-11-26', '2026-11-27'
     benchmark = globals().get('benchmark_capture', False)
-    if benchmark:
+    if benchmark or ordinary or globals().get('premarket', False):
         from src.utils.time_utils import to_ny_time
         benchmark_date = to_ny_time(datetime.now(timezone.utc)).date().isoformat()
         if benchmark_date > '2026-12-31':

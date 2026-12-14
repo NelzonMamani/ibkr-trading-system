@@ -195,7 +195,7 @@ def december_benchmark(owned):
     return owned
 
 
-def test_december_review_binds_only_benchmark_and_uses_exchange_date(december_benchmark):
+def test_december_benchmark_uses_exchange_date_and_leaves_standard_profile_unchanged(december_benchmark):
     ns = december_benchmark
     env = build_safe_readonly_env(dict(IBKR_CLIENT_ID='71', IBKR_HOST='127.0.0.1', IBKR_PORT='7497'))
     load = ns['reviewed_calendar_environment']
@@ -369,9 +369,17 @@ print('BOUND_CHILD='+json.dumps(dict(python=sys.executable,mode=get_config('RUN_
     ('2026-11-26T11:00:00+00:00', False),
     ('2026-11-27T11:00:00+00:00', True),
     ('2026-11-30T09:00:00+00:00', True),
-    ('2026-12-01T09:00:00+00:00', False),
+    ('2026-12-01T09:00:00+00:00', True),
+    ('2026-12-14T08:59:59+00:00', False),
+    ('2026-12-14T13:06:00+00:00', True),
+    ('2026-12-14T14:08:59.999999+00:00', True),
+    ('2026-12-14T14:09:00+00:00', False),
+    ('2026-12-19T13:00:00+00:00', False),
+    ('2026-12-24T13:00:00+00:00', True),
+    ('2026-12-25T13:00:00+00:00', False),
 ])
-def test_actual_premarket_admission_requires_full_reviewed_pre_envelope(owned, instant, allowed):
+def test_actual_premarket_admission_requires_full_reviewed_pre_envelope(december_benchmark, instant, allowed):
+    owned = december_benchmark
     before = dict(os.environ); overrides = dict(cfg._CONFIG_OVERRIDES)
     now = datetime.fromisoformat(instant)
     class Clock(datetime):
@@ -379,10 +387,15 @@ def test_actual_premarket_admission_requires_full_reviewed_pre_envelope(owned, i
         def now(cls, tz=None):
             return now
     try:
-        scrub(owned, True)
+        owned.update(premarket=True, benchmark_capture=False, runtime_seconds=900,
+                     datetime=Clock, supervisor=supervisor)
+        env = scrub(owned, True)
         cfg.set_config_overrides({})
-        owned.update(premarket=True, datetime=Clock, supervisor=supervisor)
-        assert owned['binding']()['calendar_enrollment']['phase'] == 'PRE'
+        assert env['ROSS_NEXT_SESSION_CATALYST_ENABLED'] == 'true'
+        enrollment = owned['binding']()['calendar_enrollment']
+        assert enrollment['phase'] == 'PRE'
+        if instant.startswith('2026-12'):
+            assert enrollment['review_commit'] == owned['december_commit']
         if not allowed:
             with pytest.raises(SystemExit, match='reviewed PRE window'):
                 owned['session_check']()
@@ -393,6 +406,14 @@ def test_actual_premarket_admission_requires_full_reviewed_pre_envelope(owned, i
         assert result['fingerprint']
     finally:
         os.environ.clear(); os.environ.update(before); cfg.set_config_overrides(overrides)
+
+
+def test_december_pre_refuses_missing_review(owned):
+    owned.update(premarket=True, benchmark_capture=False,
+                 datetime=_calendar_clock('2026-12-14T13:06:00+00:00'))
+    env = build_safe_readonly_env(dict(IBKR_CLIENT_ID='71', IBKR_HOST='127.0.0.1', IBKR_PORT='7497'))
+    with pytest.raises(SystemExit, match='not bound|blob differs'):
+        owned['reviewed_calendar_environment'](owned['repo'], True, env, owned['expected'])
 
 
 def test_equal_fingerprints_cannot_admit_a_premarket_envelope_crossing_open(owned):
@@ -489,21 +510,32 @@ def test_premarket_history_evidence_projects_existing_dispatch_and_completion(mo
     ('2026-11-26T16:00:00+00:00', False),
     ('2026-11-27T17:38:59+00:00', True),
     ('2026-11-27T17:39:00+00:00', False),
-    ('2026-12-01T16:00:00+00:00', False),
+    ('2026-12-01T16:00:00+00:00', True),
+    ('2026-12-14T14:29:59+00:00', False),
+    ('2026-12-14T14:30:00+00:00', True),
+    ('2026-12-14T20:38:59+00:00', True),
+    ('2026-12-14T20:39:00+00:00', False),
+    ('2026-12-19T15:00:00+00:00', False),
+    ('2026-12-24T17:38:59+00:00', True),
+    ('2026-12-24T17:39:00+00:00', False),
+    ('2026-12-25T15:00:00+00:00', False),
 ])
-def test_ordinary_rth_uses_full_session_close_without_opening_enrollment(owned, instant, allowed):
+def test_ordinary_rth_uses_full_session_close_without_opening_enrollment(december_benchmark, instant, allowed):
+    owned = december_benchmark
     before = dict(os.environ); overrides = dict(cfg._CONFIG_OVERRIDES)
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
             return datetime.fromisoformat(instant)
     try:
-        owned.update(ordinary_rth=True, datetime=Clock)
+        owned.update(ordinary_rth=True, benchmark_capture=False, runtime_seconds=900, datetime=Clock)
         scrub(owned, False)
         cfg.set_config_overrides({})
         assert not cfg.get_config('ROSS_NEXT_SESSION_CATALYST_ENABLED')
         enrollment = owned['binding']()['calendar_enrollment']
         assert not enrollment['enabled'] and enrollment['phase'] == 'RTH'
+        if instant.startswith('2026-12'):
+            assert enrollment['review_commit'] == owned['december_commit']
         if allowed:
             owned['session_check']()
         else:

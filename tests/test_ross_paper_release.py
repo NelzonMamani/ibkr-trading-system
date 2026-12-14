@@ -930,6 +930,23 @@ def _volume_witness_record():
     }
 
 
+@pytest.mark.parametrize("extra", [
+    ["20261124"],
+    ["20261124", 1, "conflict"],
+    [20261124, 1],
+    {"date": "20261124", "volume": 1},
+    ["20261124", 400000],
+])
+def test_volume_witness_rejects_malformed_or_duplicate_history_rows(extra):
+    from src.ibkr.volume_calibration import validate_paper_volume_calibration
+
+    record = _volume_witness_record()
+    record["probe"]["history"]["bars"].append(extra)
+    now = datetime.fromisoformat("2026-11-25T11:00:00+00:00")
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_VOLUME_HISTORICAL_COMPARISON_MISMATCH"):
+        validate_paper_volume_calibration(record, now=now)
+
+
 @pytest.mark.parametrize("old_clocks", [
     ("market_timestamp_utc",),
     ("market_timestamp_utc", "received_at_utc"),
