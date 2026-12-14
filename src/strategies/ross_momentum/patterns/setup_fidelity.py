@@ -28,6 +28,7 @@ _POLICY_SETUP_BY_PATTERN_ID = {
     "P_PARABOLIC_EXHAUSTION": "EXHAUSTION_EXIT_WARNING",
 }
 
+_HALT_IDENTITIES = {"HALT_RESUME", "P_HALT_RESUME", "SF_HALT_RESUME", "HALT_RESUME_CONTINUATION"}
 _NON_ENTRY_SIGNALS = {"RISK_OFF", "EXIT_SIGNAL", "CAUTION"}
 
 
@@ -129,6 +130,11 @@ def is_tradeable_entry_candidate(setup: Any, *, policy_key: str | None = None) -
         return False, "missing_setup"
     if not bool(getattr(setup, "detected", False)):
         return False, "not_detected"
+    # A serialized setup can bypass the disabled detector. No other Ross
+    # identity or caller-supplied trigger can substitute for authoritative tape.
+    if any(str(getattr(setup, field, "") or "").strip().upper().replace(" ", "_") in _HALT_IDENTITIES
+           for field in ("setup_family_id", "setup_id", "pattern_name")):
+        return False, "disabled_no_halt_tape_in_pattern_inputs"
     if _is_context_only_result(setup):
         return False, "context_non_entry"
     direction = getattr(setup, "direction", None)
