@@ -3371,11 +3371,23 @@ class IbkrClient(EWrapper, EClient):
                         keep_up_to_date=bool(keepUpToDate), chart_options=chartOptions or [])
                     state["contract_identity"] = CandidateIdentity.from_contract(contract)
                     state["volume_scope"] = (self.client_id, self._position_connection_epoch, self.serverVersion())
-                    state["request_dispatched_at_utc"] = datetime.now(timezone.utc).isoformat()
-                    state["sent"] = True
-                    super().reqHistoricalData(req_id, contract, endDateTime, durationStr,
-                        barSizeSetting, whatToShow, int(bool(useRTH)), int(formatDate),
-                        bool(keepUpToDate), chartOptions or [])
+                    # Registration, lock contention and contract preparation consume
+                    # the original budgets. Do not send or cancel an expired request.
+                    checkpoint()
+                    self._raise_if_request_id_conflicted(req_id)
+                    if (self._historical_states.get(req_id) is not state
+                            or state["status"] != "PENDING" or self._stop_event.is_set()
+                            or not self.isConnected()):
+                        state["status"] = "DISCONNECTED"
+                    elif time.monotonic() >= state["deadline"]:
+                        state["timeout_source"] = "REQUEST_BUDGET"
+                        state["status"] = "TIMEOUT"
+                    else:
+                        state["request_dispatched_at_utc"] = datetime.now(timezone.utc).isoformat()
+                        state["sent"] = True
+                        super().reqHistoricalData(req_id, contract, endDateTime, durationStr,
+                            barSizeSetting, whatToShow, int(bool(useRTH)), int(formatDate),
+                            bool(keepUpToDate), chartOptions or [])
             # Wait only for a terminal owner state, never a first bar/error event
             # interpreted as completion. Preserve the existing 5s native budget.
             while True:
@@ -3407,7 +3419,8 @@ class IbkrClient(EWrapper, EClient):
         return HistoricalDataResult(state["status"], tuple(state["bars"]),
             state["end_received"], req_id, state["error_code"], len(state["bars"]) if not state["end_received"] else 0,
             contract_identity=state.get("contract_identity"),
-            dispatched_contract_identity=state.get("contract_identity"), request_spec=state.get("request_spec"),
+            dispatched_contract_identity=state.get("contract_identity") if state["sent"] else None,
+            request_spec=state.get("request_spec") if state["sent"] else None,
             request_dispatched_at_utc=state.get("request_dispatched_at_utc"),
             completed_at_utc=state.get("completed_at_utc"),
             callback_start=state.get("callback_start"), callback_end=state.get("callback_end"),
