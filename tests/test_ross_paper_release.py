@@ -233,6 +233,12 @@ def test_state_check_preserves_existing_wal_database_and_legacy_guard(tmp_path, 
 
 
 @pytest.mark.parametrize("filename,contents,reason", [
+    pytest.param("ibkr_system.db", lambda data: data[:-1],
+                 "PAPER_RELEASE_STATE_DATABASE_FORMAT_INVALID", id="db-partial"),
+    pytest.param("ibkr_system.db", lambda data: data[:len(data) // 2],
+                 "PAPER_RELEASE_STATE_DATABASE_FORMAT_INVALID", id="db-whole"),
+    pytest.param("ibkr_system.db", lambda data: data[:21] + b"\x00" + data[22:],
+                 "PAPER_RELEASE_STATE_DATABASE_FORMAT_INVALID", id="db-payload"),
     ("ibkr_system.db", b"", "PAPER_RELEASE_STATE_DATABASE_FORMAT_INVALID"),
     ("ibkr_system.db", b"SQLite format 3\x00", "PAPER_RELEASE_STATE_DATABASE_FORMAT_INVALID"),
     ("order-id.json", b"", "PAPER_RELEASE_ORDER_ID_STATE_INVALID"),
@@ -253,6 +259,8 @@ def test_invalid_private_state_blocks_checks_and_runtime_before_broker_import(
 
     state = tmp_path / "private-state"
     _create_private_state(state)
+    if callable(contents):
+        contents = contents((state / filename).read_bytes())
     (state / filename).write_bytes(contents)
     before = {path.name: path.read_bytes() for path in state.iterdir()}
     calendar = tmp_path / "calendar.json"
