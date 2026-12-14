@@ -1990,6 +1990,14 @@ def _seed_watchlist_from_prep(
     live_confirmed_symbols = {c["symbol"] for c in candidates}
     for symbol, prep_entry in prep_candidates.items():
         context = existing.get(symbol) or context_by_symbol.get(symbol)
+        # Keep benchmark context in PRE artifacts without reintroducing ETFs
+        # through a path that bypasses the live scanner's instrument filter.
+        if (drop_ledger.get(symbol) == "DROP_ETF_EXCLUDED"
+                or _is_etf_context({**prep_entry, "symbol": symbol})
+                or (context is not None and _is_etf_context(context))):
+            prep_invalidated_count += 1
+            print(f"[PREP][INVALIDATE] symbol={symbol} reason=DROP_ETF_EXCLUDED")
+            continue
         if context is None:
             context = {
                 "symbol": symbol,
