@@ -2,7 +2,9 @@
 
 Use the verified IBKR SDK Python with -I -B and set ROSS_PAPER_EXPECTED_ACCOUNT
 to the confirmed simulated account. --account-only reports current counts and
-settled USD status without publishing any files. Exit 0 means the observation
+settled USD status without publishing any files. NONPOSITIVE is the minimum
+over the settlement schedule. FUTURE_DEBIT means today's cash was positive
+but a later balance was not. AS_OF_DATE means today's cash was nonpositive. Exit 0 means the observation
 completed. Its blocker codes still govern follow-up. Review any candidate
 locally before naming an approved copy external-positions.json.
 """
@@ -55,6 +57,10 @@ def _account_report(observer, account, summary, capital, started, completed):
         "positions": summary["positions"], "open_orders": summary["working_orders"],
         "settled_usd_state": cash_state, "blocked_checks": blockers, "paper_ready": False,
     }
+    if cash_state == "NONPOSITIVE":
+        today_positive = capital.currency_evidence.as_of_cash_positive
+        if type(today_positive) is bool:
+            report["settled_usd_block_basis"] = "FUTURE_DEBIT" if today_positive else "AS_OF_DATE"
     if cash_state == "NONPOSITIVE" and capital.currency_evidence.projected_positive_date is not None:
         report["projected_positive_usd_date"] = capital.currency_evidence.projected_positive_date.isoformat()
     return report

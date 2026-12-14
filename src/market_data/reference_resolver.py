@@ -159,6 +159,16 @@ class PersistentReferenceCache:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
 
+    @staticmethod
+    def _pre_contract_conflicts(identity, source):
+        # Sparse scanner details are common. Never override an explicit mismatch.
+        if not isinstance(source, dict):
+            return True
+        return any(getattr(identity, field) and source.get(field)
+                   and getattr(identity, field) != source[field]
+                   for field in ("symbol", "con_id", "sec_type", "currency",
+                                 "primary_exchange", "local_symbol", "trading_class"))
+
     def premarket_record(self, identity: CandidateIdentity, *, observed_at: datetime) -> dict[str, Any] | None:
         """Read detached, same-security/day PRE acquisition state, never a quote."""
         from copy import deepcopy
@@ -167,9 +177,18 @@ class PersistentReferenceCache:
         record = self.get("premarket:" + identity.key,
             trading_date=observed_at.astimezone(NY_TZ).date().isoformat())
         if (not record or record.get("cache_trading_date") != observed_at.astimezone(NY_TZ).date().isoformat()
-                or record.get("source") != "IBKR_TRADES_1M_END_CONFIRMED"
-                or record.get("identity") != {"symbol": identity.symbol, "con_id": identity.con_id}):
+                or record.get("source") != "IBKR_TRADES_1M_END_CONFIRMED"):
             return None
+        source = record.get("source_identity")
+        has_measurement = record.get("bars") or record.get("status") in {
+            "COMPLETE_PRE", "COMPLETE_TO_OBSERVATION"}
+        if (record.get("identity") != {"symbol": identity.symbol, "con_id": identity.con_id}
+                or (source is not None and self._pre_contract_conflicts(identity, source))
+                or (has_measurement and (not isinstance(source, dict)
+                    or source.get("symbol") != identity.symbol or source.get("sec_type") != "STK"
+                    or type(source.get("con_id")) is not int or source["con_id"] != identity.con_id))):
+            # Do not let a conflicting reader overwrite the original security.
+            return {"status": "CONFLICTED", "reason": "PRE_REFERENCE_READER_CONTRACT_CONFLICT"}
         return deepcopy(record)
 
     def retain_premarket(self, identity: CandidateIdentity, history: HistoricalDataResult, *, observed_at: datetime) -> dict[str, Any]:
@@ -227,6 +246,9 @@ class PersistentReferenceCache:
                 record.update(status="CONFLICTED", reason="PRE_REFERENCE_RETAINED_CONTRACT_CONFLICT")
                 self.put(("premarket:"+identity.key,),deepcopy(record))
                 return deepcopy(record)
+            if self._pre_contract_conflicts(identity, source):
+                record["reason"] = "PRE_REFERENCE_SOURCE_IDENTITY_CONFLICT"
+                return record
         try:
             prior_at = datetime.fromisoformat(old["observed_at"]) if old else None
             if prior_at and (prior_at.tzinfo is None or prior_at > observed_at):

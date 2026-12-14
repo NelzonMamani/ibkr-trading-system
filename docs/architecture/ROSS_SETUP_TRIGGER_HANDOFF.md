@@ -6970,8 +6970,10 @@ the final PRE minute. No ten-second bar is inferred from minute data. The final 
 can witness the first opening cross. A stop touch takes precedence over a
 later close failure on the same bar. Neither event models a fill.
 
-One constant security-specific fixture grid must cover the opening through
-observation. Fixture provenance is synthetic. No external market-rule,
+A security-specific fixture grid must cover the opening through
+observation. Use either one constant increment or a complete NativePriceRule
+fixture matching the expected contract and route. Resolve the increment
+separately for the premarket high, stop and confirmation close. Fixture provenance is synthetic. No external market-rule,
 calendar or feed authentication is implied. Off-grid stops are rejected
 without rounding. The buffer is borrowed from PREMARKET_HIGH_BREAK for
 comparison only. No profitability or optimality result. Before considering

@@ -15,7 +15,7 @@ from math import isfinite
 def _safe_float(value: Any) -> float | None:
     try:
         return None if value is None else float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 def _read(item: Any, field: str) -> Any:
@@ -89,7 +89,9 @@ def _execution_evidence(data: Mapping[str, Any], candles: list) -> tuple[dict, s
         candle_count=len(candles),
     )
     for candle in candles:
-        values = [_safe_float(_read(candle, key)) for key in ("open", "high", "low", "close", "volume")]
+        fields = [_read(candle, key) for key in ("open", "high", "low", "close", "volume")]
+        # A boolean volume would lower the baseline and manufacture a breakout.
+        values = [None if isinstance(raw, bool) else _safe_float(raw) for raw in fields]
         if any(v is None or not isfinite(v) for v in values):
             return evidence, "execution_stream_malformed_candle"
         o, h, l, c, v = values

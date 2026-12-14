@@ -1,10 +1,12 @@
 """Synthetic PMH_BREAK experiment only. No strategy, order or intent interface."""
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import Decimal as D
+from decimal import Context, Decimal as D, localcontext
+from zoneinfo import ZoneInfo
+
+from src.adapters.brokers.ibkr.ibkr_client import NativePriceRule
 
 from src.setup_engine.setup_families.ross_families import GapGoPattern
-from zoneinfo import ZoneInfo
 
 from src.market_data.session_pct_change import resolve_market_session_context
 
@@ -29,8 +31,9 @@ class Grid:
     security: int
     start: datetime
     end: datetime
-    increment: D
+    increment: D | None
     source: str
+    rule: NativePriceRule | None = None
 
 
 @dataclass(frozen=True)
@@ -46,11 +49,48 @@ def price(value):
             and -12 <= value.as_tuple().exponent <= 9 and value.adjusted() <= 9)
 
 
+def _tick_lookup(grid, contract_key, route, opening):
+    """Check fixture consistency only. No live ownership or broker authentication."""
+    rule = grid.rule
+    if rule is None:
+        if contract_key is not None or route is not None or not price(grid.increment):
+            raise ValueError("missing tick evidence")
+        return grid.increment
+    if (grid.increment is not None or type(rule) is not NativePriceRule
+            or rule.status != "COMPLETE" or rule.source != "IBKR_CONTRACT_DETAILS_AND_MARKET_RULE"
+            or type(contract_key) is not tuple or len(contract_key) != 7
+            or type(contract_key[0]) is not int or contract_key[0] != grid.security
+            or not all(type(v) is str for v in contract_key[1:])
+            or not contract_key[1].strip() or contract_key[2:4] != ("STK", "USD")
+            or type(rule.contract_key) is not tuple or rule.contract_key != contract_key
+            or type(rule.contract_key[0]) is not int
+            or type(route) is not str or not route.strip() or route != rule.route
+            or type(rule.rule_id) is not int or rule.rule_id <= 0
+            or not isinstance(rule.completed_at, datetime) or rule.completed_at.utcoffset() is None
+            or not grid.start <= rule.completed_at <= opening):
+        raise ValueError("conflicting tick evidence")
+    if type(rule.bands) is not tuple or not 1 <= len(rule.bands) <= 1024:
+        raise ValueError("invalid tick bands")
+    prior = None
+    with localcontext(Context(prec=32)):
+        for row in rule.bands:
+            if type(row) is not tuple or len(row) != 2:
+                raise ValueError("invalid tick band")
+            edge, tick = row
+            if (not price(tick) or type(edge) is not D or not edge.is_finite()
+                    or (edge != 0 if prior is None else not price(edge) or edge <= prior)
+                    or (edge and edge % tick)):
+                raise ValueError("invalid tick band")
+            prior = edge
+    return rule.increment
+
+
 def replay(bars: tuple[Bar, ...], grids: tuple[Grid, ...], *, security: int,
-           source: str, as_of: datetime) -> Observation:
+           source: str, as_of: datetime, contract_key: tuple | None = None,
+           route: str | None = None) -> Observation:
     """One complete synthetic tape per selected security. Starts are inclusive.
 
-    Fixture grids are constant over all prices. No inference from quote precision.
+    Use a constant fixture grid or a route-bound band schedule. No inference from quote precision.
     Invalid evidence raises ValueError. Terminal events cannot rearm on recross.
     """
     if (type(security) is not int or security <= 0 or not isinstance(source, str)
@@ -97,8 +137,8 @@ def replay(bars: tuple[Bar, ...], grids: tuple[Grid, ...], *, security: int,
             or not isinstance(grid.source, str) or not grid.source.strip()
             or not isinstance(grid.start, datetime) or not isinstance(grid.end, datetime)
             or grid.start.utcoffset() is None or grid.end.utcoffset() is None
-            or not grid.start <= opening < now < grid.end or not price(grid.increment)):
+            or not grid.start <= opening < now < grid.end):
         raise ValueError("invalid tick evidence")
     outcome, stop, cross = GapGoPattern._offline_pmh_measurement(
-        pmh, grid.increment, bars[boundary-1].close, bars[boundary:])
+        pmh, _tick_lookup(grid, contract_key, route, opening), bars[boundary-1].close, bars[boundary:])
     return Observation(outcome, pmh, stop, cross)

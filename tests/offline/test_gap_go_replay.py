@@ -132,3 +132,36 @@ def test_penny_grid_sensitivity_above_ten_dollars():
         else:
             admissible.append(pmh)
     assert admissible == [D("20")]
+
+
+KEY = (42, "TEST", "STK", "USD", "NASDAQ", "TEST", "TEST")
+BANDS = ((D("0"), D(".01")), (D("10"), D(".02")))
+
+
+def band_run(bar=BREAK, *, constant=None, **changes):
+    from src.adapters.brokers.ibkr.ibkr_client import NativePriceRule
+
+    rule = NativePriceRule("COMPLETE", KEY, "SMART", 26, 71, 1, 123, 1, OPEN, BANDS)
+    grid = replace(GRID, increment=constant, rule=replace(rule, **changes))
+    return replay(PRE+(bar,), (grid,), security=42, source="fixture",
+                  as_of=OPEN+STEP, contract_key=KEY, route="SMART")
+
+
+def test_tick_band_boundary_uses_each_price_own_increment():
+    assert band_run() == run(BREAK)
+    with pytest.raises(ValueError, match="off-grid confirmation"):
+        band_run(replace(BREAK, close=D("10.01")))
+    with pytest.raises(ValueError, match="off-grid reference or stop"):
+        band_run(bands=((D(0), D(".02")), (D("10"), D(".01"))))
+
+
+@pytest.mark.parametrize("changes", [
+    dict(status="CONFLICTED"), dict(route="NYSE"), dict(contract_key=(43,)+KEY[1:]),
+    dict(contract_key=(42, "OTHER")+KEY[2:]), dict(completed_at=OPEN+STEP),
+    dict(constant=D(".01")), dict(rule_id=True), dict(bands=()), dict(bands=BANDS[::-1]),
+    dict(bands=BANDS+BANDS[-1:]), dict(bands=((D(0), D("NaN")),)),
+    dict(bands=((D(0), D("0")),)), dict(bands=(BANDS[0], (D("10.01"), D(".02")))),
+])
+def test_tick_rule_must_be_unambiguous_and_bound(changes):
+    with pytest.raises(ValueError, match="tick"):
+        band_run(**changes)

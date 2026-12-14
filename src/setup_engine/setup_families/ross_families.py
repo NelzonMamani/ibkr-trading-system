@@ -66,11 +66,13 @@ class GapGoPattern(PatternBase):
         """Measure validated replay fixtures only. Never builds a PatternResult."""
         from decimal import Context, Decimal as D, localcontext
 
+        # Price bands can differ between the level, confirmation and stop.
+        tick = increment if callable(increment) else lambda _: increment
         # Bounded prices have at most 22 digits. Isolate exact arithmetic from
         # ambient Decimal rounding that could turn an off-grid stop into a pass.
         with localcontext(Context(prec=32)):
             stop = pmh - max(D("0.01"), pmh * D("0.001"))
-            if stop <= 0 or stop % increment or pmh % increment:
+            if stop <= 0 or stop % tick(stop) or pmh % tick(pmh):
                 raise ValueError("off-grid reference or stop")
         cross = None
         for bar in completed:
@@ -78,7 +80,7 @@ class GapGoPattern(PatternBase):
             if cross is None:
                 if prior <= pmh < bar.close:
                     with localcontext(Context(prec=32)):
-                        if bar.close % increment:
+                        if bar.close % tick(bar.close):
                             raise ValueError("off-grid confirmation")
                     if bar.low <= stop:
                         raise ValueError("ambiguous cross and stop")

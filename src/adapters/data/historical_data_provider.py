@@ -100,8 +100,7 @@ def _normalize_intraday_history(history, *, contract, requested_bars, retain_all
                     high=float(getattr(bar, "high")),
                     low=float(getattr(bar, "low")),
                     close=float(getattr(bar, "close")),
-                    volume=(float(getattr(bar, "volume", None)) if retain_all
-                            else float(getattr(bar, "volume", 0) or 0)),
+                    volume=float(getattr(bar, "volume", None)),
                     timestamp=stamp,
                 )
             )

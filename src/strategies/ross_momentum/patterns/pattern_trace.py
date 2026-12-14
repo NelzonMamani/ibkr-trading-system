@@ -590,11 +590,15 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
     )
 
     def _normalize_bar(bar: Candle) -> Candle:
-        bar_volume = _safe_float(getattr(bar, "volume", None))
-        if bar_volume is None:
-            bar_volume = _safe_float(getattr(bar, "totalVolume", None))
-        if bar_volume is None:
-            bar_volume = 0.0
+        # Preserve corrupt evidence for the existing malformed-candle veto.
+        # Coercing True to one share can manufacture a volume expansion.
+        raw_volume = getattr(bar, "volume", None)
+        if raw_volume is None:
+            raw_volume = getattr(bar, "totalVolume", None)
+        try:
+            bar_volume = float(raw_volume) if not isinstance(raw_volume, bool) else float("nan")
+        except (TypeError, ValueError, OverflowError):
+            bar_volume = float("nan")
         raw_timestamp = getattr(bar, "timestamp", None)
         try:
             normalized_timestamp = (
