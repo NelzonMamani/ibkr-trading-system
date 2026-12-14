@@ -376,17 +376,22 @@ def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention
     if getattr(item, 'source_tier', None) == 'research':
         result['reason'] = 'research_only_evidence'
         return result
-    # Only an absent or empty mapping permits the legacy raw fallback.
-    timestamp_facts = getattr(item, 'timestamp_provenance', {})
-    if isinstance(timestamp_facts, Mapping) and not timestamp_facts:
-        raw = getattr(item, 'raw', {}) or {}
-        timestamp_facts = raw.get('timestamp_provenance', {}) if isinstance(raw, Mapping) else None
-    if not isinstance(timestamp_facts, Mapping):
+    # Feed parsing emits published or updated. A direct claim must not
+    # conceal a contradictory raw receipt. Legacy items may omit the field.
+    raw = getattr(item, 'raw', {})
+    raw_facts = raw.get('timestamp_provenance', {}) if isinstance(raw, Mapping) else None
+    for facts in (getattr(item, 'timestamp_provenance', {}), raw_facts):
+        if isinstance(facts, Mapping):
+            if 'selected_time_basis' not in facts:
+                continue
+            basis = facts['selected_time_basis']
+            if type(basis) is str and basis == 'published':
+                continue
+            if type(basis) is str and basis == 'updated':
+                result['reason'] = 'publication_time_unverified_update_only'
+                return result
         result['reason'] = ('listing_compliance_provenance_unverified' if kind == LISTING_COMPLIANCE_EVENT
                             else 'publication_provenance_unverified')
-        return result
-    if timestamp_facts.get('selected_time_basis') == 'updated':
-        result['reason'] = 'publication_time_unverified_update_only'
         return result
     authority = temporal_authority(item, request)
     if _retention_attribution:
