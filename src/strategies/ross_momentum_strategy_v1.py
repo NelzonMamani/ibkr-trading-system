@@ -6,6 +6,7 @@ Consumes SignalEvent(s) and emits TradeIntent(s) using teaching-safe rules.
 
 from __future__ import annotations
 
+from src.strategies.common.watchlist_measurement import finite_measurement
 from src.domain.quote_freshness import (
     evidence_rejection,
     quote_row_contract_ids,
@@ -2633,9 +2634,10 @@ class RossMomentumStrategyV1(BaseStrategy):
                 if value is not None and value > 0:
                     reference = value
                     break
-        spread = self._safe_float(getattr(input_summary, "spread", None))
-        last_price = self._safe_float(getattr(input_summary, "last_price", None)) or entry_price
-        spread_pct = (spread / last_price) if (spread is not None and last_price and last_price > 0) else None
+        spread = finite_measurement(getattr(input_summary, "spread", None))
+        raw_last = getattr(input_summary, "last_price", None)
+        last_price = finite_measurement(entry_price if raw_last is None else raw_last)
+        spread_pct = (spread / last_price) if (spread is not None and spread >= 0 and last_price is not None and last_price > 0) else None
         extension_pct = ((entry_price - reference) / reference) if (reference and reference > 0) else None
         blocking_reasons: list[str] = []
         if mode not in {RunMode.PAPER, RunMode.LIVE}:
@@ -2679,8 +2681,8 @@ class RossMomentumStrategyV1(BaseStrategy):
                 f"symbol={symbol} spread={spread} spread_pct={spread_pct:.4f}"
             )
             blocking_reasons.append("SPREAD_TOO_WIDE")
-        rvol = self._safe_float(getattr(input_summary, "rvol", None))
-        pct_change = self._safe_float(getattr(input_summary, "pct_change", None))
+        rvol = finite_measurement(getattr(input_summary, "rvol", None))
+        pct_change = finite_measurement(getattr(input_summary, "pct_change", None))
         if rvol is None or rvol < 1.0 or pct_change is None or pct_change <= 0:
             blocking_reasons.append("MOMENTUM_CONTEXT_INVALID")
         tradeable = len(blocking_reasons) == 0
