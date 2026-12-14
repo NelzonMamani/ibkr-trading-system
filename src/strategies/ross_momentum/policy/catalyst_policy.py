@@ -376,9 +376,14 @@ def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention
     if getattr(item, 'source_tier', None) == 'research':
         result['reason'] = 'research_only_evidence'
         return result
-    timestamp_facts = getattr(item, 'timestamp_provenance', None) or dict(getattr(item, 'raw', {}) or {}).get('timestamp_provenance', {})
-    if kind == LISTING_COMPLIANCE_EVENT and not isinstance(timestamp_facts, Mapping):
-        result['reason'] = 'listing_compliance_provenance_unverified'
+    # Only an absent or empty mapping permits the legacy raw fallback.
+    timestamp_facts = getattr(item, 'timestamp_provenance', {})
+    if isinstance(timestamp_facts, Mapping) and not timestamp_facts:
+        raw = getattr(item, 'raw', {}) or {}
+        timestamp_facts = raw.get('timestamp_provenance', {}) if isinstance(raw, Mapping) else None
+    if not isinstance(timestamp_facts, Mapping):
+        result['reason'] = ('listing_compliance_provenance_unverified' if kind == LISTING_COMPLIANCE_EVENT
+                            else 'publication_provenance_unverified')
         return result
     if timestamp_facts.get('selected_time_basis') == 'updated':
         result['reason'] = 'publication_time_unverified_update_only'
@@ -401,8 +406,11 @@ def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention
     if detect_dilution(title):
         result['reason'] = 'dilution_or_offering'
         return result
+    # A filing label identifies a document, not its underlying event. An issuer
+    # name can itself contain a keyword (e.g. AI), so also check the final denial.
+    form_8k = re.search(r'\bform\s+8[-‐‑–]?k\b', title, re.I)
     if kind is None:
-        result['reason'] = 'no_catalyst_classification'
+        result['reason'] = 'form_8k_without_attributed_event' if form_8k else 'no_catalyst_classification'
         return result
     if re.search(r'\b(prediction|preview|could|might|may|rumou?r|watchlist|speculat\w*)\b|\?', title, re.I):
         result['reason'] = 'event_assertion_uncertain'
@@ -579,7 +587,12 @@ def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention
         if _retention_attribution:
             result.update(retention_candidate=True, reason='attributable_original_candidate_not_eligibility')
         return result
-    result['reason'] = 'event_ownership_uncertain_or_other_issuer' if ownership_rejected else 'event_not_attributed_to_requested_issuer'
+    if ownership_rejected:
+        result['reason'] = 'event_ownership_uncertain_or_other_issuer'
+    elif form_8k:
+        result['reason'] = 'form_8k_without_attributed_event'
+    else:
+        result['reason'] = 'event_not_attributed_to_requested_issuer'
     return result
 
 

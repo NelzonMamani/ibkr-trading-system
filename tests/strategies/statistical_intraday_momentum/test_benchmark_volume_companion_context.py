@@ -204,3 +204,19 @@ def test_companion_requires_the_sole_original_volume_omission(benchmark_facts, e
     parts["quote"] = replace(parts["quote"], data_quality_flags=("MD_MISSING_VOLUME", extra_flag))
     with pytest.raises(CompletedContextError, match="BENCHMARK_VOLUME_COMPANION_UNVERIFIED"):
         build_benchmark_completed_context(**parts)
+
+
+@pytest.mark.parametrize("symbol", ["SPY", "QQQ"])
+@pytest.mark.parametrize(("offset_us", "allowed"), [
+    (None, False), (199999, False), (200000, True), (250000, True), (250001, False),
+])
+def test_companion_final_receipt_binds_fields_and_snapshot_end(benchmark_facts, symbol, offset_us, allowed):
+    parts = benchmark_facts(symbol)
+    stamp = None if offset_us is None else END + timedelta(microseconds=offset_us)
+    parts["quote"] = replace(parts["quote"], received_at_utc=stamp)
+    if allowed:
+        context = build_benchmark_completed_context(**parts)
+        assert context.payload["day_volume"] == 1_800_042
+    else:
+        with pytest.raises(CompletedContextError, match="BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED"):
+            build_benchmark_completed_context(**parts)

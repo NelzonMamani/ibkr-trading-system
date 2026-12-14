@@ -140,7 +140,9 @@ def test_captured_ipst_original_clocks_are_not_retroactive_success(clock,index):
         assert news_fetcher.symbol_relevance_match('IPST',title=ev.headline,summary=ev.summary,metadata={'company_name':CANDIDATE.company_name})
         d=cp.assess_issuer_event('IPST',ev,(CANDIDATE,))
         assert not d['qualified']
-        assert d['reason']==('no_catalyst_classification' if index<2 else 'listing_compliance_provenance_unverified')
+        expected = ('form_8k_without_attributed_event', 'no_catalyst_classification',
+                    'listing_compliance_provenance_unverified', 'listing_compliance_provenance_unverified')
+        assert d['reason'] == expected[index]
     print('CAPTURED_IPST',index,row['published_at'],d['reason'])
 
 

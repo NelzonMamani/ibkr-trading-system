@@ -259,12 +259,16 @@ def _benchmark_companion_volume(source, identity, window, assessed_at, history_c
         first_assessment, stream_start, stream_end = (_context_utc(companion[name]) for name in (
             "snapshot_assessed_at_utc", "request_started_at_utc", "request_completed_at_utc"))
         volume_receipt = _context_utc(volume["received_at_utc"])
+        # The native ticker stamps receivedAt on every field callback. The
+        # later request retirement must not extend the snapshot callback window.
+        last_receipt = _context_utc(quote["received_at_utc"])
         type_receipt = _context_utc(quote["market_data_type_received_at_utc"])
         market_time = volume["market_timestamp_utc"]
         if (not window.current_open <= history_completed <= start <= end <= quote_complete <= quote_asof <= first_assessment
                 <= stream_start <= volume_receipt <= stream_end <= assessed_at
                 or not start <= type_receipt <= end
-                or any(not start <= _context_utc(field_receipts[name]) <= end
+                or not start <= last_receipt <= end
+                or any(not start <= _context_utc(field_receipts[name]) <= last_receipt
                        for name in (*required_price_fields, "market_timestamp"))
                 or _context_utc(absent_fields["volume"]) != quote_complete
                 or (stream_end - stream_start).total_seconds() > BENCHMARK_COMPANION_MAX_SECONDS

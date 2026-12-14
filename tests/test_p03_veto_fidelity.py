@@ -153,8 +153,12 @@ def test_exhaustion_spike_setup_requires_side_aligned_wick(side, wick_aligned):
 
     result = configured.evaluate_symbol(measured, calm())
 
+    if not wick_aligned:
+        assert not result.allowed and result.intent is None
+        assert result.reason == "NO_MATCHING_ENABLED_SETUP"
+        return
     assert result.allowed and result.intent.side.value == side
-    expected = "EXHAUSTION_SPIKE_TIME_REVERSION" if wick_aligned else "GENERIC_MEAN_REVERSION"
+    expected = "EXHAUSTION_SPIKE_TIME_REVERSION"
     mapped = policy_decision_to_model_intent(
         result, facts=measured, strategy_name="MeanReversionStrategy", trader_type="QUANT",
     )

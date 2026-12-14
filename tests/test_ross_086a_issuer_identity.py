@@ -91,7 +91,7 @@ def test_captured_filing_stays_unqualified_after_attribution_repair(monkeypatch)
     candidate=NewsCandidate('AZTR',company_name=AZTR['company_name'])
     assert evidence_issuer_relevance_verified('AZTR',evidence,NewsBatchResult(candidates=(candidate,)))
     decision=assess_issuer_event('AZTR',evidence,(candidate,))
-    assert not decision['qualified'] and decision['reason']=='no_catalyst_classification'
+    assert not decision['qualified'] and decision['reason']=='form_8k_without_attributed_event'
     assert decision['age_seconds'] == pytest.approx(20821.515771)
     assert evidence.published_at == original
 
@@ -182,7 +182,7 @@ def test_captured_article_replay_uses_single_canonical_writer_and_readonly_consu
         assert evidence.match_type=='company_name'
         context=ross._ross_news_contexts_from_news_intelligence_result(result)['AZTR']
         assert not context['ross_catalyst_valid']
-        assert {d['reason'] for d in context['qualification_decisions']}=={'no_catalyst_classification'}
+        assert {d['reason'] for d in context['qualification_decisions']}=={'form_8k_without_attributed_event'}
         before=store.cache_path.read_bytes()
         class ForbiddenProvider:
             provider_id='rss_batch'

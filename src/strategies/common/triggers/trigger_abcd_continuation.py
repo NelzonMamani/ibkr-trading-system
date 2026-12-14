@@ -47,9 +47,11 @@ def abcd_candle_rejection(candles, *, observed_at_utc=None, require_clock=False)
 
 def _safe_float(value):
     try:
-        parsed = None if value is None else float(value)
-        return parsed if parsed is not None and isfinite(parsed) else None
-    except (TypeError, ValueError):
+        if isinstance(value, bool) or value is None:
+            return None
+        parsed = float(value)
+        return parsed if isfinite(parsed) and parsed > 0 else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -106,6 +108,9 @@ def evaluate_abcd_continuation_trigger(pattern_result, inputs):
         )
         return payload
 
+    if last_close is not None and last_high is not None and last_close > last_high:
+        return {"trigger_type": "XL_ABCD_CONTINUATION", "trigger_state": "BLOCKED",
+                "trigger_ready_now": False, "trigger_reason": "abcd_close_above_high"}
     fired = bool(last_close is not None and last_high is not None and last_close > trigger_level and last_high >= trigger_level)
     a_price = _safe_float(result_payload.get("anchor_a_price"))
     b_price = _safe_float(result_payload.get("anchor_b_price"))

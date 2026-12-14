@@ -3323,10 +3323,12 @@ class IbkrClient(EWrapper, EClient):
         # Raw reqId compatibility now uses the same bounded result contract;
         # there are no production fire-and-forget history consumers.
         event = threading.Event()
+        started = time.monotonic()
         state = {"status": "PENDING", "end_received": False, "bars": [],
+                 "started": started,
                  "event": event, "sent": False, "error_code": None,
                  "streaming": bool(keepUpToDate),
-                 "deadline": time.monotonic() + self.snapshot_timeout_seconds}
+                 "deadline": started + self.snapshot_timeout_seconds}
         with self._lock:
             # Explicit raw IDs can never reuse retired/active IDs, even after
             # bounded diagnostic metadata has been evicted. Allocated IDs come
@@ -3383,6 +3385,7 @@ class IbkrClient(EWrapper, EClient):
                     if state["status"] != "PENDING":
                         break
                     if time.monotonic() >= state["deadline"]:
+                        state["timeout_source"] = "REQUEST_BUDGET"
                         state["status"] = "TIMEOUT"
                         break
                 time.sleep(bounded_timeout(min(.01, max(0, state["deadline"] - time.monotonic()))))
@@ -3390,6 +3393,7 @@ class IbkrClient(EWrapper, EClient):
             state["status"] = "CANCELLED"
             raise
         except AcquisitionDeadlineExceeded:
+            state["timeout_source"] = "ACQUISITION_DEADLINE"
             state["status"] = "TIMEOUT"
             raise
         except Exception:
@@ -3430,9 +3434,12 @@ class IbkrClient(EWrapper, EClient):
                     cancellation = "SDK_CANCEL_RETURNED_NOT_BROKER_ACK"
                 except Exception as exc:
                     cancellation = "SDK_CANCEL_ERROR_" + type(exc).__name__
+        elapsed = (f"{max(0., time.monotonic() - state['started']):.6f}"
+                   if "started" in state else "UNKNOWN")
         print(f"[IBKR][HIST_RESULT] req_id={req_id} outcome={state['status']} "
               f"end_received={state['end_received']} received_count={len(state['bars'])} "
-              f"retired=true cancellation={cancellation}")
+              f"retired=true cancellation={cancellation} elapsed_seconds={elapsed} "
+              f"timeout_source={state.get('timeout_source', 'NONE')}")
         if os.environ.get("PR1090_PREMARKET_HISTORY_EVIDENCE") == "1":
             from src.ibkr.market_data_client import record_premarket_history
             record_premarket_history("ibapi", req_id, state.get("request_spec") if state["sent"] else None,
