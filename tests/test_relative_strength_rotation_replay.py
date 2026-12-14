@@ -204,6 +204,12 @@ def test_p16_measured_leader_enters_through_shared_reclaim_and_owns_only_its_fil
         intent.decision_id: SimReplayEntryFill(42, 2, quotes[leader.symbol].ask),
     })
     bar = Candle(10.65, 10.68, 10.48, 10.50, 900, now + timedelta(minutes=2))
+    from src.strategies.cross_sectional_relative_strength_rotation.strategy import CrossSectionalRelativeStrengthRotationStrategy
+    exit_reason = CrossSectionalRelativeStrengthRotationStrategy().replay_exit_reason
+    observed = bar.timestamp + timedelta(minutes=1)
+    assert exit_reason(intent, bar=bar, assessed_at=observed, filled_at=now) is not None
+    assert exit_reason(intent, bar=bar, assessed_at=observed, filled_at=now - timedelta(microseconds=1)) is None
+
     close = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN", exit_bars={
         intent.decision_id: SimReplayExitBar(42, bar),
     })

@@ -105,6 +105,12 @@ def test_p18_measured_breakout_uses_shared_owned_lifecycle(weekly_breakout):
         intent.decision_id: SimReplayEntryFill(replay.candidate.con_id, 2, quote.ask),
     })
     bar = Candle(10.43, 10.46, 10.25, 10.28, 1000, now + timedelta(minutes=2))
+    from src.strategies.trend_following_classic.strategy import TrendFollowingClassicStrategy
+    exit_reason = TrendFollowingClassicStrategy().replay_exit_reason
+    observed = bar.timestamp + timedelta(minutes=1)
+    assert exit_reason(intent, bar=bar, assessed_at=observed, filled_at=now) is not None
+    assert exit_reason(intent, bar=bar, assessed_at=observed, filled_at=now - timedelta(microseconds=1)) is None
+
     close = SimMarketCycle(bar.timestamp + timedelta(minutes=1), "RTH", "RTH_OPEN", exit_bars={
         intent.decision_id: SimReplayExitBar(replay.candidate.con_id, bar),
     })
