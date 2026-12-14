@@ -14,6 +14,7 @@ from src.setup_engine.setup_families.key_level_helpers import (
     nearest_relevant_key_level,
 )
 from src.strategies.common.candles.candle_types import Candle
+from src.strategies.common.watchlist_measurement import finite_measurement
 from src.strategies.common.patterns.pattern_cup_handle import detect_cup_handle
 from src.strategies.common.patterns.pattern_orb import resolve_opening_range_candles
 from src.strategies.common.patterns.pattern_parabolic_exhaustion import detect_parabolic_exhaustion
@@ -93,17 +94,22 @@ class GapGoPattern(PatternBase):
             return self._rejected("MISSING_PRICE_MOMENTUM", inputs)
 
         key_levels = inputs.levels.key_levels or {}
-        premarket_high = _safe_float(inputs.levels.premarket_high) or _safe_float(key_levels.get("PREMARKET_HIGH"))
-        prior_close = _safe_float(inputs.levels.prior_close) or _safe_float(key_levels.get("PRIOR_CLOSE"))
-        hod = _safe_float(inputs.levels.hod) or _safe_float(key_levels.get("HOD"))
-        opening_range_high = (
-            _safe_float(key_levels.get("OPENING_RANGE_HIGH"))
-            or _safe_float(key_levels.get("ORB_HIGH"))
-            or _safe_float(key_levels.get("BREAKOUT_RANGE_UPPER"))
-        )
-        for value in (premarket_high, prior_close, hod, opening_range_high):
-            if value is not None and (not isfinite(value) or value <= 0):
+        # Select the first supplied measurement before parsing it. A malformed
+        # primary level cannot disappear in favour of a different breakout.
+        references = []
+        for candidates in (
+            (inputs.levels.premarket_high, key_levels.get("PREMARKET_HIGH")),
+            (inputs.levels.prior_close, key_levels.get("PRIOR_CLOSE")),
+            (inputs.levels.hod, key_levels.get("HOD")),
+            (key_levels.get("OPENING_RANGE_HIGH"), key_levels.get("ORB_HIGH"),
+             key_levels.get("BREAKOUT_RANGE_UPPER")),
+        ):
+            raw = next((candidate for candidate in candidates if candidate is not None), None)
+            value = finite_measurement(raw)
+            if raw is not None and (value is None or value <= 0):
                 return self._rejected("GAP_GO_INVALID_LEVEL_CONTEXT", inputs)
+            references.append(value)
+        premarket_high, prior_close, hod, opening_range_high = references
         if premarket_high is None and opening_range_high is None and hod is None and prior_close is None:
             return self._rejected("MISSING_KEY_LEVELS", inputs)
 
@@ -127,8 +133,8 @@ class GapGoPattern(PatternBase):
         if not any([press_pmh, press_orh, press_hod, continuation_above_prior_close]):
             return self._rejected("NOT_AT_BREAKOUT_LEVEL", inputs)
 
-        rvol = _safe_float(inputs.liquidity_context.rvol)
-        if rvol is not None and (not isfinite(rvol) or rvol < 0):
+        rvol = finite_measurement(inputs.liquidity_context.rvol)
+        if inputs.liquidity_context.rvol is not None and (rvol is None or rvol < 0):
             return self._rejected("GAP_GO_INVALID_LIQUIDITY_CONTEXT", inputs)
         if rvol is None:
             return self._rejected("MISSING_TRADABILITY_CONTEXT", inputs)
@@ -164,8 +170,8 @@ class GapGoPattern(PatternBase):
         if not structure_ok:
             return self._rejected("WEAK_STRUCTURE", inputs)
 
-        spread = _safe_float(inputs.liquidity_context.spread)
-        if spread is not None and (not isfinite(spread) or spread < 0):
+        spread = finite_measurement(inputs.liquidity_context.spread)
+        if inputs.liquidity_context.spread is not None and (spread is None or spread < 0):
             return self._rejected("GAP_GO_INVALID_LIQUIDITY_CONTEXT", inputs)
         if spread is None:
             return self._rejected("MISSING_TRADABILITY_CONTEXT", inputs)
@@ -173,8 +179,8 @@ class GapGoPattern(PatternBase):
         if spread_pct > 0.08:
             return self._rejected("WIDE_SPREAD", inputs)
 
-        float_millions = _safe_float(inputs.liquidity_context.float_millions)
-        if float_millions is not None and (not isfinite(float_millions) or float_millions <= 0):
+        float_millions = finite_measurement(inputs.liquidity_context.float_millions)
+        if inputs.liquidity_context.float_millions is not None and (float_millions is None or float_millions <= 0):
             return self._rejected("GAP_GO_INVALID_LIQUIDITY_CONTEXT", inputs)
         risk_flags: list[str] = []
         if float_millions is None:
