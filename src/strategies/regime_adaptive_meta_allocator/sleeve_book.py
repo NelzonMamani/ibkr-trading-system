@@ -186,8 +186,10 @@ def persist_rebalance(path, decision_id, initial_book, targets, marks, *, permis
             return _restore(previous[1]), tuple(Transfer(**v) for v in json.loads(previous[2]))
         from .child_budget import schema, committed, settled_child_pnl
         schema(db)
-        latest_child = db.execute("SELECT MAX(julianday(last_at)) FROM p20_child").fetchone()[0]
-        if latest_child is not None and latest_child > db.execute("SELECT julianday(?)", (controls["as_of"].isoformat(),)).fetchone()[0]:
+        # SQLite julianday loses sub-millisecond ordering. Compare the stored
+        # aware clocks directly before cancelling any child reservations.
+        actions = db.execute("SELECT last_at FROM p20_child")
+        if any(datetime.fromisoformat(last_at) > stamp for (last_at,) in actions):
             raise ValueError("budget predates a child action")
         # Cancel outstanding synthetic buys before recalling unused cash. Filled
         # lots and unsettled sale proceeds remain encumbered under the same lock.

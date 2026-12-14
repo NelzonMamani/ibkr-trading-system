@@ -60,3 +60,13 @@ def test_absorption_requires_independent_matching_footprint(footprint_setup, fau
         "missing": None,
     }[fault]
     assert _dispatch(StrategyRunner(), replace(row, footprint=bad), quote, now) == []
+
+
+@pytest.mark.parametrize("distance", [-0.01, 0.0, 0.01])
+def test_absorption_requires_untraded_midpoint_on_confirmation(footprint_setup, distance):
+    row, quote, now = footprint_setup
+    bars = row.history.bars
+    extreme = {"high": 11.5 + distance} if row.side == "LONG" else {"low": 11.5 - distance}
+    history = replace(row.history, bars=(*bars[:-1], replace(bars[-1], **extreme)))
+    intents = _dispatch(StrategyRunner(), replace(row, history=history), quote, now)
+    assert len(intents) == (1 if distance < 0 else 0)

@@ -79,4 +79,8 @@ def detect_absorption(method, side, bars, bounds, replay, assessed_at):
         trigger, stop = probe.low, probe.high
     if not qualifies or aggressive < .35 * probe.volume or aggressive < 2 * other:
         return None
-    return trigger, stop, (hi + lo) / 2
+    # A later quote inside the range cannot restore an already reached target.
+    midpoint = (hi + lo) / 2
+    if (long and confirm.high >= midpoint) or (not long and confirm.low <= midpoint):
+        return None
+    return trigger, stop, midpoint

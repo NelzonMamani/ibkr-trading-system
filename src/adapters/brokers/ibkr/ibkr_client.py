@@ -3398,6 +3398,7 @@ class IbkrClient(EWrapper, EClient):
             raise
         except Exception:
             state["status"] = "ERROR"
+            state["error_source"] = "REQUEST_EXCEPTION"
             self._raise_if_request_id_conflicted(req_id)
         finally:
             self._retire_historical_request(req_id, state)
@@ -3436,10 +3437,14 @@ class IbkrClient(EWrapper, EClient):
                     cancellation = "SDK_CANCEL_ERROR_" + type(exc).__name__
         elapsed = (f"{max(0., time.monotonic() - state['started']):.6f}"
                    if "started" in state else "UNKNOWN")
+        # Do not copy SDK messages or exception text into the summary.
+        code = state.get("error_code")
         print(f"[IBKR][HIST_RESULT] req_id={req_id} outcome={state['status']} "
               f"end_received={state['end_received']} received_count={len(state['bars'])} "
               f"retired=true cancellation={cancellation} elapsed_seconds={elapsed} "
-              f"timeout_source={state.get('timeout_source', 'NONE')}")
+              f"timeout_source={state.get('timeout_source', 'NONE')} "
+              f"error_source={state.get('error_source', 'NONE')} "
+              f"error_code={code if type(code) is int else 'NONE'}")
         if os.environ.get("PR1090_PREMARKET_HISTORY_EVIDENCE") == "1":
             from src.ibkr.market_data_client import record_premarket_history
             record_premarket_history("ibapi", req_id, state.get("request_spec") if state["sent"] else None,
@@ -4280,6 +4285,7 @@ class IbkrClient(EWrapper, EClient):
                 history = self._historical_states.get(reqId)
                 if history is not None and history["status"] == "PENDING":
                     history["status"] = "ERROR"
+                    history["error_source"] = "SDK_CALLBACK"
                     history["error_code"] = errorCode
                     history["event"].set()
                 if reqId in self._account_summary_events:

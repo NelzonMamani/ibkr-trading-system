@@ -268,8 +268,9 @@ def _benchmark_companion_volume(source, identity, window, assessed_at, history_c
                 <= stream_start <= volume_receipt <= stream_end <= assessed_at
                 or not start <= type_receipt <= end
                 or not start <= last_receipt <= end
-                or any(not start <= _context_utc(field_receipts[name]) <= last_receipt
-                       for name in (*required_price_fields, "market_timestamp"))
+                or any(name not in field_receipts for name in (*required_price_fields, "market_timestamp"))
+                # Optional ticks (including sizes) also update the ticker's final receipt.
+                or any(not start <= _context_utc(stamp) <= last_receipt for stamp in field_receipts.values())
                 or _context_utc(absent_fields["volume"]) != quote_complete
                 or (stream_end - stream_start).total_seconds() > BENCHMARK_COMPANION_MAX_SECONDS
                 or (market_time is not None and _context_utc(market_time) > stream_end)):

@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import timedelta, tzinfo
+from datetime import datetime, timedelta, tzinfo
 
 import pytest
 
@@ -462,3 +462,35 @@ def test_vwap_reclaim_retest_refuses_weak_setup_and_keeps_valid_follow_up(measur
     runner = StrategyRunner()
     assert _dispatch(runner, invalid, invalid_quote, now) == []
     assert len(_dispatch(runner, entry, quote, now)) == 1
+
+
+@pytest.mark.parametrize("fixture_name", [
+    "measured_reclaim", "measured_reclaim_hold", "measured_reclaim_retest",
+])
+def test_exit_refuses_fill_before_replay_entry_was_assessed(request, fixture_name):
+    replay, quote, assessed = request.getfixturevalue(fixture_name)
+    runner = StrategyRunner()
+    intent, = _dispatch(runner, replay, quote, assessed)
+    strategy = runner.strategies[0]
+    bar = Candle(10.40, 10.45, 10.15, 10.25, 1000, assessed + timedelta(minutes=1))
+    kwargs = dict(bar=bar, assessed_at=bar.timestamp + timedelta(minutes=1))
+
+    # The trigger has completed, but its history receipt is still missing.
+    early = assessed - timedelta(microseconds=1)
+    assert datetime.fromisoformat(intent.setup_metadata["trigger_completed_at_utc"]) < early
+    assert replay.history.completed_at_utc == assessed.isoformat()
+    assert strategy.replay_exit_reason(intent, filled_at=early, **kwargs) is None
+    expected = "REPLAY_RETEST_LOW_STOP" if fixture_name.endswith("retest") else "REPLAY_SWEEP_LOW_STOP"
+    assert strategy.replay_exit_reason(intent, filled_at=assessed, **kwargs) == expected
+
+
+@pytest.mark.parametrize("clock", [None, "bad", "2026-11-13T14:33:01", "2026-11-13T14:32:59+00:00"])
+def test_exit_requires_valid_entry_assessment_after_trigger(measured_reclaim, clock):
+    replay, quote, assessed = measured_reclaim
+    runner = StrategyRunner()
+    intent, = _dispatch(runner, replay, quote, assessed)
+    intent.setup_metadata["entry_assessed_at_utc"] = clock
+    bar = Candle(10.40, 10.45, 10.15, 10.25, 1000, assessed + timedelta(minutes=1))
+    assert runner.strategies[0].replay_exit_reason(
+        intent, bar=bar, filled_at=assessed, assessed_at=bar.timestamp + timedelta(minutes=1),
+    ) is None

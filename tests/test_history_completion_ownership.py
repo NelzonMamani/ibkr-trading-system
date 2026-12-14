@@ -801,3 +801,27 @@ def test_provider_retains_legacy_volume_without_falling_back_from_explicit_unkno
     unknown = provider.get_intraday_stats("SYNTH")
     assert unknown.current_intraday_volume is None
     assert unknown.volume_data_quality_flag == "IBKR_SNAPSHOT_UNIT_UNVERIFIED"
+
+
+@pytest.mark.parametrize('kind,expected', [
+    ('callback', 'error_source=SDK_CALLBACK error_code=162'),
+    ('local', 'error_source=REQUEST_EXCEPTION error_code=NONE'),
+    ('complete', 'error_source=NONE error_code=NONE'),
+])
+def test_history_result_attributes_errors_without_message(owner, monkeypatch, capsys, kind, expected):
+    def send(client, req, *args):
+        if kind == 'callback':
+            client.error(req, 162, 'synthetic detail')
+        elif kind == 'local':
+            raise RuntimeError('synthetic detail')
+        else:
+            client.historicalDataEnd(req, 'start', 'end')
+
+    monkeypatch.setattr(EClient, 'reqHistoricalData', send)
+    result = owner.client.reqHistoricalData(contract())
+    lines = [line for line in capsys.readouterr().out.splitlines() if '[HIST_RESULT]' in line]
+    assert len(lines) == 1
+    assert result.status == ('COMPLETE_EMPTY' if kind == 'complete' else 'ERROR')
+    assert expected in lines[0]
+    assert 'synthetic detail' not in lines[0]
+    retired(owner.client)

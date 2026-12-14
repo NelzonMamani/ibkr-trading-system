@@ -220,3 +220,18 @@ def test_companion_final_receipt_binds_fields_and_snapshot_end(benchmark_facts, 
     else:
         with pytest.raises(CompletedContextError, match="BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED"):
             build_benchmark_completed_context(**parts)
+
+
+@pytest.mark.parametrize("symbol", ["SPY", "QQQ"])
+@pytest.mark.parametrize("offset_us", [200000, 200001, 250001])
+def test_optional_size_callback_cannot_follow_final_receipt(benchmark_facts, symbol, offset_us):
+    parts = benchmark_facts(symbol)
+    quote = parts["quote"]
+    receipts = dict(quote.field_received_at_utc, bid_size=(END + timedelta(microseconds=offset_us)).isoformat())
+    parts["quote"] = replace(quote, bid_size=100, field_received_at_utc=receipts,
+                             field_availability=dict(quote.field_availability, bid_size=True))
+    if offset_us == 200000:
+        assert build_benchmark_completed_context(**parts).payload["day_volume"] == 1_800_042
+    else:
+        with pytest.raises(CompletedContextError, match="BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED"):
+            build_benchmark_completed_context(**parts)
