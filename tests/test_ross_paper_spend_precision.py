@@ -9,7 +9,8 @@ NOW = datetime(2026, 12, 14, tzinfo=timezone.utc)
 
 
 def capital(cash):
-    result = SimpleNamespace(currency_evidence=SimpleNamespace(settled_cash=Decimal(cash)))
+    result = SimpleNamespace(currency_evidence=SimpleNamespace(settled_cash=Decimal(cash)),
+                             facts=tuple(SimpleNamespace(value=Decimal("100")) for _ in range(3)))
     fee = PaperEntryFeeCeiling("DU123", Decimal("20"), Decimal("0.001"), NOW + timedelta(days=1), "0" * 64)
     return PaperEntryCapital(None, "DU123", result, require_settled_usd=True, entry_fee_ceiling=fee)
 
