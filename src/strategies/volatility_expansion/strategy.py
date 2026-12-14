@@ -22,6 +22,7 @@ from src.strategies.common.intraday_replay import (
     IntradayReplayCandidate,
     SIM_RECTANGLE_MEASUREMENT,
     aware_time,
+    replay_fill_follows_entry,
     covered_regular_session_window,
     confirmed_flag_break,
     confirmed_rectangle_break,
@@ -156,6 +157,7 @@ class VolatilityExpansionStrategy(BaseStrategy):
             else:
                 continue
             if intent is not None:
+                intent.setup_metadata["entry_assessed_at_utc"] = assessed_at.isoformat()
                 accepted.setdefault(replay.candidate.con_id, []).append(intent)
         intents = []
         for contract, choices in accepted.items():
@@ -310,7 +312,7 @@ class VolatilityExpansionStrategy(BaseStrategy):
 
     def replay_exit_reason(self, intent: TradeIntent, *, bar: Candle, assessed_at: datetime,
                            filled_at: datetime) -> str | None:
-        if intent.strategy_name != self.name:
+        if intent.strategy_name != self.name or not replay_fill_follows_entry(intent, filled_at):
             return None
         metadata = intent.setup_metadata or {}
         if "expansion_method" in metadata:

@@ -149,6 +149,10 @@ def test_fade_replays_sweep_protection_and_midpoint_exit(measured_fade, requeste
     strategy = runner.strategies[0]
     assert strategy.replay_exit_reason(intent, bar=bar, assessed_at=bar.timestamp, filled_at=now) is None
     exit_at = bar.timestamp + timedelta(minutes=1)
+    # A fill after trigger completion but before assessment cannot support an exit.
+    assert strategy.replay_exit_reason(
+        intent, bar=bar, assessed_at=exit_at, filled_at=now - timedelta(microseconds=1),
+    ) is None
     reason = strategy.replay_exit_reason(intent, bar=bar, assessed_at=exit_at, filled_at=now)
     assert reason == "REPLAY_TARGET"
     assert post_fill.record_exit_fill(trade_id=intent.decision_id, fill_price=intent.take_profit_price,
