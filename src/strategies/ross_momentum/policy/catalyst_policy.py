@@ -481,6 +481,7 @@ def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention
             result.update(retention_candidate=True, reason='attributable_original_candidate_not_eligibility')
         return result
     ownership_rejected = False
+    earnings_notice = False
     # Clause boundaries prevent a later co-mention from inheriting an event.
     # A leading verified issuer may itself be AS (or contain a boundary word).
     # Protect only that identity span; later clauses still cannot inherit it.
@@ -588,12 +589,21 @@ def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention
         if owner_uncertain:
             ownership_rejected = True
             continue
+        # A call, transcript or release schedule is not reported performance.
+        # Keep scanning for a separate, directly attributed results clause.
+        if event and event.group().lower() == "earnings" and re.match(
+                r"[\s-]+(?:(?:conference[\s-]+)?call|webcast|calendar|"
+                r"(?:release[\s-]+)?(?:date|schedule|timing))\b", tail, re.I):
+            earnings_notice = True
+            continue
         result.update(qualified=not _retention_attribution, catalyst_type=clause_kind, reason='issuer_subject_event_attributed')
         if _retention_attribution:
             result.update(retention_candidate=True, reason='attributable_original_candidate_not_eligibility')
         return result
     if ownership_rejected:
         result['reason'] = 'event_ownership_uncertain_or_other_issuer'
+    elif earnings_notice:
+        result['reason'] = 'earnings_schedule_or_call_without_results'
     elif form_8k:
         result['reason'] = 'form_8k_without_attributed_event'
     else:

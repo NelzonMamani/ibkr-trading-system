@@ -339,3 +339,31 @@ def test_rank_permutation_reuses_wave_but_changed_selected_issuer_refreshes(monk
     svc.get_news(new_wave,request,policy)
     assert len(calls)>before
     assert svc.retrieval_provider._lifecycle.wait_for_cleanup(1)['cleanup_complete']
+
+
+@pytest.mark.parametrize('title', [
+    'JPM announces earnings call date in Form 8-K',
+    'JPM announces quarterly earnings conference call',
+    'JPM announces Q3 earnings webcast in Form 8-K',
+    'JPM announces earnings release date',
+    'JPM announces earnings calendar',
+    'JPM releases earnings call transcript',
+    'JPM announces earnings-release schedule in Form 8-K',
+    'JPM announces earnings call; OTHER reports earnings',
+])
+def test_earnings_schedule_is_not_an_earnings_result(title):
+    result = NewsBatchResult(candidates=(CANDIDATE,), request=ross._ross_news_request(),
+        diagnostics=RetrievalDiagnostics(provider_available=True))
+    ctx = ross._ross_news_context_from_evidence('JPM', (item(title),), None, result)
+    assert not ctx['ross_catalyst_valid']
+    assert ctx['qualification_decisions'][0]['reason'] == 'earnings_schedule_or_call_without_results'
+
+
+@pytest.mark.parametrize('title', [
+    'JPM reports quarterly earnings in Form 8-K',
+    'JPM reports earnings and announces earnings conference call',
+    'JPM announces earnings call; JPM reports earnings',
+])
+def test_direct_earnings_assertion_remains_eligible(title):
+    decision = assess_issuer_event('JPM', item(title))
+    assert decision['qualified'] and decision['catalyst_type'] == 'EARNINGS'
