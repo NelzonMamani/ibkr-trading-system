@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from datetime import datetime
+from math import isfinite
 
 from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 
 
 def _safe_float(value):
-    try:
-        return None if value is None else float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if isfinite(number) and number > 0 else None
 
 
 def _read(obj, field: str):
@@ -27,12 +31,13 @@ def evaluate_premarket_high_break_trigger(pattern_result, inputs):
     trigger_level = _safe_float(payload.get("trigger_level"))
     invalidation_level = _safe_float(payload.get("invalidation_level"))
 
-    if trigger_level is None:
+    invalid_stop = payload.get("invalidation_level") is not None and invalidation_level is None
+    if trigger_level is None or invalid_stop:
         out = {
             "trigger_type": "XL_PREMARKET_HIGH_BREAK",
             "trigger_state": "BLOCKED",
             "trigger_ready_now": False,
-            "trigger_reason": "missing_trigger_level",
+            "trigger_reason": "missing_trigger_level" if trigger_level is None else "invalid_invalidation_level",
             "trigger_price_reference": None,
             "invalidation_price_reference": invalidation_level,
         }
