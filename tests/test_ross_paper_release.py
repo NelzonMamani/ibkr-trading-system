@@ -449,7 +449,7 @@ def test_flat_paper_refuses_an_order_from_another_client(engine, monkeypatch, bo
             gate.check_start(client, engine, datetime.now(timezone.utc), require_recovery=False)
         else:
             request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None, quantity=1,
-                                      stop_loss_price=10, take_profit_price=None)
+                                      limit_price=10.25, stop_loss_price=10, take_profit_price=None)
             order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
             gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
                            datetime.now(timezone.utc), engine)
@@ -467,7 +467,7 @@ def test_flat_paper_requires_position_receipt_from_current_scope(
     monkeypatch.setattr(client, "position_snapshot", lambda: BrokerPositionResult(
         (), "COMPLETE", "DU100", datetime.now(timezone.utc), scope_identity))
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None, quantity=1,
-                              stop_loss_price=10, take_profit_price=None)
+                              limit_price=10.25, stop_loss_price=10, take_profit_price=None)
     order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE"):
         gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
@@ -556,7 +556,7 @@ def test_external_paper_uses_native_contract_id_and_rechecks_callbacks(engine, e
     event = dict(event_type="position", account="DU100", contract=SimpleNamespace(conId=11))
     client.callback({**event, "position": Decimal("-0.900")})
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
-                              quantity=1, stop_loss_price=10, take_profit_price=None)
+                              quantity=1, limit_price=10.25, stop_loss_price=10, take_profit_price=None)
     order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_CONTRACT_OCCUPIED"):
         gate.authorize(request, client, SimpleNamespace(secType="STK", conId=11, symbol="RENAMED"),
@@ -717,7 +717,7 @@ def test_final_boundary_consumes_only_one_attempt(engine, clean_account_observer
     gate = paper_release.PaperRelease("DU100")
     client = Client()
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
-                              quantity=1, stop_loss_price=10, take_profit_price=None)
+                              quantity=1, limit_price=10.25, stop_loss_price=10, take_profit_price=None)
     contract = SimpleNamespace(secType="STK")
     order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
     consume = gate.authorize(request, client, contract, order, datetime.now(timezone.utc), engine)
@@ -734,7 +734,7 @@ def test_unexpected_activity_between_prepare_and_wire_blocks_entry(engine, clean
     gate = paper_release.PaperRelease("DU100")
     client = Client()
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
-                              quantity=1, stop_loss_price=10, take_profit_price=None)
+                              quantity=1, limit_price=10.25, stop_loss_price=10, take_profit_price=None)
     order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
     consume = gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
                              datetime.now(timezone.utc), engine)
@@ -748,7 +748,7 @@ def test_flat_paper_requires_fresh_account_orders_at_dispatch(engine, clean_acco
     gate = paper_release.PaperRelease("DU100")
     client = Client()
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
-                              quantity=1, stop_loss_price=10, take_profit_price=None)
+                              quantity=1, limit_price=10.25, stop_loss_price=10, take_profit_price=None)
     order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
     consume = gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
                              datetime.now(timezone.utc), engine)
@@ -776,7 +776,7 @@ def test_flat_paper_requires_fresh_position_receipt_at_dispatch(engine, monkeypa
     monkeypatch.setattr(client, "position_snapshot", lambda: BrokerPositionResult(
         (), "COMPLETE", "DU100", now - timedelta(seconds=max_age), (7, 1, 0)))
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
-                              quantity=1, stop_loss_price=10, take_profit_price=None)
+                              quantity=1, limit_price=10.25, stop_loss_price=10, take_profit_price=None)
     order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
     consume = gate.authorize(request, client, SimpleNamespace(secType="STK"), order, now, engine)
     now += timedelta(seconds=1)
