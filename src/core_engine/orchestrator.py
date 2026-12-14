@@ -47,7 +47,7 @@ from src.scanner.contracts import StockSelectionPolicy
 from src.scanner.scanner_contract import scanner_request_from_policy
 from src.scanner.scanner_runner import run_scanner_cycle
 from src.storage.trade_store import TradeStore
-from src.strategies.ross_momentum.decision_policy import build_trade_intents
+from src.strategies.ross_momentum.decision_policy import build_trade_intents, select_entry_setup, validated_confidence
 from src.strategies.ross_momentum.patterns.pattern_evaluator import PatternEvaluator
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.ross_momentum.patterns.pattern_inputs import (
@@ -1006,11 +1006,18 @@ def run_cycle(
             data_quality = scanner_payload.get("data_quality_by_symbol", {}).get(symbol, [])
             inputs = _build_synthetic_inputs(symbol, data_quality, session.value)
             summary = evaluator.evaluate([inputs])
-            best_setup = summary.best_long_setup or summary.best_short_setup
+            # Bind the synthetic trigger to the same eligible occurrence that
+            # will own the intent, before deriving its confidence or name.
+            eligible = select_entry_setup(symbol, summary, session.value)
+            # Retain detection for blocker reporting even when no entry qualifies.
+            best_setup = eligible or summary.best_long_setup or summary.best_short_setup
+            if eligible is not None and eligible is not summary.best_long_setup:
+                summary = replace(summary, best_long_setup=eligible)
             best_name = best_setup.pattern_name if best_setup else "NONE"
-            best_conf = best_setup.confidence if best_setup else 0.0
+            best_conf = validated_confidence(getattr(best_setup, "confidence", None)) or 0.0
             setup_detected = best_name not in {"NONE", ""}
-            trigger_ready_now = setup_detected and best_conf >= 0.20
+            trigger_ready_now = (setup_detected and (eligible is not None or force_debug_trades)
+                                 and best_conf >= 0.20)
             setup_family = best_name if setup_detected else "NONE"
             trigger_type = "BREAKOUT_HIGH" if setup_detected else "NONE"
             symbol_setup_family[symbol] = setup_family

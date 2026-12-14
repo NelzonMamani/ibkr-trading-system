@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from src.strategies.ross_momentum.decision_policy import IntentPolicyConfig, build_trade_intents
 from src.strategies.ross_momentum.patterns.pattern_types import Direction
 
@@ -248,3 +250,52 @@ def test_name_only_gap_cannot_create_unprotected_intent():
             summary=_after_hours_summary(identity), session="RTH_OPEN",
             trigger_ready_now=True,
         )
+
+
+@pytest.mark.parametrize("mode", ["PAPER", "READ_ONLY"])
+@pytest.mark.parametrize("field,value", [
+    ("detected", "false"), ("detected", 1),
+    ("confidence", True), ("confidence", float("nan")), ("confidence", float("inf")),
+    ("confidence", 10**400), ("confidence", -0.01), ("confidence", 1.01),
+    ("confidence", "0.91"), ("confidence", None),
+])
+def test_invalid_candidate_cannot_create_raw_intent(monkeypatch, mode, field, value):
+    monkeypatch.setenv("RUN_MODE_EFFECTIVE", mode)
+    summary = _after_hours_summary("OPENING_DRIVE")
+    setattr(summary.best_long_setup, field, value)
+    assert not build_trade_intents("ROSS", "TEST", summary, session="RTH_OPEN", trigger_ready_now=True)
+
+
+@pytest.mark.parametrize("mode", ["PAPER", "READ_ONLY"])
+@pytest.mark.parametrize("score", [0, 0.58, 1])
+def test_valid_raw_confidence_preserves_existing_intent_policy(monkeypatch, mode, score):
+    monkeypatch.setenv("RUN_MODE_EFFECTIVE", mode)
+    summary = _after_hours_summary("OPENING_DRIVE")
+    summary.best_long_setup.confidence = score
+    assert len(build_trade_intents("ROSS", "TEST", summary, session="RTH_OPEN", trigger_ready_now=True)) == 1
+
+
+@pytest.mark.parametrize("mode", ["PAPER", "READ_ONLY"])
+@pytest.mark.parametrize("trigger", ["false", 1])
+def test_explicit_malformed_trigger_is_not_authority(monkeypatch, mode, trigger):
+    monkeypatch.setenv("RUN_MODE_EFFECTIVE", mode)
+    assert not build_trade_intents("ROSS", "TEST", _after_hours_summary("OPENING_DRIVE"),
+                                   session="RTH_OPEN", trigger_ready_now=trigger)
+
+
+@pytest.mark.parametrize("mode", ["PAPER", "READ_ONLY", "LIVE"])
+@pytest.mark.parametrize("fault", ["invalid_score", "undetected", "blocked_alias", "different_winner"])
+def test_explicit_trigger_never_transfers_to_another_candidate(monkeypatch, mode, fault):
+    monkeypatch.setenv("RUN_MODE_EFFECTIVE", mode)
+    summary = _after_hours_summary("ORB")
+    owner = summary.best_long_setup
+    if fault == "invalid_score":
+        owner.confidence = 1.01
+    elif fault == "undetected":
+        owner.detected = False
+    elif fault == "blocked_alias":
+        owner.pattern_name = "GAP_CONTINUATION"
+    secondary = _after_hours_summary("OPENING_DRIVE").best_long_setup
+    secondary.confidence = .1
+    summary.all_results.append(secondary)
+    assert not build_trade_intents("ROSS", "TEST", summary, session="RTH_OPEN", trigger_ready_now=True)

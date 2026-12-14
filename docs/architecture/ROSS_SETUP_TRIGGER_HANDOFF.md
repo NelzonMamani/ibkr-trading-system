@@ -6991,3 +6991,22 @@ permitted stop. At $12.50 the formula produces $12.4875. This is arithmetic,
 not an observed rejection rate. Keep this variant experimental and report
 off-grid exclusions separately from missing evidence and failed crosses.
 No rounding, altered buffer or wider risk has been authorized.
+
+### HALT_RESUME and GAP_GO offline boundaries, 14 December 2026
+
+[IBKR historical time and sales](https://www.interactivebrokers.com/docs/tws-api/doc/md/historical-ticks)
+defines a halt as a zero-price, zero-size tick with pastLimit followed
+immediately by another zero-price, zero-size tick to signal resumption.
+The offline Ross measurement requires a distinct later resumption time,
+pastLimit clear on resumption and a subsequent clean reported trade in
+the same completed request. These are conservative fixture restrictions.
+An intact ordinal sequence can detect dropped rows after capture. It cannot
+establish the authenticity or completeness of a provider stream. A scheduled
+[Nasdaq resumption](https://www.nasdaqtrader.com/trader.aspx?id=TradeHaltCodes)
+is insufficient. No request, detector activation or entry follows from this test.
+
+GAP_GO replay now checks that a synthetic completed crossing agrees with
+the fixed high retained by the reference cache and the native PMH_BREAK
+detector. The measurement supplies no stop to the production detector.
+Tests for READ_ONLY, PAPER and LIVE use only local values and check that
+the intent list stays empty. No confidence threshold or capital limit changed.

@@ -823,6 +823,67 @@ class HaltResumePattern(PatternBase):
     family = PatternFamily.VOL_EVENT
     direction_bias = Direction.NEUTRAL
 
+    @staticmethod
+    def _offline_halt_episode(ticks, *, con_id, request_id, what_to_show,
+                              done, received_count, observed_at):
+        """Measure one normalized, unfiltered historicalTicksLast fixture only.
+
+        IBKR Historical Time & Sales, Halted and Unhalted Ticks. The capture
+        envelope supplies request identity, original zero-based ordinal and
+        pre-filter count. These consistency checks cannot authenticate a feed.
+        Returns UTC marker and first trade times, never trading authority.
+        """
+        from decimal import Decimal
+
+        if (type(con_id) is not int or con_id <= 0 or type(request_id) is not int
+                or request_id < 0 or what_to_show != "TRADES" or done is not True
+                or type(ticks) is not tuple or type(received_count) is not int
+                or len(ticks) != received_count or not isinstance(observed_at, datetime)
+                or observed_at.utcoffset() is None):
+            raise ValueError("incomplete historical TRADES request")
+        observed = observed_at.astimezone(timezone.utc)
+        day = to_ny_time(observed).date()
+        previous = halted = resumed = first_trade = None
+        for ordinal, tick in enumerate(ticks):
+            if type(tick) is not dict or any(
+                type(tick.get(key)) is not int or tick[key] != expected
+                for key, expected in (("con_id", con_id), ("request_id", request_id),
+                                      ("ordinal", ordinal))
+            ):
+                raise ValueError("foreign or missing tick")
+            stamp = tick.get("time")
+            if type(stamp) is not int or stamp <= 0 or stamp > observed.timestamp():
+                raise ValueError("invalid historical tick timestamp")
+            at = datetime.fromtimestamp(stamp, timezone.utc)
+            if to_ny_time(at).date() != day or (previous is not None and at < previous):
+                raise ValueError("out of order or wrong trading date")
+            previous = at
+            past = tick.get("pastLimit")
+            price, size = tick.get("price"), tick.get("size")
+            if (type(past) is not bool or tick.get("unreported") is not False
+                    or tick.get("specialConditions") != ""
+                    or any(type(v) is not Decimal or not v.is_finite() or v < 0
+                           for v in (price, size))):
+                raise ValueError("ambiguous historical tick")
+            if price == size == 0:
+                if halted is None and past:
+                    halted = at
+                elif halted is not None and resumed is None and not past and at > halted:
+                    resumed = at
+                else:
+                    raise ValueError("ambiguous marker or repeated halt")
+            elif past or not price or not size:
+                raise ValueError("unclean trade")
+            elif halted is not None:
+                if resumed is None:
+                    raise ValueError("trade interrupts halt marker pair")
+                if first_trade is None:
+                    # IBKR time has second precision. Original ordinal breaks ties.
+                    first_trade = at
+        if first_trade is None:
+            raise ValueError("missing halt, resume or subsequent trade")
+        return halted, resumed, first_trade
+
     def evaluate(self, inputs: PatternInputs) -> PatternResult:
         return self._rejected(
             "disabled_no_halt_tape_in_pattern_inputs",

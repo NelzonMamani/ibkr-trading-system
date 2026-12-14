@@ -15,7 +15,7 @@ from src.strategies.ross_momentum.patterns.pattern_types import Direction, Patte
 def _pattern_result(*, detected: bool = True, confidence: float = 0.9, entry_zone: str | None = "Breakout") -> PatternResult:
     return PatternResult(
         setup_id="setup-1",
-        pattern_name="Gap Go",
+        pattern_name="Opening Drive",
         pattern_family=PatternFamily.BREAKOUT,
         detected=detected,
         direction=Direction.LONG,
@@ -24,7 +24,7 @@ def _pattern_result(*, detected: bool = True, confidence: float = 0.9, entry_zon
         entry_zone=entry_zone,
         stop_suggestion="Below candle low",
         target_suggestion="Measured move",
-        rationale_text="Detected gap-and-go setup with explicit trigger, stop, and target contract.",
+        rationale_text="Detected opening drive setup with explicit trigger, stop, and target contract.",
     )
 
 def _summary(*, detected: bool = True, confidence: float = 0.9, entry_zone: str | None = "Breakout") -> PatternEvaluationSummary:
