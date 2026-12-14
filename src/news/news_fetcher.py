@@ -244,7 +244,7 @@ def company_aliases_for_symbol(symbol: str, metadata: Any = None, *, include_leg
         # Recognized broker display decorations only. No arbitrary trailing
         # letters, countries, or words are removed from issuer identities.
         name = re.sub(r"\b(LTD|LIMITED)/BVI(?:-[AB])?$", r"\1", name, flags=re.I)
-        name = re.sub(r"\b(INC|INCORPORATED|CORP|CORPORATION|LTD|LIMITED|PLC)-[AB]$",
+        name = re.sub(r"\b(INC|INCORPORATED|CORP|CORPORATION|LTD|LIMITED|PLC) *- *[AB]$",
                       r"\1", name, flags=re.I)
         words = _normalized_words(name)
         alias = _company_alias_from_words(words, normalized_symbol)
@@ -422,6 +422,12 @@ def _fetch_feed(url: str, timeout_s: float) -> object | None:
                     response = requests.get(url, timeout=timeout_s, stream=True, allow_redirects=False)
                     timing["http_status"] = getattr(response, "status_code", None)
                     _reject_feed_redirect(getattr(response, "status_code", None))
+                    # A refused feed is already terminal at headers. Do not spend
+                    # the remaining source budget downloading its error page or
+                    # mask HTTP 403/429 as a body timeout. Explicit raw diagnostics
+                    # still retain the bounded response before reporting status.
+                    if capture is None:
+                        response.raise_for_status()
                     for chunk in response.iter_content(chunk_size=16384):
                         if (timing.get("_cancel") and timing["_cancel"]()) or time.monotonic()-requested_at_s >= timeout_s:
                             raise TimeoutError("bounded RSS body deadline/cancellation")
@@ -441,7 +447,8 @@ def _fetch_feed(url: str, timeout_s: float) -> object | None:
             timing["request_elapsed_seconds"] = max(0.0, time.monotonic() - requested_at_s)
         timing["http_status"] = getattr(response, "status_code", None)
         _reject_feed_redirect(getattr(response, "status_code", None))
-        response.raise_for_status()
+        if capture is not None or not timing.get("_bounded_operational"):
+            response.raise_for_status()
         text = bytes(body) if capture is not None or timing.get("_bounded_operational") else response.text
         parse_started_at_s = time.monotonic()
         try:
