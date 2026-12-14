@@ -73,7 +73,9 @@ class PairJournal:
             "SELECT contract, SUM(quantity) FROM p15_fill WHERE pair=? GROUP BY contract", (pair_id,)))
         left, right = positions.get(row["l"], 0), positions.get(row["r"], 0)
         cash = conn.execute(
-            "SELECT COALESCE(SUM(-quantity * price),0) FROM p15_fill WHERE pair=?", (pair_id,)).fetchone()[0]
+            "SELECT TOTAL(-quantity * price) FROM p15_fill WHERE pair=?", (pair_id,)).fetchone()[0]
+        if cash is None or not isfinite(cash):
+            raise ValueError("nonfinite pair cash flow")
         if row["quarantine"]:
             phase = "QUARANTINED"
         elif row["exit_requested"]:

@@ -49,3 +49,26 @@ def test_unsettled_sale_survives_restart(tmp_path):
     result = store.rebalance((), (sale,), ranked_at=ranked_at, as_of=tick, target_count=1, exit_rank=1)
     assert result.book.unsettled
     assert RotationStore(path, initial_cash=100).book() == result.book
+
+
+def test_restart_refuses_rank_before_previous_execution(tmp_path):
+    path = tmp_path / "rotation.sqlite"
+    first = run(RotationStore(path, initial_cash=100))
+    recovered = RotationStore(path, initial_cash=100)
+    with pytest.raises(ValueError):
+        recovered.rebalance((), (Q,), ranked_at=T+timedelta(microseconds=1),
+                            as_of=Q.at, target_count=1, exit_rank=1)
+    assert recovered.book() == first.book
+
+
+def test_legacy_book_remains_readable_but_cannot_guess_prior_execution_time(tmp_path):
+    import sqlite3
+    path = tmp_path / "rotation.sqlite"
+    first = run(RotationStore(path, initial_cash=100))
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE p16_execution_clock")
+    legacy = RotationStore(path, initial_cash=100)
+    assert legacy.book().holdings == first.book.holdings
+    with pytest.raises(ValueError):
+        legacy.rebalance((), (Q,), ranked_at=T+timedelta(microseconds=1),
+                         as_of=Q.at, target_count=1, exit_rank=1)

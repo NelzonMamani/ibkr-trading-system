@@ -100,3 +100,7 @@ def test_put_spread_collar_protects_only_between_put_strikes():
 @pytest.mark.parametrize("count", [0, -1, True, 1.5])
 def test_package_count_must_be_positive_whole_contracts(count):
     assert measure("BUY_WRITE", [CALL], package_count=count) is None
+
+
+def test_covered_call_rejects_nonfinite_scaled_profit():
+    assert measure("COVERED_CALL", [replace(CALL, strike=1e308)]) is None
