@@ -2,16 +2,8 @@
 
 from __future__ import annotations
 
-from math import isfinite
+from src.strategies.common.watchlist_measurement import finite_measurement as _safe_float
 from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
-
-
-def _safe_float(value):
-    try:
-        number = None if value is None or isinstance(value, bool) else float(value)
-        return number if number is not None and isfinite(number) else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _read(obj, field: str):
@@ -46,6 +38,11 @@ def evaluate_hod_break_trigger(pattern_result, inputs):
         out = {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False, "trigger_reason": "missing_trigger_level"}
         print(f"[TRIGGER][HOD_BREAK] fired=False reason={out['trigger_reason']}")
         return out
+
+    for field, price in (("stop_level", stop_level), ("invalidation_level", invalidation_level)):
+        if payload.get(field) is not None and (price is None or not 0 < price < trigger_level):
+            return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
+                    "trigger_reason": "invalid_risk_geometry"}
 
     stream = payload.get("execution_stream")
     rejection = execution_cross_candle_rejection(candles, stream,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import isfinite
+from src.strategies.common.watchlist_measurement import finite_measurement as _safe_float
 
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs, _timeframe_provenance
 from src.strategies.ross_momentum.policy.pattern_input_policy import PatternInputPolicy
@@ -12,14 +12,6 @@ from src.strategies.ross_momentum.patterns.pattern_types import Direction, Patte
 from src.strategies.strategy_contracts import SessionContext
 
 _VALID_SESSIONS = {SessionContext.REGULAR}
-
-
-def _safe_float(value: object) -> float | None:
-    try:
-        number = None if value is None or isinstance(value, bool) else float(value)
-        return number if number is not None and isfinite(number) else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _read(obj, field: str):
@@ -60,7 +52,7 @@ def detect_hod_break(inputs: PatternInputs) -> PatternResult:
         return reject("missing_candles")
 
     spread = _safe_float(getattr(inputs.liquidity_context, "spread", None))
-    if spread is None:
+    if spread is None or spread < 0:
         return reject("low_liquidity")
     if spread > 0.08:
         return reject("wide_spread")

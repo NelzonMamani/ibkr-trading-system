@@ -371,3 +371,22 @@ def test_rth_reference_request_is_bounded_session_specific_single_fetch(monkeypa
     assert trace._fetch_runtime_timeframe_bars('HODH',observed_at_utc=datetime.fromisoformat(stamp),
         session_label=session)=={}
     assert [(c['timeframe'],c['limit']) for c in calls]==[('10s',120),('1m',expected),('5m',50)]
+
+
+@pytest.mark.parametrize("spread", [-0.01, 10**400])
+def test_hod_rejects_crossed_or_unrepresentable_spread(spread):
+    from dataclasses import replace
+    source = _inputs()
+    result = detect_hod_break(replace(source, liquidity_context=replace(source.liquidity_context, spread=spread)))
+    assert not result.detected and result.rejection_reason == "low_liquidity"
+
+
+@pytest.mark.parametrize("field", ["stop_level", "invalidation_level"])
+@pytest.mark.parametrize("bad", [True, 0, -1, float("nan"), 10**400, 10.60])
+def test_hod_break_cannot_fire_with_unusable_protection(field, bad):
+    bars = _candles([(10.48, 10.51, 10.46, 10.51, 1000), (10.51, 10.56, 10.50, 10.54, 1700)])
+    payload = {"trigger_level": 10.52, "stop_level": 10.40, "invalidation_level": 10.40}
+    inputs = {"candles": bars, "rvol": 1.3}
+    assert evaluate_hod_break_trigger(payload, inputs)["trigger_ready_now"]
+    result = evaluate_hod_break_trigger({**payload, field: bad}, inputs)
+    assert result["trigger_state"] == "BLOCKED" and not result["trigger_ready_now"]
