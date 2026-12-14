@@ -76,6 +76,12 @@ class ChildBudget:
                 if previous != (self.sleeve,quote.con_id,intent.symbol,self.shares,self.shares,quote.ask,self.fee_per_share):
                     return None
             else:
+                # A later release changes both the sleeve's free budget and
+                # ownership of its contract. Do not spend either retroactively.
+                prior = db.execute("SELECT last_at FROM p20_child WHERE sleeve=? OR contract=?",
+                                   (self.sleeve, quote.con_id))
+                if any(datetime.fromisoformat(stamp) > as_of for (stamp,) in prior):
+                    return None
                 claim = db.execute("SELECT 1 FROM p20_child WHERE contract=? AND sleeve<>? AND (remaining>0 OR spent>0)",
                                    (quote.con_id,self.sleeve)).fetchone()
                 if claim or reserve > capacity[0]-committed(db,self.sleeve):
