@@ -376,7 +376,11 @@ def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention
     if getattr(item, 'source_tier', None) == 'research':
         result['reason'] = 'research_only_evidence'
         return result
-    timestamp_facts = getattr(item, 'timestamp_provenance', None) or dict(getattr(item, 'raw', {}) or {}).get('timestamp_provenance', {})
+    # Only an absent or empty mapping permits the legacy raw fallback.
+    timestamp_facts = getattr(item, 'timestamp_provenance', {})
+    if isinstance(timestamp_facts, Mapping) and not timestamp_facts:
+        raw = getattr(item, 'raw', {}) or {}
+        timestamp_facts = raw.get('timestamp_provenance', {}) if isinstance(raw, Mapping) else None
     if not isinstance(timestamp_facts, Mapping):
         result['reason'] = ('listing_compliance_provenance_unverified' if kind == LISTING_COMPLIANCE_EVENT
                             else 'publication_provenance_unverified')

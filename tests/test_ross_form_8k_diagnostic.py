@@ -42,3 +42,10 @@ def test_independently_attributed_earnings_stays_earnings():
     result = assess("EXAI reports earnings in Form 8-K")
     assert result["qualified"] is True
     assert result["catalyst_type"] == "EARNINGS"
+
+
+@pytest.mark.parametrize("malformed", [False, 0, "", [], None])
+def test_falsey_non_mapping_cannot_disappear_into_default_provenance(malformed):
+    result = assess("EXAI reports earnings", timestamp_provenance=malformed)
+    assert result["qualified"] is False
+    assert result["reason"] == "publication_provenance_unverified"
