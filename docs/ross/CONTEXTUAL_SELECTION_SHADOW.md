@@ -17,3 +17,17 @@ Run from repository root after capturing the usual operator ZIP
     python -m scripts.certification.ross_shadow_summary PATH_TO_ZIP
 
 The command reads terminal/stdout.log without extraction. LEGACY_FOCUS_ONLY counts older focus evaluations with missing RVOL evidence conservatively. Do not mix those counts with new observations. NO_ROWS or nonzero errors indicate insufficient evidence. Use the exact reviewed release for natural observations. Check existing production decisions alongside the trace. Count distinct opportunities separately from repeated scans.
+
+## Evidence review
+
+The offline ZIP summary separates per-row counts from distinct symbols and distinct (cycle, symbol) pairs. Duplicate rows remain in occurrence counts. The actual_stage counts distinguish focus, watchlist only, outside and unrecorded. None of these counts establish an entry. Malformed shadow rows increment errors and cannot make the reader silently substitute legacy focus results. Older V1 captures retain their originally recorded decisions. The new reader cannot retroactively validate provenance absent from those records.
+
+For scanner rows with volume evidence, check native share units, request identity, quote time and historical basis. Treat float metadata older than seven days or later than the quote as unsuitable for that observation. The seven-day window is a research setting. Replay excludes future or disordered one-minute history and requires a matching observation clock and symbol. These checks do not authorize any orders.
+
+## PRE evidence follow-up
+
+When phase inputs are supplied, recalculate the selected phase ratio using the existing market data function. A mismatch requests recovery. Consistency alone cannot certify share units. Keep the time-normalized diagnostic separate.
+
+A degraded feed may coexist with a confirmed issuer event. A shadow pass under partial coverage requires the scanner's confirmed status, matching symbol, qualification decision and evidence ID, explicit issuer qualification and no veto. Partial coverage alone cannot establish absence. The summary counts bounded article reasons once per row by actual stage. NOT_RECORDED means an older trace lacks that field. NO_DECISION means the current trace had no article decisions. Source attempts are log occurrences by group and HTTP result, including repeated retrievals. Do not equate these with unique articles, verified issuers or unique network calls.
+
+Replay can consume an optional completed five-minute series. Reject malformed or incomplete supplied series. Use the last three completed five-minute bars for nearby support, overhead resistance and trend. A falling sequence of highs and lows vetoes shadow Focus. A missing series provides no extra evidence. This replay never submits orders.

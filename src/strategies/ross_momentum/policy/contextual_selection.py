@@ -33,13 +33,28 @@ def number(value):
 
 def assess(row, news):
     """Evaluate every pillar independently, retaining the observed value on a quality veto."""
+    from datetime import datetime, timedelta
+    from src.domain.volume_evidence import (
+        native_stock_volume_rejection, ross_adv20_volume_rejection, verified_volume_shares,
+    )
+
+    def timestamp(value):
+        try:
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+        except (ValueError, OverflowError):
+            return None
+        return stamp if isinstance(stamp, datetime) and stamp.tzinfo is not None else None
+
+    received = timestamp(row.get("quote_received_at_utc"))
     pillars = {}
     flags = set(row.get("data_quality_flags") or ())
 
     def record(name, raw, passes, reason=None, minimum=None):
         value = number(raw)
         quality = row.get(name + "_status")
-        if quality in ("INVALID", "STALE", "UNAVAILABLE", "DATA_UNAVAILABLE"):
+        if name + "_status" in row and quality in (None, "", "UNKNOWN", "UNKNOWN_FLOAT"):
+            status = PillarStatus.UNKNOWN
+        elif quality in ("INVALID", "STALE", "UNAVAILABLE", "DATA_UNAVAILABLE"):
             status = PillarStatus(quality.removeprefix("DATA_"))
         elif raw is None:
             status = PillarStatus.UNKNOWN
@@ -49,17 +64,12 @@ def assess(row, news):
             status = PillarStatus.PASS if passes(value) else PillarStatus.FAIL
         pillars[name] = dict(value=value, status=status.value, reason=reason or status.value)
 
-    stale = row.get("focus_drop_reason") == "DROP_STALE_MARKET_DATA" or "STALE_MARKET_DATA" in flags
     record("price", row.get("last_price"), lambda v: BASE.price_min <= v <= BASE.price_max,
            "SNAPSHOT_TIMEOUT" if row.get("snapshot_timeout") else None, 0)
     bad_ref = (row.get("pct_change_synthetic") or row.get("pct_change_degraded")
                or row.get("pct_change_qualification_usable") is False)
     record("gain", row.get("pct_change"), lambda v: v >= BASE.gap_min_pct,
            "REFERENCE" if bad_ref else None)
-    if stale:
-        for name in ("price", "gain"):
-            pillars[name].update(status="STALE", reason="STALE_QUOTE")
-
     expected = number(row.get("expected_phase_volume"))
     issue = None
     if any(str(f).startswith(("VOLUME_UNIT_UNVERIFIED", "VOLUME_UNVERIFIED")) for f in flags):
@@ -70,16 +80,94 @@ def assess(row, news):
         issue = "BASELINE_REVIEW"
     elif (number(row.get("volume")) or 0) <= 0:
         issue = "VOLUME_MISSING"
+    elif row.get("rvol_qualification_usable") is False or row.get("adv20_resolved") is False:
+        issue = "BASELINE_UNRESOLVED"
+    elif "volume_evidence" in row:
+        # Bind to this quote's acquisition clock, including in offline replay.
+        evidence = row["volume_evidence"]
+        if verified_volume_shares(evidence) != number(row.get("volume")):
+            issue = "UNVERIFIED_UNITS"
+        elif not received or not row.get("symbol") or type(row.get("con_id")) is not int:
+            issue = "VOLUME_SCOPE_MISSING"
+        elif evidence.get("request_id") != row.get("quote_request_id"):
+            issue = "VOLUME_REQUEST_MISMATCH"
+        else:
+            issue = native_stock_volume_rejection(
+                evidence, symbol=row["symbol"], con_id=row["con_id"], now=received,
+            ) or ross_adv20_volume_rejection(evidence, row.get("adv20_volume_basis"))
+    if issue is None and ("avg_volume_20d" in row or "rvol_phase" in row
+                          or row.get("scanner_rvol_source") == "PHASE_MODEL"):
+        # Reuse the scanner calculation. The published denominator is rounded
+        # for display and cannot be used to reconstruct the selected ratio.
+        from src.market_data.session_pct_change import compute_phase_aware_rvol
+        average = number(row.get("avg_volume_20d"))
+        session = row.get("session")
+        if not average or average <= 0 or not isinstance(session, str) or not session.strip():
+            issue = "PHASE_INPUT_MISSING"
+        else:
+            phase = compute_phase_aware_rvol(session_label=session, session_volume=number(row["volume"]),
+                                             avg_volume_20d=average)
+            if expected != phase.expected_phase_volume:
+                issue = "PHASE_BASELINE_MISMATCH"
+            elif (number(row.get("scanner_rvol")) != phase.rvol_phase or
+                  ("rvol_phase" in row and number(row["rvol_phase"]) != phase.rvol_phase)):
+                issue = "PHASE_RVOL_MISMATCH"
     record("rvol", row.get("scanner_rvol"), lambda v: v >= STRICT_RVOL, issue, 0)
+    if issue == "ROSS_VOLUME_STALE_OR_UNTIMED":
+        pillars["rvol"].update(status="STALE", reason="STALE_VOLUME")
+    # Match the scanner's quote-time precedence, including retained rejection flags.
+    drops = (row.get("drop_reason"), row.get("focus_drop_reason"))
+    for flag, drop, status in (
+        ("MD_TIMESTAMP_FUTURE", "DROP_FUTURE_MARKET_DATA", PillarStatus.INVALID),
+        ("MD_STALE", "DROP_STALE_MARKET_DATA", PillarStatus.STALE),
+        ("STALE_MARKET_DATA", "DROP_STALE_MARKET_DATA", PillarStatus.STALE),
+        ("MD_TIMESTAMP_UNKNOWN", "DROP_UNKNOWN_MARKET_TIMESTAMP", PillarStatus.UNKNOWN),
+    ):
+        if flag in flags or drop in drops:
+            for name in ("price", "gain", "rvol"):
+                pillars[name].update(status=status.value, reason=flag)
+            break
+
     shares = number(row.get("float_shares"))
     review = shares is not None and (shares < MIN_FLOAT_REVIEW or not shares.is_integer())
     record("float", shares if shares is not None else row.get("float_shares"),
            lambda v: v <= BASE.float_max_millions * 1_000_000,
            "FLOAT_REVIEW" if review else None, 0)
 
+    if shares is not None and ("float_source" in row or "float_asof" in row):
+        source = row.get("float_source")
+        asof = timestamp(row.get("float_asof"))
+        if not isinstance(source, str) or source.strip().upper() in ("", "UNKNOWN", "NONE", "N/A"):
+            pillars["float"].update(status="UNKNOWN", reason="FLOAT_SOURCE_MISSING")
+        elif not asof or not received:
+            pillars["float"].update(status="UNKNOWN", reason="FLOAT_TIME_MISSING")
+        elif asof > received:
+            pillars["float"].update(status="INVALID", reason="FLOAT_AFTER_QUOTE")
+        elif received - asof > timedelta(days=7):
+            pillars["float"].update(status="STALE", reason="FLOAT_CACHE_STALE")
+
     raw = row.get("catalyst_status")
     health = news.get("acquisition_health")
-    if raw == "DATA_UNAVAILABLE" or health == "degraded" or "NEWS_DELAYED" in flags:
+    # Preserve the scanner's symbol-bound positive decision. Partial source
+    # coverage cannot establish absence or turn a headline into an event.
+    handoff = news.get("catalyst_evidence")
+    decisions = news.get("qualification_decisions")
+    ids = news.get("qualifying_evidence_ids")
+    partial = health == "degraded" or "NEWS_DELAYED" in flags
+    if (partial and health in ("healthy", "degraded") and raw == "CONFIRMED"
+            and news.get("ross_catalyst_valid") is True and news.get("dilution_flag") is False
+            and not news.get("adverse") and news.get("news_diagnostic_status") == "catalyst_confirmed"
+            and news.get("qualification_reason") == "verified_issuer_event_valid"
+            and isinstance(handoff, dict) and handoff.get("schema") == "ross_catalyst_evidence_v1"
+            and row.get("symbol") and handoff.get("symbol") == row["symbol"]
+            and isinstance(ids, list) and isinstance(decisions, list)
+            and any(isinstance(d, dict) and d.get("qualified") is True
+                    and isinstance(d.get("evidence_id"), str) and d["evidence_id"].strip()
+                    and d["evidence_id"] in ids for d in decisions)):
+        pillars["catalyst"] = dict(value=raw, status=PillarStatus.PASS.value,
+                                   reason="VERIFIED_EVENT_PARTIAL_COVERAGE")
+        return pillars
+    if raw == "DATA_UNAVAILABLE" or partial:
         status = PillarStatus.UNAVAILABLE
     elif news.get("news_diagnostic_status") == "stale_news":
         status = PillarStatus.STALE
@@ -157,7 +245,33 @@ def compare(row, news, chart=None):
                 actual_drop=row.get("focus_drop_reason") or row.get("drop_reason"))
 
 
-def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cycle=None):
+# Only bounded reason codes are exported. No headline, identifier or URL.
+EVENT_REASONS = frozenset({
+    "issuer_subject_event_attributed", "listing_compliance_issuer_event_attributed",
+    "research_only_evidence", "publication_time_unverified_update_only",
+    "listing_compliance_provenance_unverified", "publication_provenance_unverified",
+    "missing_future_or_stale_publication_time", "issuer_match_unverified",
+    "dilution_or_offering", "form_8k_without_attributed_event", "no_catalyst_classification",
+    "event_assertion_uncertain", "listing_compliance_assertion_uncertain_or_excluded",
+    "listing_compliance_not_attributed_to_requested_issuer", "event_ownership_uncertain_or_other_issuer",
+    "earnings_schedule_or_call_without_results", "event_not_attributed_to_requested_issuer",
+    "issuer_event_attribution_uncertain", "NO_DECISION", "OTHER",
+})
+
+
+def event_reasons(news):
+    """Count each reason once per evaluated row, even across syndicated copies."""
+    decisions = news.get("qualification_decisions")
+    if not isinstance(decisions, (tuple, list)) or not decisions:
+        return ["NO_DECISION"]
+    reasons = set()
+    for decision in decisions:
+        reason = decision.get("reason") if isinstance(decision, dict) else None
+        reasons.add(reason if isinstance(reason, str) and reason in EVENT_REASONS else "OTHER")
+    return sorted(reasons)
+
+
+def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cycle=None, drop_ledger=None):
     if mode != "READ_ONLY" or policy != "ROSS_MOMENTUM" or strategy != "ross_momentum" or mock:
         return
     try:
@@ -168,8 +282,14 @@ def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cyc
             if not symbol:
                 continue
             row = watched.get(symbol, original)
+            # Rejections before Focus are recorded separately by the scanner.
+            # Only enrich a private copy. A watched symbol may have been promoted
+            # after an earlier rejection, so its current Focus result takes priority.
+            if symbol not in watched and drop_ledger and drop_ledger.get(symbol):
+                row = dict(row, drop_reason=drop_ledger[symbol])
             result = compare(row, news.get(symbol, {}))
-            result.update(cycle=cycle, watched=symbol in watched, focused=symbol in focused)
+            result.update(cycle=cycle, watched=symbol in watched, focused=symbol in focused,
+                          event_reasons=event_reasons(news.get(symbol, {})))
             print("[ROSS][SHADOW_V1] " + json.dumps(result, separators=(",", ":"), allow_nan=False))
     except Exception as exc:
         # Diagnostic failure cannot replace an authoritative scanner decision.
@@ -177,47 +297,109 @@ def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cyc
 
 
 def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
-    """Use a same-clock PatternInputs snapshot and completed one-minute bars only.
+    """Use a same-clock PatternInputs snapshot and completed one-minute and optional five-minute bars.
 
     prior is the previous session's verified daily snapshot with event attribution.
     Costs are per share, including estimated spread, commissions and slippage.
     """
-    from datetime import timedelta
+    from collections.abc import Mapping
+    from datetime import datetime, timedelta, timezone
+    from src.strategies.common.candles.candle_types import Candle
+    from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, PatternInputs
     from zoneinfo import ZoneInfo
     from src.market_data.session_pct_change import previous_valid_trading_day
 
-    if (inputs.symbol != row.get("symbol") or inputs.observed_at_utc != as_of
-            or as_of.tzinfo is None or inputs.data_quality_flags):
+    def utc(value):
+        if isinstance(value, datetime) and value.utcoffset() is not None:
+            return value.astimezone(timezone.utc)
+        return None
+
+    def finite(value):
+        return type(value) in (float, int) and number(value) is not None
+
+    as_of = utc(as_of)
+    symbol = row.get("symbol")
+    if (not as_of or not isinstance(symbol, str) or not symbol.strip()
+            or not isinstance(inputs, PatternInputs) or inputs.symbol != symbol
+            or news.get("symbol", symbol) != symbol or utc(inputs.observed_at_utc) != as_of
+            or utc(row.get("observed_at_utc", as_of)) != as_of
+            or inputs.data_quality_flags or not isinstance(inputs.timeframe_candles, Mapping)
+            or not isinstance(inputs.indicators, IndicatorSet) or not isinstance(inputs.levels, LevelSet)):
         return compare(row, news)
-    bars = inputs.timeframe_candles.get("1m", [])[-3:]
-    if len(bars) != 3 or any(not b.timestamp or not b.timestamp.tzinfo for b in bars):
+    def completed(frame, minutes):
+        bars = inputs.timeframe_candles.get(frame)
+        if not isinstance(bars, (list, tuple)) or len(bars) < 3:
+            return None
+        span = timedelta(minutes=minutes)
+        end = as_of.replace(minute=as_of.minute - as_of.minute % minutes, second=0, microsecond=0)
+        previous_stamp = None
+        for bar in bars:
+            if not isinstance(bar, Candle):
+                return None
+            stamp = utc(bar.timestamp)
+            if (not stamp or stamp >= end or stamp.minute % minutes or stamp.second or stamp.microsecond
+                    or (previous_stamp and stamp <= previous_stamp)
+                    or not all(finite(v) for v in (bar.low, bar.open, bar.close, bar.high, bar.volume))
+                    or not 0 < bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
+                    or bar.volume <= 0):
+                return None
+            previous_stamp = stamp
+        if utc(bars[-1].timestamp) != end - span or utc(bars[-3].timestamp) != end - 3 * span:
+            return None
+        return bars[-3:]
+
+    bars = completed("1m", 1)
+    if bars is None:
         return compare(row, news)
     a, b, last = bars
-    minute = timedelta(minutes=1)
-    if (last.timestamp - b.timestamp != minute or b.timestamp - a.timestamp != minute
-            or not minute <= as_of - last.timestamp < 2 * minute):
+    five = completed("5m", 5)
+    if "5m" in inputs.timeframe_candles and five is None:
         return compare(row, news)
-    for bar in bars:
-        if (any(number(v) is None for v in (bar.low, bar.open, bar.close, bar.high, bar.volume))
-                or not 0 < bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
-                or bar.volume <= 0):
-            return compare(row, news)
+    trend_5m = None
+    if five:
+        x, y, z = five
+        if x.low < y.low < z.low and x.high < y.high < z.high:
+            trend_5m = "UP"
+        elif x.low > y.low > z.low and x.high > y.high > z.high:
+            trend_5m = "DOWN"
+        else:
+            trend_5m = "MIXED"
     price = number(row.get("last_price"))
     if not price or price <= 0:
         return compare(row, news)
-    prior = prior or {}
+    prior = prior if isinstance(prior, Mapping) else {}
     previous = previous_valid_trading_day(as_of)
-    published = prior.get("event_at")
-    prior_match = (prior.get("symbol") == inputs.symbol and prior.get("date") == previous
+    published = utc(prior.get("event_at"))
+    prior_clock = utc(prior.get("observed_at_utc", as_of))
+    event_valid = bool(published and prior_clock and published <= prior_clock <= as_of
+                       and published.astimezone(ZoneInfo("America/New_York")).date() == previous)
+    prior_match = (prior_clock is not None and prior_clock <= as_of
+                   and ("event_at" not in prior or event_valid)
+                   and all(finite(prior.get(k)) for k in ("close", "high", "gain_pct"))
+                   and finite(row.get("prev_close"))
+                   and prior.get("symbol") == inputs.symbol and prior.get("date") == previous
                    and prior.get("verified") is True and prior.get("close") == row.get("prev_close")
                    and (number(prior.get("high")) or 0) >= (number(prior.get("close")) or 0) > 0)
-    event = bool(prior_match and published and published.tzinfo and published <= as_of
-                 and published.astimezone(ZoneInfo("America/New_York")).date() == previous)
+    event = prior_match and event_valid
     continuation = (prior_match and (number(prior.get("gain_pct")) or 0) >= BASE.gap_min_pct
                     and price > number(prior["high"]) and last.close > number(prior["high"]))
     indicators = inputs.indicators
     fast, slow = number(indicators.ema9), number(indicators.ema20)
-    levels = [v for v in inputs.levels.resistance_levels if number(v) is not None and float(v) >= price]
+    resistance_levels = inputs.levels.resistance_levels
+    if (not isinstance(resistance_levels, (list, tuple))
+            or any(not finite(v) or v <= 0 for v in resistance_levels)
+            or any(v is not None and not finite(v) for v in (indicators.ema9, indicators.ema20))):
+        return compare(row, news)
+    support_levels = inputs.levels.support_levels
+    if (not isinstance(support_levels, (list, tuple))
+            or any(not finite(v) or v <= 0 for v in support_levels)):
+        return compare(row, news)
+    supports = [v for v in support_levels if v <= price]
+    levels = [v for v in resistance_levels if v >= price]
+    if five:
+        supports.extend(bar.low for bar in five if bar.low <= price)
+        levels.extend(bar.high for bar in five if bar.high >= price)
+    support = max(supports, default=None)
     resistance = min(map(float, levels), default=None)
     cost = number(round_trip_cost)
     risk = price - b.low
@@ -227,6 +409,7 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
         prior_event=event, continuation=continuation, higher_lows=a.low < b.low < last.low,
         breakout=last.close > max(a.high, b.high),
         volume_expansion=last.volume > max(a.volume, b.volume) and last.close > last.open,
-        trend=bool(fast and slow and price > fast > slow > 0), room_after_costs=room,
+        trend=bool(fast and slow and price > fast > slow > 0 and trend_5m != "DOWN"),
+        trend_5m=trend_5m, support=support, room_after_costs=room,
         resistance=resistance, ema9=fast, ema20=slow, ema50=number(indicators.ema50),
         ema200=number(indicators.ema200), macd_histogram=number(indicators.macd_histogram)))
