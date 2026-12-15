@@ -138,6 +138,16 @@ class PatternInputs:
                 and (type(self.candidate_identity) is not CandidateIdentity
                      or self.candidate_identity != self.halt_resume_receipt.contract_identity)):
             raise ValueError("halt/resume receipt identity is not qualified")
+        if self.halt_resume_receipt is not None:
+            _require_receipt_clock(self.halt_resume_receipt, self.observed_at_utc)
+
+
+def _require_receipt_clock(receipt: HaltResumeEvidenceReceipt, clock: datetime | None) -> None:
+    if not isinstance(clock, datetime) or clock.utcoffset() is None:
+        raise ValueError("halt/resume receipt exceeds builder observation time or lacks an aware clock")
+    observed = clock.astimezone(timezone.utc)
+    if receipt.end_at_utc > observed or receipt.completed_at_utc > observed:
+        raise ValueError("halt/resume receipt exceeds builder observation time")
 
 
 def build_authoritative_pattern_inputs(
@@ -169,11 +179,9 @@ def build_authoritative_pattern_inputs(
         raise ValueError("halt/resume receipt identity is not qualified")
     policy = policy or PatternInputPolicy.from_policy_v2()
     plan = policy.plan_for_session(session_label)
+    if halt_resume_receipt is not None:
+        _require_receipt_clock(halt_resume_receipt, now)
     now_utc = _coerce_utc(now) if now is not None else None
-    if halt_resume_receipt is not None and (now_utc is None
-            or halt_resume_receipt.end_at_utc > now_utc
-            or halt_resume_receipt.completed_at_utc > now_utc):
-        raise ValueError("halt/resume receipt exceeds builder observation time")
     normalized_candles = {
         _canonical_timeframe(name): _normalize_candle_timestamps(
             list(candles or []),
