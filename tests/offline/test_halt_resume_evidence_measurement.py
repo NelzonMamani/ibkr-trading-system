@@ -211,6 +211,31 @@ def test_strictly_later_quote_restores_first_liquidity_bucket():
     )
 
 
+@pytest.mark.parametrize("earliest_seconds", [60, 65])
+def test_saturated_quote_response_must_witness_before_window_left_edge(
+    earliest_seconds,
+):
+    trades, _ = rows()
+    quotes = [
+        quote(index, earliest_seconds + index // 100)
+        for index in range(1000)
+    ]
+    with pytest.raises(ValueError, match="window left boundary"):
+        measure_halt_resume_evidence(receipt(trades, quotes))
+
+
+def test_saturated_quote_response_with_pre_window_witness_is_complete():
+    trades, quotes = rows()
+    end_witness = quotes.pop()
+    quotes.insert(0, quote(0, 59))
+    quotes.extend(
+        quote(0, 179) for _ in range(999 - len(quotes))
+    )
+    quotes.append(end_witness)
+    measured = measure_halt_resume_evidence(receipt(trades, quotes))
+    assert len(measured.buckets) == 12
+
+
 def test_pattern_evaluation_remains_unconditionally_disabled_with_measurable_receipt():
     bound = receipt()
     measured = measure_halt_resume_evidence(bound)
