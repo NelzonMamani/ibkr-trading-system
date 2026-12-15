@@ -381,8 +381,15 @@ def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention
     title = str(getattr(item, 'headline', getattr(item, 'title', '')) or '')
     candidate = next((c for c in candidates if c.normalized_symbol == symbol), None)
     metadata = dict(candidate.metadata) if candidate else {}
-    metadata['company_name'] = getattr(item, 'company_name', None) or (candidate.company_name if candidate else None) or metadata.get('company_name')
-    metadata['aliases'] = (getattr(item, 'aliases', ()), candidate.aliases if candidate else (), metadata.get('aliases', ()))
+    # At selection and restart the requested candidate owns the issuer identity.
+    # A cached article cannot introduce a peer as its own qualifying alias.
+    # Candidate-free retention still uses the original article's matching facts.
+    if candidate is not None:
+        metadata['company_name'] = candidate.company_name or metadata.get('company_name')
+        metadata['aliases'] = (candidate.aliases, metadata.get('aliases', ()))
+    else:
+        metadata['company_name'] = getattr(item, 'company_name', None)
+        metadata['aliases'] = getattr(item, 'aliases', ())
     published = getattr(item, 'published_at', None)
     timestamp = published.timestamp() if published is not None and published.tzinfo is not None else getattr(item, 'published_ts', None)
     age = time.time() - timestamp if timestamp is not None else None

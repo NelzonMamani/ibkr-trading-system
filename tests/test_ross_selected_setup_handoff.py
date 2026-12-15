@@ -518,3 +518,49 @@ def test_malformed_bridge_flags_cannot_hide_a_veto_or_consume_a_peer(monkeypatch
     candidates = strategy._canonical_pattern_trigger_candidates(
         [damaged, peer], symbol="TEST", existing_triggers=[])
     assert [row["canonical_result_index"] for row in candidates] == [1]
+
+
+@pytest.mark.parametrize("selected_blocked", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_confirmation_uses_only_the_selected_occurrence(monkeypatch, tmp_path, selected_blocked, reverse):
+    micro = _viable_micro_contract()
+    reason = "structure invalid"
+    selected = replace(micro, confidence=.80, rejection_reason=reason if selected_blocked else None)
+    other = replace(micro, confidence=.65, rejection_reason=None if selected_blocked else reason)
+    contracts = [selected, other] if reverse else [other, selected]
+    strategy, intents, decisions = _run_contracts(monkeypatch, tmp_path, contracts)
+    assert decisions[0]["selected_candidate_index"] == contracts.index(selected)
+    if selected_blocked:
+        assert not intents
+        assert strategy.last_symbol_terminal_outcomes["UPC"]["reason"] == "confirmation_blocked"
+    else:
+        assert len(intents) == 1
+        assert intents[0].confidence == selected.confidence
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("risk_flags", True), ("risk_flags", "RISK_OFF"),
+    ("data_quality_flags", True), ("data_quality_flags", [None]),
+    ("data_quality_flags", "PATTERN_INPUT_BLOCK_THREE_BAR_PULLBACK"),
+    ("data_quality_flags", [" PATTERN_INPUT_BLOCK_THREE_BAR_PULLBACK "]),
+])
+def test_bad_flags_do_not_displace_valid_peer_in_watchlist(monkeypatch, tmp_path, field, bad):
+    damaged = replace(_detected_three(), confidence=.99, **{field: bad})
+    valid = _viable_micro_contract()
+    _, intents, _ = _run_contracts(monkeypatch, tmp_path, [damaged, valid])
+    assert [intent.setup_family_id for intent in intents] == ["MICRO_PULLBACK"]
+    assert intents[0].target_model == valid.target_suggestion
+
+
+def test_bad_flags_block_detector_enrichment_without_hiding_risk_off():
+    from src.strategies.ross_momentum.patterns.setup_fidelity import apply_detected_setup_fidelity
+    from src.strategies.ross_momentum.decision_policy import validate_entry_contract
+
+    damaged = replace(_detected_three(), risk_flags=True)
+    rejected = apply_detected_setup_fidelity(damaged, _inputs())
+    assert not rejected.detected and rejected.rejection_reason == "invalid_setup_flags"
+    warning = replace(damaged, signal_class="RISK_OFF")
+    assert apply_detected_setup_fidelity(warning, _inputs()) is warning
+    assert not validate_entry_contract(warning)[0]
+    assert validate_entry_contract(replace(damaged, risk_flags=[" risk_off "])) == (
+        False, "risk_off_non_entry")

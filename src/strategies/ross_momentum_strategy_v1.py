@@ -45,7 +45,7 @@ from src.strategies.ross_momentum.policy import (
     log_validation_override_active,
     synthetic_intent_allowed,
 )
-from src.strategies.ross_momentum.patterns.setup_fidelity import claims_gap_go
+from src.strategies.ross_momentum.patterns.setup_fidelity import claims_gap_go, valid_setup_flags
 from src.strategies.ross_momentum.decision_policy import _target_model_from_setup, validate_entry_contract, validated_confidence
 from src.strategies.ross_momentum.patterns.pattern_registry import RossPatternRegistry, resolve_trace_setup_family
 from src.strategies.ross_momentum.patterns.pattern_trace import (
@@ -2388,11 +2388,7 @@ class RossMomentumStrategyV1(BaseStrategy):
             ).upper()
             tags_raw = self._pattern_result_value(result, "setup_quality_tags", "tags")
             risk_flags_raw = self._pattern_result_value(result, "risk_flags")
-            # A scalar "BLOCKED" must not turn into seven independent flags.
-            if any(raw is not None and (
-                not isinstance(raw, (tuple, list))
-                or not all(isinstance(flag, str) and flag.strip() for flag in raw)
-            ) for raw in (tags_raw, risk_flags_raw)):
+            if not valid_setup_flags(result):
                 continue
             quality_flags = list(tags_raw or ())
             blocking_flags = list(risk_flags_raw or ())
@@ -2641,7 +2637,16 @@ class RossMomentumStrategyV1(BaseStrategy):
         raw_last = getattr(input_summary, "last_price", None)
         last_price = finite_measurement(entry_price if raw_last is None else raw_last)
         spread_pct = (spread / last_price) if (spread is not None and spread >= 0 and last_price is not None and last_price > 0) else None
-        extension_pct = ((entry_price - reference) / reference) if (reference and reference > 0) else None
+        # A long setup keeps its original trigger as the proposed entry. Check
+        # the larger observed extension without rewriting that order reference.
+        extension_price = max(entry_price, last_price) if last_price is not None else entry_price
+        extension_pct = None
+        if reference and reference > 0 and isfinite(reference):
+            from decimal import Context, Decimal, localcontext
+
+            with localcontext(Context(prec=32)):
+                anchor = Decimal(str(reference))
+                extension_pct = float((Decimal(str(extension_price)) - anchor) / anchor)
         blocking_reasons: list[str] = []
         if mode not in {RunMode.PAPER, RunMode.LIVE}:
             return {
@@ -2666,7 +2671,7 @@ class RossMomentumStrategyV1(BaseStrategy):
             print(
                 "[ENTRY][EXTENSION_BLOCK] "
                 f"symbol={symbol} setup={setup_family} entry_price={entry_price:.4f} "
-                f"reference={reference:.4f} extension_pct={extension_pct:.4f}"
+                f"extension_price={extension_price:.4f} reference={reference:.4f} extension_pct={extension_pct:.4f}"
             )
             blocking_reasons.append("ENTRY_TOO_EXTENDED")
         if extension_pct is not None and extension_pct > self._max_breakout_distance_pct:
@@ -2821,14 +2826,15 @@ class RossMomentumStrategyV1(BaseStrategy):
             "[ROSS][CONFIRMATION][START] "
             f"symbol={symbol} pattern={selected_pattern.pattern_id}"
         )
-        selected_trace = next((trace for trace in pattern_traces if trace.pattern_id == selected_pattern.pattern_id), None)
+        # The caller already bound this trace to the selected result index.
+        # A pattern ID may occur more than once in the same scan.
         blocking_reasons: list[str] = []
         warnings: list[str] = []
-        if selected_trace and selected_trace.rejection_reason:
-            if self._is_blocking_reason(selected_trace.rejection_reason):
-                blocking_reasons.append(selected_trace.rejection_reason)
+        if selected_pattern.rejection_reason:
+            if self._is_blocking_reason(selected_pattern.rejection_reason):
+                blocking_reasons.append(selected_pattern.rejection_reason)
             else:
-                warnings.append(selected_trace.rejection_reason)
+                warnings.append(selected_pattern.rejection_reason)
         for trace in pattern_traces:
             if trace.pattern_id == selected_pattern.pattern_id:
                 continue
