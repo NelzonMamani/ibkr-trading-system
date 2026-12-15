@@ -2017,14 +2017,11 @@ def test_native_roundtrip_zero_requires_exact_first_decoder_witness(
 
 def test_native_roundtrip_known_wire_zero_survives_identical_weaker_direct_receipt(
         native_lifecycle, monkeypatch):
-    from ibapi.commission_report import CommissionReport
     with _native_wire_fee_case(native_lifecycle, monkeypatch, fees=(0, 0)) as h:
         evidence = _apply_native_fee(h)
         events = h.storage.fetch_trade_lifecycle_events()
         for event in h.events:
-            report = CommissionReport()
-            report.execId, report.commission, report.currency = event.execution_id, 0, 'USD'
-            h.client.commissionReport(report)
+            _deliver_native_fee_report(h.client, event.execution_id, 0, 'USD')
         snapshot = h.engine.native_fee_feedback_snapshot(now=FEE_NOW, max_age_seconds=15)
         assert snapshot['available'] and snapshot['required']
         assert not snapshot['uncertain'] and len(snapshot['covered_charges']) == 2
@@ -2182,14 +2179,11 @@ def test_native_roundtrip_confirmed_fee_charge_survives_postwrite_change(
 @pytest.mark.parametrize('change', ['conflicting_report', 'source_epoch', 'source_replacement'])
 def test_native_roundtrip_fee_admission_rechecks_source_without_requery(
         native_lifecycle, monkeypatch, change):
-    from ibapi.commission_report import CommissionReport
     h = _native_fee_case(native_lifecycle, monkeypatch)
     _apply_native_fee(h)
     expected_client = h.client
     if change == 'conflicting_report':
-        report = CommissionReport()
-        report.execId, report.commission, report.currency = 'EXEC-fee-exit', .04, 'USD'
-        h.client.commissionReport(report)
+        _deliver_native_fee_report(h.client, 'EXEC-fee-exit', .04, 'USD')
     elif change == 'source_epoch':
         h.client._invalidate_position_queries()
     else:
@@ -2365,7 +2359,6 @@ def test_native_roundtrip_same_account_day_currency_conflict_rejects_new_fee_evi
 
 def test_native_roundtrip_duplicate_receipt_after_confirmed_write_keeps_static_fee_available(
         native_lifecycle, monkeypatch):
-    from ibapi.commission_report import CommissionReport
     from src.adapters.brokers.ibkr import ibkr_client as native_module
     h = _native_fee_case(native_lifecycle, monkeypatch)
     persist = h.storage.persist_native_lifecycle_feedback
@@ -2377,9 +2370,7 @@ def test_native_roundtrip_duplicate_receipt_after_confirmed_write_keeps_static_f
         receipt = persist(snapshot, event, **kwargs)
         if event['event_type'] == 'NATIVE_ROUNDTRIP_FEE':
             monkeypatch.setattr(native_module, 'datetime', LaterReceiptClock)
-            report = CommissionReport()
-            report.execId, report.commission, report.currency = 'EXEC-fee-exit', .02, 'USD'
-            h.client.commissionReport(report)
+            _deliver_native_fee_report(h.client, 'EXEC-fee-exit', .02, 'USD')
         return receipt
     monkeypatch.setattr(h.storage, 'persist_native_lifecycle_feedback', duplicate_after_commit)
     _apply_native_fee(h)
