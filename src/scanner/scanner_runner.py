@@ -7195,6 +7195,7 @@ def run_scanner_cycle(
             from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
             emit_snapshot(evaluated_contexts, watchlist_contexts, focus_contexts, news_by_symbol,
                           mode=run_mode.value, policy=request.policy_name, cycle=_SCAN_CYCLE_COUNT,
+                          drop_ledger=drop_ledger,
                           strategy=str(request.strategy_name).strip().lower(), mock=explicit_mock)
         focus_summary = _focus_summary_counts(watchlist_contexts, focus_contexts)
         print(

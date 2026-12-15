@@ -64,17 +64,12 @@ def assess(row, news):
             status = PillarStatus.PASS if passes(value) else PillarStatus.FAIL
         pillars[name] = dict(value=value, status=status.value, reason=reason or status.value)
 
-    stale = row.get("focus_drop_reason") == "DROP_STALE_MARKET_DATA" or bool({"STALE_MARKET_DATA", "MD_STALE"} & flags)
     record("price", row.get("last_price"), lambda v: BASE.price_min <= v <= BASE.price_max,
            "SNAPSHOT_TIMEOUT" if row.get("snapshot_timeout") else None, 0)
     bad_ref = (row.get("pct_change_synthetic") or row.get("pct_change_degraded")
                or row.get("pct_change_qualification_usable") is False)
     record("gain", row.get("pct_change"), lambda v: v >= BASE.gap_min_pct,
            "REFERENCE" if bad_ref else None)
-    if stale:
-        for name in ("price", "gain"):
-            pillars[name].update(status="STALE", reason="STALE_QUOTE")
-
     expected = number(row.get("expected_phase_volume"))
     issue = None
     if any(str(f).startswith(("VOLUME_UNIT_UNVERIFIED", "VOLUME_UNVERIFIED")) for f in flags):
@@ -101,8 +96,21 @@ def assess(row, news):
                 evidence, symbol=row["symbol"], con_id=row["con_id"], now=received,
             ) or ross_adv20_volume_rejection(evidence, row.get("adv20_volume_basis"))
     record("rvol", row.get("scanner_rvol"), lambda v: v >= STRICT_RVOL, issue, 0)
-    if stale or issue == "ROSS_VOLUME_STALE_OR_UNTIMED":
+    if issue == "ROSS_VOLUME_STALE_OR_UNTIMED":
         pillars["rvol"].update(status="STALE", reason="STALE_VOLUME")
+    # Match the scanner's quote-time precedence, including retained rejection flags.
+    drops = (row.get("drop_reason"), row.get("focus_drop_reason"))
+    for flag, drop, status in (
+        ("MD_TIMESTAMP_FUTURE", "DROP_FUTURE_MARKET_DATA", PillarStatus.INVALID),
+        ("MD_STALE", "DROP_STALE_MARKET_DATA", PillarStatus.STALE),
+        ("STALE_MARKET_DATA", "DROP_STALE_MARKET_DATA", PillarStatus.STALE),
+        ("MD_TIMESTAMP_UNKNOWN", "DROP_UNKNOWN_MARKET_TIMESTAMP", PillarStatus.UNKNOWN),
+    ):
+        if flag in flags or drop in drops:
+            for name in ("price", "gain", "rvol"):
+                pillars[name].update(status=status.value, reason=flag)
+            break
+
     shares = number(row.get("float_shares"))
     review = shares is not None and (shares < MIN_FLOAT_REVIEW or not shares.is_integer())
     record("float", shares if shares is not None else row.get("float_shares"),
@@ -201,7 +209,7 @@ def compare(row, news, chart=None):
                 actual_drop=row.get("focus_drop_reason") or row.get("drop_reason"))
 
 
-def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cycle=None):
+def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cycle=None, drop_ledger=None):
     if mode != "READ_ONLY" or policy != "ROSS_MOMENTUM" or strategy != "ross_momentum" or mock:
         return
     try:
@@ -212,6 +220,11 @@ def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cyc
             if not symbol:
                 continue
             row = watched.get(symbol, original)
+            # Rejections before Focus are recorded separately by the scanner.
+            # Only enrich a private copy. A watched symbol may have been promoted
+            # after an earlier rejection, so its current Focus result takes priority.
+            if symbol not in watched and drop_ledger and drop_ledger.get(symbol):
+                row = dict(row, drop_reason=drop_ledger[symbol])
             result = compare(row, news.get(symbol, {}))
             result.update(cycle=cycle, watched=symbol in watched, focused=symbol in focused)
             print("[ROSS][SHADOW_V1] " + json.dumps(result, separators=(",", ":"), allow_nan=False))
