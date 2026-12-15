@@ -24,6 +24,9 @@ from src.ibkr.historical_pacing import HistoricalPacingOwner
 from src.market_data.candidate_identity import CandidateIdentity
 
 
+pytestmark = pytest.mark.real_historical_pacing
+
+
 def contract():
     value = Contract()
     value.symbol = "TEST"

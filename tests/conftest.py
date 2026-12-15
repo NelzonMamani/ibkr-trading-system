@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import sqlite3
 import time
@@ -39,11 +40,17 @@ def _force_test_execution_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_historical_pacing_ledger(tmp_path, monkeypatch):
-    """Each test models a process while production pacing has no reset API."""
+def _isolate_historical_pacing_ledger(tmp_path, monkeypatch, request):
+    """Isolate production pacing; legacy tests leave policy to dedicated suites."""
     module_name = "src.adapters.brokers.ibkr.ibkr_client"
     path = tmp_path / "historical-pacing.sqlite3"
     monkeypatch.setenv("IBKR_HISTORICAL_PACING_STATE_PATH", str(path))
+    # Production deliberately rejects an explicit pacing path whose existing
+    # parent is not owner-only.  Pytest creates ``tmp_path`` with the process
+    # umask (commonly 0755 on Linux), so make this test-owned directory satisfy
+    # the same contract before seeding the isolated ledger.
+    if os.name == "posix":
+        path.parent.chmod(0o700)
     with sqlite3.connect(path) as connection:
         connection.execute("CREATE TABLE pacing_meta (id INTEGER PRIMARY KEY, "
                            "schema_version INTEGER NOT NULL, saved_at REAL NOT NULL, "
@@ -54,6 +61,8 @@ def _isolate_historical_pacing_ledger(tmp_path, monkeypatch):
         connection.execute("CREATE TABLE historical_active (token TEXT PRIMARY KEY, "
                            "created_at REAL NOT NULL, expires_at REAL NOT NULL)")
         connection.execute("INSERT INTO pacing_meta VALUES(1,1,?,NULL)", (time.time(),))
+    if os.name == "posix":
+        path.chmod(0o600)
 
     def clear_if_loaded():
         module = sys.modules.get(module_name)
@@ -63,6 +72,27 @@ def _isolate_historical_pacing_ledger(tmp_path, monkeypatch):
                 module._HISTORICAL_ACTIVE_OWNERS.clear()
 
     clear_if_loaded()
+
+    # Historical ownership/lifecycle tests predate the pacing policy and often
+    # issue the same synthetic request repeatedly without advancing 15 seconds.
+    # Keep those tests scoped to their stated authority while the two dedicated
+    # modules below exercise every durable and in-process pacing boundary.
+    if request.node.get_closest_marker("real_historical_pacing") is None:
+        from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
+        from src.ibkr.historical_pacing import HistoricalPacingOwner
+
+        monkeypatch.setattr(
+            IbkrClient, "_reserve_historical_pacing",
+            lambda _self, _contract, **_kwargs: None,
+        )
+        monkeypatch.setattr(
+            HistoricalPacingOwner, "acquire_active",
+            lambda _self, _token, **_kwargs: None,
+        )
+        monkeypatch.setattr(
+            HistoricalPacingOwner, "release_active",
+            lambda _self, *_tokens: True,
+        )
     yield
     clear_if_loaded()
 

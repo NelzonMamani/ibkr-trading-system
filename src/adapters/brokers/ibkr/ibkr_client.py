@@ -1303,7 +1303,12 @@ class IbkrClient(EWrapper, EClient):
         self._historical_tick_states: dict[int, dict] = {}
         # Process-shared across client IDs: IBKR pacing is not per API client.
         self._historical_pacing_reservations = _HISTORICAL_PACING_RESERVATIONS
-        self._historical_pacing_owner = HistoricalPacingOwner()
+        # Use the same monotonic source as request deadlines. This is equivalent
+        # to ``time.monotonic`` in production and keeps controlled offline clocks
+        # in one domain when the client module's clock is replaced after init.
+        self._historical_pacing_owner = HistoricalPacingOwner(
+            monotonic=lambda: time.monotonic(),
+        )
         self._historical_events: Dict[int, threading.Event] = {}
         self._historical_data: Dict[int, List[object]] = {}
         self._errors: Dict[int, Tuple[int, str]] = {}

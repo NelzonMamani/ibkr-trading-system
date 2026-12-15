@@ -16,6 +16,9 @@ from src.ibkr import historical_pacing as pacing
 from src.ibkr.historical_pacing import HistoricalPacingOwner
 
 
+pytestmark = pytest.mark.real_historical_pacing
+
+
 def trusted_ledger(path: Path, now: float) -> None:
     with sqlite3.connect(path) as connection:
         connection.execute("CREATE TABLE pacing_meta (id INTEGER PRIMARY KEY, "
