@@ -892,6 +892,14 @@ class HaltResumePattern(PatternBase):
                     raise ValueError("ambiguous marker or repeated halt")
             elif past or not price or not size:
                 raise ValueError("unclean trade")
+            elif any(v.adjusted() > 15 or v.as_tuple().exponent < -12 for v in (price, size)):
+                # Excluded partial-minute prints and the completion witness
+                # must satisfy the same precision limits as bucketed trades.
+                raise ValueError("unsupported trade precision")
+            elif Decimal(str(float(price))) != price:
+                # HistoricalTicksLast decodes prices as floats. Even a witness
+                # outside a candle must be representable by that callback.
+                raise ValueError("lossy historical trade price")
             elif halted is not None:
                 if resumed is None:
                     raise ValueError("trade interrupts halt marker pair")
@@ -933,9 +941,6 @@ class HaltResumePattern(PatternBase):
                     raise ValueError("missing post-resume trades")
                 prices = [row["price"] for row in bucket]
                 sizes = [row["size"] for row in bucket]
-                for values in (prices, sizes):
-                    if any(v.adjusted() > 15 or v.as_tuple().exponent < -12 for v in values):
-                        raise ValueError("unsupported trade precision")
                 values = (prices[0], max(prices), min(prices), prices[-1],
                           sum(sizes, Decimal(0)))
                 # Shared Candle uses floats. Reject lossy conversion of evidence.
@@ -1003,6 +1008,10 @@ class HaltResumePattern(PatternBase):
                         or ask <= bid or row.get("bidPastLow") is not False
                         or row.get("askPastHigh") is not False):
                     raise ValueError("ambiguous BID_ASK update")
+                # A spread must survive the SDK's float price representation.
+                # Sizes stay Decimal, including size-only updates.
+                if any(Decimal(str(float(v))) != v for v in (bid, ask)):
+                    raise ValueError("lossy BID_ASK price")
                 # Validate but exclude the partial reopening minute. Historical
                 # BID_ASK captures can begin at the second-precision resumption
                 # marker before the first complete clock minute starts.

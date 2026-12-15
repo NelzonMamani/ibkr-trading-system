@@ -69,6 +69,12 @@ def _tick_lookup(grid, contract_key, route, opening):
             or type(rule.contract_key[0]) is not int
             or type(route) is not str or not route.strip() or route != rule.route
             or type(rule.rule_id) is not int or rule.rule_id <= 0
+            # price_rule_snapshot issues one-based sequences in at most 1024 slots.
+            # Require structurally possible receipts, without claiming authentication.
+            or type(rule.client_id) is not int or rule.client_id < 0
+            or type(rule.connection_epoch) is not int or rule.connection_epoch < 0
+            or type(rule.qualification_request) is not int or rule.qualification_request <= 0
+            or type(rule.request_sequence) is not int or not 1 <= rule.request_sequence <= 1024
             or not isinstance(rule.completed_at, datetime) or rule.completed_at.utcoffset() is None
             or not grid.start <= rule.completed_at <= opening):
         raise ValueError("conflicting tick evidence")
