@@ -2060,10 +2060,7 @@ class ExecutionEngine:
             malformed_final_binding = bool(
                 management_reason in RELATIONSHIP_ONE_SHARE_EXIT_REASONS
                 and raw_context is not None
-                and (context is None
-                    or any(key in context for key in (
-                        "relationship_id", "management_action_id", "action"
-                    )))
+                and (context is None or bool(context))
             )
             orders = getattr(plan, "orders", None)
             working = ([(order_id, order) for order_id, order in orders.items()

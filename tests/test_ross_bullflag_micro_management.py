@@ -272,6 +272,9 @@ def test_final_exit_with_malformed_relationship_context_blocks(context):
     {"relationship_id":"r","action":"REDUCE"},
     {"relationship_id":"r","action":"EXIT"},
     {"management_action_id":"retained-stop","action":"REDUCE"},
+    {"parent_id":"p"},
+    {"profile":"relationship"},
+    {"security_id":"conId:123"},
 ])
 def test_partial_final_binding_cannot_overlap_retained_stop(context):
     from types import SimpleNamespace as NS
@@ -291,6 +294,9 @@ def test_partial_final_binding_cannot_overlap_retained_stop(context):
     {"relationship_id":"r","action":"REDUCE"},
     {"action":"REDUCE"},
     {"management_action_id":"retained-stop","action":"REDUCE"},
+    {"parent_id":"p"},
+    {"profile":"relationship"},
+    {"security_id":"conId:123"},
 ])
 def test_partial_target_binding_cannot_bypass_two_r_owner(context):
     from types import SimpleNamespace as NS
@@ -306,6 +312,21 @@ def test_partial_target_binding_cannot_bypass_two_r_owner(context):
     assert not result.attempted and result.status=="BLOCKED"
     assert result.client_order_id is None and result.relationship_context is None
     assert generic==[] and protection["terminal"] is False
+
+@pytest.mark.parametrize("reason",["MOMENTUM_WEAKNESS","TARGET_HIT"])
+@pytest.mark.parametrize("context",[None,{}])
+def test_context_free_exit_reason_preserves_generic_route(reason,context):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine)
+    engine.relationship_manager=NS(_relationship_plans={})
+    generic=[]
+    engine._execute_trade=lambda value:generic.append(value) or NS(attempted=True)
+    result=engine.execute_trade(NS(symbol="ORDINARY",direction="SELL",max_position_size=1,
+        rationale=f"TRADE_MANAGEMENT:{reason}",trader_type="MANUAL",
+        relationship_context=context))
+    assert result.attempted and len(generic)==1
 
 def test_persisted_final_exit_reemits_same_reason_after_restart():
     manager,store,plan,_,child_id,_=protected_one_share()
