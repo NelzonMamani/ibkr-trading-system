@@ -591,6 +591,52 @@ def test_native_writer_rejects_contradictory_exit_leg_before_commit(
     assert storage.fetch_trade_lifecycle_events() == durable_before
 
 
+@pytest.mark.parametrize("corrupt_closed_quantity", [0, -1, -0.5])
+def test_cold_recovery_rejects_snapshot_that_discards_committed_exit_quantity(
+        native_lifecycle, corrupt_closed_quantity):
+    engine, storage = native_lifecycle
+    entry, identity = _native_event("closed-qty-entry", "ENTRY_FILL", 10, 10.5)
+    _apply_native(engine, entry, identity, 0)
+    partial, child = _native_event(
+        "closed-qty-stop",
+        "STOP_EXIT",
+        4,
+        10.25,
+        native_id=72,
+        timestamp="2026-10-20T13:36:00+00:00",
+    )
+    partial.metadata["exit_leg"] = "STOP"
+    _apply_native(engine, partial, child, 10)
+    storage._store.connection.execute(
+        "UPDATE trade_lifecycle_trades SET quantity_closed=? WHERE lifecycle_trade_id=?",
+        (corrupt_closed_quantity, "NATIVE-ROOT"),
+    )
+    storage._store.connection.commit()
+
+    recovery = TradeLifecycleEngine(storage).recover_open_state()
+
+    assert recovery["ok"] is False and recovery["degraded"] is True
+    assert recovery["open_loaded"] == 0
+    assert ("EXIT_" in recovery["error"]
+            or recovery["error"] == "LIFECYCLE_RECOVERY_QUANTITY_INVALID")
+
+
+def test_cold_recovery_keeps_legacy_entry_only_snapshot_without_native_journal(
+        native_lifecycle):
+    engine, storage = native_lifecycle
+    engine.apply_event(_event("legacy-entry-only", "ENTRY_FILL", 3, 10.0))
+
+    cold = TradeLifecycleEngine(storage)
+    recovery = cold.recover_open_state()
+
+    assert recovery["ok"] is True and recovery["open_loaded"] == 1
+    recovered = cold.get_trade("T1")
+    assert recovered is not None and recovered.quantity_open == 3
+    assert recovered.quantity_closed == 0
+    assert recovered.applied_exit_executions == {}
+    assert recovered.retained_exit_execution_ids == set()
+
+
 @dataclass
 class _PriceFeedStub:
     price: float = 11.25

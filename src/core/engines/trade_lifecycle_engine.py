@@ -339,7 +339,16 @@ class TradeLifecycleEngine:
         try:
             for row in records:
                 status = str(row.get("status") or "OPEN")
-                quantity_open = int(row.get("quantity_open") or 0)
+                raw_quantity_open = row.get("quantity_open")
+                raw_quantity_closed = row.get("quantity_closed")
+                if raw_quantity_open is None:
+                    raw_quantity_open = 0
+                if raw_quantity_closed is None:
+                    raw_quantity_closed = 0
+                if (type(raw_quantity_open) is not int or raw_quantity_open < 0
+                        or type(raw_quantity_closed) is not int or raw_quantity_closed < 0):
+                    raise ValueError("LIFECYCLE_RECOVERY_QUANTITY_INVALID")
+                quantity_open = raw_quantity_open
                 if status not in OPEN_STATUSES or quantity_open <= 0:
                     continue
                 trade = LifecycleTrade(
@@ -351,7 +360,7 @@ class TradeLifecycleEngine:
                     opened_at=str(row.get("opened_at") or self._now_iso()),
                     closed_at=row.get("closed_at"),
                     quantity_open=quantity_open,
-                    quantity_closed=int(row.get("quantity_closed") or 0),
+                    quantity_closed=raw_quantity_closed,
                     entry_avg_price=float(row.get("entry_avg_price") or 0.0),
                     exit_avg_price=(
                         float(row["exit_avg_price"]) if row.get("exit_avg_price") is not None else None
@@ -414,15 +423,12 @@ class TradeLifecycleEngine:
         row: Mapping[str, Any],
         trade: LifecycleTrade,
     ) -> tuple[dict[str, dict[str, Any]], set[str]]:
-        # A legacy row with no retained execution identities cannot contain a
-        # replayable broker exit. Keep that compatibility boundary, while
-        # validating every identity-bearing native snapshot even when its
-        # saved closed quantity is zero: a durable exit paired with a reverted
-        # snapshot must not be adopted without an execution replay veto.
-        if not trade.source_execution_ids:
-            return {}, set()
+        if trade.quantity_closed < 0:
+            raise ValueError("LIFECYCLE_RECOVERY_EXIT_QUANTITY_INVALID")
         reader = getattr(self._persistence, "fetch_trade_lifecycle_events", None)
         if not callable(reader):
+            if trade.quantity_closed == 0 and not trade.source_execution_ids:
+                return {}, set()
             raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_UNAVAILABLE")
         try:
             events = reader(
@@ -447,7 +453,7 @@ class TradeLifecycleEngine:
                 event.get("order_id") for event in financial_events
                 if event.get("order_id") is not None
             ]
-            if (trade.quantity_closed <= 0 and financial_events
+            if (trade.quantity_closed == 0 and financial_events
                     and all(str(event.get("event_type") or "").upper() == "ENTRY_FILL"
                             for event in financial_events)
                     and all(type(value) is str and value and value == value.strip()
@@ -455,6 +461,11 @@ class TradeLifecycleEngine:
                     and len(set(execution_ids)) == len(execution_ids)
                     and set(execution_ids) == trade.source_execution_ids
                     and set(order_ids) == trade.source_order_ids):
+                return {}, set()
+            if trade.quantity_closed == 0 and not financial_events:
+                # Historical entry-only rows may retain entry IDs even when
+                # their pre-atomic event write failed. With no durable exit
+                # row, there is no exit identity to reconstruct.
                 return {}, set()
             raise ValueError("LIFECYCLE_RECOVERY_EXIT_COMMIT_UNVERIFIED")
 
