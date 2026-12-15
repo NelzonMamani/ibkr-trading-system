@@ -2036,29 +2036,47 @@ class ExecutionEngine:
         plan = manager._relationship_plans.get(context.get("relationship_id")) if manager else None
         action_id = context.get("management_action_id")
         child = plan.orders.get(action_id) if plan is not None else None
-        if plan is None or plan.milestone_order_id != action_id or child is None:
-            return None
-        parent = plan.orders.get(plan.initial_order_id, {})
-        initial = parent.get("request") if isinstance(parent.get("request"), dict) else {}
-        # Ordinary reductions use a fresh, unbound ``:2R:<attempt>`` row. Any
-        # other retained identity is a same-ID coordination candidate; once
-        # selected, malformed state must block and can never fall through to a
-        # second generic SELL.
-        generic_action = (action_id.startswith(f"{plan.relationship_id}:2R:")
-            and child.get("action") == "REDUCE"
-            and not child.get("broker_order_id")
-            and child.get("protection_parent_order_id") is None)
-        if generic_action:
-            return None
 
         def blocked(reason):
-            return ExecutionResult(symbol=getattr(risk_decision, "symbol", plan.symbol),
+            return ExecutionResult(symbol=getattr(risk_decision, "symbol", None)
+                    or (plan.symbol if plan is not None else "UNKNOWN"),
                 trader_type=getattr(risk_decision, "trader_type", None) or "UNKNOWN",
                 attempted=False, status="BLOCKED", rationale=reason,
                 direction="SELL", quantity=1, requested_quantity=1,
                 remaining_quantity=1, fill_status="NONE", client_order_id=None,
                 relationship_context={**context, "coordination_preflight_blocked": True},
                 rejection_reason=reason)
+
+        if plan is None:
+            return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID")
+        if child is None:
+            return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID")
+        if not isinstance(child, dict):
+            return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID")
+        parent = plan.orders.get(plan.initial_order_id, {})
+        initial = parent.get("request") if isinstance(parent.get("request"), dict) else {}
+        # Ordinary reductions use a fresh, unbound ``:2R:<attempt>`` row. Any
+        # other retained identity is a same-ID coordination candidate; once
+        # selected, malformed state must block and can never fall through to a
+        # second generic SELL.
+        generic_prefix = f"{plan.relationship_id}:2R:"
+        generic_suffix = (action_id[len(generic_prefix):]
+            if isinstance(action_id, str) and action_id.startswith(generic_prefix) else "")
+        generic_action = (
+            bool(generic_suffix)
+            and generic_suffix.isdigit()
+            and str(int(generic_suffix)) == generic_suffix
+            and set(child) == {"action", "requested", "filled", "notional", "terminal"}
+            and child.get("action") == "REDUCE"
+            and type(child.get("requested")) is int and child["requested"] > 0
+            and type(child.get("filled")) is int and child["filled"] == 0
+            and type(child.get("notional")) is float and child["notional"] == 0.0
+            and child.get("terminal") is False
+        )
+        if plan.milestone_order_id != action_id:
+            return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID")
+        if generic_action:
+            return None
 
         from src.strategies.ross_momentum.strategy_policy import (
             RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE,

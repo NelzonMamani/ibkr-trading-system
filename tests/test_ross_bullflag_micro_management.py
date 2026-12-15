@@ -113,14 +113,15 @@ def test_native_one_share_protection_does_not_suppress_existing_two_r_milestone(
     blocked_plan.orders[duplicate_id]=duplicate
     assert milestone(blocked) is None
 
-def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell():
+@pytest.mark.parametrize("milestone_order_id",[None,"foreign-milestone","PROTECT-r:STOP:0"])
+def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone_order_id):
     from types import SimpleNamespace as NS
     from src.execution.execution_engine import ExecutionEngine
     from src.core.orchestrator import CoreOrchestrator
 
     engine=object.__new__(ExecutionEngine)
     plan=NS(relationship_id="r",symbol="FIXTURE",initial_order_id="entry",
-        milestone_order_id="PROTECT-r:STOP:0",
+        milestone_order_id=milestone_order_id,
         orders={"entry":{"request":{}},"PROTECT-r:STOP:0":{
             "action":"REDUCE","broker_order_id":"72","protection_parent_order_id":"entry"}})
     engine.relationship_manager=NS(_relationship_plans={"r":plan},_positions={})
@@ -145,6 +146,73 @@ def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell():
     forged=deepcopy(result);forged.attempted=True
     with pytest.raises(RuntimeError,match="RELATIONSHIP_COORDINATION_BLOCK_RESULT_INVALID"):
         CoreOrchestrator._apply_execution_results_to_trade_management(core,[forged])
+
+def test_fresh_generic_milestone_still_reaches_generic_router():
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine)
+    action_id="r:2R:0"
+    plan=NS(relationship_id="r",symbol="FIXTURE",initial_order_id="entry",
+        milestone_order_id=action_id,
+        orders={"entry":{"request":{}},action_id:{"action":"REDUCE","requested":1,
+            "filled":0,"notional":0.0,"terminal":False}})
+    engine.relationship_manager=NS(_relationship_plans={"r":plan})
+    expected=NS(attempted=True);calls=[]
+    engine._execute_trade=lambda decision:(calls.append(decision) or expected)
+    decision=NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R",trader_type="MANUAL",
+        relationship_context={"relationship_id":"r","management_action_id":action_id,
+            "action":"REDUCE"})
+    assert engine.execute_trade(decision) is expected
+    assert calls==[decision]
+
+@pytest.mark.parametrize("extra",[{"request":{}},{"submission_uncertain_at":"2026-12-15T08:00:00+00:00"}])
+def test_nonfresh_generic_milestone_shape_never_reaches_generic_router(extra):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine);action_id="r:2R:0"
+    owned={"action":"REDUCE","requested":1,"filled":0,"notional":0.0,"terminal":False,**extra}
+    plan=NS(relationship_id="r",symbol="FIXTURE",initial_order_id="entry",
+        milestone_order_id=action_id,orders={"entry":{"request":{}},action_id:owned})
+    engine.relationship_manager=NS(_relationship_plans={"r":plan},_positions={})
+    generic=[];engine._execute_trade=lambda decision:generic.append(decision)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R",trader_type="MANUAL",
+        relationship_context={"relationship_id":"r","management_action_id":action_id,
+            "action":"REDUCE"}))
+    assert not result.attempted and result.rejection_reason=="RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID"
+    assert generic==[]
+
+def test_missing_relationship_plan_never_routes_stale_reduction():
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine)
+    engine.relationship_manager=NS(_relationship_plans={})
+    generic=[];engine._execute_trade=lambda decision:generic.append(decision)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R",trader_type="MANUAL",
+        relationship_context={"relationship_id":"missing","management_action_id":"retained-stop",
+            "action":"REDUCE"}))
+    assert not result.attempted and result.rejection_reason=="RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID"
+    assert generic==[]
+
+def test_nonmapping_milestone_row_blocks_before_generic_routing():
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine);action_id="r:2R:0"
+    plan=NS(relationship_id="r",symbol="FIXTURE",initial_order_id="entry",
+        milestone_order_id=action_id,orders={"entry":{"request":{}},action_id:"corrupt"})
+    engine.relationship_manager=NS(_relationship_plans={"r":plan})
+    generic=[];engine._execute_trade=lambda decision:generic.append(decision)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R",trader_type="MANUAL",
+        relationship_context={"relationship_id":"r","management_action_id":action_id,
+            "action":"REDUCE"}))
+    assert not result.attempted and generic==[]
 
 def test_partial_milestone_restart_and_cancel_resume_only_unfilled_balance():
     manager,store=opened(8);intent=milestone(manager)
