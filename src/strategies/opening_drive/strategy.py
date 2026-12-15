@@ -110,16 +110,16 @@ class OpeningDriveStrategy(BaseStrategy):
             self._replay_ranges.clear()
             self._replay_entries.clear()
         intents = []
-        for replay, snapshot, evidence, position, focus in self._replay_focus(candidates, snapshots, assessed_at):
-            intent = self._replay_entry(replay, snapshot, assessed_at, window, evidence)
+        for replay, snapshot, evidence, opening, position, focus in self._replay_focus(
+                candidates, snapshots, assessed_at):
+            intent = self._replay_entry(replay, snapshot, assessed_at, window, evidence, opening)
             if intent is not None:
                 self._replay_entries.add(replay.candidate.con_id)
                 intent.setup_metadata.update(watchlist_position=position, focus_position=focus)
                 intents.append(intent)
         return intents
 
-    @staticmethod
-    def _replay_focus(candidates, snapshots, assessed_at):
+    def _replay_focus(self, candidates, snapshots, assessed_at):
         """Apply P05 K/M in supplied scanner order before testing any setup.
 
         Multiple replay templates may describe one contract. They share its
@@ -150,7 +150,7 @@ class OpeningDriveStrategy(BaseStrategy):
                 break
             if contract in vetoed or len({variant.symbol for variant in variants}) != 1:
                 continue
-            selected = False
+            qualified = []
             for replay in variants:
                 snapshot = snapshots.get(replay.symbol)
                 evidence = validate_replay_evidence(
@@ -159,12 +159,22 @@ class OpeningDriveStrategy(BaseStrategy):
                 )
                 if evidence is None:
                     continue
-                if not selected:
-                    focus += 1
-                    selected = True
-                yield replay, snapshot, evidence, position, focus
+                opening = [] if isinstance(replay, OpeningDriveFirstPullbackReplayCandidate) else (
+                    completed_opening_range_candles(replay.history, evidence.history_completed_at)
+                )
+                qualified.append((replay, snapshot, evidence, opening))
+            if not qualified:
+                continue
+            if contract not in self._replay_ranges:
+                # Conflicting completed records cannot establish the initial stop.
+                openings = [opening for _, _, _, opening in qualified if opening]
+                if openings and any(opening != openings[0] for opening in openings[1:]):
+                    continue
+            focus += 1
+            for replay, snapshot, evidence, opening in qualified:
+                yield replay, snapshot, evidence, opening, position, focus
 
-    def _replay_entry(self, replay, snapshot, assessed_at, window, evidence):
+    def _replay_entry(self, replay, snapshot, assessed_at, window, evidence, opening):
         row, history = replay.candidate, replay.history
         con_id = row.con_id
         if con_id in self._replay_entries:
@@ -172,7 +182,6 @@ class OpeningDriveStrategy(BaseStrategy):
         if isinstance(replay, OpeningDriveFirstPullbackReplayCandidate):
             return self._first_opening_pullback(replay, snapshot, assessed_at, window, evidence)
 
-        opening = completed_opening_range_candles(history, evidence.history_completed_at)
         if not opening:
             return None
         frozen = self._replay_ranges.setdefault(con_id, opening)

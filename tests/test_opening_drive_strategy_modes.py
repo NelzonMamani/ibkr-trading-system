@@ -540,3 +540,41 @@ def test_opening_focus_precedes_portfolio_risk_and_owned_protection(measured_ope
         strategy_key="opening_drive", cycles=(opened,), requested_quantity=4)
     assert [trade.decision_id for trade in trades] == list(fills)[:5]
     assert all(trade.entry_filled == trade.working_protection == 2 for trade in trades)
+
+
+@pytest.mark.parametrize("revised_first", [False, True])
+def test_opening_focus_rejects_contradictory_initial_ranges_without_consuming_the_peer(
+        measured_opening, revised_first):
+    rows, snapshots, now = _opening_universe(measured_opening, 2)
+    original, peer = rows
+    bars = original.history.bars
+    revised = replace(original, history=replace(
+        original.history, bars=(replace(bars[0], low=10.09), *bars[1:]),
+    ))
+    variants = [revised, original] if revised_first else [original, revised]
+    runner = StrategyRunner()
+
+    intents = _opening_cycle(runner, [*variants, peer], snapshots, now)
+    assert [intent.symbol for intent in intents] == [peer.symbol]
+    intent, = intents
+    assert intent.setup_metadata["focus_position"] == 1
+
+    # An ambiguous scan must leave the next unambiguous scan free to establish the range.
+    retry, = _opening_cycle(runner, [original], snapshots, now)
+    assert retry.symbol == original.symbol and retry.stop_loss_price == 10.10
+
+
+def test_opening_focus_can_reuse_a_previously_frozen_range_alongside_a_revision(measured_opening):
+    rows, snapshots, now = _opening_universe(measured_opening, 1)
+    original, = rows
+    bars = original.history.bars
+    touched = replace(bars[-1], high=10.30, close=10.30)
+    before_break = replace(original, history=replace(original.history, bars=(*bars[:-1], touched)))
+    revised = replace(original, history=replace(
+        original.history, bars=(replace(bars[0], low=10.09), *bars[1:]),
+    ))
+    runner = StrategyRunner()
+
+    assert _opening_cycle(runner, [before_break], snapshots, now) == []
+    intent, = _opening_cycle(runner, [revised, original], snapshots, now)
+    assert intent.stop_loss_price == 10.10
