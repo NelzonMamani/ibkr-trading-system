@@ -35,7 +35,7 @@ def assess(row, news):
     """Evaluate every pillar independently, retaining the observed value on a quality veto."""
     from datetime import datetime, timedelta
     from src.domain.volume_evidence import (
-        native_stock_volume_rejection, ross_adv20_volume_rejection, verified_volume_shares,
+        native_stock_volume_rejection, ross_selected_adv20_rejection, verified_volume_shares,
     )
 
     def timestamp(value):
@@ -92,9 +92,13 @@ def assess(row, news):
         elif evidence.get("request_id") != row.get("quote_request_id"):
             issue = "VOLUME_REQUEST_MISMATCH"
         else:
+            basis = row.get("adv20_volume_basis")
             issue = native_stock_volume_rejection(
                 evidence, symbol=row["symbol"], con_id=row["con_id"], now=received,
-            ) or ross_adv20_volume_rejection(evidence, row.get("adv20_volume_basis"))
+            ) or ross_selected_adv20_rejection(
+                evidence, basis, average=row.get("avg_volume_20d"),
+                window=row.get("average_daily_volume_window_days"),
+            )
     if issue is None and ("avg_volume_20d" in row or "rvol_phase" in row
                           or row.get("scanner_rvol_source") == "PHASE_MODEL"):
         # Reuse the scanner calculation. The published denominator is rounded

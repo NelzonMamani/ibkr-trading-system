@@ -162,9 +162,9 @@ def test_pr1031_readonly_negative_session_persists_no_trade_without_fake_intent(
     assert result.risk_approved is False
     assert result.execution_path == "SKIPPED"
     assert result.execution_safe_non_live is False
-    assert result.no_trade_reason == "DROP_NO_CATALYST"
+    assert result.no_trade_reason == "DROP_CATALYST_UNAVAILABLE"
     assert result.analytics_record["storage_capturable"] is True
-    assert result.analytics_record["no_trade_reason"] == "DROP_NO_CATALYST"
+    assert result.analytics_record["no_trade_reason"] == "DROP_CATALYST_UNAVAILABLE"
     assert "outcome=CREATED" not in output
     assert all(marker not in output for marker in _FORBIDDEN_ORDER_MARKERS)
     for tag in _REQUIRED_TRACE_TAGS:

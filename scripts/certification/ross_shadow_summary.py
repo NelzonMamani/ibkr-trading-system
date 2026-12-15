@@ -116,6 +116,7 @@ class _Scans:
             # Marker occurrences can overlap. They are not unique rejected symbols.
             reason = line.partition(" reason=")[2].partition(" ")[0].strip()
             if reason not in ("DROP_FLOAT_MAX", "DROP_FLOAT_UNKNOWN", "DROP_NO_CATALYST",
+                              "DROP_CATALYST_UNAVAILABLE", "DROP_CATALYST_UNKNOWN",
                               "DROP_PCT_CHANGE", "DROP_RVOL_DISCOVERY", "DROP_SNAPSHOT_TIMEOUT",
                               "DROP_STALE_MARKET_DATA"):
                 reason = "OTHER"

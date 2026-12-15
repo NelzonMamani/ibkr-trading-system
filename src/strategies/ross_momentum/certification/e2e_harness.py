@@ -363,7 +363,7 @@ def build_pr6_negative_cases() -> tuple[RossE2ECase, ...]:
         RossE2ECase(
             name="negative_no_catalyst",
             candidate=RossE2ECandidate(symbol="PR6NOCAT", catalyst_present=False, catalyst_status="DATA_UNAVAILABLE"),
-            expected_no_trade_reason="DROP_NO_CATALYST",
+            expected_no_trade_reason="DROP_CATALYST_UNAVAILABLE",
             **live_base,
         ),
         RossE2ECase(

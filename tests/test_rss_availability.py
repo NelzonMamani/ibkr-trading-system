@@ -364,3 +364,42 @@ def test_legacy_negative_facts_survive_separately_from_current_coverage(monkeypa
             assert source['failure_reason']=='HTTP_301'
         assert len(calls)==1 and store.cache_path.read_bytes()==before
     finally:assert life.wait_for_cleanup(2)['cleanup_complete']
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_retry_after_is_scoped_to_failed_feed(monkeypatch, status):
+    from types import SimpleNamespace
+    from src.news import feed_pool
+    clock = SimpleNamespace(monotonic=lambda: 10., time=lambda: 0.)
+    monkeypatch.setattr(feed_pool, "time", clock)
+    pool = SharedFeedPool(failure_backoff=120.)
+    response = Response(b"busy", status)
+    response.headers["Retry-After"] = "300"
+    failure = requests.HTTPError(response=response)
+    calls = []
+
+    def loader(timeout):
+        calls.append(timeout)
+        return {"error": failure}
+
+    pool.fetch(URL, 1, loader)
+    clock.monotonic = lambda: 131.
+    hit = pool.fetch(URL, 1, loader)
+    assert hit["transport_cache_hit"] and hit["error"] is failure
+    assert pool.fetch(URL + "/other", 1, lambda _: {"error": None})["error"] is None
+    assert len(calls) == 1
+    clock.monotonic = lambda: 310.
+    assert not pool.fetch(URL, 1, loader)["transport_cache_hit"]
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("Thu, 01 Jan 1970 00:05:00 GMT", 300), ("short", 120), ("10", 120),
+    ("-10", 120), (None, 120), ("9999999", 86400),
+])
+def test_retry_after_never_shortens_existing_backoff(monkeypatch, value, expected):
+    from src.news import feed_pool
+    monkeypatch.setattr(feed_pool.time, "time", lambda: 0.)
+    response = Response(b"busy", 429)
+    response.headers["Retry-After"] = value
+    assert feed_pool._failure_ttl(requests.HTTPError(response=response), 120) == expected

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from src.domain.quote_freshness import quote_time_rejection, quote_evidence
 from src.domain.volume_evidence import (
-    READ_ONLY_VOLUME_DIAGNOSTIC, native_stock_volume_rejection, ross_adv20_volume_rejection, verified_volume_shares,
+    READ_ONLY_VOLUME_DIAGNOSTIC, native_stock_volume_rejection, ross_selected_adv20_rejection, verified_volume_shares,
 )
 
 from src.core.acquisition import history_enrichment, acquisition_cycle, checkpoint, acquisition_deadline, cycle_cache
@@ -1098,7 +1098,7 @@ def _float_focus_failure_diagnostics(
     catalyst_failure_symbols = _dedupe_sorted_symbols(
         symbol
         for symbol, reason in focus_drop_by_symbol.items()
-        if reason == "DROP_NO_CATALYST" and symbol in usable_market_data_symbols
+        if reason in _CATALYST_FOCUS_DROPS and symbol in usable_market_data_symbols
     )
     if focus_symbols:
         focus_empty_explanation = "FOCUS_M_POPULATED"
@@ -2255,6 +2255,9 @@ def _float_gate_check_ok(
     return _safe_float(float_shares, thresholds.max_float + 1.0) <= thresholds.max_float
 
 
+_CATALYST_FOCUS_DROPS = ("DROP_NO_CATALYST", "DROP_CATALYST_UNAVAILABLE", "DROP_CATALYST_UNKNOWN")
+
+
 def _has_focus_catalyst(context: Dict[str, Any]) -> bool:
     return bool(
         context.get("catalyst_present")
@@ -2321,9 +2324,10 @@ def _evaluate_focus_gates(
         if not context.get("volume_rejection") and (
                 volume_evidence.get("calibration_id") or os.environ.get("ROSS_PAPER_RELEASE_ENABLED") == "1"):
             basis = context.get("adv20_volume_basis")
-            context["volume_rejection"] = ross_adv20_volume_rejection(volume_evidence, basis)
-            if not context["volume_rejection"] and basis["average"] != context.get("avg_volume_20d"):
-                context["volume_rejection"] = "ROSS_RVOL_ADV20_VALUE_MISMATCH"
+            context["volume_rejection"] = ross_selected_adv20_rejection(
+                volume_evidence, basis, average=context.get("avg_volume_20d"),
+                window=context.get("average_daily_volume_window_days"),
+            )
         _apply_degraded_contract(context)
     spread_pct = _safe_float(context.get("spread_pct"), None)
     bid = _safe_float(context.get("bid"), None)
@@ -2377,7 +2381,12 @@ def _evaluate_focus_gates(
         context.setdefault("eligibility_reason_codes", []).append(
             f"CATALYST_{str(context.get('catalyst_status') or 'UNKNOWN').upper()}"
         )
-        return "DROP_NO_CATALYST"
+        status = context.get("catalyst_status")
+        if status == CatalystStatus.DATA_UNAVAILABLE:
+            return "DROP_CATALYST_UNAVAILABLE"
+        if status == CatalystStatus.ABSENT:
+            return "DROP_NO_CATALYST"
+        return "DROP_CATALYST_UNKNOWN"
     rvol_metric_used, focus_rvol_value = _resolve_rvol_for_focus_gate(context)
     rvol_phase = _safe_float(context.get("rvol_phase"), None)
     rvol_discovery = _safe_float(context.get("rvol_discovery"), None)
@@ -7229,7 +7238,7 @@ def run_scanner_cycle(
                 f"blocked_by_focus_rvol={focus_drop_reasons.get('DROP_RVOL_FOCUS', 0)} "
                 f"blocked_by_spread={focus_drop_reasons.get('DROP_SPREAD', 0) + focus_drop_reasons.get('DROP_MISSING_SPREAD', 0)} "
                 f"blocked_by_float={focus_drop_reasons.get('DROP_FLOAT_MAX', 0) + focus_drop_reasons.get('DROP_FLOAT_MISSING', 0)} "
-                f"blocked_by_news={focus_drop_reasons.get('DROP_NO_CATALYST', 0)} "
+                f"blocked_by_news={sum(focus_drop_reasons[key] for key in _CATALYST_FOCUS_DROPS)} "
                 f"blocked_by_data_quality={focus_drop_reasons.get('DROP_MISSING_BID_ASK', 0) + focus_drop_reasons.get('DROP_MISSING_PRICE', 0) + focus_drop_reasons.get('DROP_MISSING_RVOL', 0) + focus_drop_reasons.get('DROP_STALE_MARKET_DATA', 0)}"
             )
 

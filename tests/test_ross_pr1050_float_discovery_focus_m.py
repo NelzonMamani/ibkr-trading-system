@@ -513,7 +513,7 @@ def test_pr1050_catalyst_failure_diagnostic_without_catalyst_bypass(monkeypatch,
     assert payload["float_discovery_success_count"] == 1
     assert payload["float_focus_diagnostics"]["focus_empty_explanation"] == "USABLE_MARKET_DATA_BUT_CATALYST_NEWS_FAILURE"
     assert payload["float_focus_diagnostics"]["usable_market_data_but_catalyst_news_failure_symbols"] == ["PR50A"]
-    assert payload["float_focus_diagnostics"]["focus_drop_reason_counts"] == {"DROP_NO_CATALYST": 1}
+    assert payload["float_focus_diagnostics"]["focus_drop_reason_counts"] == {"DROP_CATALYST_UNAVAILABLE": 1}
     assert payload["diagnostics"]["news"]["news_gate_bypassed"] is False
 
 
