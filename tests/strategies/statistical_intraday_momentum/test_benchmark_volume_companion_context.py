@@ -101,10 +101,15 @@ def test_companion_replay_preserves_both_sources_and_grants_no_signal_authority(
     assert session["source_facts"]["quote"]["volume"] is None
     assert session["quote_availability"] == "VALIDATED_COMPLETED_QUOTE_AND_VOLUME_COMPANION"
 
+    standard_quote = replace(
+        genuine_quote, volume=1_800_042, data_quality_flags=(),
+        field_availability={**genuine_quote.field_availability, "volume": True},
+        field_received_at_utc={**genuine_quote.field_received_at_utc,
+                               "volume": genuine_quote.field_received_at_utc["last"]},
+        missing_fields_observed_at_utc={},
+    )
     standard = build_completed_context(**{name: value for name, value in parts.items()
-        if name != "volume_companion"} | {
-            "quote": replace(genuine_quote, volume=1_800_042, data_quality_flags=()),
-        })
+        if name != "volume_companion"} | {"quote": standard_quote})
     assert measure_completed_atr(context, assessed_at=NOW).atr_usd == measure_completed_atr(
         standard, assessed_at=NOW).atr_usd
 

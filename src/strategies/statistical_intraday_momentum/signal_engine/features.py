@@ -358,6 +358,14 @@ def _completed_context_values(source, *, assessed_at, benchmark_companion=False)
                                         quote["data_quality_flags"]), now=now):
         raise CompletedContextError("QUOTE_TIME_REJECTED")
     validate_quote_acquisition_clock(quote, assessed_at=now)
+    if not benchmark_companion:
+        availability = quote.get("field_availability", {})
+        missing_fields = quote.get("missing_fields_observed_at_utc", {})
+        # Legacy receipts can omit per-field metadata, but an explicit absence takes precedence.
+        if (not isinstance(availability, Mapping) or not isinstance(missing_fields, Mapping)
+                or any(availability.get(field, True) is not True or field in missing_fields
+                       for field in ("bid", "ask", "last", "volume"))):
+            raise CompletedContextError("QUOTE_FIELD_AVAILABILITY_CONFLICT")
     last, bid, ask = (_context_number(quote[key], positive=True) for key in ("last", "bid", "ask"))
     volume = (_benchmark_companion_volume(source, identity, window, now, completed)
               if benchmark_companion else _context_number(quote["volume"]))
