@@ -759,8 +759,9 @@ def test_startup_recovery_restores_exit_execution_identity_before_replay() -> No
         "leg": "STOP",
         "quantity": 4,
         "price": 9.5,
-        "time": "2026-04-15T10:00:02+00:00",
+        "time": "20260415 10:00:02 UTC",
     }
+    normalized_facts = dict(retained_facts, time="2026-04-15T10:00:02+00:00")
     lifecycle = SimpleNamespace(
         lifecycle_trade_id="T-RECOVER-EXEC",
         symbol="AMD",
@@ -794,7 +795,15 @@ def test_startup_recovery_restores_exit_execution_identity_before_replay() -> No
     assert summary["recovered"] == 1
     assert trade is not None
     assert trade.applied_exit_executions == {
-        "IBKR-EXIT-RECOVERED": retained_facts,
+        "IBKR-EXIT-RECOVERED": normalized_facts,
+    }
+    retry = engine.startup_safe_state(
+        [position], [stop_order], lifecycle_trades=[lifecycle])
+    trade = engine.get_trade("T-RECOVER-EXEC")
+    assert retry["recovered"] == 1
+    assert trade is not None
+    assert trade.applied_exit_executions == {
+        "IBKR-EXIT-RECOVERED": normalized_facts,
     }
     before = trade.to_dict()
 
@@ -805,7 +814,17 @@ def test_startup_recovery_restores_exit_execution_identity_before_replay() -> No
             "execId": "IBKR-EXIT-RECOVERED",
             "shares": 4,
             "price": 9.5,
-            "time": "2026-04-15T10:00:02+00:00",
+            "time": "20260415 10:00:02 UTC",
+        }
+    )
+    time_conflict = engine.handle_broker_callback(
+        {
+            "event_type": "execDetails",
+            "order_id": "STOP-RECOVERED",
+            "execId": "IBKR-EXIT-RECOVERED",
+            "shares": 4,
+            "price": 9.5,
+            "time": "20260415 10:00:03 UTC",
         }
     )
     conflict = engine.handle_broker_callback(
@@ -820,9 +839,82 @@ def test_startup_recovery_restores_exit_execution_identity_before_replay() -> No
     )
 
     assert duplicate["duplicate_execution"] is True
+    assert time_conflict == {
+        "handled": False,
+        "trade_id": "T-RECOVER-EXEC",
+        "error": "conflicting_execution_identity",
+    }
     assert conflict["handled"] is False
     assert conflict["error"] == "conflicting_execution_identity"
     assert trade.to_dict() == before
+
+
+def test_startup_recovery_retry_rejects_changed_or_cross_trade_execution_history() -> None:
+    engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=_ProviderStub())
+    facts = {
+        "trade_id": "T-RETRY-OWNER",
+        "order_id": "STOP-RETRY-OWNER",
+        "leg": "STOP",
+        "quantity": 1,
+        "price": 9.5,
+        "time": "2026-04-15T10:00:02+00:00",
+    }
+    lifecycle = SimpleNamespace(
+        lifecycle_trade_id="T-RETRY-OWNER",
+        symbol="AMD",
+        strategy_name="RossMomentumStrategyV1",
+        entry_avg_price=10.0,
+        stop_price=9.0,
+        status="PROTECTED",
+        applied_exit_executions={"IBKR-RETRY-EXIT": dict(facts)},
+    )
+    position = SimpleNamespace(
+        symbol="AMD",
+        quantity=1,
+        stop_loss_price=9.0,
+        entry_price=10.0,
+        direction="LONG",
+        strategy_name="RossMomentumStrategyV1",
+    )
+    stop_order = {
+        "orderId": "STOP-RETRY-OWNER",
+        "symbol": "AMD",
+        "orderType": "STP",
+        "status": "Submitted",
+        "side": "SELL",
+        "quantity": 1,
+        "stop_price": 9.0,
+        "trade_id": "T-RETRY-OWNER",
+    }
+    assert engine.startup_safe_state(
+        [position], [stop_order], lifecycle_trades=[lifecycle])["recovered"] == 1
+
+    changed = SimpleNamespace(**{
+        **vars(lifecycle),
+        "applied_exit_executions": {
+            "IBKR-RETRY-EXIT": dict(facts, price=9.4),
+        },
+    })
+    with pytest.raises(ValueError, match="duplicate retained exit execution identity"):
+        engine.startup_safe_state(
+            [position], [stop_order], lifecycle_trades=[changed])
+
+    cross_facts = dict(
+        facts,
+        trade_id="T-RETRY-CROSS",
+        order_id="STOP-RETRY-CROSS",
+    )
+    cross = SimpleNamespace(
+        lifecycle_trade_id="T-RETRY-CROSS",
+        symbol="MSFT",
+        strategy_name="RossMomentumStrategyV1",
+        entry_avg_price=20.0,
+        stop_price=19.0,
+        status="PROTECTED",
+        applied_exit_executions={"IBKR-RETRY-EXIT": cross_facts},
+    )
+    with pytest.raises(ValueError, match="duplicate retained exit execution identity"):
+        engine.startup_safe_state([], [], lifecycle_trades=[cross])
 
 
 def test_startup_recovery_rejects_normalized_exit_execution_collision() -> None:
