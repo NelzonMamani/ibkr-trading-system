@@ -26,7 +26,9 @@ def native(monkeypatch):
     monkeypatch.setattr(EClient, "reqMktData", lambda *args, **kwargs: None)
     monkeypatch.setattr(EClient, "reqMarketDataType", lambda *args: None)
     monkeypatch.setattr(EClient, "cancelMktData", lambda *args: None)
-    return IbkrClient("127.0.0.1", 7497, 1, 0.01, "DELAYED", True)
+    # Durable historical-data admission may perform two bounded SQLite
+    # transactions before a synthetic callback is dispatched.
+    return IbkrClient("127.0.0.1", 7497, 1, 0.1, "DELAYED", True)
 
 
 def client_for(ib):
@@ -1078,6 +1080,11 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
     monkeypatch.setattr(native, "resolve_contract", lambda symbol: SimpleNamespace(contract=selected))
     monkeypatch.setattr(native, "isConnected", lambda: True)
     monkeypatch.setattr(native, "serverVersion", lambda: 157)
+    pacing_now = [100.0]
+    monkeypatch.setattr(native, "_historical_pacing_now", lambda: pacing_now[0])
+    # This volume-calibration test advances only its synthetic monotonic pacing
+    # clock; durable wall-clock recovery is covered independently.
+    monkeypatch.setattr(native._historical_pacing_owner, "reserve", lambda **_kwargs: None)
     previous = (datetime.now().date() - timedelta(days=2)).strftime("%Y%m%d")
     volume = [1_500_000]
     def send_quote(self, req, *args):
@@ -1129,6 +1136,7 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
     live = native.get_market_snapshot(selected.symbol).volume_evidence
     assert verified_volume_shares(live) == 1_650_000
     assert live["request_id"] != original["request_id"]
+    pacing_now[0] += 15.0  # The second identical history request is pacing-eligible.
     adv20 = native.reqHistoricalData(selected, durationStr="20 D")
     assert adv20.volume_basis["unit"] == "SHARES"
     evidence = dict(live, scanner_session="OPENING_0_30", scanner_execution_eligible=True)

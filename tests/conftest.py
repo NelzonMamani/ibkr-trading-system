@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import sqlite3
+import time
 import pytest
 
 
@@ -33,6 +36,35 @@ def isolated_runtime_schema(runtime_schema_template, tmp_path, monkeypatch,
 @pytest.fixture(autouse=True)
 def _force_test_execution_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EXECUTION_ENV", "TEST")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_historical_pacing_ledger(tmp_path, monkeypatch):
+    """Each test models a process while production pacing has no reset API."""
+    module_name = "src.adapters.brokers.ibkr.ibkr_client"
+    path = tmp_path / "historical-pacing.sqlite3"
+    monkeypatch.setenv("IBKR_HISTORICAL_PACING_STATE_PATH", str(path))
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE pacing_meta (id INTEGER PRIMARY KEY, "
+                           "schema_version INTEGER NOT NULL, saved_at REAL NOT NULL, "
+                           "quarantine_until REAL)")
+        connection.execute("CREATE TABLE pacing_reservations (at REAL NOT NULL, "
+                           "identical_hash TEXT NOT NULL, burst_hash TEXT NOT NULL, "
+                           "weight INTEGER NOT NULL)")
+        connection.execute("CREATE TABLE historical_active (token TEXT PRIMARY KEY, "
+                           "created_at REAL NOT NULL, expires_at REAL NOT NULL)")
+        connection.execute("INSERT INTO pacing_meta VALUES(1,1,?,NULL)", (time.time(),))
+
+    def clear_if_loaded():
+        module = sys.modules.get(module_name)
+        if module is not None:
+            with module._HISTORICAL_PACING_LOCK:
+                module._HISTORICAL_PACING_RESERVATIONS.clear()
+                module._HISTORICAL_ACTIVE_OWNERS.clear()
+
+    clear_if_loaded()
+    yield
+    clear_if_loaded()
 
 
 @pytest.fixture(scope="session", autouse=True)
