@@ -1,6 +1,6 @@
 """Synthetic market streams; actual detector, registry, V1 and registered trigger."""
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -46,12 +46,13 @@ def test_real_contract_reaches_registered_evaluator(monkeypatch):
     assert len(setups) == 1
     setup = setups[0]
     source = _base_inputs()
+    clock = datetime(2026, 10, 20, 14, 15, tzinfo=timezone.utc)
     candles = [
-        replace(candle, timestamp=source.observed_at_utc - timedelta(minutes=2 - index))
+        replace(candle, timestamp=clock - timedelta(minutes=2 - index))
         for index, candle in enumerate(source.candles)
     ]
     setup["execution_stream"] = {
-        "observed_at_utc": source.observed_at_utc.isoformat(),
+        "observed_at_utc": clock.isoformat(),
         "stream_provenance": "PRESENT",
         "execution_trigger_timeframe": "1m",
     }
