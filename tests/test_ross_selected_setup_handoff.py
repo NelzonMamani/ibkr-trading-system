@@ -484,3 +484,26 @@ def test_ambiguous_legacy_binding_fails_closed_without_removing_registry_duplica
     other=replace(selected,target_suggestion=None)
     assert RossMomentumStrategyV1._resolve_selected_contract(
         decision={'selected_pattern_id':selected.setup_id},pattern_results=[other,selected]) is None
+
+
+@pytest.mark.parametrize("field", ["trigger_level", "stop_level", "invalidation_level"])
+def test_unrepresentable_price_preserves_ready_peer(monkeypatch, tmp_path, field):
+    bad = replace(_detected_three(), confidence=.99, **{field: 10**400})
+    valid = _viable_micro_contract()
+    _, intents, _ = _run_contracts(monkeypatch, tmp_path, [bad, valid])
+    assert [intent.setup_family_id for intent in intents] == ["MICRO_PULLBACK"]
+    assert intents[0].stop_loss_price == valid.stop_level
+
+
+@pytest.mark.parametrize("field", ["trigger_price_reference", "stop_price_reference"])
+def test_identical_invalidation_cannot_transfer_entry_or_stop(monkeypatch, tmp_path, field):
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    contract = _viable_micro_contract()
+    receipt = dict(trigger_price_reference=contract.trigger_level,
+                   stop_price_reference=contract.stop_level,
+                   invalidation_price_reference=contract.invalidation_level)
+    receipt[field] += .01
+    reasons = []
+    assert strategy._build_trade_from_pattern(contract, _inputs(), selected_contract=contract,
+        selected_trigger=receipt, rejection_reasons=reasons) is None
+    assert reasons == ["selected_level_authority_mismatch"]
