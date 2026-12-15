@@ -4,6 +4,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from fractions import Fraction
 from math import isclose, isfinite
 from statistics import fmean
 
@@ -38,7 +39,18 @@ def _aware(value):
 
 
 def _number(value):
-    return type(value) in (float, int) and isfinite(value)
+    try:
+        return type(value) in (float, int) and isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _group_mean(scores, members):
+    try:
+        return fmean(scores[cid] for cid in members)
+    except OverflowError:
+        # The sum can overflow even when the average is representable.
+        return float(sum(Fraction(scores[cid]) for cid in members) / len(members))
 
 
 def group_rotation(method, scores, classifications, *, as_of, top_groups=1,
@@ -74,7 +86,7 @@ def group_rotation(method, scores, classifications, *, as_of, top_groups=1,
         return sorted(members, key=lambda cid: (-scores[cid], cid))
 
     def ranked(groups):
-        return sorted(((key, fmean(scores[cid] for cid in members))
+        return sorted(((key, _group_mean(scores, members))
                        for key, members in groups.items() if len(members) >= min_members),
                       key=lambda pair: (-pair[1], pair[0]))
 
@@ -89,14 +101,16 @@ def group_rotation(method, scores, classifications, *, as_of, top_groups=1,
     if method == "SECTOR_NEUTRAL_LEADERS":
         weights = sector_weights if sector_weights is not None else {s: 1 / len(sectors) for s in sectors}
         if (not isinstance(weights, Mapping) or set(weights) != set(sectors)
-                or not all(_number(w) and w > 0 for w in weights.values())
-                or not isclose(sum(weights.values()), 1, abs_tol=1e-10)):
+                or not all(_number(w) and w > 0 for w in weights.values())):
+            return ()
+        total_weight = sum(weights.values())
+        if not _number(total_weight) or not isclose(total_weight, 1, abs_tol=1e-10):
             return ()
         for sector in sorted(sectors):
             members = sectors[sector]
             if len(members) < max(names_per_group, min_members):
                 return ()
-            allocate(leaders(members)[:names_per_group], weights[sector], fmean(scores[c] for c in members))
+            allocate(leaders(members)[:names_per_group], weights[sector], _group_mean(scores, members))
     else:
         groups = industries if method == "INDUSTRY_ROTATION" else sectors
         ranked_groups = ranked(groups)
