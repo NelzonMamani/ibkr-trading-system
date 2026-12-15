@@ -111,6 +111,8 @@ class GapGoPattern(PatternBase):
         completed = [c for c in candles if
             (c.get("timestamp") if isinstance(c, dict) else c.timestamp)
             + timedelta(seconds=interval) <= clock]
+        if not has_contiguous_candle_history(completed, interval):
+            return "GAPPED_CANDLE_STRUCTURE", []
         return None, completed
 
     def evaluate(self, inputs: PatternInputs) -> PatternResult:
