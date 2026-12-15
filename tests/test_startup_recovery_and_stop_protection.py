@@ -1679,6 +1679,12 @@ try:
     account = facts.get('account', 'SYNTHETIC_TEST')
     client_id = int(facts.get('client_id', 999))
     client = IbkrClient('offline.invalid', 7497, client_id, 1, 'LIVE', False)
+    # This fresh interpreter cannot inherit pytest's in-process monkeypatches.
+    # Its historical reads are a supplied, memory-only exchange fixture and do
+    # not certify pacing; keep that policy with the dedicated real-pacing tests.
+    client._reserve_historical_pacing = lambda _contract, **_kwargs: None
+    client._historical_pacing_owner.acquire_active = lambda _token, **_kwargs: None
+    client._historical_pacing_owner.release_active = lambda *_tokens: True
     connected = [True]
     if facts.get('observe_pristine_paper_first_sdk_zero_fee_feedback'):
         validate_pristine_first_sdk_opt_in(facts)

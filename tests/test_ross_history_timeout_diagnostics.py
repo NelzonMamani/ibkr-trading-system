@@ -16,6 +16,11 @@ def historical_owner(monkeypatch):
         _lock=threading.RLock(), _stop_event=threading.Event(),
         _order_status_events={}, _order_state_registry={}, _last_reserved_order_id=None,
         _req_id=0, _historical_states={}, _historical_events={}, _historical_data={},
+        _historical_tick_states={},
+        _historical_pacing_owner=SimpleNamespace(
+            acquire_active=lambda _token, **_kwargs: None,
+            release_active=lambda *_tokens: True,
+        ),
         _request_type_by_req_id={}, _position_connection_epoch=1, client_id=71,
         snapshot_timeout_seconds=5, isConnected=lambda: True, serverVersion=lambda: 1,
         _register_request=Mock(), _request_id_conflicted=Mock(return_value=False),
@@ -40,7 +45,8 @@ def test_history_deadline_diagnostics(monkeypatch, capsys, outer, historical_own
     cancel = Mock()
     monkeypatch.setattr(client.EClient, "cancelHistoricalData", cancel)
     monkeypatch.setattr(client, "checkpoint", Mock(side_effect=[
-        None, None, client.AcquisitionDeadlineExceeded("test") if outer else None,
+        None, None, None,
+        client.AcquisitionDeadlineExceeded("test") if outer else None,
     ]))
     if outer:
         with pytest.raises(client.AcquisitionDeadlineExceeded):
