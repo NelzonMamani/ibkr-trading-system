@@ -5,7 +5,7 @@ import json
 import re
 from zipfile import ZipFile
 
-from src.strategies.ross_momentum.policy.contextual_selection import compare, PillarStatus
+from src.strategies.ross_momentum.policy.contextual_selection import compare, PillarStatus, EVENT_REASONS
 
 
 PILLARS = ("price", "gain", "rvol", "float", "catalyst")
@@ -41,7 +41,37 @@ def _parse(line):
         if data["focused"] and not data["watched"]:
             raise ValueError("focus outside watchlist")
         stage = "FOCUS" if data["focused"] else "WATCH_ONLY" if data["watched"] else "OUTSIDE"
+    if "event_reasons" in data:
+        reasons = data["event_reasons"]
+        if (not isinstance(reasons, list) or not reasons or
+                any(not isinstance(v, str) or v not in EVENT_REASONS for v in reasons)
+                or len(set(reasons)) != len(reasons) or ("NO_DECISION" in reasons and len(reasons) > 1)):
+            raise ValueError("invalid event reasons")
     return data, statuses, stage, symbol.strip().upper(), cycle
+
+
+def _source_attempts(line):
+    """Count recorded attempts, never infer article quality from HTTP status."""
+    sources = json.loads(line.split(" ", 1)[1], object_pairs_hook=_unique)["sources"]
+    if not isinstance(sources, list):
+        raise ValueError("invalid sources")
+    result = Counter()
+    for item in sources:
+        if not isinstance(item, dict) or type(item.get("attempted")) is not bool:
+            raise ValueError("invalid source attempt")
+        if not item["attempted"]:
+            continue
+        group = item.get("source_group")
+        if group not in ("FAST_TRADING", "PREP_EXTENDED", "ROSS_ISSUER_QUERY"):
+            group = "OTHER"
+        code = item.get("failure_code")
+        if not code and item.get("status") == "available":
+            result[group, "AVAILABLE"] += 1
+        elif isinstance(code, str) and re.fullmatch(r"HTTP_[1-5][0-9]{2}", code):
+            result[group, code] += 1
+        else:
+            result[group, "OTHER_FAILURE"] += 1
+    return result
 
 
 def summarize(lines):
@@ -50,9 +80,17 @@ def summarize(lines):
     evidence = {k: Counter() for k in PILLARS}
     seen, cycles, symbols = set(), set(), set()
     errors = duplicates = 0
+    event_counts = {k: Counter() for k in stages}
+    attempts = Counter()
+    malformed_news = 0
     shadow_seen = False
     for line in lines:
-        if line.startswith("[ROSS][SHADOW_ERROR]"):
+        if line.startswith("[NEWS][RETRIEVAL_DIAGNOSTICS] "):
+            try:
+                attempts.update(_source_attempts(line))
+            except (TypeError, ValueError, KeyError, IndexError, RecursionError):
+                malformed_news += 1
+        elif line.startswith("[ROSS][SHADOW_ERROR]"):
             shadow_seen = True
             errors += 1
         elif line.startswith("[ROSS][SHADOW_V1]"):
@@ -72,6 +110,7 @@ def summarize(lines):
             issues.update(result["missing"])
             failures.update(result["failed"])
             stages[stage][result["decision"]] += 1
+            event_counts[stage].update(result.get("event_reasons", ["NOT_RECORDED"]))
             for name, status in statuses.items():
                 evidence[name][status] += 1
         elif line.startswith("[ROSS][FOCUS][EVAL] "):
@@ -84,7 +123,10 @@ def summarize(lines):
                 decisions=dict(live if shadow_seen else legacy), missing=dict(issues), errors=errors,
                 failed=dict(failures), distinct_symbols=len(symbols), distinct_cycles=len(cycles),
                 distinct_cycle_symbols=len(seen), duplicate_cycle_rows=duplicates,
-                pillar_status=evidence, actual_stage=stages,
+                pillar_status=evidence, actual_stage=stages, event_reasons_by_stage=event_counts,
+                news_diagnostic_errors=malformed_news,
+                source_attempts={group: {code: count for (g, code), count in attempts.items() if g == group}
+                                 for group in sorted({g for g, _ in attempts})},
                 legacy_focus_rows=sum(legacy.values()))
 
 
