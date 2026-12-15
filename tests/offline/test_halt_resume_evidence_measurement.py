@@ -302,7 +302,7 @@ def test_pattern_inputs_derives_bound_measurement_and_compact_diagnostics(monkey
         assert forbidden not in result.setup_metadata["halt_resume_evidence"]
     with pytest.raises(FrozenInstanceError):
         inputs.halt_resume_diagnostics.complete = False
-    with pytest.raises(ValueError, match="init=False"):
+    with pytest.raises((TypeError, ValueError), match="init=False"):
         replace(inputs, halt_resume_measurement=measured)
 
 
