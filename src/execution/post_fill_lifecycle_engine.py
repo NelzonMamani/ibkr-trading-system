@@ -2351,6 +2351,13 @@ class PostFillLifecycleEngine:
                 lifecycle, trade_id=lifecycle_trade_id)
             restored_tombstones = self._restore_exit_execution_tombstones(
                 lifecycle, known_execution_ids=set(restored_facts))
+            existing_trade = self._trades.get(lifecycle_trade_id)
+            if existing_trade is not None and (
+                    restored_facts != existing_trade.applied_exit_executions
+                    or restored_tombstones != existing_trade.retained_exit_execution_ids):
+                # Never replace an already adopted replay fence with a
+                # shortened, enlarged or otherwise changed retained history.
+                raise ValueError("retained exit execution history changed")
             candidates = {
                 execution_id: (lifecycle_trade_id, "FACTS", dict(facts))
                 for execution_id, facts in restored_facts.items()

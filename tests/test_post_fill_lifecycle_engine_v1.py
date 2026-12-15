@@ -889,13 +889,21 @@ def test_startup_recovery_retry_rejects_changed_or_cross_trade_execution_history
     assert engine.startup_safe_state(
         [position], [stop_order], lifecycle_trades=[lifecycle])["recovered"] == 1
 
+    dropped = SimpleNamespace(**{
+        **vars(lifecycle),
+        "applied_exit_executions": {},
+    })
+    with pytest.raises(ValueError, match="retained exit execution history changed"):
+        engine.startup_safe_state(
+            [position], [stop_order], lifecycle_trades=[dropped])
+
     changed = SimpleNamespace(**{
         **vars(lifecycle),
         "applied_exit_executions": {
             "IBKR-RETRY-EXIT": dict(facts, price=9.4),
         },
     })
-    with pytest.raises(ValueError, match="duplicate retained exit execution identity"):
+    with pytest.raises(ValueError, match="retained exit execution history changed"):
         engine.startup_safe_state(
             [position], [stop_order], lifecycle_trades=[changed])
 
@@ -915,6 +923,39 @@ def test_startup_recovery_retry_rejects_changed_or_cross_trade_execution_history
     )
     with pytest.raises(ValueError, match="duplicate retained exit execution identity"):
         engine.startup_safe_state([], [], lifecycle_trades=[cross])
+
+
+def test_startup_recovery_retry_rejects_dropped_execution_tombstone() -> None:
+    engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=_ProviderStub())
+    lifecycle = SimpleNamespace(
+        lifecycle_trade_id="T-RETRY-TOMBSTONE",
+        symbol="AMD",
+        strategy_name="RossMomentumStrategyV1",
+        entry_avg_price=10.0,
+        stop_price=9.0,
+        status="PROTECTED",
+        applied_exit_executions={},
+        retained_exit_execution_ids={"IBKR-AMBIGUOUS-EXIT"},
+    )
+    position = SimpleNamespace(
+        symbol="AMD", quantity=1, stop_loss_price=9.0, entry_price=10.0,
+        direction="LONG", strategy_name="RossMomentumStrategyV1",
+    )
+    stop_order = {
+        "orderId": "STOP-RETRY-TOMBSTONE", "symbol": "AMD", "orderType": "STP",
+        "status": "Submitted", "side": "SELL", "quantity": 1, "stop_price": 9.0,
+        "trade_id": "T-RETRY-TOMBSTONE",
+    }
+    assert engine.startup_safe_state(
+        [position], [stop_order], lifecycle_trades=[lifecycle])["recovered"] == 1
+
+    dropped = SimpleNamespace(**{
+        **vars(lifecycle),
+        "retained_exit_execution_ids": set(),
+    })
+    with pytest.raises(ValueError, match="retained exit execution history changed"):
+        engine.startup_safe_state(
+            [position], [stop_order], lifecycle_trades=[dropped])
 
 
 def test_startup_recovery_rejects_normalized_exit_execution_collision() -> None:
