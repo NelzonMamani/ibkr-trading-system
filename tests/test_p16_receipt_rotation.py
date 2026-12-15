@@ -2,6 +2,7 @@ from dataclasses import replace
 from datetime import timedelta
 
 from src.config.runtime_config import RunMode
+from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.cross_sectional_relative_strength_rotation.rotation_research import (
     LEADER, WEAK, MemberHistory, RotationRequest, measure_rotation, execute_rotation,
 )
@@ -38,6 +39,22 @@ def test_complete_monthly_selection_and_actual_portfolio(rotation):
     assert end.book.holdings == ((42,2),)
     assert end.fills[0].shares == -4
     assert sum(v for _,v in end.book.unsettled) == 50. + 4 * 9.99
+
+
+def test_registered_rotation_rejects_float_ids_in_the_declared_membership(rotation):
+    leader, peer, _, now = rotation
+    request = make([leader, peer])
+    invalid = replace(request, declared_ids=frozenset((42.0, 73)))
+    runner = StrategyRunner()
+    strategy = next(s for s in runner.strategies if isinstance(s, CrossSectionalRelativeStrengthRotationStrategy))
+
+    for row, expected_ranking in ((invalid, None), (request, (42, 73))):
+        assert runner.process(
+            strategy_key="cross_sectional_relative_strength_rotation", watchlist=[row], snapshots={},
+            session_label="RTH", timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_OPEN",
+        ) == []
+        selection = strategy.last_rotation_selection
+        assert (selection.ranked if selection is not None else None) == expected_ranking
 
 
 def test_invalid_or_late_membership_and_missing_return_history(rotation):

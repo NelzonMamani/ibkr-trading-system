@@ -25,6 +25,7 @@ from src.strategies.common.intraday_replay import (
 )
 from src.strategies.common.synthetic_watchlist import synthetic_watchlist_symbols
 from src.strategies.cross_sectional_relative_strength_rotation.strategy_policy_v2 import POLICY_V2
+from .portfolio import valid_rotation_universe
 from .rotation_research import RotationRequest, measure_rotation
 
 
@@ -136,8 +137,7 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
         if not replays:
             return None
         declared = replays[0].cohort_contract_ids
-        if (type(declared) is not frozenset or len(declared) != len(replays) or len(declared) < 2
-                or any(type(contract_id) is not int or contract_id <= 0 for contract_id in declared)):
+        if not valid_rotation_universe(declared) or len(declared) != len(replays) or len(declared) < 2:
             return None
 
         timestamps = None
@@ -150,7 +150,8 @@ class CrossSectionalRelativeStrengthRotationStrategy(BaseStrategy):
             if (not isinstance(row, CandidateMetrics) or not replay.symbol or type(row.con_id) is not int
                     or row.con_id not in declared or row.con_id in rank_inputs or symbol in symbols
                     or row.data_quality_ok is not True or row.data_quality_flags or row.data_integrity_flags
-                    or type(replay.cohort_contract_ids) is not frozenset or replay.cohort_contract_ids != declared):
+                    or not valid_rotation_universe(replay.cohort_contract_ids)
+                    or replay.cohort_contract_ids != declared):
                 return None
             history = replay.daily_history
             receipt = bound_adjusted_replay_daily_history(history, row=row, assessed_at=window.current_open)

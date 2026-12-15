@@ -15,7 +15,7 @@ from .group_rotation import Classification, ETF_PROXY_METHODS, group_rotation, p
 from .regime import REGIME_METHODS, allow_regime
 from .volume_momentum import volume_momentum_score
 from .leadership import RankedSnapshot, leadership_changes
-from .portfolio import RotationBook, rebalance_rotation
+from .portfolio import RotationBook, rebalance_rotation, valid_rotation_universe
 
 
 @dataclass(frozen=True)
@@ -89,7 +89,7 @@ def measure_rotation(request, as_of):
     if (window is None or window.target_session[:7] == window.previous_session[:7]
             or not isinstance(request.membership_known_at, datetime) or request.membership_known_at.utcoffset() is None
             or request.membership_known_at > window.previous_close
-            or type(request.declared_ids) is not frozenset or len(request.declared_ids) < 2
+            or not valid_rotation_universe(request.declared_ids) or len(request.declared_ids) < 2
             or type(request.target_count) is not int or not 1 <= request.target_count <= len(request.declared_ids)
             or request.family not in (LEADER, WEAK, ROTATION, MACRO) or not isinstance(request.method, str)):
         return None
