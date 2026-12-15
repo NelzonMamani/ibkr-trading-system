@@ -414,7 +414,12 @@ class TradeLifecycleEngine:
         row: Mapping[str, Any],
         trade: LifecycleTrade,
     ) -> tuple[dict[str, dict[str, Any]], set[str]]:
-        if trade.quantity_closed <= 0:
+        # A legacy row with no retained execution identities cannot contain a
+        # replayable broker exit. Keep that compatibility boundary, while
+        # validating every identity-bearing native snapshot even when its
+        # saved closed quantity is zero: a durable exit paired with a reverted
+        # snapshot must not be adopted without an execution replay veto.
+        if not trade.source_execution_ids:
             return {}, set()
         reader = getattr(self._persistence, "fetch_trade_lifecycle_events", None)
         if not callable(reader):
@@ -428,6 +433,30 @@ class TradeLifecycleEngine:
             raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_SCOPE_UNAVAILABLE") from exc
         if not isinstance(events, list):
             raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_INVALID")
+        if any(not isinstance(event, Mapping) for event in events):
+            raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_INVALID")
+
+        financial_events = [
+            event for event in events
+            if str(event.get("event_type") or "").upper()
+            in {"ENTRY_FILL", "PARTIAL_EXIT", "STOP_EXIT", "EXIT_FILL"}
+        ]
+        if not any(event.get("source") == "native_cached_fill" for event in financial_events):
+            execution_ids = [event.get("execution_id") for event in financial_events]
+            order_ids = [
+                event.get("order_id") for event in financial_events
+                if event.get("order_id") is not None
+            ]
+            if (trade.quantity_closed <= 0 and financial_events
+                    and all(str(event.get("event_type") or "").upper() == "ENTRY_FILL"
+                            for event in financial_events)
+                    and all(type(value) is str and value and value == value.strip()
+                            for value in execution_ids + order_ids)
+                    and len(set(execution_ids)) == len(execution_ids)
+                    and set(execution_ids) == trade.source_execution_ids
+                    and set(order_ids) == trade.source_order_ids):
+                return {}, set()
+            raise ValueError("LIFECYCLE_RECOVERY_EXIT_COMMIT_UNVERIFIED")
 
         restored: dict[str, dict[str, Any]] = {}
         tombstones: set[str] = set()
