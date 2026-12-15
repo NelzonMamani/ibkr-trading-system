@@ -33,6 +33,7 @@ def test_native_trigger_requires_adjacent_candles_for_its_cross(family, trigger_
         "trigger_level": 10.0,
         "stop_level": 9.80,
         "invalidation_level": 9.80,
+        "setup_metadata": {"structure_completed_at": start.isoformat()},
         "execution_stream": {
             "observed_at_utc": (start + timedelta(seconds=3)).isoformat(),
             "stream_provenance": "PRESENT",
