@@ -18,6 +18,35 @@ def trace(**changes):
     return PREFIX + json.dumps(data)
 
 
+def test_quote_veto_retains_volume_failure_and_isolates_bad_peer(capsys):
+    from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
+    row = dict(symbol="FIX", last_price=2, pct_change=30, volume=1500000,
+               scanner_rvol=2973285, expected_phase_volume=21,
+               data_quality_flags=["VOLUME_UNIT_UNVERIFIED", "MD_STALE"])
+    emit_snapshot([None, row], [], [], {}, mode="READ_ONLY", policy="ROSS_MOMENTUM",
+                  strategy="ross_momentum", mock=False)
+    lines = capsys.readouterr().out.splitlines()
+    result = summarize(lines)
+    assert result["errors"] == 1
+    assert result["pillar_status"]["rvol"] == {"STALE": 1}
+    assert result["volume_issues_by_stage"]["OUTSIDE"] == {"UNVERIFIED_UNITS": 1}
+    assert not json.loads(lines[-1][len(PREFIX):])["shadow_focus"]
+    assert "volume_issue" not in row
+
+
+def test_acquisition_and_volume_counts_bounded_and_legacy_safe():
+    lines = ["[ROSS][FOCUS][EVAL] acquisition_reason=" + r for r in
+             ("partial_or_unknown_source_coverage", "acquisition_unavailable", "PRIVATE")]
+    row = json.loads(trace()[len(PREFIX):])
+    row["pillars"]["rvol"].update(status="STALE", reason="MD_STALE")
+    row["missing"].append("rvol")
+    result = summarize(lines + [PREFIX + json.dumps(row)])
+    assert result["focus_acquisition_occurrences"] == {
+        "partial_or_unknown_source_coverage": 1, "acquisition_unavailable": 1, "OTHER_OR_UNRECORDED": 1}
+    assert result["volume_issues_by_stage"]["WATCH_ONLY"] == {"OTHER_OR_UNRECORDED": 1}
+    assert "PRIVATE" not in json.dumps(result)
+
+
 def test_occurrences_are_separate_from_symbols_and_stages():
     result = summarize([trace(), trace(), trace(cycle=2, focused=True), trace(symbol="OTHER", watched=False)])
     assert result["distinct_symbols"] == result["distinct_cycles"] == 2

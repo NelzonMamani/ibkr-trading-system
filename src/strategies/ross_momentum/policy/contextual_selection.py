@@ -124,6 +124,9 @@ def assess(row, news):
         ("MD_TIMESTAMP_UNKNOWN", "DROP_UNKNOWN_MARKET_TIMESTAMP", PillarStatus.UNKNOWN),
     ):
         if flag in flags or drop in drops:
+            # A quote-time veto must not erase a separate volume integrity failure.
+            if issue:
+                pillars["rvol"]["volume_issue"] = issue
             for name in ("price", "gain", "rvol"):
                 pillars[name].update(status=status.value, reason=flag)
             break
@@ -278,19 +281,23 @@ def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cyc
         watched = {r["symbol"]: r for r in watch}
         focused = {r["symbol"] for r in focus}
         for original in rows:
-            symbol = original.get("symbol")
-            if not symbol:
-                continue
-            row = watched.get(symbol, original)
-            # Rejections before Focus are recorded separately by the scanner.
-            # Only enrich a private copy. A watched symbol may have been promoted
-            # after an earlier rejection, so its current Focus result takes priority.
-            if symbol not in watched and drop_ledger and drop_ledger.get(symbol):
-                row = dict(row, drop_reason=drop_ledger[symbol])
-            result = compare(row, news.get(symbol, {}))
-            result.update(cycle=cycle, watched=symbol in watched, focused=symbol in focused,
-                          event_reasons=event_reasons(news.get(symbol, {})))
-            print("[ROSS][SHADOW_V1] " + json.dumps(result, separators=(",", ":"), allow_nan=False))
+            try:
+                symbol = original.get("symbol")
+                if not symbol:
+                    continue
+                row = watched.get(symbol, original)
+                # Rejections before Focus are recorded separately by the scanner.
+                # Only enrich a private copy. A watched symbol may have been promoted
+                # after an earlier rejection, so its current Focus result takes priority.
+                if symbol not in watched and drop_ledger and drop_ledger.get(symbol):
+                    row = dict(row, drop_reason=drop_ledger[symbol])
+                result = compare(row, news.get(symbol, {}))
+                result.update(cycle=cycle, watched=symbol in watched, focused=symbol in focused,
+                              event_reasons=event_reasons(news.get(symbol, {})))
+                print("[ROSS][SHADOW_V1] " + json.dumps(result, separators=(",", ":"), allow_nan=False))
+            except Exception as exc:
+                # A malformed diagnostic row cannot suppress the rest of the scan.
+                print("[ROSS][SHADOW_ERROR] " + type(exc).__name__)
     except Exception as exc:
         # Diagnostic failure cannot replace an authoritative scanner decision.
         print("[ROSS][SHADOW_ERROR] " + type(exc).__name__)

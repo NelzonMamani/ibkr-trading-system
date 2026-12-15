@@ -117,7 +117,7 @@ class _Scans:
             reason = line.partition(" reason=")[2].partition(" ")[0].strip()
             if reason not in ("DROP_FLOAT_MAX", "DROP_FLOAT_UNKNOWN", "DROP_NO_CATALYST",
                               "DROP_PCT_CHANGE", "DROP_RVOL_DISCOVERY", "DROP_SNAPSHOT_TIMEOUT",
-                              "DROP_STALE_MARKET_DATA"):
+                              "DROP_STALE_MARKET_DATA", "DROP_MISSING_RVOL", "DROP_PRICE_RANGE"):
                 reason = "OTHER"
             stage = "focus" if line.startswith("[SCANNER][FOCUS_DROP]") else "scanner"
             self.markers[f"{stage}_markers_{reason}"] += 1
@@ -132,6 +132,8 @@ def summarize(lines):
     errors = duplicates = 0
     event_counts = {k: Counter() for k in stages}
     attempts = Counter()
+    acquisition = Counter()
+    volume_reasons = {k: Counter() for k in stages}
     malformed_news = 0
     shadow_seen = False
     for line in lines:
@@ -161,12 +163,29 @@ def summarize(lines):
             issues.update(result["missing"])
             failures.update(result["failed"])
             stages[stage][result["decision"]] += 1
+            # Older stale rows lost their underlying volume reason. Don't infer it.
+            rvol = result["pillars"]["rvol"]
+            reason = rvol.get("volume_issue", rvol.get("reason"))
+            if reason in ("UNVERIFIED_UNITS", "BASELINE_REVIEW", "BASELINE_UNRESOLVED",
+                          "VOLUME_MISSING", "RVOL_SOURCE", "PHASE_RVOL_MISMATCH",
+                          "PHASE_BASELINE_MISMATCH", "ROSS_RVOL_ADV20_WINDOW_MISMATCH",
+                          "ROSS_RVOL_ADV20_VALUE_MISMATCH"):
+                volume_reasons[stage][reason] += 1
+            elif statuses["rvol"] not in ("PASS", "FAIL"):
+                volume_reasons[stage]["OTHER_OR_UNRECORDED"] += 1
             event_counts[stage].update(result.get("event_reasons", ["NOT_RECORDED"]))
             for name, status in statuses.items():
                 evidence[name][status] += 1
         elif line.startswith("[ROSS][FOCUS][EVAL] "):
             # Old captures lack canonical denominator and unit evidence. Keep RVOL unknown.
             fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
+            # Count evaluations separately from completed scans and unique tickers.
+            reason = fields.get("acquisition_reason")
+            if reason not in ("acquisition_unavailable", "partial_or_unknown_source_coverage",
+                              "acquisition_receipt_expired_or_incompatible", "budget_exhausted",
+                              "acquisition_available", "acquisition_not_verified"):
+                reason = "OTHER_OR_UNRECORDED"
+            acquisition[reason] += 1
             row = dict(last_price=fields.get("price"), pct_change=fields.get("pct_change"),
                        float_shares=fields.get("float"), catalyst_status=fields.get("catalyst_status"))
             legacy[compare(row, fields)["decision"]] += 1
@@ -176,6 +195,7 @@ def summarize(lines):
                 distinct_cycle_symbols=len(seen), duplicate_cycle_rows=duplicates,
                 pillar_status=evidence, actual_stage=stages, event_reasons_by_stage=event_counts,
                 paired_scans_by_session=scans.sessions, unpaired_ross_starts=scans.started - scans.completed,
+                focus_acquisition_occurrences=acquisition, volume_issues_by_stage=volume_reasons,
                 news_diagnostic_errors=malformed_news,
                 source_attempts={group: {code: count for (g, code), count in attempts.items() if g == group}
                                  for group in sorted({g for g, _ in attempts})},
