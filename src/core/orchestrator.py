@@ -3146,7 +3146,8 @@ class CoreOrchestrator:
                     and str(getattr(result, "status", "") or "").upper() == "BLOCKED"
                     and getattr(result, "client_order_id", None) is None
                     and getattr(result, "ibkr_order_id", None) is None
-                    and int(getattr(result, "filled_quantity", 0) or 0) == 0
+                    and type(getattr(result, "filled_quantity", None)) is int
+                    and getattr(result, "filled_quantity", None) == 0
                     and context.get("action") == "REDUCE"
                     and bool(context.get("relationship_id"))
                     and bool(context.get("management_action_id"))

@@ -403,6 +403,10 @@ def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone
     forged=deepcopy(result);forged.attempted=True
     with pytest.raises(RuntimeError,match="RELATIONSHIP_COORDINATION_BLOCK_RESULT_INVALID"):
         CoreOrchestrator._apply_execution_results_to_trade_management(core,[forged])
+    for filled in (0.5,-0.5,True,None):
+        forged=deepcopy(result);forged.filled_quantity=filled
+        with pytest.raises(RuntimeError,match="RELATIONSHIP_COORDINATION_BLOCK_RESULT_INVALID"):
+            CoreOrchestrator._apply_execution_results_to_trade_management(core,[forged])
 
 def test_fresh_generic_milestone_still_reaches_generic_router():
     from types import SimpleNamespace as NS
