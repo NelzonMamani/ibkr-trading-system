@@ -2,7 +2,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import (
+    Context,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    MAX_EMAX,
+    MIN_EMIN,
+    Overflow,
+    ROUND_HALF_EVEN,
+    localcontext,
+)
 import json
 import math
 import os
@@ -131,7 +141,24 @@ def _after_costs(trades: list[dict[str, Any]], net_total: float | None) -> dict[
         if gross is None or fee is None or net is None:
             return None
         # The trade outcome factory rounds USD net to cents after sub-cent fees.
-        if abs(Decimal(str(gross)) - Decimal(str(fee)) - Decimal(str(net))) > Decimal("0.005"):
+        amounts = tuple(Decimal(str(value)) for value in (gross, fee, net))
+        # Decimal operations inherit ambient process precision. Cover the full
+        # aligned coefficient span so identical stored rows reconcile the same
+        # way regardless of unrelated callers' Decimal context.
+        least_exponent = min(value.as_tuple().exponent for value in amounts)
+        greatest_adjusted = max(value.adjusted() for value in amounts)
+        reconciliation_context = Context(
+            prec=max(28, greatest_adjusted - least_exponent + 4),
+            rounding=ROUND_HALF_EVEN,
+            Emin=MIN_EMIN,
+            Emax=MAX_EMAX,
+            capitals=1,
+            clamp=0,
+            traps=[InvalidOperation, DivisionByZero, Overflow],
+        )
+        with localcontext(reconciliation_context):
+            difference = abs(amounts[0] - amounts[1] - amounts[2])
+        if difference > Decimal("0.005"):
             return None
         if net > 0:
             winners.append(net)
