@@ -42,6 +42,9 @@ class Observation:
     pmh: D
     stop: D
     cross_end: datetime | None = None
+    confirmation_close: D | None = None
+    subsequent_bars: int = 0
+    adverse_move: D | None = None
 
 
 def price(value):
@@ -141,4 +144,101 @@ def replay(bars: tuple[Bar, ...], grids: tuple[Grid, ...], *, security: int,
         raise ValueError("invalid tick evidence")
     outcome, stop, cross = GapGoPattern._offline_pmh_measurement(
         pmh, _tick_lookup(grid, contract_key, route, opening), bars[boundary-1].close, bars[boundary:])
-    return Observation(outcome, pmh, stop, cross)
+    if cross is None:
+        return Observation(outcome, pmh, stop)
+    # Fixed observation horizon, including bars after failure. Measure the
+    # price path from the completed confirmation, never a simulated position.
+    after = boundary + (cross - opening) // STEP
+    confirmation = bars[after - 1].close
+    tail = bars[after:]
+    adverse = None
+    if tail:
+        with localcontext(Context(prec=32)):
+            adverse = max(D(0), confirmation - min(bar.low for bar in tail))
+    return Observation(outcome, pmh, stop, cross, confirmation, len(tail), adverse)
+
+
+@dataclass(frozen=True)
+class ReplaySample:
+    security: int
+    source: str
+    as_of: datetime
+    bars: tuple[Bar, ...]
+    grids: tuple[Grid, ...]
+    contract_key: tuple | None = None
+    route: str | None = None
+
+
+@dataclass(frozen=True)
+class ReplayComparison:
+    total: int
+    invalid: int
+    off_grid: int
+    ambiguous: int
+    no_cross: int
+    incomplete_followup: int
+    matched: tuple[Observation, ...]
+
+    @property
+    def crosses(self):
+        return self.incomplete_followup + len(self.matched)
+
+    @property
+    def cross_rate(self):
+        denominator = self.crosses + self.no_cross
+        return self.crosses / denominator if denominator else None
+
+    @property
+    def grid_exclusion_rate(self):
+        denominator = self.total - self.invalid
+        return self.off_grid / denominator if denominator else None
+
+
+def compare_replays(samples: tuple[ReplaySample, ...], *, followup_bars: int) -> ReplayComparison:
+    """Compare one tape per security/session with a common opening cutoff.
+
+    Use the complete tape for cross frequency. For downside and terminal
+    outcomes replay only through the requested number of bars after crossing.
+    Late crosses remain in the frequency denominator even without follow-up.
+    """
+    if type(followup_bars) is not int or followup_bars < 1:
+        raise ValueError("invalid follow-up")
+    seen = set()
+    cutoff = None
+    invalid = off_grid = ambiguous = no_cross = incomplete = 0
+    matched = []
+    for sample in samples:
+        if (type(sample) is not ReplaySample or type(sample.security) is not int
+                or sample.security <= 0 or not isinstance(sample.as_of, datetime)
+                or sample.as_of.utcoffset() is None):
+            raise ValueError("invalid sample identity or clock")
+        local = sample.as_of.astimezone(NY)
+        key = (sample.security, local.date())
+        if key in seen:
+            raise ValueError("duplicate security session")
+        seen.add(key)
+        if cutoff is not None and local.time() != cutoff:
+            raise ValueError("inconsistent opening cutoff")
+        cutoff = local.time()
+        kwargs = dict(security=sample.security, source=sample.source,
+                      contract_key=sample.contract_key, route=sample.route)
+        try:
+            observation = replay(sample.bars, sample.grids, as_of=local, **kwargs)
+        except ValueError as exc:
+            if str(exc) in ("off-grid reference or stop", "off-grid confirmation"):
+                off_grid += 1
+            elif str(exc) == "ambiguous cross and stop":
+                ambiguous += 1
+            else:
+                invalid += 1
+            continue
+        if observation.cross_end is None:
+            no_cross += 1
+        elif observation.subsequent_bars < followup_bars:
+            incomplete += 1
+        else:
+            end = observation.cross_end + followup_bars * STEP
+            count = len(sample.bars) - observation.subsequent_bars + followup_bars
+            matched.append(replay(sample.bars[:count], sample.grids, as_of=end, **kwargs))
+    return ReplayComparison(len(seen), invalid, off_grid, ambiguous, no_cross,
+                            incomplete, tuple(matched))

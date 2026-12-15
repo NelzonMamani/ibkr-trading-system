@@ -211,3 +211,64 @@ def test_opening_cross_matches_retained_pmh_without_authorizing_entry(tmp_path, 
     monkeypatch.setenv("RUN_MODE_EFFECTIVE", mode)
     summary = SimpleNamespace(all_results=[detected], conflict_flag=False, veto_flags=[])
     assert not build_trade_intents("ROSS", "TEST", summary, session="RTH_OPEN", trigger_ready_now=True)
+
+
+def test_unobserved_move_differs_from_zero_drawdown():
+    missing = run(replace(BREAK, close=D("10")))
+    assert missing.confirmation_close is missing.adverse_move is None
+    confirmed = run(BREAK)
+    assert confirmed.confirmation_close == D("10.02")
+    assert confirmed.subsequent_bars == 0 and confirmed.adverse_move is None
+    higher = replace(BREAK, start=OPEN+STEP, open=D("10.03"), low=D("10.02"))
+    assert run(BREAK, higher).adverse_move == D(0)
+
+
+def test_fixed_horizon_includes_failure_and_later_lows_without_assuming_exit():
+    from decimal import localcontext
+    before = replace(BASE, low=D("9"))
+    cross = replace(BREAK, start=OPEN+STEP)
+    failure = replace(BREAK, start=OPEN+2*STEP, low=D("9.99"))
+    after = replace(BREAK, start=OPEN+3*STEP, low=D("9.85"))
+    with localcontext() as context:
+        context.prec = 1
+        result = run(before, cross, failure, after)
+    assert result.outcome == "STOP_TOUCHED"
+    assert result.confirmation_close == D("10.02")
+    assert result.subsequent_bars == 2 and result.adverse_move == D("0.17")
+
+
+def test_compare_replays_keeps_late_cross_but_excludes_late_stop():
+    from gap_go_replay import ReplaySample, compare_replays
+
+    def sample(key, tail, grids=(GRID,)):
+        return ReplaySample(key, "fixture", OPEN + 3*STEP,
+            tuple(replace(b, security=key) for b in PRE) +
+            tuple(replace(b, security=key, start=OPEN+i*STEP) for i, b in enumerate(tail)),
+            tuple(replace(g, security=key) for g in grids))
+
+    stop = replace(BREAK, low=D("9.50"))
+    full = sample(42, (BREAK, BREAK, stop))
+    group = (full, sample(43, (BASE, BASE, BREAK)), sample(44, (BASE,)*3),
+             sample(45, (BREAK,)*3, ()), sample(46, (stop, BREAK, BREAK)),
+             sample(47, (BREAK,)*3, (replace(GRID, increment=D(".05")),)))
+    report = compare_replays(group, followup_bars=1)
+    assert (report.total, report.invalid, report.ambiguous, report.off_grid) == (6, 1, 1, 1)
+    assert report.grid_exclusion_rate == 1/5
+    assert report.cross_rate == 2/3 and report.incomplete_followup == 1
+    only, = report.matched
+    assert only.adverse_move == D(".02") and only.outcome == "CROSSED"
+    longer, = compare_replays((full,), followup_bars=2).matched
+    assert longer.adverse_move == D(".52") and longer.outcome == "STOP_TOUCHED"
+    with pytest.raises(ValueError, match="duplicate"):
+        compare_replays((full, full), followup_bars=1)
+    with pytest.raises(ValueError, match="cutoff"):
+        compare_replays((full, replace(group[1], as_of=OPEN+STEP)), followup_bars=1)
+
+
+def test_comparison_does_not_report_zero_rates_without_evidence():
+    from gap_go_replay import compare_replays
+    empty = compare_replays((), followup_bars=1)
+    assert empty.grid_exclusion_rate is empty.cross_rate is None
+    for invalid in (False, 0, -1, 1.5):
+        with pytest.raises(ValueError):
+            compare_replays((), followup_bars=invalid)
