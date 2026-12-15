@@ -8,6 +8,8 @@ import os
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Dict, List, Optional
 
+from src.ibkr.historical_tick_receipt import HaltResumeEvidenceReceipt
+from src.market_data.candidate_identity import CandidateIdentity
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.ross_momentum.policy.pattern_input_policy import (
     IndicatorProvenance,
@@ -118,6 +120,24 @@ class PatternInputs:
     setup_quality: Dict[str, Dict[str, object]] = field(default_factory=dict)
     missing_data_actions: Dict[str, str] = field(default_factory=dict)
     observed_at_utc: Optional[datetime] = None  # Existing builder observation clock.
+    # Read-only evidence transport only. HALT_RESUME evaluation remains disabled.
+    halt_resume_receipt: HaltResumeEvidenceReceipt | None = None
+    candidate_identity: CandidateIdentity | None = None
+
+    def __post_init__(self) -> None:
+        if (self.candidate_identity is not None
+                and type(self.candidate_identity) is not CandidateIdentity):
+            raise ValueError("invalid candidate identity")
+        if (self.candidate_identity is not None and str(self.symbol).strip().upper()
+                not in self.candidate_identity.aliases):
+            raise ValueError("candidate identity conflicts with pattern symbol")
+        if (self.halt_resume_receipt is not None
+                and type(self.halt_resume_receipt) is not HaltResumeEvidenceReceipt):
+            raise ValueError("invalid halt/resume evidence receipt")
+        if (self.halt_resume_receipt is not None
+                and (type(self.candidate_identity) is not CandidateIdentity
+                     or self.candidate_identity != self.halt_resume_receipt.contract_identity)):
+            raise ValueError("halt/resume receipt identity is not qualified")
 
 
 def build_authoritative_pattern_inputs(
@@ -132,10 +152,28 @@ def build_authoritative_pattern_inputs(
     policy: PatternInputPolicy | None = None,
     session_phase: str | None = None,
     now: datetime | None = None,
+    halt_resume_receipt: HaltResumeEvidenceReceipt | None = None,
+    candidate_identity: CandidateIdentity | None = None,
 ) -> PatternInputs:
+    if candidate_identity is not None and type(candidate_identity) is not CandidateIdentity:
+        raise ValueError("invalid candidate identity")
+    if (candidate_identity is not None and str(symbol).strip().upper()
+            not in candidate_identity.aliases):
+        raise ValueError("candidate identity conflicts with pattern symbol")
+    if (halt_resume_receipt is not None
+            and type(halt_resume_receipt) is not HaltResumeEvidenceReceipt):
+        raise ValueError("invalid halt/resume evidence receipt")
+    if (halt_resume_receipt is not None
+            and (type(candidate_identity) is not CandidateIdentity
+                 or candidate_identity != halt_resume_receipt.contract_identity)):
+        raise ValueError("halt/resume receipt identity is not qualified")
     policy = policy or PatternInputPolicy.from_policy_v2()
     plan = policy.plan_for_session(session_label)
     now_utc = _coerce_utc(now) if now is not None else None
+    if halt_resume_receipt is not None and (now_utc is None
+            or halt_resume_receipt.end_at_utc > now_utc
+            or halt_resume_receipt.completed_at_utc > now_utc):
+        raise ValueError("halt/resume receipt exceeds builder observation time")
     normalized_candles = {
         _canonical_timeframe(name): _normalize_candle_timestamps(
             list(candles or []),
@@ -227,6 +265,8 @@ def build_authoritative_pattern_inputs(
         setup_quality=setup_quality,
         missing_data_actions=missing_data_actions,
         observed_at_utc=now_utc,
+        halt_resume_receipt=halt_resume_receipt,
+        candidate_identity=candidate_identity,
     )
 
 
