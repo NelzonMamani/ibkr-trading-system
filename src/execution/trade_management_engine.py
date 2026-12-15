@@ -61,6 +61,8 @@ class BullFlagMicroPlan:
     milestone_filled: int = 0
     milestone_order_id: str | None = None
     milestone_consumed: bool = False
+    final_exit_order_id: str | None = None
+    final_exit_reason: str | None = None
     protection_trade_id: str | None = None
     protection_broker_order_id: str | None = None
     pending_stop_cancel: str | None = None
@@ -595,7 +597,7 @@ class TradeManagementEngine:
     def _relationship_milestone(self, position: PositionState) -> TradeIntent | None:
         plan = self._relationship_plans[position.relationship_id]
         if (not plan.reconciled or plan.paused or plan.pending_stop_resize or plan.pending_stop_cancel
-                or plan.milestone_price is None or plan.milestone_consumed):
+                or plan.milestone_price is None or plan.milestone_consumed or plan.final_exit_order_id):
             return None
         # A retained native one-share stop is working protection, not an
         # outstanding management action. The pre-existing one-share 2R path
@@ -1187,6 +1189,27 @@ class TradeManagementEngine:
             plan = self._relationship_plans[position.relationship_id]
             pending = [order for order in plan.orders.values()
                        if not order["terminal"]]
+            if (len(pending) == 1 and stage == "FINAL" and type(qty) is int and qty == 1
+                    and type(position.quantity) is int and position.quantity == 1
+                    and isinstance(rationale, str) and rationale.strip() and rationale != "BULL_FLAG_MICRO_2R"
+                    and plan.reconciled and not plan.paused and not plan.pending_stop_resize
+                    and not plan.pending_stop_cancel and plan.milestone_order_id is None
+                    and self._one_share_unit_protection(plan, pending[0])):
+                # Persist the final reason independently of the 2R milestone.
+                # A clean reservation may be re-emitted, an amendment never can.
+                key = pending[0]["request"]["client_order_id"]
+                if (plan.orders.get(key) is not pending[0]
+                        or (plan.final_exit_order_id, plan.final_exit_reason)
+                        not in ((None, None), (key, rationale))):
+                    return None
+                plan.final_exit_order_id, plan.final_exit_reason = key, rationale
+                self._pending_exit.add(position.symbol)
+                position.exit_stage = stage
+                self._save_relationship_state()
+                return TradeIntent(symbol=position.symbol, direction="SELL", quantity=1,
+                    strategy_name=position.strategy_name, rationale=rationale,
+                    reference_order_id=position.reference_order_id, exit_type=exit_type,
+                    relationship_id=plan.relationship_id, management_action_id=key)
             if pending:
                 # A failure exit may preempt profit-taking, but cancellation is
                 # not a fill/terminal acknowledgement. Wait for callback facts.

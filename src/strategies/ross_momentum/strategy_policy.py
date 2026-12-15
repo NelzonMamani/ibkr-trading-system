@@ -1679,6 +1679,7 @@ def selected_relationship_unit_stop_profile(request):
 # trigger. This marker grants only same-ID coordination of the already-owned
 # total-one protective STP; it does not enroll the completed-bar unit-profit
 # policy used by multi-share relationships.
+RELATIONSHIP_ONE_SHARE_FINAL_PROFILE = "RELATIONSHIP_ONE_SHARE_FINAL_SAME_ID_V1"
 RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE = "RELATIONSHIP_ONE_SHARE_2R_SAME_ID_V1"
 
 

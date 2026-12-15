@@ -35,6 +35,8 @@ from test_standalone_pmh_late_fill_protection import one_share_profit_case,enrol
     ("complete_empty","native_late_relationship_size"),
     ("complete_empty","native_late_relationship_profit"),
     ("complete_empty","native_late_relationship_profit_one_share"),
+    ("complete_empty","native_late_relationship_profit_one_share_final"),
+    ("complete_empty","native_late_relationship_profit_one_share_weakness"),
     ("complete_empty","native_late_relationship_profit_mid"),
     ("complete_empty","native_late_relationship_profit_revision_prerequisite"),
     *[("complete_empty","native_late_relationship_profit_mid_"+case) for case in
@@ -60,6 +62,10 @@ from test_standalone_pmh_late_fill_protection import one_share_profit_case,enrol
 ])
 def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypatch,tmp_path,capsys,
         no_external_activity,position_case,transport):
+    weakness_case = transport == "native_late_relationship_profit_one_share_weakness"
+    final_case = weakness_case or transport == "native_late_relationship_profit_one_share_final"
+    if final_case:
+        transport = "native_late_relationship_profit_one_share"
     relationship_variant=transport.removeprefix("native_late_relationship_") if transport.startswith("native_late_relationship_") else None
     relationship_profit_case=relationship_variant is not None and relationship_variant.startswith("profit")
     relationship_profit_fault=relationship_variant.removeprefix("profit_") if relationship_variant and relationship_variant.startswith("profit_") else "none"
@@ -285,6 +291,16 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
     assert len(providers)==1 and h.core.execution_engine.provider is providers[0]
     assert h.core.execution_engine.relationship_manager is h.manager is h.strategy.relationship_manager
     assert h.core.risk_engine.relationship_manager is h.manager
+    if relationship_profit_fault == "one_share":
+        # Separate the scheduled final exit from the pre-timeout 2R scenario.
+        evaluate = h.manager._exit_intelligence.evaluate
+        def observed_exit(**kwargs):
+            kwargs["time_in_trade_sec"] = 301 if final_case and not weakness_case else 1
+            if not final_case:
+                kwargs["market_state"] = dict(kwargs["market_state"], large_upper_wick=False,
+                    stall_near_hod=False, failed_new_high=False, red_volume_ratio=0.0)
+            return evaluate(**kwargs)
+        monkeypatch.setattr(h.manager._exit_intelligence, "evaluate", observed_exit)
     # Restore/count real admission owners instead of the inherited fixture's
     # execute/reserve tripwires. Only external dispatch remains forbidden.
     from src.execution.execution_engine import ExecutionEngine
@@ -856,22 +872,28 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
                         from src.strategies.ross_momentum.strategy_policy import (
                             RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE)
                         assert len(sent)==1  # Same native stop ID; never a second SELL.
-                        action=h.failure_owner['unit_profit_exit']
-                        assert action['profile']==RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE
-                        assert action['leg_ids']==[plan.milestone_order_id]
+                        from src.strategies.ross_momentum.strategy_policy import RELATIONSHIP_ONE_SHARE_FINAL_PROFILE
+                        action=h.failure_owner['pmh_failure_exit' if final_case else 'unit_profit_exit']
+                        assert action['profile']==(RELATIONSHIP_ONE_SHARE_FINAL_PROFILE if final_case
+                                                   else RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE)
+                        bound_id=plan.final_exit_order_id if final_case else plan.milestone_order_id
+                        assert action['leg_ids']==[bound_id]
+                        if final_case:
+                            assert plan.final_exit_reason == ("MOMENTUM_WEAKNESS" if weakness_case else "TIME_STOP")
+                            assert plan.milestone_order_id is None
                         assert len(h.unit_writes)==len(h.unit_wires)==1
-                        protection=plan.orders[plan.milestone_order_id]
-                        assert protection['close_role']=='REDUCTION'
+                        protection=plan.orders[bound_id]
+                        assert protection['close_role']==('FAILURE' if final_case else 'REDUCTION')
                         assert protection['unit_amendment']['status']=='MKT_CONFIRMED'
                         assert protection['unit_amendment']['native_order_id']==protection['broker_order_id']
-                        assert plan.milestone_quantity==1 and not plan.milestone_consumed
+                        assert (final_case or plan.milestone_quantity==1) and not plan.milestone_consumed
                         stable=(len(sent),len(h.unit_writes),len(h.unit_wires))
                         h.life.clock.current+=timedelta(seconds=1)
                         h.core.run_once();capsys.readouterr()
                         assert stable==(len(sent),len(h.unit_writes),len(h.unit_wires))
                         fill_unit_ids(h,life,capsys,[int(protection['broker_order_id'])],
                             price=plan.milestone_price)
-                        assert plan.milestone_filled==1 and plan.milestone_consumed
+                        assert plan.milestone_filled==int(not final_case) and plan.milestone_consumed is (not final_case)
                         assert life.filled_qty==0 and life.exited_qty==1
                         assert not h.manager.snapshot_positions() and not h.core.trade_registry.snapshot()
                         # The offline audited SDK seam records an IB modification
