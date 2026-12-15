@@ -318,3 +318,60 @@ def test_first_retention_preserves_existing_completed_failure_and_project_2r(fir
     assert profit and profit["profile"] == STANDALONE_ONE_SHARE_PROFIT_PROFILE
     assert (profit["entry_fill_price"], profit["original_stop"], profit["milestone"]) == (10.01, 9.5, 11.03)
     assert order == before and engine.snapshot_positions() == {}
+
+
+@pytest.mark.parametrize("changes", [
+    {"terminal": "False"}, {"terminal": 1}, {"protection_confirmed": "False"},
+    {"protection_confirmed": 1}, {"protection_confirmed": False, "unit_close_coverage_confirmed": "False"},
+])
+@pytest.mark.parametrize("profit", [False, True])
+def test_completed_exit_requires_literal_terminal_and_protection(first_retention_case, changes, profit):
+    from dataclasses import replace
+    order, bar, now = first_retention_case
+    order.pop("unit_profit_exit")
+    engine = TradeManagementEngine()
+    if profit:
+        bar = replace(bar, open=11.01, low=11., high=11.04, close=11.03)
+        evaluate = engine.evaluate_selected_completed_profit
+        kwargs = {"entry_fill_price": 10.01}
+    else:
+        bar = replace(bar, open=9.9, low=9.78, high=9.95, close=9.8)
+        evaluate = engine.evaluate_selected_completed_failure
+        kwargs = {}
+    kwargs.update(observed_at=now, session_plan=order["request"]["management_session_plan"])
+    assert evaluate(order, [bar], **kwargs)
+    assert evaluate(order | changes, [bar], **kwargs) is None
+    assert evaluate(order | {"protection_confirmed": False, "unit_close_coverage_confirmed": True}, [bar], **kwargs)
+
+
+@pytest.mark.parametrize("timeframe,seconds", [("10s", 10), ("1m", 60)])
+def test_overlapping_exit_bars_cannot_witness_a_completed_close(first_retention_case, timeframe, seconds):
+    from dataclasses import replace
+    order, bar, now = first_retention_case
+    order["request"]["setup_metadata"]["execution_stream"]["execution_trigger_timeframe"] = timeframe
+    order["last_accounted_entry_fill_at"] = (now - timedelta(seconds=2 * seconds)).isoformat()
+    end_bar = replace(bar, timestamp=now - timedelta(seconds=seconds), open=9.9, low=9.78, high=9.95, close=9.8)
+    previous = replace(bar, timestamp=end_bar.timestamp - timedelta(seconds=seconds))
+    overlapping = replace(previous, timestamp=previous.timestamp + timedelta(seconds=1))
+    evaluate = TradeManagementEngine().evaluate_selected_completed_failure
+    kwargs = dict(observed_at=now, session_plan=order["request"]["management_session_plan"])
+    assert evaluate(order, [previous, end_bar], **kwargs)
+    assert evaluate(order, [overlapping, end_bar], **kwargs) is None
+
+
+@pytest.mark.parametrize("timeframe,seconds", [("10s", 10), ("1m", 60)])
+def test_overlapping_profit_bars_cannot_witness_a_completed_close(first_retention_case, timeframe, seconds):
+    from dataclasses import replace
+    order, bar, now = first_retention_case
+    order.pop("unit_profit_exit")
+    order["request"]["setup_metadata"]["execution_stream"]["execution_trigger_timeframe"] = timeframe
+    order["last_accounted_entry_fill_at"] = (now - timedelta(seconds=2 * seconds)).isoformat()
+    end_bar = replace(bar, timestamp=now - timedelta(seconds=seconds),
+                      open=11.01, low=11., high=11.04, close=11.03)
+    previous = replace(end_bar, timestamp=end_bar.timestamp - timedelta(seconds=seconds))
+    overlapping = replace(previous, timestamp=previous.timestamp + timedelta(seconds=1))
+    evaluate = TradeManagementEngine().evaluate_selected_completed_profit
+    kwargs = dict(entry_fill_price=10.01, observed_at=now,
+                  session_plan=order["request"]["management_session_plan"])
+    assert evaluate(order, [previous, end_bar], **kwargs)
+    assert evaluate(order, [overlapping, end_bar], **kwargs) is None
