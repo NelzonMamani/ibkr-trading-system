@@ -425,6 +425,92 @@ def test_cold_recovery_tombstones_legacy_ambiguous_partial_exit(native_lifecycle
     assert recovered.retained_exit_execution_ids == {"EXEC-tombstone-partial"}
 
 
+def test_cold_recovery_rejects_reverted_zero_closed_snapshot_with_durable_exit(
+        native_lifecycle):
+    engine, storage = native_lifecycle
+    entry, identity = _native_event("zero-closed-entry", "ENTRY_FILL", 2, 10.5)
+    _apply_native(engine, entry, identity, 0)
+    partial, child = _native_event(
+        "zero-closed-partial",
+        "STOP_EXIT",
+        1,
+        10.25,
+        native_id=72,
+        timestamp="2026-10-20T13:36:00+00:00",
+    )
+    _apply_native(engine, partial, child, 2)
+    storage._store.connection.execute(
+        """UPDATE trade_lifecycle_trades
+           SET quantity_open=2, quantity_closed=0, exit_avg_price=NULL,
+               gross_realized_pnl=0, realized_pnl_by_exit_reason_json='{}'
+           WHERE lifecycle_trade_id='NATIVE-ROOT'"""
+    )
+    storage._store.connection.commit()
+
+    recovery = TradeLifecycleEngine(storage).recover_open_state()
+
+    assert recovery["ok"] is False and recovery["degraded"] is True
+    assert recovery["open_loaded"] == 0
+    assert recovery["error"] == "LIFECYCLE_RECOVERY_EXIT_SNAPSHOT_CONFLICT"
+
+
+def test_cold_recovery_rejects_non_native_partial_exit_without_immutable_identity():
+    class _LegacyPartialPersistence:
+        @staticmethod
+        def fetch_trade_lifecycle_trades(*, open_only=False):
+            assert open_only is True
+            return [{
+                "run_id": "legacy-run",
+                "lifecycle_trade_id": "LEGACY-PARTIAL",
+                "symbol": "LEG",
+                "side": "LONG",
+                "strategy_name": "RossMomentumStrategyV1",
+                "status": "PARTIALLY_CLOSED",
+                "opened_at": "2026-10-20T13:35:00+00:00",
+                "quantity_open": 1,
+                "quantity_closed": 1,
+                "entry_avg_price": 10.0,
+                "source_order_ids_json": "['ENTRY-ORDER', 'EXIT-ORDER']",
+                "source_execution_ids_json": "['ENTRY-EXEC', 'EXIT-EXEC']",
+            }]
+
+        @staticmethod
+        def fetch_trade_lifecycle_events(*, run_id, lifecycle_trade_id):
+            assert run_id == "legacy-run" and lifecycle_trade_id == "LEGACY-PARTIAL"
+            return [
+                {
+                    "lifecycle_trade_id": lifecycle_trade_id,
+                    "symbol": "LEG",
+                    "side": "LONG",
+                    "event_type": "ENTRY_FILL",
+                    "quantity": 2,
+                    "price": 10.0,
+                    "timestamp": "2026-10-20T13:35:00+00:00",
+                    "order_id": "ENTRY-ORDER",
+                    "execution_id": "ENTRY-EXEC",
+                    "source": "legacy_callback",
+                },
+                {
+                    "lifecycle_trade_id": lifecycle_trade_id,
+                    "symbol": "LEG",
+                    "side": "LONG",
+                    "event_type": "PARTIAL_EXIT",
+                    "quantity": 1,
+                    "price": 10.25,
+                    "timestamp": "2026-10-20T13:36:00+00:00",
+                    "order_id": "EXIT-ORDER",
+                    "execution_id": "EXIT-EXEC",
+                    "source": "legacy_callback",
+                },
+            ]
+
+    recovery = TradeLifecycleEngine(_LegacyPartialPersistence()).recover_open_state()
+
+    assert recovery["ok"] is False and recovery["degraded"] is True
+    assert recovery["open_loaded"] == 0
+    assert recovery["error"] == "LIFECYCLE_RECOVERY_EXIT_COMMIT_UNVERIFIED"
+
+
 @pytest.mark.parametrize("facet,value", [
     ("account", "OTHER_ACCOUNT"),
     ("client_id", 72),
