@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from math import isfinite
@@ -45,9 +46,11 @@ def _safe_float(value: object) -> float | None:
 def _safe_bool(value: object) -> bool | None:
     if isinstance(value, bool):
         return value
-    if isinstance(value, (int, float)):
+    if type(value) in (int, float) and value in (0, 1):
         return bool(value)
-    text = str(value or "").strip().lower()
+    if type(value) is not str:
+        return None
+    text = value.strip().lower()
     if text in {"1", "true", "yes", "y", "on", "active"}:
         return True
     if text in {"0", "false", "no", "n", "off", "inactive"}:
@@ -177,25 +180,38 @@ class GapGoPattern(PatternBase):
         if rvol < min_rvol:
             return self._rejected("INSUFFICIENT_RVOL", inputs)
 
-        structure_ctx = inputs.news_context or {}
-        trend_up = _safe_bool(structure_ctx.get("trend_up"))
-        impulse_active = _safe_bool(structure_ctx.get("impulse_active"))
-        consolidation_active = _safe_bool(structure_ctx.get("consolidation_active"))
-        compression_active = _safe_bool(structure_ctx.get("compression_active"))
-        continuation_pressure = _safe_bool(structure_ctx.get("continuation_pressure"))
-        structure_known = any(
-            value is not None
-            for value in (trend_up, impulse_active, consolidation_active, compression_active, continuation_pressure)
-        )
+        structure_ctx = inputs.news_context if inputs.news_context is not None else {}
+        if not isinstance(structure_ctx, Mapping):
+            return self._rejected("GAP_GO_INVALID_STRUCTURE_CONTEXT", inputs)
+        flags = {}
+        for name in ("trend_up", "impulse_active", "consolidation_active",
+                     "compression_active", "continuation_pressure"):
+            raw_flag = structure_ctx.get(name)
+            if raw_flag is None:
+                continue
+            parsed = _safe_bool(raw_flag)
+            if parsed is None:
+                return self._rejected("GAP_GO_INVALID_STRUCTURE_CONTEXT", inputs)
+            flags[name] = parsed
+        ema9 = finite_measurement(inputs.indicators.ema9)
+        vwap = finite_measurement(inputs.indicators.vwap)
+        if ((inputs.indicators.ema9 is not None and (ema9 is None or ema9 <= 0))
+                or (inputs.indicators.vwap is not None and (vwap is None or vwap <= 0))):
+            return self._rejected("GAP_GO_INVALID_INDICATOR_CONTEXT", inputs)
+        structure_known = bool(flags)
         if structure_known:
-            structure_ok = bool(trend_up) or bool(impulse_active) or (bool(continuation_pressure) and (bool(consolidation_active) or bool(compression_active)))
+            structure_ok = (
+                flags.get("trend_up") or flags.get("impulse_active")
+                or (flags.get("continuation_pressure")
+                    and (flags.get("consolidation_active") or flags.get("compression_active")))
+            )
         else:
             # Conservative fallback: require continuation structure visible in candles and trend references.
             structure_ok = (
                 float(last.close) > float(prev.close)
                 and float(last.high) >= float(prev.high)
-                and (inputs.indicators.ema9 is None or float(last.close) >= float(inputs.indicators.ema9))
-                and (inputs.indicators.vwap is None or float(last.close) >= float(inputs.indicators.vwap))
+                and (ema9 is None or price >= ema9)
+                and (vwap is None or price >= vwap)
             )
         if not structure_ok:
             return self._rejected("WEAK_STRUCTURE", inputs)
@@ -221,7 +237,7 @@ class GapGoPattern(PatternBase):
             risk_flags.append("STRUCTURE_CONTEXT_MISSING")
 
         volume_ok = float(last.volume) >= _avg_volume(inputs.candles)
-        above_vwap = inputs.indicators.vwap is not None and price >= float(inputs.indicators.vwap)
+        above_vwap = vwap is not None and price >= vwap
         setup_tags = ["HIGH_RVOL", "LEVEL_PRESSURE", "OPENING_MOMENTUM"]
         if inputs.session_context == SessionContext.PRE:
             setup_tags.append("PREMARKET_STRENGTH")
