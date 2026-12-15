@@ -3140,19 +3140,32 @@ class CoreOrchestrator:
             if context.get("coordination_preflight_blocked") is True:
                 # This is a local no-write decision about an already working
                 # protective identity, never a broker status for that order.
-                reason = str(getattr(result, "rejection_reason", "") or "")
+                reason = getattr(result, "rejection_reason", None)
+                status = getattr(result, "status", None)
+                relationship_id = context.get("relationship_id")
+                action_id = context.get("management_action_id")
                 exact_no_write = (
                     getattr(result, "attempted", None) is False
-                    and str(getattr(result, "status", "") or "").upper() == "BLOCKED"
+                    and type(status) is str and status == "BLOCKED"
                     and getattr(result, "client_order_id", None) is None
                     and getattr(result, "ibkr_order_id", None) is None
                     and type(getattr(result, "filled_quantity", None)) is int
                     and getattr(result, "filled_quantity", None) == 0
+                    and getattr(result, "direction", None) == "SELL"
+                    and type(getattr(result, "quantity", None)) is int
+                    and getattr(result, "quantity", None) == 1
+                    and type(getattr(result, "requested_quantity", None)) is int
+                    and getattr(result, "requested_quantity", None) == 1
+                    and type(getattr(result, "remaining_quantity", None)) is int
+                    and getattr(result, "remaining_quantity", None) == 1
+                    and getattr(result, "fill_status", None) == "NONE"
                     and context.get("action") == "REDUCE"
-                    and bool(context.get("relationship_id"))
-                    and bool(context.get("management_action_id"))
+                    and type(relationship_id) is str and bool(relationship_id.strip())
+                    and type(action_id) is str and bool(action_id.strip())
+                    and type(reason) is str
                     and reason in {"RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID",
                         "RELATIONSHIP_ONE_SHARE_2R_COORDINATION_BLOCKED"}
+                    and type(getattr(result, "rationale", None)) is str
                     and getattr(result, "rationale", None) == reason
                 )
                 if not exact_no_write:

@@ -407,6 +407,24 @@ def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone
         forged=deepcopy(result);forged.filled_quantity=filled
         with pytest.raises(RuntimeError,match="RELATIONSHIP_COORDINATION_BLOCK_RESULT_INVALID"):
             CoreOrchestrator._apply_execution_results_to_trade_management(core,[forged])
+    class StringSpoof:
+        def __init__(self,value): self.value=value
+        def __str__(self): return self.value
+    for field,value in (
+        ("status",StringSpoof("BLOCKED")),
+        ("rejection_reason",StringSpoof(result.rejection_reason)),
+        ("direction","BUY"),("quantity",2),("requested_quantity",2),
+        ("remaining_quantity",2),("fill_status","FILLED"),
+    ):
+        forged=deepcopy(result);setattr(forged,field,value)
+        with pytest.raises(RuntimeError,match="RELATIONSHIP_COORDINATION_BLOCK_RESULT_INVALID"):
+            CoreOrchestrator._apply_execution_results_to_trade_management(core,[forged])
+    for relationship_id,action_id in ((["r"],"retained-stop"),("r",{"id":"retained-stop"})):
+        forged=deepcopy(result)
+        forged.relationship_context["relationship_id"]=relationship_id
+        forged.relationship_context["management_action_id"]=action_id
+        with pytest.raises(RuntimeError,match="RELATIONSHIP_COORDINATION_BLOCK_RESULT_INVALID"):
+            CoreOrchestrator._apply_execution_results_to_trade_management(core,[forged])
 
 def test_fresh_generic_milestone_still_reaches_generic_router():
     from types import SimpleNamespace as NS
