@@ -13,6 +13,12 @@ from ibapi.contract import Contract
 
 from src.adapters.brokers.ibkr import ibkr_client as native_module
 from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
+from src.core.acquisition import (
+    AcquisitionCancelled,
+    AcquisitionDeadlineExceeded,
+    acquisition_deadline,
+    acquisition_scope,
+)
 from src.ibkr.historical_pacing import HistoricalPacingOwner
 
 
@@ -465,6 +471,152 @@ def test_bar_rechecks_owner_scope_after_durable_reservation(client, monkeypatch,
     )
     assert result.status == ("TIMEOUT" if invalidated == "DEADLINE" else "DISCONNECTED")
     assert sent == []
+    assert client._historical_states == {}
+    assert_no_active_lease(client)
+
+
+@pytest.mark.parametrize("family", ["TICKS", "BARS"])
+def test_upstream_scope_loss_before_callback_invalidates_owner(
+    client, cutoff, monkeypatch, family,
+):
+    def send_ticks(self, req_id, *_args):
+        self.error(-1, 1100, "synthetic upstream loss")
+        self.historicalTicksLast(
+            req_id, [last_tick(cutoff - timedelta(seconds=1))], True,
+        )
+
+    def send_bars(self, req_id, *_args):
+        self.error(-1, 1100, "synthetic upstream loss")
+        self.historicalData(req_id, SimpleNamespace(date="20261215 10:00:00"))
+        self.historicalDataEnd(req_id, "", "")
+
+    if family == "TICKS":
+        monkeypatch.setattr(EClient, "reqHistoricalTicks", send_ticks)
+        result = client.request_historical_tick_receipt(
+            contract(), end_at_utc=cutoff, number_of_ticks=1,
+            what_to_show="TRADES",
+        )
+        assert result.status == "DISCONNECTED"
+        assert result.rows == () and not result.done
+        assert result.connection_epoch == 0
+        assert_clean(client)
+    else:
+        monkeypatch.setattr(EClient, "reqHistoricalData", send_bars)
+        result = client.reqHistoricalData(
+            contract(), endDateTime="", durationStr="1 D", barSizeSetting="1 min",
+            whatToShow="TRADES", useRTH=True, formatDate=1,
+            keepUpToDate=False, chartOptions=[],
+        )
+        assert result.status == "DISCONNECTED"
+        assert result.bars == () and not result.end_received
+        assert client._historical_states == {}
+    assert client._position_connection_epoch == 1
+    assert_no_active_lease(client)
+
+
+@pytest.mark.parametrize("family", ["TICKS", "BARS"])
+def test_terminal_callback_before_upstream_loss_remains_complete(
+    client, cutoff, monkeypatch, family,
+):
+    def send_ticks(self, req_id, *_args):
+        row = last_tick(cutoff - timedelta(seconds=1))
+        self.historicalTicksLast(req_id, [row], True)
+        self.error(-1, 1100, "synthetic upstream loss")
+        self.historicalTicksLast(req_id, [row], True)
+
+    def send_bars(self, req_id, *_args):
+        self.historicalDataEnd(req_id, "", "")
+        self.error(-1, 1100, "synthetic upstream loss")
+        self.historicalData(req_id, SimpleNamespace(date="20261215 10:00:00"))
+
+    if family == "TICKS":
+        monkeypatch.setattr(EClient, "reqHistoricalTicks", send_ticks)
+        result = client.request_historical_tick_receipt(
+            contract(), end_at_utc=cutoff, number_of_ticks=1,
+            what_to_show="TRADES",
+        )
+        assert result.completed and result.received_count == 1
+        assert result.connection_epoch == 0
+        assert_clean(client)
+    else:
+        monkeypatch.setattr(EClient, "reqHistoricalData", send_bars)
+        result = client.reqHistoricalData(
+            contract(), endDateTime="", durationStr="1 D", barSizeSetting="1 min",
+            whatToShow="TRADES", useRTH=True, formatDate=1,
+            keepUpToDate=False, chartOptions=[],
+        )
+        assert result.completed and result.status == "COMPLETE_EMPTY"
+        assert result.bars == () and result.end_received
+        assert client._historical_states == {}
+    assert client._position_connection_epoch == 1
+    assert_no_active_lease(client)
+
+
+@pytest.mark.parametrize("family", ["TICKS", "BARS"])
+def test_stop_predicate_armed_during_pacing_prevents_sdk_dispatch(
+    client, cutoff, monkeypatch, family,
+):
+    stopped = [False]
+    sent = []
+
+    def reserve(*_args, **_kwargs):
+        stopped[0] = True
+        return None
+
+    monkeypatch.setattr(client, "_reserve_historical_pacing", reserve)
+    monkeypatch.setattr(EClient, "reqHistoricalTicks", lambda *_args: sent.append(True))
+    monkeypatch.setattr(EClient, "reqHistoricalData", lambda *_args: sent.append(True))
+    with pytest.raises(AcquisitionCancelled), acquisition_scope(lambda: stopped[0]):
+        if family == "TICKS":
+            client.request_historical_tick_receipt(
+                contract(), end_at_utc=cutoff, number_of_ticks=1,
+                what_to_show="TRADES",
+            )
+        else:
+            client.reqHistoricalData(
+                contract(), endDateTime="", durationStr="1 D", barSizeSetting="1 min",
+                whatToShow="TRADES", useRTH=True, formatDate=1,
+                keepUpToDate=False, chartOptions=[],
+            )
+
+    assert sent == []
+    assert_clean(client)
+    assert client._historical_states == {}
+    assert_no_active_lease(client)
+
+
+@pytest.mark.parametrize("family", ["TICKS", "BARS"])
+def test_acquisition_deadline_crossed_during_pacing_prevents_sdk_dispatch(
+    client, cutoff, monkeypatch, family,
+):
+    clock = [100.0]
+    sent = []
+    client.snapshot_timeout_seconds = .2
+    client._historical_pacing_owner._monotonic = lambda: clock[0]
+    monkeypatch.setattr(native_module.time, "monotonic", lambda: clock[0])
+
+    def reserve(*_args, **_kwargs):
+        clock[0] = 100.15
+        return None
+
+    monkeypatch.setattr(client, "_reserve_historical_pacing", reserve)
+    monkeypatch.setattr(EClient, "reqHistoricalTicks", lambda *_args: sent.append(True))
+    monkeypatch.setattr(EClient, "reqHistoricalData", lambda *_args: sent.append(True))
+    with pytest.raises(AcquisitionDeadlineExceeded), acquisition_deadline(100.1):
+        if family == "TICKS":
+            client.request_historical_tick_receipt(
+                contract(), end_at_utc=cutoff, number_of_ticks=1,
+                what_to_show="TRADES",
+            )
+        else:
+            client.reqHistoricalData(
+                contract(), endDateTime="", durationStr="1 D", barSizeSetting="1 min",
+                whatToShow="TRADES", useRTH=True, formatDate=1,
+                keepUpToDate=False, chartOptions=[],
+            )
+
+    assert sent == []
+    assert_clean(client)
     assert client._historical_states == {}
     assert_no_active_lease(client)
 

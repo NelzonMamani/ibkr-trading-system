@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 from src.ibkr.historical_pacing import HistoricalPacingOwner
 
 
@@ -31,6 +33,67 @@ def digests(index=1):
         HistoricalPacingOwner.digest(("identical", index)),
         HistoricalPacingOwner.digest(("burst", index)),
     )
+
+
+def pacing_tables(path: Path) -> set[str]:
+    with sqlite3.connect(path) as connection:
+        return {
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+
+
+def test_first_initialization_creates_complete_schema_before_quarantine(tmp_path):
+    path = tmp_path / "first.sqlite3"
+    wall = [100.0]
+    owner = HistoricalPacingOwner(path, clock=lambda: wall[0], monotonic=lambda: 1.0)
+    identical, burst = digests()
+
+    assert not path.exists()
+    assert owner.reserve(
+        identical_hash=identical, burst_hash=burst, weight=1, deadline=2.0,
+    ) == "STARTUP_QUARANTINE_10_MINUTES"
+    assert pacing_tables(path) == {
+        "pacing_meta", "pacing_reservations", "historical_active",
+    }
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT id,schema_version,saved_at,quarantine_until FROM pacing_meta"
+        ).fetchall() == [(1, 1, 100.0, 700.0)]
+
+
+@pytest.mark.parametrize(
+    "missing_table",
+    ("pacing_meta", "pacing_reservations", "historical_active"),
+)
+def test_initialized_ledger_missing_required_table_is_not_reconstructed(
+    tmp_path, missing_table,
+):
+    path = tmp_path / f"missing-{missing_table}.sqlite3"
+    trusted_ledger(path, 100.0)
+    identical, burst = digests()
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "INSERT INTO pacing_reservations VALUES(?,?,?,?)",
+            (99.0, identical, burst, 1),
+        )
+        connection.execute(
+            "INSERT INTO historical_active VALUES(?,?,?)",
+            ("retained-lease", 99.0, 110.0),
+        )
+        connection.execute(f"DROP TABLE {missing_table}")
+    tables_before = pacing_tables(path)
+
+    restarted = HistoricalPacingOwner(
+        path, clock=lambda: 100.0, monotonic=lambda: 1.0,
+    )
+    assert restarted.reserve(
+        identical_hash=identical, burst_hash=burst, weight=1, deadline=2.0,
+    ) == "PACING_STATE_UNAVAILABLE"
+    assert pacing_tables(path) == tables_before
+    assert missing_table not in pacing_tables(path)
 
 
 def test_missing_state_quarantines_all_restarts_for_ten_minutes(tmp_path):

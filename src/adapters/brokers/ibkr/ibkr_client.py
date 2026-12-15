@@ -3379,6 +3379,7 @@ class IbkrClient(EWrapper, EClient):
             if self._stop_event.is_set() or not self.isConnected():
                 self._request_type_by_req_id.pop(req_id, None)
                 return HistoricalDataResult("DISCONNECTED", request_id=req_id)
+            state["source_scope"] = (self.client_id, self._position_connection_epoch)
             active_reason = self._acquire_historical_active(state)
             if active_reason is not None:
                 self._request_type_by_req_id.pop(req_id, None)
@@ -3449,13 +3450,16 @@ class IbkrClient(EWrapper, EClient):
                         elif (self._historical_states.get(req_id) is not state
                                 or state["status"] != "PENDING" or self._stop_event.is_set()
                                 or not self.isConnected()
-                                or state["volume_scope"][:2]
+                                or state["source_scope"]
                                    != (self.client_id, self._position_connection_epoch)):
                             state["status"] = "DISCONNECTED"
                         elif time.monotonic() >= state["deadline"]:
                             state["timeout_source"] = "REQUEST_BUDGET"
                             state["status"] = "TIMEOUT"
                         else:
+                            # The durable pacing transaction may outlive the
+                            # owning acquisition budget or stop predicate.
+                            checkpoint()
                             state["request_dispatched_at_utc"] = datetime.now(timezone.utc).isoformat()
                             state["sent"] = True
                             super().reqHistoricalData(req_id, dispatched_contract, endDateTime, durationStr,
@@ -3755,6 +3759,7 @@ class IbkrClient(EWrapper, EClient):
             "started": started, "deadline": started + self.snapshot_timeout_seconds,
             "sent": False, "request_id": req_id, "contract_identity": identity,
             "client_id": expected_scope[0], "connection_epoch": expected_scope[1],
+            "source_scope": expected_scope,
             "number_of_ticks": number_of_ticks, "what_to_show": what_to_show,
             "use_rth": use_rth, "ignore_size": ignore_size, "end_at_utc": end_at_utc,
         }
@@ -3824,6 +3829,9 @@ class IbkrClient(EWrapper, EClient):
                         state["status"] = "TIMEOUT"
                         state["timeout_source"] = "REQUEST_BUDGET"
                     else:
+                        # Re-enter the cooperative owner after durable pacing;
+                        # a stopped/expired acquisition has no wire authority.
+                        checkpoint()
                         state["sent"] = True
                         super().reqHistoricalTicks(
                             req_id, dispatched_contract, "", wire_end, number_of_ticks,
@@ -3934,6 +3942,13 @@ class IbkrClient(EWrapper, EClient):
                 self._request_type_by_req_id.pop(req_id, None)
             self._historical_tick_states.clear()
         self._release_historical_active(*states)
+
+    def _historical_callback_scope_lost(self, state):
+        if state.get("source_scope") == (self.client_id, self._position_connection_epoch):
+            return False
+        state["status"] = "DISCONNECTED"
+        state["event"].set()
+        return True
 
     def waitOnUpdate(self, timeout: float = 0.0) -> bool:
         updated = self._market_update_event.wait(timeout=timeout)
@@ -4419,16 +4434,24 @@ class IbkrClient(EWrapper, EClient):
     def historicalData(self, reqId: int, bar):  # type: ignore[override]
         with self._lock:
             state = self._historical_states.get(reqId)
-            if (state is None or state["status"] != "PENDING" or self._request_id_conflicted(reqId)
-                    or time.monotonic() >= state["deadline"]):
+            if (state is None or state["status"] != "PENDING"
+                    or self._request_id_conflicted(reqId)):
+                return
+            if self._historical_callback_scope_lost(state):
+                return
+            if time.monotonic() >= state["deadline"]:
                 return
             state["bars"].append(bar)
 
     def historicalDataEnd(self, reqId: int, start: str, end: str):  # type: ignore[override]
         with self._lock:
             state = self._historical_states.get(reqId)
-            if (state is None or state["status"] != "PENDING" or self._request_id_conflicted(reqId)
-                    or time.monotonic() >= state["deadline"]):
+            if (state is None or state["status"] != "PENDING"
+                    or self._request_id_conflicted(reqId)):
+                return
+            if self._historical_callback_scope_lost(state):
+                return
+            if time.monotonic() >= state["deadline"]:
                 return
             state["end_received"] = True
             state["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
@@ -4486,8 +4509,11 @@ class IbkrClient(EWrapper, EClient):
             state = self._historical_tick_states.get(req_id)
             if (state is None or state["status"] != "PENDING"
                     or state["what_to_show"] != family
-                    or self._request_id_conflicted(req_id)
-                    or time.monotonic() >= state["deadline"]):
+                    or self._request_id_conflicted(req_id)):
+                return
+            if self._historical_callback_scope_lost(state):
+                return
+            if time.monotonic() >= state["deadline"]:
                 return
             try:
                 if type(ticks) is not list or type(done) is not bool:
@@ -4822,19 +4848,21 @@ class IbkrClient(EWrapper, EClient):
                 history = self._historical_states.get(reqId)
                 # Match bar and end callbacks. Expired attempts belong to the
                 # timeout owner even if the wait loop has not resumed yet.
-                if (history is not None and history["status"] == "PENDING"
-                        and time.monotonic() < history["deadline"]):
-                    history["status"] = "ERROR"
-                    history["error_source"] = "SDK_CALLBACK"
-                    history["error_code"] = errorCode
-                    history["event"].set()
+                if history is not None and history["status"] == "PENDING":
+                    if (not self._historical_callback_scope_lost(history)
+                            and time.monotonic() < history["deadline"]):
+                        history["status"] = "ERROR"
+                        history["error_source"] = "SDK_CALLBACK"
+                        history["error_code"] = errorCode
+                        history["event"].set()
                 tick_history = self._historical_tick_states.get(reqId)
-                if (tick_history is not None and tick_history["status"] == "PENDING"
-                        and time.monotonic() < tick_history["deadline"]):
-                    tick_history["status"] = "ERROR"
-                    tick_history["error_source"] = "SDK_CALLBACK"
-                    tick_history["error_code"] = errorCode
-                    tick_history["event"].set()
+                if tick_history is not None and tick_history["status"] == "PENDING":
+                    if (not self._historical_callback_scope_lost(tick_history)
+                            and time.monotonic() < tick_history["deadline"]):
+                        tick_history["status"] = "ERROR"
+                        tick_history["error_source"] = "SDK_CALLBACK"
+                        tick_history["error_code"] = errorCode
+                        tick_history["event"].set()
                 if reqId in self._account_summary_events:
                     self._account_summary_events[reqId].set()
                 if reqId in self._scanner_events:

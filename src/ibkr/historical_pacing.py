@@ -14,6 +14,12 @@ SCHEMA_VERSION = 1
 STARTUP_QUARANTINE_SECONDS = 600.0
 ACTIVE_LIMIT = 50
 
+_REQUIRED_TABLES = frozenset({
+    "pacing_meta",
+    "pacing_reservations",
+    "historical_active",
+})
+
 
 def _finite(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
@@ -46,15 +52,27 @@ class HistoricalPacingOwner:
         )
         try:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute("CREATE TABLE IF NOT EXISTS pacing_meta ("
-                               "id INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL, "
-                               "saved_at REAL NOT NULL, quarantine_until REAL)")
-            connection.execute("CREATE TABLE IF NOT EXISTS pacing_reservations ("
-                               "at REAL NOT NULL, identical_hash TEXT NOT NULL, "
-                               "burst_hash TEXT NOT NULL, weight INTEGER NOT NULL)")
-            connection.execute("CREATE TABLE IF NOT EXISTS historical_active ("
-                               "token TEXT PRIMARY KEY, created_at REAL NOT NULL, "
-                               "expires_at REAL NOT NULL)")
+            tables = frozenset(
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                )
+            )
+            if tables:
+                # Never reconstruct one missing table in an initialized ledger:
+                # its absence can represent lost pacing or active-lease facts.
+                if tables != _REQUIRED_TABLES:
+                    raise ValueError("incomplete or unknown pacing schema")
+            else:
+                connection.execute("CREATE TABLE pacing_meta ("
+                                   "id INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL, "
+                                   "saved_at REAL NOT NULL, quarantine_until REAL)")
+                connection.execute("CREATE TABLE pacing_reservations ("
+                                   "at REAL NOT NULL, identical_hash TEXT NOT NULL, "
+                                   "burst_hash TEXT NOT NULL, weight INTEGER NOT NULL)")
+                connection.execute("CREATE TABLE historical_active ("
+                                   "token TEXT PRIMARY KEY, created_at REAL NOT NULL, "
+                                   "expires_at REAL NOT NULL)")
             return connection
         except BaseException:
             connection.close()
