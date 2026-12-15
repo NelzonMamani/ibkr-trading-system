@@ -394,6 +394,198 @@ def test_partial_exit_does_not_close_and_accumulates_realized_pnl() -> None:
     assert engine._active_position_qty_by_symbol["AMD"] == 6
 
 
+def test_duplicate_exit_execution_is_idempotent_by_broker_execution_id() -> None:
+    engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=_ProviderStub())
+    engine.activate_trade_management_after_fill(
+        trade_id="T-EXEC-DUP",
+        symbol="AMD",
+        side="LONG",
+        filled_qty=10,
+        avg_fill_price=10.0,
+        strategy_id="RossMomentumStrategyV1",
+    )
+    callback = {
+        "event_type": "execDetails",
+        "order_id": "STOP-1",
+        "exec_id": "IBKR-EXIT-1",
+        "shares": 4,
+        "price": 9.5,
+        "time": "2026-04-15T10:00:02+00:00",
+    }
+
+    first = engine.handle_broker_callback(dict(callback))
+    trade = engine.get_trade("T-EXEC-DUP")
+    assert trade is not None
+    first_state = (
+        trade.filled_qty,
+        trade.exited_qty,
+        trade.partial_exit_count,
+        trade.realized_pnl,
+        dict(trade.realized_pnl_by_exit_reason),
+    )
+    duplicate = engine.handle_broker_callback(dict(callback))
+
+    assert first["handled"] is True
+    assert duplicate == {
+        "handled": True,
+        "trade_id": "T-EXEC-DUP",
+        "exit_reason": "STOP_FILLED",
+        "duplicate_execution": True,
+    }
+    assert (
+        trade.filled_qty,
+        trade.exited_qty,
+        trade.partial_exit_count,
+        trade.realized_pnl,
+        dict(trade.realized_pnl_by_exit_reason),
+    ) == first_state == (6, 4, 1, -2.0, {"STOP_LOSS": -2.0})
+
+
+def test_conflicting_duplicate_execution_id_is_rejected_without_state_change() -> None:
+    engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=_ProviderStub())
+    engine.activate_trade_management_after_fill(
+        trade_id="T-EXEC-CONFLICT",
+        symbol="AMD",
+        side="LONG",
+        filled_qty=10,
+        avg_fill_price=10.0,
+        strategy_id="RossMomentumStrategyV1",
+    )
+    callback = {
+        "event_type": "execDetails",
+        "order_id": "STOP-1",
+        "execId": "IBKR-EXIT-CONFLICT",
+        "shares": 4,
+        "price": 9.5,
+        "time": "2026-04-15T10:00:02+00:00",
+    }
+    assert engine.handle_broker_callback(dict(callback))["handled"] is True
+    trade = engine.get_trade("T-EXEC-CONFLICT")
+    assert trade is not None
+    first_state = trade.to_dict()
+
+    for changed in (
+        {"shares": 3},
+        {"price": 9.4},
+        {"time": "2026-04-15T10:00:03+00:00"},
+        {"order_id": "TGT-1"},
+    ):
+        result = engine.handle_broker_callback(callback | changed)
+        assert result == {
+            "handled": False,
+            "trade_id": "T-EXEC-CONFLICT",
+            "error": "conflicting_execution_identity",
+        }
+        assert trade.to_dict() == first_state
+
+
+def test_distinct_exit_execution_ids_accumulate_partial_fills() -> None:
+    engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=_ProviderStub())
+    engine.activate_trade_management_after_fill(
+        trade_id="T-EXEC-PARTIALS",
+        symbol="AMD",
+        side="LONG",
+        filled_qty=10,
+        avg_fill_price=10.0,
+        strategy_id="RossMomentumStrategyV1",
+    )
+
+    for execution_id, shares, price, stamp in (
+        ("IBKR-EXIT-A", 4, 9.5, "2026-04-15T10:00:02+00:00"),
+        ("IBKR-EXIT-B", 6, 9.75, "2026-04-15T10:00:03+00:00"),
+    ):
+        result = engine.handle_broker_callback(
+            {
+                "event_type": "execDetails",
+                "order_id": "STOP-1",
+                "execution_id": execution_id,
+                "shares": shares,
+                "price": price,
+                "time": stamp,
+            }
+        )
+        assert result["handled"] is True
+
+    trade = engine.get_trade("T-EXEC-PARTIALS")
+    assert trade is not None
+    assert trade.state == PositionLifecycleState.EXITED
+    assert trade.filled_qty == 0
+    assert trade.exited_qty == 10
+    assert trade.realized_pnl == -3.5
+    assert set(trade.applied_exit_executions) == {"IBKR-EXIT-A", "IBKR-EXIT-B"}
+
+
+def test_duplicate_target_execution_does_not_repeat_profit_or_stop_change() -> None:
+    provider = _ProviderStub()
+    engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=provider)
+    engine.activate_trade_management_after_fill(
+        trade_id="T-TARGET-EXEC-DUP",
+        symbol="AMD",
+        side="LONG",
+        filled_qty=4,
+        avg_fill_price=10.0,
+        strategy_id="RossMomentumStrategyV1",
+    )
+    callback = {
+        "event_type": "execDetails",
+        "order_id": "TGT-1",
+        "execution": {"execId": "IBKR-TARGET-1"},
+        "shares": 2,
+        "price": 10.2,
+        "time": "2026-04-15T10:00:02+00:00",
+    }
+
+    assert engine.handle_broker_callback(dict(callback))["handled"] is True
+    trade = engine.get_trade("T-TARGET-EXEC-DUP")
+    assert trade is not None and trade.stop is not None
+    first_state = trade.to_dict()
+    modify_count = len(provider.modify_calls)
+    duplicate = engine.handle_broker_callback(dict(callback))
+
+    assert duplicate == {
+        "handled": True,
+        "trade_id": "T-TARGET-EXEC-DUP",
+        "exit_reason": "TARGET_FILLED",
+        "duplicate_execution": True,
+    }
+    assert trade.to_dict() == first_state
+    assert len(provider.modify_calls) == modify_count
+
+
+def test_present_but_missing_or_conflicting_execution_identity_fails_closed() -> None:
+    engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=_ProviderStub())
+    engine.activate_trade_management_after_fill(
+        trade_id="T-EXEC-ID-INVALID",
+        symbol="AMD",
+        side="LONG",
+        filled_qty=2,
+        avg_fill_price=10.0,
+        strategy_id="RossMomentumStrategyV1",
+    )
+    trade = engine.get_trade("T-EXEC-ID-INVALID")
+    assert trade is not None
+    original = trade.to_dict()
+
+    for identity, expected in (
+        ({"execution": {}}, "invalid_execution_identity"),
+        ({"execId": ""}, "invalid_execution_identity"),
+        ({"execId": "ONE", "exec_id": "TWO"}, "conflicting_execution_identity"),
+    ):
+        result = engine.handle_broker_callback(
+            {
+                "event_type": "execDetails",
+                "order_id": "STOP-1",
+                "shares": 1,
+                "price": 9.5,
+                "time": "2026-04-15T10:00:02+00:00",
+                **identity,
+            }
+        )
+        assert result["handled"] is False
+        assert result["error"] == expected
+        assert trade.to_dict() == original
+
+
 def test_final_exit_after_partial_closes_and_removes_active_position() -> None:
     provider = _ProviderStub()
     engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=provider)

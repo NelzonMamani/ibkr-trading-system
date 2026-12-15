@@ -117,6 +117,10 @@ class ManagedTradeLifecycle:
     selected_exit_pending: dict | None = None
     selected_stop_units: bool = False
     stop_legs: list[ProtectionOrderMeta] = field(default_factory=list)
+    # IBKR may replay execDetails callbacks. Keep the immutable execution facts
+    # with the trade so an exact replay is idempotent and a reused identity with
+    # different facts fails closed before position or P&L mutation.
+    applied_exit_executions: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -1618,6 +1622,73 @@ class PostFillLifecycleEngine:
             )
         return list(execute_intents_fn(intents=intents))
 
+    @staticmethod
+    def _exit_execution_id(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+        identity_container_present = any(
+            key in payload for key in ("exec_id", "execId", "execution_id", "execution")
+        )
+        supplied = [payload[key] for key in ("exec_id", "execId", "execution_id") if key in payload]
+        execution = payload.get("execution")
+        if isinstance(execution, dict):
+            supplied.extend(execution[key] for key in ("exec_id", "execId", "execution_id") if key in execution)
+        elif execution is not None:
+            supplied.extend(
+                value for key in ("exec_id", "execId", "execution_id")
+                if (value := getattr(execution, key, None)) is not None
+            )
+        if not supplied and not identity_container_present:
+            # Retain compatibility for existing synthetic component callbacks.
+            # Native IBKR execDetails should always supply an execution identity.
+            return None, None
+        if not supplied:
+            return None, "invalid_execution_identity"
+        if any(type(value) is not str or not value.strip() for value in supplied):
+            return None, "invalid_execution_identity"
+        identities = {value.strip() for value in supplied}
+        if len(identities) != 1:
+            return None, "conflicting_execution_identity"
+        return identities.pop(), None
+
+    @staticmethod
+    def _exit_execution_quantity(payload: dict[str, Any]) -> int | None:
+        supplied = [payload[key] for key in ("shares", "filled", "qty") if key in payload]
+        if not supplied or any(isinstance(value, bool) for value in supplied):
+            return None
+        try:
+            numeric = [float(value) for value in supplied]
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if (any(not math.isfinite(value) or value <= 0 or not value.is_integer() for value in numeric)
+                or len(set(numeric)) != 1):
+            return None
+        return int(numeric[0])
+
+    def _exit_execution_disposition(
+        self,
+        *,
+        trade: ManagedTradeLifecycle,
+        execution_id: str | None,
+        facts: dict[str, Any],
+    ) -> str:
+        if execution_id is None:
+            return "NEW_UNIDENTIFIED"
+        for owner in self._trades.values():
+            prior = owner.applied_exit_executions.get(execution_id)
+            if prior is None:
+                continue
+            return "DUPLICATE" if owner.trade_id == trade.trade_id and prior == facts else "CONFLICT"
+        return "NEW"
+
+    @staticmethod
+    def _remember_exit_execution(
+        trade: ManagedTradeLifecycle,
+        *,
+        execution_id: str | None,
+        facts: dict[str, Any],
+    ) -> None:
+        if execution_id is not None:
+            trade.applied_exit_executions[execution_id] = dict(facts)
+
     def handle_broker_callback(self, payload: dict[str, Any]) -> dict[str, Any]:
         event_type = str(payload.get("event_type", "") or "").lower()
         if event_type not in {"execdetails", "orderstatus"}:
@@ -1637,8 +1708,35 @@ class PostFillLifecycleEngine:
                     print(f"[IBKR][EXEC_DETAILS] trade_id={trade.trade_id} symbol={trade.symbol} exit_leg=STOP")
                     fill_price = self._extract_fill_price(payload)
                     fill_time = self._extract_fill_time(payload)
-                    if fill_price is None or fill_time is None:
+                    fill_qty = self._exit_execution_quantity(payload)
+                    execution_id, identity_error = self._exit_execution_id(payload)
+                    if identity_error:
+                        return {"handled": False, "trade_id": trade.trade_id, "error": identity_error}
+                    if fill_price is None or fill_time is None or fill_qty is None:
                         return {"handled": False, "trade_id": trade.trade_id, "error": "missing_fill_truth"}
+                    execution_facts = {
+                        "trade_id": trade.trade_id,
+                        "order_id": order_id,
+                        "leg": "STOP",
+                        "quantity": fill_qty,
+                        "price": fill_price,
+                        "time": fill_time,
+                    }
+                    disposition = self._exit_execution_disposition(
+                        trade=trade, execution_id=execution_id, facts=execution_facts)
+                    if disposition == "DUPLICATE":
+                        return {
+                            "handled": True,
+                            "trade_id": trade.trade_id,
+                            "exit_reason": "STOP_FILLED",
+                            "duplicate_execution": True,
+                        }
+                    if disposition == "CONFLICT":
+                        return {
+                            "handled": False,
+                            "trade_id": trade.trade_id,
+                            "error": "conflicting_execution_identity",
+                        }
                     self._record_stop_event(
                         trade,
                         StopAuditEventType.STOP_TRIGGERED,
@@ -1652,12 +1750,14 @@ class PostFillLifecycleEngine:
                         trade_id=trade.trade_id,
                         fill_price=fill_price,
                         fill_time=fill_time,
-                        actual_qty=int(payload.get("shares") or payload.get("filled") or payload.get("qty") or 0),
+                        actual_qty=fill_qty,
                         exit_order_id=order_id,
                         reason="stop_fill_broker",
                     )
                     if not exit_result.get("success"):
                         return {"handled": False, "trade_id": trade.trade_id, **exit_result}
+                    self._remember_exit_execution(
+                        trade, execution_id=execution_id, facts=execution_facts)
                     if target:
                         if trade.state == PositionLifecycleState.EXITED:
                             target.status = "CANCEL_PENDING"
@@ -1717,18 +1817,47 @@ class PostFillLifecycleEngine:
                     print(f"[IBKR][EXEC_DETAILS] trade_id={trade.trade_id} symbol={trade.symbol} exit_leg=TARGET")
                     fill_price = self._extract_fill_price(payload)
                     fill_time = self._extract_fill_time(payload)
-                    if fill_price is None or fill_time is None:
+                    fill_qty = self._exit_execution_quantity(payload)
+                    execution_id, identity_error = self._exit_execution_id(payload)
+                    if identity_error:
+                        return {"handled": False, "trade_id": trade.trade_id, "error": identity_error}
+                    if fill_price is None or fill_time is None or fill_qty is None:
                         return {"handled": False, "trade_id": trade.trade_id, "error": "missing_fill_truth"}
+                    execution_facts = {
+                        "trade_id": trade.trade_id,
+                        "order_id": order_id,
+                        "leg": "TARGET",
+                        "quantity": fill_qty,
+                        "price": fill_price,
+                        "time": fill_time,
+                    }
+                    disposition = self._exit_execution_disposition(
+                        trade=trade, execution_id=execution_id, facts=execution_facts)
+                    if disposition == "DUPLICATE":
+                        return {
+                            "handled": True,
+                            "trade_id": trade.trade_id,
+                            "exit_reason": "TARGET_FILLED",
+                            "duplicate_execution": True,
+                        }
+                    if disposition == "CONFLICT":
+                        return {
+                            "handled": False,
+                            "trade_id": trade.trade_id,
+                            "error": "conflicting_execution_identity",
+                        }
                     exit_result = self.record_exit_fill(
                         trade_id=trade.trade_id,
                         fill_price=fill_price,
                         fill_time=fill_time,
-                        actual_qty=int(payload.get("shares") or payload.get("filled") or payload.get("qty") or 0),
+                        actual_qty=fill_qty,
                         exit_order_id=order_id,
                         reason="target_fill_broker",
                     )
                     if not exit_result.get("success"):
                         return {"handled": False, "trade_id": trade.trade_id, **exit_result}
+                    self._remember_exit_execution(
+                        trade, execution_id=execution_id, facts=execution_facts)
                     if stop:
                         if trade.state == PositionLifecycleState.EXITED:
                             stop.status = "CANCEL_PENDING"
