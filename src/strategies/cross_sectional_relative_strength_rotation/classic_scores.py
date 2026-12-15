@@ -18,7 +18,10 @@ CLASSIC_METHODS = frozenset(_RETURN_WINDOWS) | {
 
 
 def _number(value):
-    return type(value) in (float, int) and isfinite(value)
+    try:
+        return type(value) in (float, int) and isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _window(prices, start, skip):
