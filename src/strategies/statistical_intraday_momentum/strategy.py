@@ -144,14 +144,30 @@ class StatisticalIntradayMomentum(BaseStrategy):
         # A symbol-keyed snapshot cannot disambiguate competing scanner rows.
         # Count before evaluation so input order never selects the quote owner.
         counts = Counter(symbol.strip().upper() for symbol in watchlist_symbols)
+        # A contract also has to identify one symbol across the whole scan.
+        # Leave missing or malformed IDs to per-row policy. In particular,
+        # True and 1.0 must not participate in the count for contract 1.
+        candidates = []
+        contract_counts = Counter()
         for symbol, entry in symbol_rows:
+            candidate = self._candidate_to_object(entry)
+            con_id = getattr(candidate, "con_id", None)
+            if type(con_id) is int and con_id > 0:
+                contract_counts[con_id] += 1
+            else:
+                con_id = None
+            candidates.append((symbol, candidate, con_id))
+        for symbol, candidate, con_id in candidates:
             considered += 1
             if counts[symbol.strip().upper()] > 1:
                 skipped += 1
                 print(f"[SIMOM][EVAL] symbol={symbol} decision=SKIP reasons=['DUPLICATE_WATCHLIST_SYMBOL']")
                 continue
+            if con_id is not None and contract_counts[con_id] > 1:
+                skipped += 1
+                print(f"[SIMOM][EVAL] symbol={symbol} decision=SKIP reasons=['DUPLICATE_WATCHLIST_CONTRACT']")
+                continue
             snapshot = snapshots.get(symbol)
-            candidate = self._candidate_to_object(entry)
             intent, reasons = decide_trade_intent(
                 candidate=candidate,
                 snapshot=snapshot,
