@@ -287,6 +287,26 @@ def test_partial_final_binding_cannot_overlap_retained_stop(context):
     assert result.client_order_id is None and result.relationship_context is None
     assert generic==[] and protection["terminal"] is False
 
+@pytest.mark.parametrize("context",[
+    {"relationship_id":"r","action":"REDUCE"},
+    {"action":"REDUCE"},
+    {"management_action_id":"retained-stop","action":"REDUCE"},
+])
+def test_partial_target_binding_cannot_bypass_two_r_owner(context):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    manager,_,plan,_,_,protection=protected_one_share()
+    manager._positions["FIXTURE"].current_price=plan.milestone_price
+    engine=object.__new__(ExecutionEngine);engine.relationship_manager=manager
+    generic=[];engine._execute_trade=lambda value:generic.append(value)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:TARGET_HIT",trader_type="MANUAL",
+        relationship_context=context))
+    assert not result.attempted and result.status=="BLOCKED"
+    assert result.client_order_id is None and result.relationship_context is None
+    assert generic==[] and protection["terminal"] is False
+
 def test_persisted_final_exit_reemits_same_reason_after_restart():
     manager,store,plan,_,child_id,_=protected_one_share()
     position=manager.snapshot_positions()["FIXTURE"]

@@ -2059,7 +2059,6 @@ class ExecutionEngine:
         if not valid_binding and not exact_milestone:
             malformed_final_binding = bool(
                 management_reason in RELATIONSHIP_ONE_SHARE_EXIT_REASONS
-                and management_reason != "TARGET_HIT"
                 and raw_context is not None
                 and (context is None
                     or any(key in context for key in (
