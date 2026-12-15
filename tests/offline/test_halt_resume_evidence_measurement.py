@@ -304,6 +304,8 @@ def test_pattern_inputs_derives_bound_measurement_and_compact_diagnostics(monkey
         inputs.halt_resume_diagnostics.complete = False
     with pytest.raises((TypeError, ValueError), match="init=False"):
         replace(inputs, halt_resume_measurement=measured)
+    with pytest.raises((TypeError, ValueError), match="init=False"):
+        replace(inputs, halt_resume_diagnostics=inputs.halt_resume_diagnostics)
 
 
 def test_valid_but_unmeasurable_receipt_retains_explicit_fail_closed_diagnostic():
