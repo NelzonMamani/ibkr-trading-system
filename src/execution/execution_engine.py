@@ -1229,6 +1229,7 @@ class ExecutionEngine:
         from src.config.config_resolver import get_ross_synthetic_relationship_base_size
         base_size = get_ross_synthetic_relationship_base_size()
         if (not selected_relationship_unit_stop_profile(asdict(request))
+                or base_size <= 1
                 or type(request.quantity) is not int or not 1 <= request.quantity <= base_size
                 or scope is None or scope[1] is not client or not client.isConnected()
                 or type(client._position_connection_epoch) is not int or type(client.client_id) is not int
@@ -2561,17 +2562,14 @@ class ExecutionEngine:
                 raise RuntimeError("SELECTED_UNIT_STOP_FAMILY_NOT_ENROLLED")
             from dataclasses import replace
             request = replace(request, selected_stop_units=True)
-        provider = getattr(self, "_provider", None)
         from src.config.config_resolver import get_ross_synthetic_relationship_base_size
-        native_relationship_entry = (
-            request.relationship_context
-            and request.relationship_context.get("action") == "ENTRY"
-            and get_ross_synthetic_relationship_base_size() > 1
-            and getattr(self, "run_mode", None) in {RunMode.PAPER, RunMode.LIVE}
-            and provider is not None
-            and provider.is_live()
-        )
-        if native_relationship_entry:
+        provider = getattr(self, "_provider", None)
+        if (getattr(self, "run_mode", None) == RunMode.PAPER
+                and provider is not None and provider.is_live()
+                and request.relationship_context
+                and request.relationship_context.get("action") in {"ENTRY", "REENTRY"}
+                and (request.relationship_context.get("action") == "ENTRY" or request.quantity == 1)
+                and get_ross_synthetic_relationship_base_size() > 1):
             from dataclasses import replace
             request = replace(request, selected_stop_units=True)
         self._prospective_decisions_by_order_id.clear()  # One execution-thread construction/handoff slot.
@@ -2720,6 +2718,44 @@ class ExecutionEngine:
             return self._blocked_execution_from_request(request)
         if self._provider is None:
             raise RuntimeError("ExecutionEngine execution provider missing for execution path.")
+        context = request.relationship_context or {}
+        from src.config.config_resolver import get_ross_synthetic_relationship_base_size
+        from src.strategies.ross_momentum.strategy_policy import BULL_FLAG_MICRO_MANAGEMENT_PROFILE
+        relationship_unit_shape = (
+            context.get("profile") == BULL_FLAG_MICRO_MANAGEMENT_PROFILE
+            and context.get("action") in {"ENTRY", "REENTRY"}
+            and request.take_profit_price is None
+            and type(request.quantity) is int and request.quantity > 0
+            and get_ross_synthetic_relationship_base_size() > 1
+        )
+        if self.run_mode == RunMode.LIVE and relationship_unit_shape:
+            reason = "RELATIONSHIP_UNIT_LIVE_SCOPE_UNAVAILABLE"
+            self._release_strategy_allocation_for_order(request, reason=reason)
+            self._release_capital_for_order(request, reason=reason)
+            return self._blocked_execution_from_request(request, rationale=reason)
+        if (self.run_mode == RunMode.PAPER and relationship_unit_shape
+                and context.get("action") == "REENTRY" and request.quantity != 1):
+            reason = "RELATIONSHIP_UNIT_REENTRY_QUANTITY_UNSUPPORTED"
+            self._release_strategy_allocation_for_order(request, reason=reason)
+            self._release_capital_for_order(request, reason=reason)
+            return self._blocked_execution_from_request(request, rationale=reason)
+        # Selected relationship-unit callbacks have a PAPER-only validator and
+        # evidence owner. A direct LIVE-shaped request must fail before durable
+        # reservation or transport until an equivalent LIVE callback contract
+        # is deliberately implemented and certified.
+        native_owned = self.run_mode == RunMode.PAPER and self._provider.is_live()
+        if (context and request.selected_stop_units and not native_owned
+                and not isinstance(self._provider, PaperExecutionProvider)):
+            reason = "RELATIONSHIP_UNIT_PROVIDER_SCOPE_UNAVAILABLE"
+            self._release_strategy_allocation_for_order(request, reason=reason)
+            self._release_capital_for_order(request, reason=reason)
+            return self._blocked_execution_from_request(request, rationale=reason)
+        if context and request.selected_stop_units and not native_owned:
+            # The in-memory PAPER provider has no broker callback/account owner
+            # to retain. Preserve its established aggregate one-share stop path
+            # instead of fabricating native unit ownership.
+            from dataclasses import replace
+            request = replace(request, selected_stop_units=False)
         if self.run_mode == RunMode.LIVE and str(request.strategy_name or "").upper() == "LIVE_EXECUTION_PROBE" and str(request.direction).upper() == "LONG":
             print(f"[PROBE][BUY] symbol={request.symbol} qty={request.quantity}")
             self._require_exit_stage.add(request.client_order_id)
@@ -2761,7 +2797,6 @@ class ExecutionEngine:
         print(
             f"[ORDER_ROUTE_ATTEMPT] symbol={request.symbol} qty={request.quantity} type={request.order_type}"
         )
-        context = request.relationship_context or {}
         if context and context.get("action") in {"ENTRY", "REENTRY", "ADD"}:
             manager = getattr(self, "relationship_manager", None)
             if manager is None or not manager.register_relationship_order(
@@ -2789,7 +2824,6 @@ class ExecutionEngine:
             decision_id = decisions.get(request.client_order_id)
             if owned.get("owner_effect_version") == 1:
                 decision_id = owned.get("decision_id")
-            native_owned = self.run_mode in {RunMode.PAPER, RunMode.LIVE} and self._provider.is_live()
             if native_owned:
                 if not decision_id:
                     raise RuntimeError("OWNER_EFFECT_DECISION_ID_UNAVAILABLE")
@@ -2810,7 +2844,7 @@ class ExecutionEngine:
             manager._save_relationship_state()
             if native_owned:
                 self._storage_engine.validate_owner_effect_storage()
-            if request.selected_stop_units:
+            if request.selected_stop_units and native_owned:
                 self._retain_relationship_unit_request(request, plan)
             decisions.pop(request.client_order_id, None)
         standalone = None
@@ -4165,9 +4199,27 @@ class ExecutionEngine:
         selected_plan = self._selected_order_plan(order_id)
         if selected_plan is not None:
             original = selected_plan.orders[selected_plan.initial_order_id]
-            expected_action = "ENTRY" if order_id == selected_plan.initial_order_id else "EXIT"
+            if order_id == selected_plan.initial_order_id:
+                from src.strategies.ross_momentum.strategy_policy import (
+                    RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
+                    selected_relationship_unit_stop_profile,
+                )
+                relationship = request.get("relationship_context")
+                relationship_action = relationship.get("action") if isinstance(relationship, dict) else None
+                action_valid = (
+                    order.get("action") == relationship_action == "ENTRY"
+                ) or (
+                    order.get("action") == "REENTRY"
+                    and relationship_action == "REENTRY"
+                    and type(order.get("requested")) is int
+                    and order["requested"] == 1
+                    and selected_relationship_unit_stop_profile(request)
+                        == RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE
+                )
+            else:
+                action_valid = order.get("action") == "EXIT"
             if (type(order.get("owner_effect_version")) is not int or order["owner_effect_version"] != 1
-                    or order.get("action") != expected_action
+                    or not action_valid
                     or type(order.get("requested")) is not int or order["requested"] <= 0
                     or type(request.get("quantity")) is not int or request["quantity"] != order["requested"]):
                 raise RuntimeError("RELATIONSHIP_UNIT_OWNER_CONTRACT_INVALID")

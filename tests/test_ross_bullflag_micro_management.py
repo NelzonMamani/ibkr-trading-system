@@ -163,6 +163,7 @@ def test_real_registry_child_trigger_to_production_intent(monkeypatch, tmp_path)
         assert result.filled_quantity==1, (result.status,result.rationale)
         CoreOrchestrator._apply_execution_results_to_trade_management(SimpleNamespace(trade_management_engine=manager),[result])
         plan=manager._relationship_plans[intent.relationship_context["relationship_id"]]
+        assert plan.orders[plan.initial_order_id]["request"]["selected_stop_units"] is False
         sim_harness=SimpleNamespace(run_mode=__import__('src.config.runtime_config',fromlist=['RunMode']).RunMode.SIM,
             trade_management_engine=manager,trade_registry=engine.trade_registry,execution_engine=engine)
         CoreOrchestrator._resolve_position_truth_cycle(sim_harness,as_of=end)
@@ -845,8 +846,8 @@ def test_flat_terminal_relationship_refreshes_once_until_reconciled():
     ("PAPER",False,"REENTRY",8,False),
     ("PAPER",True,"ENTRY",8,True),
     ("PAPER",True,"ENTRY",1,False),
-    ("PAPER",True,"REENTRY",8,False),
-    ("LIVE",True,"ENTRY",8,True),
+    ("PAPER",True,"REENTRY",8,True),
+    ("LIVE",True,"ENTRY",8,False),
     ("READ_ONLY",True,"ENTRY",8,False),
 ])
 def test_relationship_selected_stop_units_require_native_initial_entry(monkeypatch,mode,provider_live,action,base_size,selected):
@@ -878,7 +879,7 @@ def test_relationship_selected_stop_units_require_native_initial_entry(monkeypat
     finally: set_config_overrides(None)
 
 
-@pytest.mark.parametrize("quantity,base_size,accepted",[(1,8,True),(8,8,True),(9,8,False),(2,1,False)])
+@pytest.mark.parametrize("quantity,base_size,accepted",[(1,8,True),(8,8,True),(9,8,False),(2,1,False),(1,1,False)])
 def test_relationship_unit_retention_enforces_configured_quantity_cap(monkeypatch,quantity,base_size,accepted):
     from datetime import datetime,timezone
     from types import SimpleNamespace
@@ -913,6 +914,85 @@ def test_relationship_unit_retention_enforces_configured_quantity_cap(monkeypatc
                 engine._retain_relationship_unit_request(request,plan)
             assert "unit_initial_protection_profile" not in original and saved==[]
     finally: set_config_overrides(None)
+
+
+def test_native_one_share_management_veto_requires_exact_retained_owner():
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from src.strategies.ross_momentum.strategy_policy import (
+        RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
+        native_multi_relationship_initial,
+    )
+    request={"quantity":1,"selected_stop_units":True,"take_profit_price":None,
+        "relationship_context":{"profile":"BULL_FLAG_MICRO_2R_V1","action":"REENTRY"}}
+    retained={"owner_effect_version":1,"requested":1,"action":"REENTRY",
+        "unit_initial_protection_profile":RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
+        "unit_connection_epoch":2,"unit_client_id":999,"request":request}
+    plan=SimpleNamespace(initial_order_id="entry",orders={"entry":retained})
+    assert not native_multi_relationship_initial(plan)
+    corruptions=(
+        lambda row: row.pop("unit_initial_protection_profile"),
+        lambda row: row["request"].update(selected_stop_units=False),
+        lambda row: row["request"].update(quantity=2),
+        lambda row: row.update(requested=True),
+        lambda row: row.update(action="ENTRY"),
+        lambda row: row.update(unit_connection_epoch=True),
+        lambda row: row.pop("unit_client_id"),
+    )
+    for corrupt in corruptions:
+        row=deepcopy(retained);corrupt(row)
+        assert native_multi_relationship_initial(
+            SimpleNamespace(initial_order_id="entry",orders={"entry":row}))
+    plain=deepcopy(retained)
+    for key in ("unit_initial_protection_profile","unit_connection_epoch","unit_client_id"):
+        plain.pop(key)
+    plain["request"]["selected_stop_units"]=False
+    assert not native_multi_relationship_initial(
+        SimpleNamespace(initial_order_id="entry",orders={"entry":plain}))
+
+
+@pytest.mark.parametrize("mode,provider_live,selected,quantity,reason",[
+    ("PAPER",False,True,1,"RELATIONSHIP_UNIT_PROVIDER_SCOPE_UNAVAILABLE"),
+    ("PAPER",True,False,2,"RELATIONSHIP_UNIT_REENTRY_QUANTITY_UNSUPPORTED"),
+    ("LIVE",True,False,1,"RELATIONSHIP_UNIT_LIVE_SCOPE_UNAVAILABLE"),
+])
+def test_unsupported_relationship_unit_provider_refuses_before_reservation(
+        mode,provider_live,selected,quantity,reason):
+    from src.brokers.base_broker import BrokerOrderRequest
+    from src.config.config_resolver import set_config_overrides
+    from src.config.runtime_config import RunMode
+    from src.execution.execution_engine import ExecutionEngine
+
+    class FixedPrice:
+        def price_for(self, *args): return 10.0
+        def get_price(self, *args): return 10.0
+
+    class Provider:
+        @staticmethod
+        def is_live(): return provider_live
+        @staticmethod
+        def submit_order(*args, **kwargs):
+            pytest.fail("unsupported relationship reached dispatch")
+
+    set_config_overrides({"RUN_MODE":"PAPER","RUN_MODE_EFFECTIVE":"PAPER",
+        "EXECUTION_ENABLED":True,"EXECUTION_ENABLED_EFFECTIVE":True,
+        "IBKR_READONLY_ENABLED":False,"RISK_PROFILE":"SMALL",
+        "ROSS_SYNTHETIC_RELATIONSHIP_BASE_SIZE":8})
+    try:
+        engine=ExecutionEngine(price_feed=FixedPrice())
+        engine.run_mode=RunMode(mode);engine._provider=Provider()
+        storage=MemoryStorage();manager=TradeManagementEngine(persistence_adapter=storage)
+        engine.relationship_manager=manager
+        request=BrokerOrderRequest(client_order_id="unsupported-one-share",symbol="FIXTURE",
+            direction="LONG",quantity=quantity,order_type="MKT",trader_type="MOMENTUM",
+            strategy_name="RossMomentumStrategyV1",stop_loss_price=9.,selected_stop_units=selected,
+            relationship_context={"profile":"BULL_FLAG_MICRO_2R_V1","relationship_id":"r-new",
+                "action":"REENTRY","parent_id":"p","child_id":"c-new","security_id":"conId:123"})
+        result=engine._route_order(request)
+        assert not result.attempted and result.status=="BLOCKED" and result.rationale==reason
+        assert manager._relationship_plans=={} and storage.rows=={}
+    finally:
+        set_config_overrides(None)
 
 
 def test_definitive_predispatch_block_releases_only_unsubmitted_milestone():

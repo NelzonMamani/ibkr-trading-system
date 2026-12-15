@@ -147,7 +147,7 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
         return {"status":"Cancelled","broker_order_id":kwargs["broker_order_id"]}
     def external_open_orders(**kwargs):
         if kwargs:
-            assert relationship_sizing_case and kwargs.get('require_complete') is True
+            assert native_provider and kwargs.get('require_complete') is True
             assert kwargs.get('expected_client') is providers[0].broker.connection_manager.existing_client
         if late_case=="management_snapshot_failure" and management_fault_active[0]:
             raise OSError("synthetic order snapshot unavailable")
@@ -167,7 +167,7 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
         if relationship_sizing_case:
             from copy import deepcopy
             native_id=72+len(protection_requests)
-            native=NS(orderType='STP',parentId=71,orderRef='PROTECT|'+kwargs['trade_id'],action='SELL',
+            native=NS(orderType='STP',parentId=int(kwargs['parent_order_id']),orderRef='PROTECT|'+kwargs['trade_id'],action='SELL',
                 totalQuantity=1,auxPrice=10.81,account='')
             kwargs['before_submit'](native_id,NS(symbol='JPM',conId=123),native)
             assert native.account==account
@@ -392,7 +392,7 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
                 "pending":"PendingSubmit","missing_id":"Submitted"}[transport] if not (reducing and late_case=="management_pending") else "PendingSubmit",
             rationale="synthetic transport response",direction=request.direction,quantity=request.quantity,
             requested_quantity=request.quantity,filled_quantity=0,remaining_quantity=request.quantity,
-            client_order_id=request.client_order_id,ibkr_order_id=None if transport in {"rejected","missing_id","result_trace_error"} or (reducing and interleaving and interleaving.startswith("identity_")) else (73 if reducing else 71),
+            client_order_id=request.client_order_id,ibkr_order_id=None if transport in {"rejected","missing_id","result_trace_error"} or (reducing and interleaving and interleaving.startswith("identity_")) else (73 if reducing else (74 if relationship_variant=='one_share_flat_reconcile' and len(sent)>1 else 71)),
             acknowledged_at=h.life.clock.current.isoformat() if transport in {"submitted","pending"} else None)
         if native_provider and result.ibkr_order_id and result.status.upper() not in {"REJECTED","FAILED"}:
             working_orders.append(NS(orderId=result.ibkr_order_id,contract=NS(symbol=request.symbol,**({"conId":123} if relationship_sizing_case else {})),
@@ -744,6 +744,97 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
                     assert reconciliations[-1][0]['positions']=={}
                     assert reconciliations[-1][0]['open_orders']==[]
                     assert reconciliations[-1][1][plan.relationship_id]
+                    from src.strategies.ross_momentum.strategy_policy import (
+                        native_multi_relationship_action_veto,
+                        native_multi_relationship_initial,
+                    )
+                    assert not native_multi_relationship_initial(plan)
+                    from copy import deepcopy
+                    fresh_context=deepcopy(raw_now[0].relationship_context)
+                    fresh_context.pop('relationship_id');fresh_context.pop('action')
+                    fresh_context['child_id']+=':fresh-one-share'
+                    fresh=deepcopy(raw_now[0]);fresh.quantity=1
+                    fresh.decision_id=str(fresh.decision_id)+':fresh-one-share'
+                    from quote_fixtures import current_broker_quote
+                    fresh.quote_evidence={'selection':current_broker_quote(),'snapshot':None}
+                    assert h.manager.prepare_relationship_intent(fresh,fresh_context)
+                    assert fresh.relationship_context['action']=='REENTRY'
+                    assert not native_multi_relationship_action_veto(
+                        h.manager, fresh.relationship_context)
+                    denied=risk(h.core.risk_engine,fresh)
+                    assert not denied.allowed and denied.execution_blocked
+                    assert denied.reason_code=='ROSS_BLOCK_COOLDOWN_ACTIVE'
+                    # Isolated post-cooldown contract probe only. Focus did not
+                    # naturally reselect this child, so this is not natural
+                    # READ_ONLY/PAPER re-entry evidence.
+                    overlay=h.core.risk_engine.ross_overlay
+                    fresh.tick=overlay._last_attempt_tick['JPM']+overlay.cooldown_ticks
+                    approved=risk(h.core.risk_engine,fresh)
+                    assert approved.allowed and approved.max_position_size==1
+                    engine.price_feed=NS(price_for=lambda *args:10.91,
+                        get_price=lambda *args:10.91)
+                    submitted=engine._execute_trade(approved)
+                    assert submitted.attempted and submitted.status=='Submitted'
+                    reentry_plan=h.manager._relationship_plans[
+                        fresh.relationship_context['relationship_id']]
+                    reentry_order=reentry_plan.orders[reentry_plan.initial_order_id]
+                    assert reentry_order['request']['selected_stop_units'] is True
+                    assert reentry_order['unit_initial_protection_profile']==(
+                        'RELATIONSHIP_UNIT_INITIAL_PROTECTION_V1')
+                    assert len(sent)==2
+                    assert submitted.ibkr_order_id==74
+                    # The callback owner admits only the exact persisted
+                    # quantity-one REENTRY root. All nearby malformed shapes
+                    # remain fail-closed, and children stay EXIT-only.
+                    from copy import deepcopy
+                    retained_reentry=deepcopy(reentry_order)
+                    corruptions=(
+                        lambda row: row.update(action='ADD'),
+                        lambda row: row.update(requested=2),
+                        lambda row: row.update(requested=True),
+                        lambda row: row['request'].update(quantity=1.0),
+                        lambda row: row['request']['relationship_context'].update(profile='UNKNOWN'),
+                    )
+                    for corrupt in corruptions:
+                        reentry_order.clear();reentry_order.update(deepcopy(retained_reentry))
+                        corrupt(reentry_order)
+                        with pytest.raises(RuntimeError,match='RELATIONSHIP_UNIT_OWNER_CONTRACT_INVALID'):
+                            engine._validate_native_binding(reentry_plan.initial_order_id,
+                                reentry_order,{})
+                    reentry_order.clear();reentry_order.update(retained_reentry)
+                    prior_child=plan.orders[first_stop.leg_id]
+                    retained_child=deepcopy(prior_child)
+                    prior_child['action']='REENTRY'
+                    with pytest.raises(RuntimeError,match='RELATIONSHIP_UNIT_OWNER_CONTRACT_INVALID'):
+                        engine._validate_native_binding(first_stop.leg_id,prior_child,{})
+                    prior_child.clear();prior_child.update(retained_child)
+                    deliver_native_execution(h,native_id=74,
+                        execution_id='one-share-reentry',side='BOT',quantity=1,
+                        cumulative=1,price=10.91,average=10.91,
+                        timestamp=h.life.clock.current,account=account)
+                    cached_facts[74]=dict(
+                        status='Filled',filled=1,remaining=0,avgFillPrice=10.91)
+                    relationship_owned[0]=1
+                    h.life.clock.current+=timedelta(seconds=1)
+                    assert h.core.run_once();capsys.readouterr()
+                    reentry_life=engine.post_fill_lifecycle.get_trade(
+                        reentry_plan.initial_order_id)
+                    assert reentry_plan.entry_quantity==reentry_life.filled_qty==1
+                    assert reentry_plan.entry_terminal
+                    assert reentry_life.selected_stop_units
+                    assert len(reentry_life.stop_legs)==1
+                    assert reentry_life.stop_legs[0].quantity==1
+                    assert reentry_life.stop_legs[0].broker_order_id=='73'
+                    assert engine.post_fill_lifecycle.assess_trade_stop_protection(
+                        reentry_life.trade_id)['protected']
+                    assert len(protection_requests)==2
+                    assert protective_orders[-1].order.parentId==74
+                    stable=(len(sent),len(protection_requests),
+                        reentry_life.filled_qty,len(reentry_life.stop_legs))
+                    h.life.clock.current+=timedelta(seconds=1)
+                    assert h.core.run_once();capsys.readouterr()
+                    assert stable==(len(sent),len(protection_requests),
+                        reentry_life.filled_qty,len(reentry_life.stop_legs))
                     assert no_external_activity==[] and mutations()=={'place':0,'modify':0,'cancel':0}
                     return
                 if relationship_profit_case:

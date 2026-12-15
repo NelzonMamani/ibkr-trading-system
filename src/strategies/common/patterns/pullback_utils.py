@@ -22,8 +22,11 @@ def qualified_pullback_rvol(rvol, spread, *, minimum_rvol: float, maximum_spread
 
 def has_contiguous_candle_history(candles, bar_seconds: int) -> bool:
     """Check adjacent timestamps in an already validated source window."""
+    def timestamp(candle):
+        return candle.get("timestamp") if isinstance(candle, dict) else candle.timestamp
+
     step = timedelta(seconds=bar_seconds)
-    return all(current.timestamp - previous.timestamp == step
+    return all(timestamp(current) - timestamp(previous) == step
                for previous, current in zip(candles, candles[1:]))
 
 
