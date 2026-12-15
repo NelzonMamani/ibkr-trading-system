@@ -2939,8 +2939,11 @@ class IbkrClient(EWrapper, EClient):
                 self._register_request(req_id, "CONTRACT_DETAILS", contract)
                 if self._stop_event.is_set():
                     raise RuntimeError("Contract resolution stopped during disconnect.")
-
-            self.reqContractDetails(req_id, contract)
+                # Registration and lock contention consume the caller's
+                # acquisition budget.  Recheck cooperative cancellation at the
+                # final boundary and keep dispatch serialized with disconnect.
+                checkpoint()
+                self.reqContractDetails(req_id, contract)
 
             if not wait_event(event, self.snapshot_timeout_seconds):
                 raise RuntimeError(f"Contract resolution failed for symbol={symbol} (timeout).")

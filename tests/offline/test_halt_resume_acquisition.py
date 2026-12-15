@@ -680,6 +680,31 @@ def test_halt_qualification_selects_exact_second_row_and_retires_success(
     assert_qualification_clean(client, req_id)
 
 
+def test_halt_qualification_stop_armed_during_registration_prevents_sdk_dispatch(
+    client, monkeypatch,
+):
+    restore_native_halt_qualification(client, monkeypatch)
+    selected = contract()
+    stopped = [False]
+    sent = []
+    register = client._register_request
+
+    def register_then_stop(*args, **kwargs):
+        result = register(*args, **kwargs)
+        stopped[0] = True
+        return result
+
+    monkeypatch.setattr(client, "_register_request", register_then_stop)
+    monkeypatch.setattr(EClient, "reqContractDetails", lambda *_args: sent.append(True))
+    with pytest.raises(AcquisitionCancelled), acquisition_scope(lambda: stopped[0]):
+        client._qualify_halt_resume_contract(
+            selected, CandidateIdentity.from_contract(selected),
+        )
+
+    assert sent == []
+    assert_qualification_clean(client, client._req_id)
+
+
 @pytest.mark.parametrize("rows", ["RIVAL_ONLY", "DUPLICATE_EXACT", "STRING_EXACT"])
 def test_halt_qualification_rejects_missing_or_ambiguous_exact_identity(
     client, monkeypatch, rows,
