@@ -85,6 +85,7 @@ def pattern_inputs(bound):
         indicators=IndicatorSet(),
         liquidity_context=LiquidityContext(spread=None),
         halt_resume_receipt=bound,
+        observed_at_utc=COMPLETED,
         candidate_identity=IDENTITY,
     )
 
@@ -259,7 +260,7 @@ def test_pair_rejects_empty_completed_receipt():
 
 def test_builder_requires_now_and_rejects_future_completion():
     bound = evidence()
-    for now in (None, COMPLETED - timedelta(microseconds=1)):
+    for now in (None, COMPLETED.replace(tzinfo=None), COMPLETED - timedelta(microseconds=1)):
         with pytest.raises(ValueError, match="exceeds builder observation time"):
             build_authoritative_pattern_inputs(
                 symbol="TEST", session_label="RTH_OPEN", timeframe_candles={},
@@ -318,3 +319,19 @@ def test_builder_rejects_candidate_identity_for_different_symbol_without_receipt
 def test_direct_pattern_inputs_rejects_candidate_identity_for_different_symbol():
     with pytest.raises(ValueError, match="candidate identity conflicts with pattern symbol"):
         replace(pattern_inputs(None), symbol="OTHER")
+
+
+@pytest.mark.parametrize("clock", [
+    None, COMPLETED.replace(tzinfo=None), COMPLETED - timedelta(microseconds=1), True,
+])
+def test_direct_input_cannot_precede_receipt_or_omit_aware_clock(clock):
+    initial = pattern_inputs(None)
+    with pytest.raises(ValueError, match="observation time"):
+        replace(initial, halt_resume_receipt=evidence(), observed_at_utc=clock)
+
+
+def test_direct_input_accepts_equivalent_instant_and_rechecks_clock_on_replace():
+    clock = COMPLETED.astimezone(timezone(timedelta(hours=-5)))
+    bound = replace(pattern_inputs(None), halt_resume_receipt=evidence(), observed_at_utc=clock)
+    with pytest.raises(ValueError, match="observation time"):
+        replace(bound, observed_at_utc=clock - timedelta(microseconds=1))
