@@ -300,7 +300,7 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
                 kwargs["market_state"] = dict(kwargs["market_state"], large_upper_wick=False,
                     stall_near_hod=False, failed_new_high=False, red_volume_ratio=0.0)
             return evaluate(**kwargs)
-        monkeypatch.setattr(h.manager._exit_intelligence, "evaluate", observed_exit)
+        monkeypatch.setattr(h.manager._exit_intelligence,"evaluate",observed_exit)
     # Restore/count real admission owners instead of the inherited fixture's
     # execute/reserve tripwires. Only external dispatch remains forbidden.
     from src.execution.execution_engine import ExecutionEngine
@@ -871,15 +871,16 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
                     if relationship_profit_fault=='one_share':
                         from src.strategies.ross_momentum.strategy_policy import (
                             RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE)
+                        from src.strategies.ross_momentum.strategy_policy import (
+                            RELATIONSHIP_ONE_SHARE_FINAL_PROFILE)
                         assert len(sent)==1  # Same native stop ID; never a second SELL.
-                        from src.strategies.ross_momentum.strategy_policy import RELATIONSHIP_ONE_SHARE_FINAL_PROFILE
                         action=h.failure_owner['pmh_failure_exit' if final_case else 'unit_profit_exit']
                         assert action['profile']==(RELATIONSHIP_ONE_SHARE_FINAL_PROFILE if final_case
                                                    else RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE)
                         bound_id=plan.final_exit_order_id if final_case else plan.milestone_order_id
                         assert action['leg_ids']==[bound_id]
                         if final_case:
-                            assert plan.final_exit_reason == ("MOMENTUM_WEAKNESS" if weakness_case else "TIME_STOP")
+                            assert plan.final_exit_reason==("MOMENTUM_WEAKNESS" if weakness_case else "TIME_STOP")
                             assert plan.milestone_order_id is None
                         assert len(h.unit_writes)==len(h.unit_wires)==1
                         protection=plan.orders[bound_id]
@@ -893,7 +894,8 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
                         assert stable==(len(sent),len(h.unit_writes),len(h.unit_wires))
                         fill_unit_ids(h,life,capsys,[int(protection['broker_order_id'])],
                             price=plan.milestone_price)
-                        assert plan.milestone_filled==int(not final_case) and plan.milestone_consumed is (not final_case)
+                        assert plan.milestone_filled==int(not final_case)
+                        assert plan.milestone_consumed is (not final_case)
                         assert life.filled_qty==0 and life.exited_qty==1
                         assert not h.manager.snapshot_positions() and not h.core.trade_registry.snapshot()
                         # The offline audited SDK seam records an IB modification

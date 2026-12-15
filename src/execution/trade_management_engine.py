@@ -597,7 +597,8 @@ class TradeManagementEngine:
     def _relationship_milestone(self, position: PositionState) -> TradeIntent | None:
         plan = self._relationship_plans[position.relationship_id]
         if (not plan.reconciled or plan.paused or plan.pending_stop_resize or plan.pending_stop_cancel
-                or plan.milestone_price is None or plan.milestone_consumed or plan.final_exit_order_id):
+                or plan.milestone_price is None or plan.milestone_consumed
+                or plan.final_exit_order_id):
             return None
         # A retained native one-share stop is working protection, not an
         # outstanding management action. The pre-existing one-share 2R path
@@ -1044,6 +1045,29 @@ class TradeManagementEngine:
                 )
 
     def _evaluate_exit_rules(self, position: PositionState, state: dict) -> TradeIntent | None:
+        if position.relationship_id:
+            plan = self._relationship_plans.get(position.relationship_id)
+            final_order_id = getattr(plan, "final_exit_order_id", None)
+            if final_order_id:
+                reason = getattr(plan, "final_exit_reason", None)
+                child = plan.orders.get(final_order_id) if isinstance(getattr(plan, "orders", None), dict) else None
+                from src.strategies.ross_momentum.strategy_policy import (
+                    RELATIONSHIP_ONE_SHARE_EXIT_REASONS,
+                )
+                if (
+                    reason in RELATIONSHIP_ONE_SHARE_EXIT_REASONS
+                    and reason != "TARGET_HIT"
+                    and isinstance(child, dict)
+                    and self._one_share_unit_protection(plan, child)
+                ):
+                    return self._emit_exit_intent(
+                        position,
+                        qty=1,
+                        rationale=reason,
+                        exit_type=self._exit_type_from_reason(reason),
+                        stage="FINAL",
+                    )
+                return None
         if not self._exit_intelligence_enabled:
             print(f"[EXIT][SKIP] symbol={position.symbol} action=DISABLED reason=EXIT_INTELLIGENCE_DISABLED")
             return None
@@ -1186,34 +1210,39 @@ class TradeManagementEngine:
         context = None
         action_id = None
         if position.relationship_id:
+            from src.strategies.ross_momentum.strategy_policy import (
+                RELATIONSHIP_ONE_SHARE_EXIT_REASONS,
+            )
             plan = self._relationship_plans[position.relationship_id]
-            pending = [order for order in plan.orders.values()
+            pending = [(order_id, order) for order_id, order in plan.orders.items()
                        if not order["terminal"]]
-            if (len(pending) == 1 and stage == "FINAL" and type(qty) is int and qty == 1
-                    and type(position.quantity) is int and position.quantity == 1
-                    and isinstance(rationale, str) and rationale.strip() and rationale != "BULL_FLAG_MICRO_2R"
-                    and plan.reconciled and not plan.paused and not plan.pending_stop_resize
-                    and not plan.pending_stop_cancel and plan.milestone_order_id is None
-                    and self._one_share_unit_protection(plan, pending[0])):
-                # Persist the final reason independently of the 2R milestone.
-                # A clean reservation may be re-emitted, an amendment never can.
-                key = pending[0]["request"]["client_order_id"]
-                if (plan.orders.get(key) is not pending[0]
-                        or (plan.final_exit_order_id, plan.final_exit_reason)
-                        not in ((None, None), (key, rationale))):
+            unit_protection = bool(
+                len(pending) == 1
+                and type(position.quantity) is int
+                and position.quantity == 1
+                and type(qty) is int
+                and qty == 1
+                and rationale in RELATIONSHIP_ONE_SHARE_EXIT_REASONS
+                and rationale != "TARGET_HIT"  # Frozen relationship 2R remains the profit owner.
+                and plan.milestone_price is not None
+                and self._one_share_unit_protection(plan, pending[0][1])
+            )
+            if (unit_protection and plan.reconciled and not plan.paused
+                    and not plan.pending_stop_resize and not plan.pending_stop_cancel):
+                # The exit trigger remains owned by this manager. Transport
+                # reuses the already-working protective child so a failure
+                # exit cannot overlap it with a second SELL.
+                action_id = pending[0][0]
+                if ((plan.final_exit_order_id, plan.final_exit_reason)
+                        not in ((None, None), (action_id, rationale))):
                     return None
-                plan.final_exit_order_id, plan.final_exit_reason = key, rationale
-                self._pending_exit.add(position.symbol)
-                position.exit_stage = stage
-                self._save_relationship_state()
-                return TradeIntent(symbol=position.symbol, direction="SELL", quantity=1,
-                    strategy_name=position.strategy_name, rationale=rationale,
-                    reference_order_id=position.reference_order_id, exit_type=exit_type,
-                    relationship_id=plan.relationship_id, management_action_id=key)
-            if pending:
+                plan.final_exit_order_id = action_id
+                plan.final_exit_reason = rationale
+                context = plan.relationship_id
+            elif pending:
                 # A failure exit may preempt profit-taking, but cancellation is
                 # not a fill/terminal acknowledgement. Wait for callback facts.
-                for order in pending:
+                for _, order in pending:
                     if order["action"] != "EXIT" and not order.get("cancel_requested") and order.get("broker_order_id") and self._cancel_order_callback:
                         order["cancel_requested"] = True
                         self._save_relationship_state()
@@ -1226,11 +1255,12 @@ class TradeManagementEngine:
                             order["cancel_error"] = type(exc).__name__
                             self._save_relationship_state()
                 return None
-            if not plan.reconciled or plan.pending_stop_resize:
+            if not plan.reconciled or plan.paused or plan.pending_stop_resize or plan.pending_stop_cancel:
                 return None
-            action_id = f"{plan.relationship_id}:exit:{len(plan.orders)}"
-            plan.orders[action_id] = {"action": "EXIT", "requested": qty, "filled": 0, "notional": 0.0, "terminal": False}
-            context = plan.relationship_id
+            if action_id is None:
+                action_id = f"{plan.relationship_id}:exit:{len(plan.orders)}"
+                plan.orders[action_id] = {"action": "EXIT", "requested": qty, "filled": 0, "notional": 0.0, "terminal": False}
+                context = plan.relationship_id
         self._pending_exit.add(position.symbol)
         position.exit_stage = stage
         if context:

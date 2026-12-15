@@ -25,6 +25,36 @@ def milestone(manager, price=12):
     position=manager.snapshot_positions()["FIXTURE"];position.current_price=price
     return manager._relationship_milestone(position)
 
+def protected_one_share(entry_action="ENTRY"):
+    from src.strategies.ross_momentum.strategy_policy import (
+        BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
+        RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
+    )
+    manager,store=opened(1);plan=manager._relationship_plans["r"]
+    original=plan.orders[plan.initial_order_id]
+    original.update(action=entry_action,owner_effect_version=1,decision_id="decision-1",account="DU123",mode="PAPER",
+        symbol=plan.symbol,side="LONG",unit_connection_epoch=3,unit_client_id=7,
+        unit_initial_protection_profile=RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
+        request={"client_order_id":plan.initial_order_id,"symbol":plan.symbol,"direction":"LONG",
+            "quantity":1,"take_profit_price":None,"selected_stop_units":True,
+            "setup_family_id":"BULL_FLAG","target_model":BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
+            "setup_metadata":{"occurrence":"one-share-relationship"},
+            "relationship_context":{"profile":BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
+                "relationship_id":plan.relationship_id,"action":entry_action,"parent_id":plan.parent_id,
+                "child_id":"c1","security_id":plan.security_id}})
+    plan.protection_trade_id="PROTECT-r"
+    child_id="PROTECT-r:STOP:0"
+    protection={"action":"EXIT","requested":1,"filled":0,"notional":0.,"terminal":False,
+        "status":"Submitted","broker_order_id":"72","owner_effect_version":1,
+        "decision_id":"decision-1","account":"DU123","mode":"PAPER","symbol":plan.symbol,
+        "side":"SELL","protection_parent_order_id":plan.initial_order_id,
+        "protection_trade_id":plan.protection_trade_id,"close_role":"PROTECTION",
+        "request":{"client_order_id":child_id,"symbol":plan.symbol,"direction":"SELL","quantity":1,
+            "order_type":"STP","relationship_context":{"relationship_id":plan.relationship_id,
+                "action":"EXIT","protective_stop_fill":True}}}
+    plan.orders[child_id]=protection
+    return manager,store,plan,original,child_id,protection
+
 def test_initial_partial_is_protected_but_profit_reference_waits_for_terminal_and_reconciliation():
     manager=TradeManagementEngine()
     assert manager.register_relationship_order(relationship_id="r",symbol="FIXTURE",security_id="conId:123",parent_id="p",child_id="c1",order_id="entry",quantity=4,stop=9.)
@@ -54,33 +84,7 @@ def test_once_only_two_r_whole_share_reduction(quantity,expected):
 @pytest.mark.parametrize("entry_action", ["ENTRY", "REENTRY"])
 def test_native_one_share_protection_does_not_suppress_existing_two_r_milestone(entry_action):
     from copy import deepcopy
-    from src.strategies.ross_momentum.strategy_policy import (
-        BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
-        RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
-    )
-
-    manager,store=opened(1);plan=manager._relationship_plans["r"]
-    original=plan.orders[plan.initial_order_id]
-    original.update(action=entry_action,owner_effect_version=1,decision_id="decision-1",account="DU123",mode="PAPER",
-        symbol=plan.symbol,side="LONG",unit_connection_epoch=3,unit_client_id=7,
-        unit_initial_protection_profile=RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
-        request={"client_order_id":plan.initial_order_id,"symbol":plan.symbol,"direction":"LONG",
-            "quantity":1,"take_profit_price":None,"selected_stop_units":True,
-            "setup_family_id":"BULL_FLAG","target_model":BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
-            "relationship_context":{"profile":BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
-                "relationship_id":plan.relationship_id,"action":entry_action,"parent_id":plan.parent_id,
-                "child_id":"c1","security_id":plan.security_id}})
-    plan.protection_trade_id="PROTECT-r"
-    child_id="PROTECT-r:STOP:0"
-    protection={"action":"EXIT","requested":1,"filled":0,"notional":0.,"terminal":False,
-        "status":"Submitted","broker_order_id":"72","owner_effect_version":1,
-        "decision_id":"decision-1","account":"DU123","mode":"PAPER","symbol":plan.symbol,
-        "side":"SELL","protection_parent_order_id":plan.initial_order_id,
-        "protection_trade_id":plan.protection_trade_id,"close_role":"PROTECTION",
-        "request":{"client_order_id":child_id,"symbol":plan.symbol,"direction":"SELL","quantity":1,
-            "order_type":"STP","relationship_context":{"relationship_id":plan.relationship_id,
-                "action":"EXIT","protective_stop_fill":True}}}
-    plan.orders[child_id]=protection
+    manager,store,plan,original,child_id,protection=protected_one_share(entry_action)
 
     intent=milestone(manager)
 
@@ -113,9 +117,220 @@ def test_native_one_share_protection_does_not_suppress_existing_two_r_milestone(
     blocked_plan.orders[duplicate_id]=duplicate
     assert milestone(blocked) is None
 
-@pytest.mark.parametrize("milestone_order_id", [None, "foreign-milestone", "PROTECT-r:STOP:0"])
-@pytest.mark.parametrize("action_id", ["PROTECT-r:STOP:0", None, "", " ", [], {}, ["invalid"], {"id": 1}])
-def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone_order_id, action_id):
+@pytest.mark.parametrize("reason",[
+    "STOP_LOSS_BREAK","MOMENTUM_WEAKNESS","NO_IMMEDIATE_FOLLOW_THROUGH","TIME_STOP",
+])
+def test_native_one_share_protection_reuses_child_for_existing_final_exit(reason):
+    manager,_,plan,_,child_id,protection=protected_one_share()
+    position=manager.snapshot_positions()["FIXTURE"]
+
+    intent=manager._emit_exit_intent(position,qty=1,rationale=reason,
+        exit_type=manager._exit_type_from_reason(reason),stage="FINAL")
+
+    assert intent is not None and intent.management_action_id==child_id
+    assert intent.relationship_id==plan.relationship_id and intent.quantity==1
+    assert protection["close_role"]=="PROTECTION" and not protection["terminal"]
+    assert len(plan.orders)==2 and position.exit_stage=="FINAL"
+    assert position.symbol in manager._pending_exit
+    assert (plan.final_exit_order_id,plan.final_exit_reason)==(child_id,reason)
+
+def test_native_one_share_unknown_exit_reason_never_claims_protective_identity():
+    manager,_,plan,_,child_id,protection=protected_one_share()
+    position=manager.snapshot_positions()["FIXTURE"]
+    assert manager._emit_exit_intent(position,qty=1,rationale="UNENROLLED_REASON",
+        exit_type="RULE",stage="FINAL") is None
+    assert protection["close_role"]=="PROTECTION" and not protection.get("unit_amendment")
+    assert set(plan.orders)=={"entry",child_id}
+
+def test_native_one_share_two_r_remains_owner_of_target_hit():
+    manager,_,plan,_,child_id,protection=protected_one_share()
+    position=manager.snapshot_positions()["FIXTURE"]
+    position.current_price=plan.milestone_price
+    assert manager._emit_exit_intent(position,qty=1,rationale="TARGET_HIT",
+        exit_type="TARGET",stage="FINAL") is None
+    target=manager._relationship_milestone(position)
+    assert target is not None and target.management_action_id==child_id
+    assert target.rationale=="BULL_FLAG_MICRO_2R"
+    assert protection["close_role"]=="PROTECTION" and not protection.get("unit_amendment")
+
+def test_relationship_final_exit_coordinates_same_child_without_consuming_milestone():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+    from src.strategies.ross_momentum.strategy_policy import (
+        RELATIONSHIP_ONE_SHARE_EXIT_COORDINATION_PROFILE,
+    )
+
+    manager,_,plan,_,child_id,protection=protected_one_share()
+    position=manager.snapshot_positions()["FIXTURE"]
+    intent=manager._emit_exit_intent(position,qty=1,rationale="MOMENTUM_WEAKNESS",
+        exit_type="WEAKNESS",stage="FINAL")
+    decision=NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:MOMENTUM_WEAKNESS",trader_type="MANUAL",
+        allowed=True,execution_blocked=False,decision_id="mgmt-exit")
+    decision.relationship_context={"relationship_id":"r","management_action_id":child_id,
+        "action":"REDUCE"}
+    engine=object.__new__(ExecutionEngine);engine.relationship_manager=manager
+    generic=[];engine._execute_trade=lambda value:generic.append(value)
+    captured=[]
+    def coordinate(order_id,failure,*,decision,authorization_guard):
+        captured.append((order_id,failure.copy()))
+        protection["close_role"]="FAILURE"
+        protection["unit_amendment"]={"status":"DISPATCH_UNCERTAIN","role":"FAILURE",
+            "coordination_profile":failure["profile"],"native_order_id":"72",
+            "total_quantity":1,"filled_at_reservation":0}
+        assert authorization_guard(datetime.now(timezone.utc))
+        protection["unit_amendment"]["status"]="MKT_CONFIRMED"
+        return True
+    engine._request_selected_unit_exit=coordinate
+
+    result=engine.execute_trade(decision)
+
+    assert result.attempted and result.client_order_id==child_id and result.ibkr_order_id==72
+    assert result.rationale=="RELATIONSHIP_ONE_SHARE_FINAL_SAME_ID_CONFIRMED"
+    assert generic==[] and captured[0][0]==plan.initial_order_id
+    assert captured[0][1]["profile"]==RELATIONSHIP_ONE_SHARE_EXIT_COORDINATION_PROFILE
+    assert captured[0][1]["rationale"]==decision.rationale
+    before=plan.milestone_filled
+    manager.on_relationship_order_update(relationship_id="r",order_id=child_id,
+        cumulative_quantity=1,average_price=9.5,terminal=True,status="Filled")
+    assert manager.snapshot_positions()=={} and plan.milestone_filled==before==0
+    assert plan.milestone_consumed is False and intent.management_action_id==child_id
+
+def test_target_hit_cannot_claim_failure_exit_identity():
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    manager,_,_,_,child_id,_=protected_one_share()
+    position=manager.snapshot_positions()["FIXTURE"]
+    assert manager._emit_exit_intent(position,qty=1,rationale="MOMENTUM_WEAKNESS",
+        exit_type="WEAKNESS",stage="FINAL") is not None
+    decision=NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:TARGET_HIT",trader_type="MANUAL",
+        relationship_context={"relationship_id":"r","management_action_id":child_id,
+            "action":"REDUCE"})
+    engine=object.__new__(ExecutionEngine);engine.relationship_manager=manager
+    engine._execute_trade=lambda value:pytest.fail("unexpected generic dispatch")
+    engine._request_selected_unit_exit=lambda *args,**kwargs:pytest.fail("unexpected coordination")
+    result=engine.execute_trade(decision)
+    assert not result.attempted and result.status=="BLOCKED"
+
+@pytest.mark.parametrize("action_id",[None,"",[],{}])
+def test_pending_final_exit_with_malformed_action_id_never_routes(action_id):
+    from types import SimpleNamespace as NS
+    from src.config.runtime_config import RunMode
+    from src.core.orchestrator import CoreOrchestrator
+    from src.execution.execution_engine import ExecutionEngine
+
+    manager,_,_,_,_,_=protected_one_share()
+    position=manager.snapshot_positions()["FIXTURE"]
+    assert manager._emit_exit_intent(position,qty=1,rationale="MOMENTUM_WEAKNESS",
+        exit_type="WEAKNESS",stage="FINAL") is not None
+    decision=NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:MOMENTUM_WEAKNESS",trader_type="MANUAL",
+        relationship_context={"relationship_id":"r","management_action_id":action_id,
+            "action":"REDUCE"})
+    engine=object.__new__(ExecutionEngine);engine.relationship_manager=manager
+    engine._native_orders={};engine._native_processing_results=set()
+    engine.run_mode=RunMode.PAPER;engine._provider=None
+    generic=[];engine._execute_trade=lambda value:generic.append(value)
+    result=engine.execute_trade(decision)
+    assert not result.attempted and result.status=="BLOCKED"
+    assert result.client_order_id is None and result.relationship_context is None
+    assert generic==[]
+
+    updates=[]
+    core=NS(execution_engine=engine,trade_management_engine=NS(
+        _relationship_plans={},
+        on_relationship_order_update=lambda **kwargs:updates.append(kwargs),
+    ))
+    CoreOrchestrator._apply_execution_results_to_trade_management(core,[result])
+    assert engine._native_orders=={} and updates==[]
+
+@pytest.mark.parametrize("context",[
+    ["invalid"],
+    {"relationship_id":"r","action":"REDUCE"},
+    {"relationship_id":"r","action":"EXIT"},
+    {"management_action_id":"retained-stop","action":"REDUCE"},
+    {"relationship_id":[],"management_action_id":"retained-stop","action":"REDUCE"},
+    {"relationship_id":{},"management_action_id":"retained-stop","action":"REDUCE"},
+])
+def test_final_exit_with_malformed_relationship_context_blocks(context):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine);engine.relationship_manager=NS(_relationship_plans={})
+    generic=[];engine._execute_trade=lambda value:generic.append(value)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:MOMENTUM_WEAKNESS",trader_type="MANUAL",
+        relationship_context=context))
+    assert not result.attempted and result.status=="BLOCKED"
+    assert result.client_order_id is None and result.relationship_context is None
+    assert generic==[]
+
+@pytest.mark.parametrize("context",[
+    {"relationship_id":"r","action":"REDUCE"},
+    {"relationship_id":"r","action":"EXIT"},
+    {"management_action_id":"retained-stop","action":"REDUCE"},
+])
+def test_partial_final_binding_cannot_overlap_retained_stop(context):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    manager,_,_,_,_,protection=protected_one_share()
+    engine=object.__new__(ExecutionEngine);engine.relationship_manager=manager
+    generic=[];engine._execute_trade=lambda value:generic.append(value)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:MOMENTUM_WEAKNESS",trader_type="MANUAL",
+        relationship_context=context))
+    assert not result.attempted and result.status=="BLOCKED"
+    assert result.client_order_id is None and result.relationship_context is None
+    assert generic==[] and protection["terminal"] is False
+
+def test_persisted_final_exit_reemits_same_reason_after_restart():
+    manager,store,plan,_,child_id,_=protected_one_share()
+    position=manager.snapshot_positions()["FIXTURE"]
+    first=manager._emit_exit_intent(position,qty=1,rationale="MOMENTUM_WEAKNESS",
+        exit_type="WEAKNESS",stage="FINAL")
+    assert first is not None and plan.final_exit_order_id==child_id
+
+    recovered=TradeManagementEngine(persistence_adapter=store)
+    recovered.restore_relationship_state()
+    restored_position=recovered.snapshot_positions()["FIXTURE"]
+    # Persistence is not current broker truth. Recovery must remain fail-closed
+    # until a complete matching snapshot re-establishes reconciliation.
+    assert recovered._evaluate_exit_rules(restored_position,{}) is None
+    assert recovered.reconcile_relationship(
+        "r", confirmed_quantity=1, pending_orders={}, complete=True
+    )
+    replay=recovered._evaluate_exit_rules(restored_position,{})
+    assert replay is not None
+    assert replay.management_action_id==child_id
+    assert replay.rationale=="MOMENTUM_WEAKNESS"
+    assert recovered._relationship_plans["r"].final_exit_reason=="MOMENTUM_WEAKNESS"
+
+def test_clean_final_reservation_reemits_original_reason_before_reason_changes():
+    manager,_,plan,_,child_id,protection=protected_one_share()
+    position=manager.snapshot_positions()["FIXTURE"]
+    first=manager._emit_exit_intent(position,qty=1,rationale="MOMENTUM_WEAKNESS",
+        exit_type="WEAKNESS",stage="FINAL")
+    assert first is not None and plan.final_exit_order_id==child_id
+    assert not protection.get("unit_amendment")
+
+    # A prior no-write execution rejection leaves the clean reservation in
+    # management state. Do not let a later evaluator reason strand or silently
+    # rewrite it; retry the original exact binding first.
+    manager._exit_intelligence.evaluate=lambda **kwargs: pytest.fail(
+        "reserved final exit must replay before reevaluation"
+    )
+    replay=manager._evaluate_exit_rules(position,{})
+    assert replay is not None
+    assert replay.management_action_id==child_id
+    assert replay.rationale=="MOMENTUM_WEAKNESS"
+    assert plan.final_exit_reason=="MOMENTUM_WEAKNESS"
+
+@pytest.mark.parametrize("milestone_order_id",[None,"foreign-milestone","PROTECT-r:STOP:0"])
+def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone_order_id):
     from types import SimpleNamespace as NS
     from src.execution.execution_engine import ExecutionEngine
     from src.core.orchestrator import CoreOrchestrator
@@ -130,7 +345,7 @@ def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone
     engine._execute_trade=lambda decision: generic.append(decision)
     result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
         rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R",trader_type="MANUAL",
-        relationship_context={"relationship_id":"r","management_action_id":action_id,
+        relationship_context={"relationship_id":"r","management_action_id":"PROTECT-r:STOP:0",
             "action":"REDUCE"}))
     assert not result.attempted and result.status=="BLOCKED"
     assert result.rejection_reason=="RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID"
@@ -168,6 +383,44 @@ def test_fresh_generic_milestone_still_reaches_generic_router():
     assert engine.execute_trade(decision) is expected
     assert calls==[decision]
 
+@pytest.mark.parametrize("rationale,direction,symbol,quantity",[
+    ("TRADE_MANAGEMENT:DRIFTED_2R","SELL","FIXTURE",1),
+    ("TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R","BUY","FIXTURE",1),
+    ("TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R","SELL","FOREIGN",1),
+    ("TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R","SELL","FIXTURE",2),
+])
+def test_fresh_generic_milestone_requires_exact_decision_authority(
+        rationale,direction,symbol,quantity):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine);action_id="r:2R:0"
+    plan=NS(relationship_id="r",symbol="FIXTURE",initial_order_id="entry",
+        milestone_order_id=action_id,orders={action_id:{"action":"REDUCE","requested":1,
+            "filled":0,"notional":0.0,"terminal":False}})
+    engine.relationship_manager=NS(_relationship_plans={"r":plan})
+    generic=[];engine._execute_trade=lambda decision:generic.append(decision)
+    result=engine.execute_trade(NS(symbol=symbol,direction=direction,max_position_size=quantity,
+        rationale=rationale,trader_type="MANUAL",relationship_context={
+            "relationship_id":"r","management_action_id":action_id,"action":"REDUCE"}))
+    assert not result.attempted and result.status=="BLOCKED"
+    assert generic==[]
+
+@pytest.mark.parametrize("plan",[{},"invalid",[],type("Plan",(),{"orders":{"stop":{}}})()])
+def test_malformed_relationship_plan_blocks_without_raising(plan):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine)
+    engine.relationship_manager=NS(_relationship_plans={"r":plan})
+    generic=[];engine._execute_trade=lambda decision:generic.append(decision)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R",trader_type="MANUAL",
+        relationship_context={"relationship_id":"r","management_action_id":"stop",
+            "action":"REDUCE"}))
+    assert not result.attempted and result.status=="BLOCKED"
+    assert generic==[]
+
 @pytest.mark.parametrize("extra",[{"request":{}},{"submission_uncertain_at":"2026-12-15T08:00:00+00:00"}])
 def test_nonfresh_generic_milestone_shape_never_reaches_generic_router(extra):
     from types import SimpleNamespace as NS
@@ -198,6 +451,143 @@ def test_missing_relationship_plan_never_routes_stale_reduction():
         relationship_context={"relationship_id":"missing","management_action_id":"retained-stop",
             "action":"REDUCE"}))
     assert not result.attempted and result.rejection_reason=="RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID"
+    assert generic==[]
+
+@pytest.mark.parametrize("context",[
+    None,[],{},
+    {"action":"REDUCE","relationship_id":None,"management_action_id":"retained-stop"},
+    {"action":"REDUCE","relationship_id":"","management_action_id":"retained-stop"},
+    {"action":"REDUCE","relationship_id":{},"management_action_id":"retained-stop"},
+    {"action":"REDUCE","relationship_id":"r","management_action_id":None},
+    {"action":"REDUCE","relationship_id":"r","management_action_id":""},
+    {"action":"REDUCE","relationship_id":"r","management_action_id":[]},
+    {"action":"REDUCE","relationship_id":"r","management_action_id":{}},
+    {"action":"REDUCE","relationship_id":"r","management_action_id":["retained-stop"]},
+    {"action":"REDUCE","relationship_id":"r","management_action_id":{"id":"retained-stop"}},
+    {"action":"REDUCE","relationship_id":[],"management_action_id":"retained-stop"},
+    {"action":"REDUCE","relationship_id":["r"],"management_action_id":"retained-stop"},
+    {"action":"REDUCE","relationship_id":{"id":"r"},"management_action_id":"retained-stop"},
+    {"action":"EXIT","relationship_id":"r","management_action_id":"retained-stop"},
+])
+def test_invalid_two_r_binding_blocks_before_mapping_lookup(context):
+    from types import SimpleNamespace as NS
+    from src.config.runtime_config import RunMode
+    from src.core.orchestrator import CoreOrchestrator
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine);engine.relationship_manager=NS(_relationship_plans={})
+    engine._native_orders={};engine._native_processing_results=set()
+    engine.run_mode=RunMode.PAPER;engine._provider=None
+    generic=[];engine._execute_trade=lambda decision:generic.append(decision)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R",trader_type="MANUAL",
+        relationship_context=context))
+    assert not result.attempted and result.status=="BLOCKED"
+    assert result.rejection_reason=="RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID"
+    assert result.client_order_id is None and result.relationship_context is None
+    assert generic==[]
+
+    relationship_updates=[]
+    core=NS(
+        execution_engine=engine,
+        trade_management_engine=NS(
+            _relationship_plans={},
+            on_relationship_order_update=lambda **kwargs:relationship_updates.append(kwargs),
+        ),
+    )
+    CoreOrchestrator._apply_execution_results_to_trade_management(core,[result])
+    assert engine._native_orders=={}
+    assert relationship_updates==[]
+
+@pytest.mark.parametrize("context",[
+    None,
+    {"relationship_id":"r","action":"REDUCE"},
+])
+def test_ordinary_management_exit_without_action_id_preserves_generic_routing(context):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine);expected=NS(attempted=True);calls=[]
+    engine._execute_trade=lambda decision:(calls.append(decision) or expected)
+    decision=NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:STOP_LOSS",trader_type="MANUAL",relationship_context=context)
+    assert engine.execute_trade(decision) is expected
+    assert calls==[decision]
+
+def test_drifted_rationale_never_routes_retained_reduction_identity():
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine);action_id="PROTECT-r:STOP:0"
+    plan=NS(relationship_id="r",symbol="FIXTURE",initial_order_id="entry",
+        milestone_order_id=action_id,orders={"entry":{"request":{}},action_id:{
+            "action":"REDUCE","broker_order_id":"72","protection_parent_order_id":"entry"}})
+    engine.relationship_manager=NS(_relationship_plans={"r":plan})
+    generic=[];engine._execute_trade=lambda decision:generic.append(decision)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:DRIFTED_2R",trader_type="MANUAL",
+        relationship_context={"relationship_id":"r","management_action_id":action_id,
+            "action":"REDUCE"}))
+    assert not result.attempted and result.status=="BLOCKED"
+    assert result.rejection_reason=="RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID"
+    assert generic==[]
+
+def test_non_milestone_relationship_exit_row_preserves_generic_routing():
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine);action_id="r:exit:1"
+    plan=NS(relationship_id="r",symbol="FIXTURE",initial_order_id="entry",
+        milestone_order_id=None,orders={action_id:{"action":"EXIT","requested":1,
+            "filled":0,"notional":0.0,"terminal":False}})
+    engine.relationship_manager=NS(_relationship_plans={"r":plan})
+    expected=NS(attempted=True);calls=[]
+    engine._execute_trade=lambda decision:(calls.append(decision) or expected)
+    decision=NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:STOP_LOSS_BREAK",trader_type="MANUAL",
+        relationship_context={"relationship_id":"r","management_action_id":action_id,
+            "action":"REDUCE"})
+    assert engine.execute_trade(decision) is expected
+    assert calls==[decision]
+
+@pytest.mark.parametrize("action_id,direction,quantity,extra",[
+    ("r:exit:01","SELL",1,{}),
+    ("r:exit:1","BUY",1,{}),
+    ("r:exit:1","SELL",2,{}),
+    ("r:exit:1","SELL",1,{"request":{}}),
+])
+def test_malformed_reserved_final_exit_never_routes(action_id,direction,quantity,extra):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine)
+    plan=NS(relationship_id="r",symbol="FIXTURE",initial_order_id="entry",
+        milestone_order_id=None,orders={action_id:{"action":"EXIT","requested":1,
+            "filled":0,"notional":0.0,"terminal":False,**extra}})
+    engine.relationship_manager=NS(_relationship_plans={"r":plan})
+    generic=[];engine._execute_trade=lambda decision:generic.append(decision)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction=direction,max_position_size=quantity,
+        rationale="TRADE_MANAGEMENT:STOP_LOSS_BREAK",trader_type="MANUAL",
+        relationship_context={"relationship_id":"r","management_action_id":action_id,
+            "action":"REDUCE"}))
+    assert not result.attempted and result.status=="BLOCKED"
+    assert generic==[]
+
+@pytest.mark.parametrize("parent",[None,"invalid",[],{"request":None}])
+def test_malformed_milestone_parent_blocks_before_dispatch(parent):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine);action_id="PROTECT-r:STOP:0"
+    plan=NS(relationship_id="r",symbol="FIXTURE",initial_order_id="entry",
+        milestone_order_id=action_id,orders={"entry":parent,action_id:{"action":"REDUCE"}})
+    engine.relationship_manager=NS(_relationship_plans={"r":plan})
+    generic=[];engine._execute_trade=lambda decision:generic.append(decision)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R",trader_type="MANUAL",
+        relationship_context={"relationship_id":"r","management_action_id":action_id,
+            "action":"REDUCE"}))
+    assert not result.attempted and result.status=="BLOCKED"
     assert generic==[]
 
 def test_nonmapping_milestone_row_blocks_before_generic_routing():
@@ -1527,170 +1917,3 @@ def test_failed_stop_resize_blocks_exits_until_exact_quantity_confirmation(resiz
     assert not plan.pending_stop_resize and not engine._failsafe_block_new_entries
     assert manager.reconcile_relationship("r",confirmed_quantity=4,pending_orders={},complete=True)
     assert manager._emit_exit_intent(manager.snapshot_positions()["FIXTURE"],qty=4,rationale="STOP_LOSS_BREAK",exit_type="STOP",stage="FINAL").quantity==4
-
-
-@pytest.mark.parametrize("parent", [None, "invalid", [], {"request": None}])
-def test_malformed_milestone_parent_blocks_before_dispatch(parent):
-    from types import SimpleNamespace as NS
-    from src.execution.execution_engine import ExecutionEngine
-
-    engine = object.__new__(ExecutionEngine)
-    plan = NS(relationship_id="r", symbol="FIXTURE", initial_order_id="entry",
-              milestone_order_id="stop", orders={"entry": parent, "stop": {"action": "REDUCE"}})
-    engine.relationship_manager = NS(_relationship_plans={"r": plan})
-    engine._execute_trade = lambda decision: pytest.fail("unexpected generic dispatch")
-    result = engine.execute_trade(NS(symbol="FIXTURE", direction="SELL", max_position_size=1,
-        rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R", trader_type="MANUAL",
-        relationship_context={"relationship_id": "r", "management_action_id": "stop", "action": "REDUCE"}))
-    assert not result.attempted and result.status == "BLOCKED"
-
-
-def test_reserved_final_exit_is_distinct_from_unbound_reduction():
-    from types import SimpleNamespace as NS
-    from src.execution.execution_engine import ExecutionEngine
-
-    engine = object.__new__(ExecutionEngine)
-    key = "r:exit:1"
-    plan = NS(relationship_id="r", symbol="FIXTURE", initial_order_id="entry", milestone_order_id=None,
-              orders={"entry": {"request": {}}, key: {"action": "EXIT", "requested": 1,
-                      "filled": 0, "notional": 0.0, "terminal": False}})
-    engine.relationship_manager = NS(_relationship_plans={"r": plan})
-    calls = []
-    engine._execute_trade = lambda decision: calls.append(decision) or NS(attempted=True)
-    context = {"relationship_id": "r", "action": "REDUCE"}
-    decision = NS(symbol="FIXTURE", direction="SELL", max_position_size=1, trader_type="MANUAL",
-                  rationale="TRADE_MANAGEMENT:STOP_LOSS_BREAK", relationship_context=context)
-    assert engine.execute_trade(decision).status == "BLOCKED"
-    context["management_action_id"] = key
-    assert engine.execute_trade(decision).attempted
-    decision.rationale = "TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R"
-    assert engine.execute_trade(decision).status == "BLOCKED"
-    assert len(calls) == 1
-
-
-@pytest.mark.parametrize("entry_action", ["ENTRY", "REENTRY"])
-def test_retained_stop_coordinates_weakness_exit_before_two_r(entry_action):
-    from types import SimpleNamespace as NS
-    from src.execution.execution_engine import ExecutionEngine
-    from src.strategies.ross_momentum.strategy_policy import (
-        BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
-        RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
-    )
-
-    manager,store=opened(1);plan=manager._relationship_plans["r"]
-    original=plan.orders[plan.initial_order_id]
-    original.update(action=entry_action,owner_effect_version=1,decision_id="decision-1",account="DU123",mode="PAPER",
-        symbol=plan.symbol,side="LONG",unit_connection_epoch=3,unit_client_id=7,
-        unit_initial_protection_profile=RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
-        request={"client_order_id":plan.initial_order_id,"symbol":plan.symbol,"direction":"LONG",
-            "quantity":1,"take_profit_price":None,"selected_stop_units":True,
-            "setup_family_id":"BULL_FLAG","target_model":BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
-            "relationship_context":{"profile":BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
-                "relationship_id":plan.relationship_id,"action":entry_action,"parent_id":plan.parent_id,
-                "child_id":"c1","security_id":plan.security_id}})
-    plan.protection_trade_id="PROTECT-r"
-    child_id="PROTECT-r:STOP:0"
-    protection={"action":"EXIT","requested":1,"filled":0,"notional":0.,"terminal":False,
-        "status":"Submitted","broker_order_id":"72","owner_effect_version":1,
-        "decision_id":"decision-1","account":"DU123","mode":"PAPER","symbol":plan.symbol,
-        "side":"SELL","protection_parent_order_id":plan.initial_order_id,
-        "protection_trade_id":plan.protection_trade_id,"close_role":"PROTECTION",
-        "request":{"client_order_id":child_id,"symbol":plan.symbol,"direction":"SELL","quantity":1,
-            "order_type":"STP","relationship_context":{"relationship_id":plan.relationship_id,
-                "action":"EXIT","protective_stop_fill":True}}}
-    plan.orders[child_id]=protection
-
-
-    position = manager.snapshot_positions()["FIXTURE"]
-    before = set(plan.orders)
-    manager._cancel_order_callback = lambda **kw: pytest.fail("unexpected cancellation")
-    intent = manager._emit_exit_intent(
-        position, qty=1, rationale="MOMENTUM_WEAKNESS", exit_type="WEAKNESS", stage="FINAL"
-    )
-    assert intent is not None and intent.management_action_id == child_id
-    assert intent.relationship_id == "r" and not plan.milestone_consumed
-    assert set(plan.orders) == before and not protection.get("cancel_requested")
-    engine = object.__new__(ExecutionEngine)
-    engine.relationship_manager = manager
-    engine.current_tick = 1
-    engine.price_feed = NS(price_for=lambda symbol, tick: 10.0)
-    engine._execute_trade = lambda decision: pytest.fail("unexpected generic SELL")
-    calls = []
-
-    def coordinate(parent_id, failure, *, decision, authorization_guard):
-        assert parent_id == plan.initial_order_id
-        assert decision.relationship_context["management_action_id"] == child_id
-        assert decision.rationale == "TRADE_MANAGEMENT:MOMENTUM_WEAKNESS"
-        assert callable(authorization_guard)
-        calls.append(child_id)
-        return True
-
-    engine._request_selected_unit_exit = coordinate
-    result, = engine.execute([intent])
-    assert calls == [child_id]
-    assert result.attempted and result.client_order_id == child_id
-    assert result.ibkr_order_id == 72 and result.filled_quantity == 0
-    assert set(plan.orders) == before and not plan.milestone_consumed
-
-
-def test_fresh_milestone_requires_matching_reduction_before_generic_dispatch():
-    from types import SimpleNamespace as NS
-    from src.execution.execution_engine import ExecutionEngine
-
-    engine = object.__new__(ExecutionEngine)
-    key = "r:2R:0"
-    plan = NS(relationship_id="r", symbol="FIXTURE", milestone_order_id=key,
-              orders={key: {"action": "REDUCE", "requested": 1, "filled": 0,
-                            "notional": 0.0, "terminal": False}})
-    engine.relationship_manager = NS(_relationship_plans={"r": plan})
-    calls = []
-    engine._execute_trade = lambda decision: calls.append(decision) or NS(attempted=True)
-    fields = dict(symbol="FIXTURE", direction="SELL", max_position_size=1, trader_type="MANUAL",
-                  rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R",
-                  relationship_context={"relationship_id": "r", "action": "REDUCE",
-                                        "management_action_id": key})
-    for change in (dict(symbol="OTHER"), dict(direction="BUY"), dict(max_position_size=4),
-                   dict(max_position_size=True), dict(rationale="TRADE_MANAGEMENT:STOP_LOSS_BREAK")):
-        assert engine.execute_trade(NS(**(fields | change))).status == "BLOCKED"
-    for action in (None, "EXIT", "ENTRY"):
-        context = dict(fields["relationship_context"], action=action)
-        assert engine.execute_trade(NS(**(fields | {"relationship_context": context}))).status == "BLOCKED"
-    assert not calls
-    assert engine.execute_trade(NS(**fields)).attempted and len(calls) == 1
-
-
-@pytest.mark.parametrize("quantity", [1, 4])
-def test_final_exit_dispatches_from_management_and_rejects_terminal_replay(quantity):
-    from types import SimpleNamespace as NS
-    from src.execution.execution_engine import ExecutionEngine
-
-    manager, _ = opened(quantity)
-    position = manager.snapshot_positions()["FIXTURE"]
-    intent = manager._emit_exit_intent(
-        position, qty=quantity, rationale="STOP_LOSS_BREAK", exit_type="STOP", stage="FINAL"
-    )
-    plan = manager._relationship_plans["r"]
-    key = intent.management_action_id
-    assert plan.orders[key]["action"] == "EXIT"
-    engine = object.__new__(ExecutionEngine)
-    engine.relationship_manager = manager
-    engine.current_tick = 1
-    engine.price_feed = NS(price_for=lambda symbol, tick: 9.0)
-    routed = []
-    engine._execute_trade = lambda decision: routed.append(decision) or NS(attempted=True)
-
-    result, = engine.execute([intent])
-    assert result.attempted
-    decision, = routed
-    assert decision.direction == "SELL"
-    assert decision.max_position_size == quantity
-    assert decision.relationship_context["management_action_id"] == key
-    assert decision.rationale == "TRADE_MANAGEMENT:STOP_LOSS_BREAK"
-
-    manager.on_relationship_order_update(
-        relationship_id="r", order_id=key, cumulative_quantity=quantity,
-        average_price=9.0, terminal=True, status="Filled",
-    )
-    replay, = engine.execute([intent])
-    assert not replay.attempted and replay.status == "BLOCKED"
-    assert len(routed) == 1

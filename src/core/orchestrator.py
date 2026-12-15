@@ -3147,12 +3147,11 @@ class CoreOrchestrator:
                     and getattr(result, "client_order_id", None) is None
                     and getattr(result, "ibkr_order_id", None) is None
                     and int(getattr(result, "filled_quantity", 0) or 0) == 0
-                    and ((reason == "RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID"
-                          and (context.get("action") == "REDUCE" or "management_action_id" in context))
-                         or (reason == "RELATIONSHIP_ONE_SHARE_2R_COORDINATION_BLOCKED"
-                             and context.get("action") == "REDUCE"
-                             and bool(context.get("relationship_id"))
-                             and bool(context.get("management_action_id"))))
+                    and context.get("action") == "REDUCE"
+                    and bool(context.get("relationship_id"))
+                    and bool(context.get("management_action_id"))
+                    and reason in {"RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID",
+                        "RELATIONSHIP_ONE_SHARE_2R_COORDINATION_BLOCKED"}
                     and getattr(result, "rationale", None) == reason
                 )
                 if not exact_no_write:
