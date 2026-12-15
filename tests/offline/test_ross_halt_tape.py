@@ -125,12 +125,12 @@ def liquidity(quotes=QUOTES, **changes):
     tape = replay(range(310, 361, 10))
     return HaltResumePattern._offline_resume_liquidity(
         tape, quotes=quotes, quote_request=dict(con_id=42, request_id=72, done=True,
-            what_to_show="BID_ASK", received_count=len(quotes)) | changes,
+            what_to_show="BID_ASK", ignore_size=False, received_count=len(quotes)) | changes,
         **(REQUEST | dict(received_count=len(tape))))
 
 
 def test_quote_extrema_are_bucket_local_and_boundary_is_only_a_witness():
-    quotes = list(QUOTES)
+    quotes = [row.copy() for row in QUOTES]
     quotes[1] = quotes[1] | dict(ask=D("10.05"), bid_size=D(9))
     quotes[2] = quotes[2] | dict(ask_size=D(7))
     quotes[-1] = quotes[-1] | dict(ask=D("20"))
@@ -143,7 +143,9 @@ def test_quote_extrema_are_bucket_local_and_boundary_is_only_a_witness():
 
 @pytest.mark.parametrize("changes", [
     dict(request_id=71), dict(request_id=True), dict(what_to_show="TRADES"),
-    dict(done=1), dict(con_id=41), dict(received_count=7)])
+    dict(done=1), dict(con_id=41), dict(received_count=7),
+    dict(ignore_size=True), dict(ignore_size=0), dict(ignore_size=None),
+    dict(ignoreSize=True), dict(observed_at=AT)])
 def test_quote_capture_identity(changes):
     with pytest.raises(ValueError):
         liquidity(**changes)
@@ -162,3 +164,74 @@ def test_bad_quote_or_missing_bucket_never_forward_fills(changes):
 def test_quote_end_requires_own_witness():
     with pytest.raises(ValueError):
         liquidity(QUOTES[:-1])
+
+
+def test_missing_size_update_policy_rejected():
+    tape = replay(range(310, 361, 10))
+    with pytest.raises(ValueError):
+        HaltResumePattern._offline_resume_liquidity(
+            tape, quotes=QUOTES, quote_request=dict(con_id=42, request_id=72, done=True,
+                what_to_show="BID_ASK", received_count=len(QUOTES)),
+            **(REQUEST | dict(received_count=len(tape))))
+
+
+def test_size_only_update_can_set_both_minima():
+    quotes = QUOTES[:1] + (QUOTES[1] | dict(bid_size=D(1), ask_size=D(2)),) + QUOTES[2:]
+    assert liquidity(quotes)[0][1:] == (2, D(".02"), D(1), D(2))
+
+
+def paired_tape():
+    tape = [row.copy() for row in replay(range(310, 421, 10))]
+    quotes = [row.copy() for row in QUOTES]
+    for s in range(370, 421, 10):
+        quotes.append(QUOTES[-1] | dict(ordinal=len(quotes), time=START + s))
+    return tape, quotes
+
+
+def structure(tape, quotes):
+    return HaltResumePattern._offline_resume_structure(
+        tuple(tape), quotes=tuple(quotes), quote_request=dict(
+            con_id=42, request_id=72, done=True, what_to_show="BID_ASK",
+            ignore_size=False, received_count=len(quotes)),
+        **(REQUEST | dict(received_count=len(tape), observed_at=AT + timedelta(minutes=8))))
+
+
+def test_two_minute_structure_distinguishes_wick_from_close_and_keeps_size_drop():
+    tape, quotes = paired_tape()
+    tape[4].update(price=D("10.50"))
+    tape[9].update(price=D("10.60"), size=D("1.2"))
+    tape[10].update(price=D("9.80"))
+    tape[14].update(price=D("10.10"))
+    tape[15].update(price=D("99"))
+    quotes[7].update(bid_size=D(1))
+    quotes[-1].update(ask=D(99))
+    (first, early), (second, late) = structure(tape, quotes)
+    assert first.timestamp == AT + timedelta(minutes=5)
+    assert second.timestamp == AT + timedelta(minutes=6)
+    assert (first.high, first.close, first.volume) == (10.5, 10, 600)
+    assert (second.open, second.high, second.low, second.close, second.volume) == (
+        10.6, 10.6, 9.8, 10.1, 501.2)
+    assert len(early) == len(late) == 6
+    assert min(row[3] for row in early) == 80
+    assert late[0][3] == 1
+    assert max(row[2] for row in late) == D(".02")
+
+
+@pytest.mark.parametrize("stream", [0, 1])
+@pytest.mark.parametrize("missing", range(360, 421, 10))
+def test_structure_requires_both_second_minute_streams_and_end_witness(stream, missing):
+    pair = paired_tape()
+    rows = pair[stream]
+    rows[:] = [row for row in rows if row["time"] != START + missing]
+    for i, row in enumerate(rows):
+        rows[i] = row | dict(ordinal=i)
+    with pytest.raises(ValueError):
+        structure(*pair)
+
+
+def test_minute_total_must_round_trip_even_when_each_bucket_does():
+    tape, quotes = paired_tape()
+    tape[9].update(size=D("1000000000000000"))
+    tape[10].update(size=D("0.001"))
+    with pytest.raises(ValueError, match="lossy minute volume"):
+        structure(tape, quotes)

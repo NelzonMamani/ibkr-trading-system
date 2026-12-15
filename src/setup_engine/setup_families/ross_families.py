@@ -901,8 +901,8 @@ class HaltResumePattern(PatternBase):
         return halted, resumed, first_trade
 
     @classmethod
-    def _offline_resume_candles(cls, ticks, **request) -> tuple[Candle, ...]:
-        """First full clock minute after resumption, in six 10s bars.
+    def _offline_resume_candles(cls, ticks, *, minutes=1, **request) -> tuple[Candle, ...]:
+        """First one or two full clock minutes after resumption, in 10s bars.
 
         Synthetic completed requests only. A print at or past the right edge
         witnesses elapsed tape time. Neither callback completion nor wall time
@@ -913,13 +913,15 @@ class HaltResumePattern(PatternBase):
         _, resumed, _ = cls._offline_halt_episode(ticks, **request)
         start = int(resumed.timestamp())
         start += (-start) % 60
-        buckets = [[] for _ in range(6)]
-        if ticks[-1]["time"] < start + 60:
+        if type(minutes) is not int or minutes not in (1, 2):
+            raise ValueError("unsupported replay horizon")
+        buckets = [[] for _ in range(6 * minutes)]
+        if ticks[-1]["time"] < start + 60 * minutes:
             raise ValueError("unwitnessed minute end")
         for tick in ticks:
             offset = tick["time"] - start
             # At a minute-aligned resume the marker shares the first bucket.
-            if 0 <= offset < 60 and tick["size"]:
+            if 0 <= offset < 60 * minutes and tick["size"]:
                 buckets[offset // 10].append(tick)
 
         candles = []
@@ -944,7 +946,7 @@ class HaltResumePattern(PatternBase):
 
     @classmethod
     def _offline_resume_liquidity(cls, ticks, *, quotes, quote_request, **request):
-        """Join synthetic paired BID_ASK updates to the six completed trade bars.
+        """Join synthetic paired BID_ASK updates to completed trade bars.
 
         Each result is (bar, update count, widest spread, minimum bid size,
         minimum ask size). Extrema are independent, not a simultaneous book.
@@ -955,6 +957,13 @@ class HaltResumePattern(PatternBase):
         bars = cls._offline_resume_candles(ticks, **request)
         if type(quote_request) is not dict or type(quotes) is not tuple:
             raise ValueError("invalid BID_ASK capture")
+        # IBKR HistoricalTicksRequest.ignoreSize suppresses size-only updates.
+        # The normalized fixture must explicitly retain them. One shared cutoff
+        # and a closed schema prevent contradictory aliases or observation times.
+        if (quote_request.keys() != {"con_id", "request_id", "what_to_show",
+                                     "received_count", "done", "ignore_size"}
+                or quote_request["ignore_size"] is not False):
+            raise ValueError("require unfiltered BID_ASK size updates")
         qid = quote_request.get("request_id")
         if (type(qid) is not int or qid < 0 or qid == request["request_id"]
                 or quote_request.get("what_to_show") != "BID_ASK"
@@ -967,6 +976,7 @@ class HaltResumePattern(PatternBase):
         # Both tapes share the replay observation cutoff.
         cutoff = request["observed_at"].timestamp()
         start = int(bars[0].timestamp.timestamp())
+        end = start + 10 * len(bars)
         buckets = [[] for _ in bars]
         previous = 0
         with localcontext(Context(prec=50)):
@@ -989,13 +999,38 @@ class HaltResumePattern(PatternBase):
                         or ask <= bid or row.get("bidPastLow") is not False
                         or row.get("askPastHigh") is not False):
                     raise ValueError("ambiguous BID_ASK update")
-                if stamp < start + 60:
+                if stamp < end:
                     buckets[(stamp - start) // 10].append((ask - bid, bid_size, ask_size))
-        if previous < start + 60 or not all(buckets):
+        if previous < end or not all(buckets):
             raise ValueError("incomplete post-resume quote window")
         return tuple((bar, len(rows), max(r[0] for r in rows),
                       min(r[1] for r in rows), min(r[2] for r in rows))
                      for bar, rows in zip(bars, buckets))
+
+    @classmethod
+    def _offline_resume_structure(cls, ticks, *, quotes, quote_request, **request):
+        """Compare two complete minutes without choosing a stability threshold.
+
+        Retain each minute's ten-second evidence, including brief liquidity
+        deterioration. A later high and a close above the prior range are
+        distinct observations. Neither establishes entry permission.
+        """
+        from decimal import Context, Decimal, localcontext
+
+        rows = cls._offline_resume_liquidity(
+            ticks, quotes=quotes, quote_request=quote_request, minutes=2, **request)
+        windows = []
+        for group in (rows[:6], rows[6:]):
+            bars = [row[0] for row in group]
+            with localcontext(Context(prec=50)):
+                volume = sum(Decimal(str(bar.volume)) for bar in bars)
+            if Decimal(str(float(volume))) != volume:
+                raise ValueError("lossy minute volume")
+            minute = Candle(bars[0].open, max(b.high for b in bars),
+                            min(b.low for b in bars), bars[-1].close,
+                            float(volume), timestamp=bars[0].timestamp)
+            windows.append((minute, group))
+        return tuple(windows)
 
     def evaluate(self, inputs: PatternInputs) -> PatternResult:
         return self._rejected(
