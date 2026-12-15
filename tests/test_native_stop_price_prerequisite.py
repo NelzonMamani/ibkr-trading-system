@@ -1630,7 +1630,8 @@ def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candida
         last = previous = bid = ask = None
     else:
         raw_facts = pmh_joined
-        last, previous, bid, ask = 10.53, 9.4, 10.52, 10.54
+        # Pre-entry quote is within 1.5% of PMH 10.30. Later fill evidence remains independent.
+        last, previous, bid, ask = 10.43, 9.4, 10.42, 10.44
     h = raw_facts(reassessment, monkeypatch, tmp_path / 'external-facts', position_case='complete_empty')
     from src.strategies.ross_momentum.patterns import pattern_trace
     from src.scanner import scanner_runner
@@ -3233,7 +3234,9 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
     if candidate == 'OPENING_RANGE_BREAKOUT':
         source = facts['candidate_observations']['JPM']
         facts['paper_cycle_steps'][0]['market_quote'].update(bid=source['bid'], ask=source['ask'])
-    elif candidate in _CONTINUATION_SOURCE_FAMILIES:
+    elif candidate in {'PMH', 'PREMARKET_HIGH_BREAK'} or candidate in _CONTINUATION_SOURCE_FAMILIES:
+        # The ACK observation precedes the fill. Never leak a later fill price
+        # into the quote used for initial extension checks.
         source = facts['candidate_observations']['JPM']
         facts['paper_cycle_steps'][0]['market_quote'].update(
             last_price=source['last_price'], bid=source['bid'], ask=source['ask'])
@@ -4560,3 +4563,16 @@ def test_pristine_fresh_process_native_open_valuation_reaches_actual_core_loss_g
     assert report['cleanup']['live_threads']==[] and report['cleanup']['execution_resource_close_complete']
     assert report['supervisor']['returncode']==0 and report['supervisor']['reaped'] and not report['supervisor']['timed_out']
     assert no_external_activity==[]
+
+
+@pytest.mark.parametrize("candidate", ["PMH", "PREMARKET_HIGH_BREAK"])
+def test_pmh_ack_uses_source_quote_before_later_fill(reassessment, monkeypatch, tmp_path, candidate):
+    facts = _pristine_paper_loss_facts(reassessment, monkeypatch, tmp_path, candidate=candidate)
+    source = facts["candidate_observations"]["JPM"]
+    ack, filled = facts["paper_cycle_steps"][:2]
+    for key in ("last_price", "bid", "ask"):
+        assert ack["market_quote"][key] == source[key]
+    assert source["last_price"] == 10.43
+    assert not ack["executions"]
+    assert filled["executions"][0]["execution"]["price"] == 10.53
+    assert filled["market_quote"]["last_price"] == 10.53
