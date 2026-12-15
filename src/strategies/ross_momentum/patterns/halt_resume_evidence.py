@@ -186,9 +186,22 @@ def _quote_buckets(
 ) -> tuple[tuple[HistoricalBidAskTick, ...], ...]:
     buckets: list[list[HistoricalBidAskTick]] = [[] for _ in range(_BUCKET_COUNT)]
     witnessed_end = False
-    for row in receipt.bid_ask.rows:
+    rows = receipt.bid_ask.rows
+    for row in rows:
         if type(row) is not HistoricalBidAskTick:
             raise ValueError("unexpected historical BID_ASK row")
+
+    # A full response may have stopped at IBKR's requested-tick limit. In
+    # that case an earliest row at (or after) the measurement boundary does
+    # not prove that the first bucket is complete: earlier same-second or
+    # later-in-bucket updates may have been truncated. A row strictly before
+    # the boundary, or a response shorter than the requested limit, proves the
+    # left edge without inventing missing liquidity facts.
+    if (receipt.bid_ask.received_count >= receipt.bid_ask.number_of_ticks
+            and (not rows or min(row.time for row in rows) >= start)):
+        raise ValueError("quote tape does not witness the window left boundary")
+
+    for row in rows:
         # TRADES and BID_ASK are separate requests with second-resolution
         # timestamps, so a quote stamped in the unhalt second has no provable
         # cross-family ordering. Only a strictly later quote can be treated as
