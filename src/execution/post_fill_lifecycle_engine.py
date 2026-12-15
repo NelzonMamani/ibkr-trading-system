@@ -1689,6 +1689,44 @@ class PostFillLifecycleEngine:
         if execution_id is not None:
             trade.applied_exit_executions[execution_id] = dict(facts)
 
+    @staticmethod
+    def _restore_exit_executions(lifecycle: Any | None, *, trade_id: str) -> dict[str, dict[str, Any]]:
+        if lifecycle is None or not hasattr(lifecycle, "applied_exit_executions"):
+            return {}
+        raw = getattr(lifecycle, "applied_exit_executions")
+        if type(raw) is not dict:
+            raise ValueError("invalid retained exit execution history")
+        restored: dict[str, dict[str, Any]] = {}
+        required = {"trade_id", "order_id", "leg", "quantity", "price", "time"}
+        for raw_execution_id, raw_facts in raw.items():
+            if (type(raw_execution_id) is not str or not raw_execution_id.strip()
+                    or type(raw_facts) is not dict or set(raw_facts) != required):
+                raise ValueError("invalid retained exit execution history")
+            execution_id = raw_execution_id.strip()
+            quantity = raw_facts["quantity"]
+            price = raw_facts["price"]
+            facts_trade_id = raw_facts["trade_id"]
+            order_id = raw_facts["order_id"]
+            leg = raw_facts["leg"]
+            fill_time = raw_facts["time"]
+            if (type(quantity) is not int or isinstance(quantity, bool) or quantity <= 0
+                    or isinstance(price, bool) or not isinstance(price, (int, float))
+                    or not math.isfinite(float(price)) or float(price) <= 0
+                    or type(facts_trade_id) is not str or facts_trade_id != trade_id
+                    or type(order_id) is not str or not order_id.strip()
+                    or type(leg) is not str or leg not in {"STOP", "TARGET"}
+                    or type(fill_time) is not str or not fill_time.strip()):
+                raise ValueError("invalid retained exit execution history")
+            restored[execution_id] = {
+                "trade_id": trade_id,
+                "order_id": order_id.strip(),
+                "leg": leg,
+                "quantity": quantity,
+                "price": float(price),
+                "time": fill_time.strip(),
+            }
+        return restored
+
     def handle_broker_callback(self, payload: dict[str, Any]) -> dict[str, Any]:
         event_type = str(payload.get("event_type", "") or "").lower()
         if event_type not in {"execdetails", "orderstatus"}:
@@ -2374,6 +2412,15 @@ class PostFillLifecycleEngine:
             else:
                 recovered_state = PositionLifecycleState.RECOVERED
 
+            restored_exit_executions = self._restore_exit_executions(
+                lifecycle, trade_id=trade_id)
+            if any(
+                execution_id in existing.applied_exit_executions
+                for existing in self._trades.values()
+                for execution_id in restored_exit_executions
+            ):
+                raise ValueError("duplicate retained exit execution identity")
+
             trade = ManagedTradeLifecycle(
                 trade_id=trade_id,
                 symbol=symbol,
@@ -2402,6 +2449,7 @@ class PostFillLifecycleEngine:
                 trailing_active=trailing_recovered,
                 last_recovery_status=StopRecoveryClassification.STOP_RECOVERED.value,
                 high_water_mark=recovered_high_water,
+                applied_exit_executions=restored_exit_executions,
             )
             self._trades[trade_id] = trade
             if trailing_recovered:

@@ -748,6 +748,80 @@ def test_startup_recovery_marks_protected_and_pending() -> None:
     assert recovered.state == PositionLifecycleState.RECOVERED
 
 
+def test_startup_recovery_restores_exit_execution_identity_before_replay() -> None:
+    engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=_ProviderStub())
+    retained_facts = {
+        "trade_id": "T-RECOVER-EXEC",
+        "order_id": "STOP-RECOVERED",
+        "leg": "STOP",
+        "quantity": 4,
+        "price": 9.5,
+        "time": "2026-04-15T10:00:02+00:00",
+    }
+    lifecycle = SimpleNamespace(
+        lifecycle_trade_id="T-RECOVER-EXEC",
+        symbol="AMD",
+        strategy_name="RossMomentumStrategyV1",
+        entry_avg_price=10.0,
+        stop_price=9.0,
+        status="PROTECTED",
+        applied_exit_executions={"IBKR-EXIT-RECOVERED": retained_facts},
+    )
+    position = SimpleNamespace(
+        symbol="AMD",
+        quantity=6,
+        stop_loss_price=9.0,
+        entry_price=10.0,
+        direction="LONG",
+        strategy_name="RossMomentumStrategyV1",
+    )
+    stop_order = {
+        "orderId": "STOP-RECOVERED",
+        "symbol": "AMD",
+        "orderType": "STP",
+        "status": "Submitted",
+        "side": "SELL",
+        "quantity": 6,
+        "stop_price": 9.0,
+        "trade_id": "T-RECOVER-EXEC",
+    }
+    summary = engine.startup_safe_state(
+        [position], [stop_order], lifecycle_trades=[lifecycle])
+    trade = engine.get_trade("T-RECOVER-EXEC")
+    assert summary["recovered"] == 1
+    assert trade is not None
+    assert trade.applied_exit_executions == {
+        "IBKR-EXIT-RECOVERED": retained_facts,
+    }
+    before = trade.to_dict()
+
+    duplicate = engine.handle_broker_callback(
+        {
+            "event_type": "execDetails",
+            "order_id": "STOP-RECOVERED",
+            "execId": "IBKR-EXIT-RECOVERED",
+            "shares": 4,
+            "price": 9.5,
+            "time": "2026-04-15T10:00:02+00:00",
+        }
+    )
+    conflict = engine.handle_broker_callback(
+        {
+            "event_type": "execDetails",
+            "order_id": "STOP-RECOVERED",
+            "execId": "IBKR-EXIT-RECOVERED",
+            "shares": 4,
+            "price": 9.4,
+            "time": "2026-04-15T10:00:02+00:00",
+        }
+    )
+
+    assert duplicate["duplicate_execution"] is True
+    assert conflict["handled"] is False
+    assert conflict["error"] == "conflicting_execution_identity"
+    assert trade.to_dict() == before
+
+
 def test_reconciliation_detects_missing_stop_and_repairs() -> None:
     provider = _ProviderStub()
     engine = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=provider)
