@@ -40,10 +40,14 @@ def _force_test_execution_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_historical_pacing_ledger(tmp_path, monkeypatch, request):
+def _isolate_historical_pacing_ledger(tmp_path_factory, monkeypatch, request):
     """Isolate production pacing; legacy tests leave policy to dedicated suites."""
     module_name = "src.adapters.brokers.ibkr.ibkr_client"
-    path = tmp_path / "historical-pacing.sqlite3"
+    # Keep test pacing state outside the test's own ``tmp_path``. Several
+    # release/capture tests deliberately assert that directory's full contents;
+    # the separate path also keeps any child process away from operator state.
+    path = (tmp_path_factory.mktemp("historical-pacing-state")
+            / "historical-pacing.sqlite3")
     monkeypatch.setenv("IBKR_HISTORICAL_PACING_STATE_PATH", str(path))
     # Production deliberately rejects an explicit pacing path whose existing
     # parent is not owner-only.  Pytest creates ``tmp_path`` with the process
