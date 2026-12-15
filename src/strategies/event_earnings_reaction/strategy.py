@@ -212,24 +212,33 @@ class EventEarningsReactionStrategy(BaseStrategy):
                     or any(row.release != release for row in rows)):
                 continue
             proposals = []
+            opening_ranges: list[list[Candle]] = []
             for row in rows:
                 if isinstance(row, EarningsResearchCandidate):
                     intent = measured_entry(row, snapshots.get(row.symbol), assessed_at, window)
                 elif opening is not None:
-                    intent = self._replay_entry(row, snapshots.get(row.symbol), assessed_at, window)
-                    self._replay_entries.discard(con_id)
+                    intent = self._replay_entry(row, snapshots.get(row.symbol), assessed_at, window, opening_ranges)
                 else:
                     continue
                 if intent is not None:
-                    proposals.append(intent)
-            if proposals and len({intent.direction for intent in proposals}) == 1:
-                # A security gets one exposure. Use a stable rule when multiple setups qualify.
-                winner = min(proposals, key=lambda idea: (idea.pattern_name or "", idea.decision_id or ""))
-                self._replay_entries.add(con_id)
-                intents.append(winner)
+                    proposals.append(((intent.pattern_name or "", intent.decision_id or ""), intent))
+            if opening_ranges:
+                first_range = opening_ranges[0]
+                if any(candles != first_range for candles in opening_ranges[1:]):
+                    continue
+                self._replay_ranges.setdefault(con_id, first_range)
+            if not proposals or len({intent.direction for _, intent in proposals}) != 1:
+                continue
+            # Preserve setup ordering and require agreement among proposals tied for first.
+            best_rank, winner = min(proposals, key=lambda proposal: proposal[0])
+            if any(intent != winner or getattr(intent, "entry_price", None) != getattr(winner, "entry_price", None)
+                   for rank, intent in proposals if rank == best_rank):
+                continue
+            self._replay_entries.add(con_id)
+            intents.append(winner)
         return intents
 
-    def _replay_entry(self, replay, quote, assessed_at, window):
+    def _replay_entry(self, replay, quote, assessed_at, window, opening_ranges: list[list[Candle]]):
         evidence = validate_replay_evidence(
             replay, quote, assessed_at=assessed_at,
             spread_max_pct=POLICY_V2.liquidity_sanity_model.spread_max_pct,
@@ -275,9 +284,10 @@ class EventEarningsReactionStrategy(BaseStrategy):
             return None
         if not isfinite(float(gap_pct)):
             return None
-        frozen = self._replay_ranges.setdefault(row.con_id, opening)
+        frozen = self._replay_ranges.get(row.con_id, opening)
         if opening != frozen:
             return None
+        opening_ranges.append(opening)
 
         family = "SF_EARNINGS_REACTION"
         if isinstance(replay, EarningsGapBaseReplayCandidate):
@@ -332,7 +342,6 @@ class EventEarningsReactionStrategy(BaseStrategy):
         target = quote.ask + replay.target_r * (quote.ask - stop)
         if not isfinite(target) or target <= quote.ask:
             return None
-        self._replay_entries.add(row.con_id)
         end = trigger_end.isoformat()
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.74,
