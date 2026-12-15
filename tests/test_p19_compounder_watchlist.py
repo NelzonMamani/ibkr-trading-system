@@ -104,3 +104,54 @@ def test_conflicting_contract_or_filing_blocks_double_interpretation(compounder)
         watchlist=[row,changed],snapshots={row.symbol:quote},mode=RunMode.SIM,session_label='RTH',
         session_phase='RTH_OPEN',timestamp_utc=now.isoformat())
     assert result == []
+
+
+@pytest.mark.parametrize("variant", ["revised_first", "revised_last", "agreeing"])
+def test_same_decision_requires_agreement_before_consuming_contract(compounder, variant):
+    row, quote, now = compounder
+    changed = replace(row, closes=(*row.closes[:-1], replace(row.closes[-1], price=19.95)))
+    variants = {
+        "revised_first": [changed, row],
+        "revised_last": [row, changed],
+        "agreeing": [row, row],
+    }[variant]
+
+    peer_identity = replace(row.identity, symbol="PEER", con_id=43)
+    peer = replace(
+        row,
+        identity=peer_identity,
+        closes=tuple(replace(close, con_id=43) for close in row.closes),
+        sector=replace(row.sector, con_id=43),
+    )
+    peer_quote = replace(quote, symbol=peer.symbol, con_id=peer_identity.con_id)
+    runner = StrategyRunner()
+    proposals = runner.process(
+        strategy_key="long_horizon_quality_compounder", watchlist=[*variants, peer],
+        snapshots={row.symbol: quote, peer.symbol: peer_quote}, mode=RunMode.SIM,
+        session_label="RTH", session_phase="RTH_OPEN", timestamp_utc=now.isoformat(),
+    )
+    if variant == "agreeing":
+        assert [intent.symbol for intent in proposals] == [row.symbol, peer.symbol]
+    else:
+        assert [intent.symbol for intent in proposals] == [peer.symbol]
+        intent, = run(runner, row, quote, now)
+        assert intent.stop_loss_price == 20.0
+    assert run(runner, row, quote, now) == []
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_lower_ranked_p19_setup_cannot_replace_a_conflicting_winner(compounder, conflict):
+    row, quote, now = compounder
+    preferred = replace(row, family="SF_DAILY_TREND_PULLBACK")
+    watchlist = [row, preferred]
+    if conflict:
+        revised = replace(preferred, closes=(*preferred.closes[:-1], replace(preferred.closes[-1], price=19.95)))
+        watchlist.append(revised)
+    intents = StrategyRunner().process(
+        strategy_key="long_horizon_quality_compounder", watchlist=watchlist, snapshots={row.symbol: quote},
+        mode=RunMode.SIM, session_label="RTH", session_phase="RTH_OPEN", timestamp_utc=now.isoformat(),
+    )
+    if conflict:
+        assert intents == []
+    else:
+        assert [intent.setup_family_id for intent in intents] == ["SF_DAILY_TREND_PULLBACK"]
