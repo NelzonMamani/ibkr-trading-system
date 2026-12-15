@@ -425,16 +425,19 @@ def test_cold_recovery_tombstones_legacy_ambiguous_partial_exit(native_lifecycle
     assert recovered.retained_exit_execution_ids == {"EXEC-tombstone-partial"}
 
 
+@pytest.mark.parametrize("recovery_flush_each_cycle", [True, False])
 def test_cold_recovery_reads_native_exit_journal_across_snapshot_runs(
-        isolated_runtime_schema):
+        isolated_runtime_schema, recovery_flush_each_cycle):
     from src.storage.storage_engine import StorageEngine
 
-    set_config_overrides({
+    base_overrides = {
+        "RUN_MODE": "PAPER",
+        "RUN_MODE_EFFECTIVE": "PAPER",
         "PERSISTENCE_SQLITE_PATH": str(isolated_runtime_schema),
         "PERSISTENCE_ENABLED": True,
         "PERSISTENCE_BACKEND": "sqlite",
-        "PERSIST_FLUSH_EACH_CYCLE": True,
-    })
+    }
+    set_config_overrides({**base_overrides, "PERSIST_FLUSH_EACH_CYCLE": True})
     first = second = third = None
     try:
         first = StorageEngine()
@@ -450,6 +453,7 @@ def test_cold_recovery_reads_native_exit_journal_across_snapshot_runs(
             timestamp="2026-10-20T13:36:00+00:00",
         )
         _apply_native(original, partial, child, 2)
+        first._store.commit()
         origin_run = first.run_id
         first.shutdown()
         first = None
@@ -460,6 +464,7 @@ def test_cold_recovery_reads_native_exit_journal_across_snapshot_runs(
         first_recovery = recovered_once.recover_open_state()
         assert first_recovery == {"ok": True, "open_loaded": 1, "degraded": False}
         recovered_once.mark_to_market(trade_id="NATIVE-ROOT", price=10.6)
+        second._store.commit()
         snapshot_run = second._store.connection.execute(
             "SELECT run_id FROM trade_lifecycle_trades WHERE lifecycle_trade_id=?",
             ("NATIVE-ROOT",),
@@ -475,6 +480,10 @@ def test_cold_recovery_reads_native_exit_journal_across_snapshot_runs(
         second.shutdown()
         second = None
 
+        set_config_overrides({
+            **base_overrides,
+            "PERSIST_FLUSH_EACH_CYCLE": recovery_flush_each_cycle,
+        })
         third = StorageEngine()
         assert third.run_id not in {origin_run, snapshot_run}
         recovered_twice = TradeLifecycleEngine(third)
@@ -484,6 +493,42 @@ def test_cold_recovery_reads_native_exit_journal_across_snapshot_runs(
         assert second_recovery == {"ok": True, "open_loaded": 1, "degraded": False}
         assert trade is not None and trade.quantity_open == 1 and trade.quantity_closed == 1
         assert set(trade.applied_exit_executions) == {"EXEC-cross-run-stop"}
+        assert third._store.connection.in_transaction is (not recovery_flush_each_cycle)
+
+        third._store.connection.execute(
+            "UPDATE runs SET run_mode='LIVE', effective_run_mode='LIVE' WHERE run_id=?",
+            (third.run_id,),
+        )
+        third._store.connection.commit()
+        conflicted = TradeLifecycleEngine(third).recover_open_state()
+        assert conflicted["ok"] is False and conflicted["degraded"] is True
+        assert conflicted["open_loaded"] == 0
+        assert conflicted["error"] == "LIFECYCLE_RECOVERY_CURRENT_RUN_SCOPE_CONFLICT"
+
+        third._store.connection.execute(
+            "UPDATE runs SET run_mode='PAPER', effective_run_mode='PAPER' WHERE run_id=?",
+            (third.run_id,),
+        )
+        third._store.connection.execute(
+            "UPDATE runs SET effective_run_mode='LIVE' WHERE run_id=?",
+            (origin_run,),
+        )
+        third._store.connection.commit()
+        conflicted = TradeLifecycleEngine(third).recover_open_state()
+        assert conflicted["ok"] is False and conflicted["degraded"] is True
+        assert conflicted["open_loaded"] == 0
+        assert conflicted["error"] == "LIFECYCLE_RECOVERY_EVENT_RUN_SCOPE_CONFLICT"
+
+        third._store.connection.execute(
+            """UPDATE runs SET run_mode='LIVE', effective_run_mode='LIVE'
+               WHERE run_id IN (?, ?)""",
+            (origin_run, snapshot_run),
+        )
+        third._store.connection.commit()
+        reverse_conflict = TradeLifecycleEngine(third).recover_open_state()
+        assert reverse_conflict["ok"] is False and reverse_conflict["degraded"] is True
+        assert reverse_conflict["open_loaded"] == 0
+        assert reverse_conflict["error"] == "LIFECYCLE_RECOVERY_CURRENT_RUN_SCOPE_CONFLICT"
     finally:
         for storage in (third, second, first):
             if storage is not None:

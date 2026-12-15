@@ -434,7 +434,10 @@ class TradeLifecycleEngine:
             raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_UNAVAILABLE")
         try:
             if callable(trade_reader):
-                events = trade_reader(lifecycle_trade_id=trade.lifecycle_trade_id)
+                events = trade_reader(
+                    reference_run_id=row.get("run_id"),
+                    lifecycle_trade_id=trade.lifecycle_trade_id,
+                )
             else:
                 events = run_reader(
                     run_id=row.get("run_id"),
