@@ -7204,6 +7204,12 @@ def run_scanner_cycle(
             catalyst_decision=catalyst_decision, session_label=session_label,
             symbol_contexts=symbol_contexts, focus_limit=focus_limit,
         )
+        if (run_mode == RunMode.READ_ONLY and resolved_policy.policy_name == "ROSS_MOMENTUM"
+                and resolved_policy.ranking_intent == request.ranking_intent == "ROSS_MOMENTUM_STOCK_SELECTION"):
+            from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
+            emit_snapshot(evaluated_contexts, watchlist_contexts, focus_contexts, news_by_symbol,
+                          mode=run_mode.value, policy=request.policy_name, cycle=_SCAN_CYCLE_COUNT,
+                          strategy=str(request.strategy_name).strip().lower(), mock=explicit_mock)
         focus_summary = _focus_summary_counts(watchlist_contexts, focus_contexts)
         print(
             "[ROSS][FOCUS][SUMMARY] "

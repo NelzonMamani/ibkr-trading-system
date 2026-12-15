@@ -1,0 +1,19 @@
+# P01 contextual selection experiment v1
+
+The READ_ONLY scanner prints one [ROSS][SHADOW_V1] JSON record per evaluated symbol per completed selection pass. Compare cycle, watched, focused, actual_drop and decision. The records never enter the ranking, trade, news cache, risk or order paths. Earlier universe limits still apply. A row outside the broker scan cannot be recovered here.
+
+The comparison uses $1–20, gain at least 10%, RVOL at least 5, float at most 20M and a qualifying catalyst. Operational session thresholds remain unchanged. The observed RVOL is the scanner's metric, which can be time normalized. It is not necessarily the same measure used in a trade recap. Unknown, stale, unavailable or invalid data request recovery. A missing feed never counts as a verified failure. Review the provider and float provenance separately before relying on any numeric pass.
+
+Experimental settings for this diagnostic only
+
+- A numeric miss may deviate by up to 10% of its boundary. Two misses are rejected. A single catalyst miss needs leadership and continuation. A prior issuer event is recorded separately and never upgrades current news.
+- Quarantine expected phase volumes below 1,000 shares and floats below 100,000 for review. These are conservative research assumptions, not verified errors. Suppress unverified volume units.
+- Use ranks 1–3 for leadership, spread up to 1% of bid and price above VWAP. Price exceptions need leadership and liquidity. Float also needs expanding volume. Gain needs higher lows and breakout. RVOL needs expanding and substantial absolute volume.
+- Replay requires existing same-clock PatternInputs and three completed adjacent one-minute candles with start timestamps. Use previous valid session data only, including a matching symbol and close. Supply the verified prior session and per-share costs as known at decision time. Shadow focus also requires EMA trend, higher lows, expanding buying volume and at least twice the risk after costs to supplied resistance. It is a research label only.
+- Natural scanner rows do not contain this full chart history. They report null chart and false shadow_focus. No extra IBKR subscriptions or historical requests are issued. Replay has no effect on operational Focus 5. There is no automated prior-event ingestion, simulated fill or return estimate in this comparison.
+
+Run from repository root after capturing the usual operator ZIP
+
+    python -m scripts.certification.ross_shadow_summary PATH_TO_ZIP
+
+The command reads terminal/stdout.log without extraction. LEGACY_FOCUS_ONLY counts older focus evaluations with missing RVOL evidence conservatively. Do not mix those counts with new observations. NO_ROWS or nonzero errors indicate insufficient evidence. Use the exact reviewed release for natural observations. Check existing production decisions alongside the trace. Count distinct opportunities separately from repeated scans.
