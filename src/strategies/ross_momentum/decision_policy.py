@@ -20,7 +20,7 @@ from src.strategies.ross_momentum.patterns.pattern_inputs import (
     LiquidityContext,
     PatternInputs,
 )
-from src.strategies.ross_momentum.patterns.setup_fidelity import entry_identities, is_tradeable_entry_candidate
+from src.strategies.ross_momentum.patterns.setup_fidelity import claims_gap_go, is_tradeable_entry_candidate
 from src.strategies.ross_momentum.patterns.pattern_types import Direction
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.strategy_contracts import Direction as IntentDirection
@@ -141,7 +141,7 @@ def validate_entry_contract(setup: Any) -> tuple[bool, str]:
             value = _safe_float(raw)
             if isinstance(raw, bool) or value is None or not isfinite(value) or value <= 0:
                 return False, "pmh_invalid_entry_authority"
-    if entry_identities(setup) & {"GAP_GO", "GAP_CONTINUATION", "P_GAP_GO", "SF_GAP_GO", "GAP_&_GO"}:
+    if claims_gap_go(setup):
         metadata = getattr(setup, "setup_metadata", {}) or {}
         if not isinstance(metadata, Mapping):
             return False, "gap_go_invalid_contract_metadata"

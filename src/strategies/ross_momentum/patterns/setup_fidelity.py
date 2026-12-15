@@ -128,17 +128,24 @@ def apply_detected_setup_fidelity(
 
 def entry_identities(setup: Any) -> set[str]:
     """Collect all declared identities for vetoes only, never for authorization."""
-    identities = [getattr(setup, field, None) for field in
+    def read(field, default=None):
+        return setup.get(field, default) if isinstance(setup, Mapping) else getattr(setup, field, default)
+
+    identities = [read(field) for field in
                   ("setup_family_id", "setup_id", "pattern_id", "pattern_name", "canonical_setup_id")]
-    requested = getattr(setup, "requested_setup_ids", ())
+    requested = read("requested_setup_ids", ())
     identities.extend(requested if isinstance(requested, (list, tuple)) else (requested,))
-    metadata = getattr(setup, "setup_metadata", None)
+    metadata = read("setup_metadata")
     if isinstance(metadata, Mapping):
         identities.append(metadata.get("canonical_setup_id"))
         requested = metadata.get("requested_setup_ids", ())
         identities.extend(requested if isinstance(requested, (list, tuple)) else (requested,))
     return {"_".join(str(value).upper().replace("-", " ").replace("_", " ").split())
             for value in identities if isinstance(value, str)}
+
+
+def claims_gap_go(setup: Any) -> bool:
+    return bool(entry_identities(setup) & {"GAP_GO", "GAP_CONTINUATION", "P_GAP_GO", "SF_GAP_GO", "GAP_&_GO"})
 
 
 def is_tradeable_entry_candidate(setup: Any, *, policy_key: str | None = None) -> tuple[bool, str]:
