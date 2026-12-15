@@ -945,7 +945,7 @@ class HaltResumePattern(PatternBase):
         return tuple(candles)
 
     @classmethod
-    def _offline_resume_liquidity(cls, ticks, *, quotes, quote_request, **request):
+    def _offline_resume_liquidity(cls, ticks, *, quotes, quote_request, minutes=1, **request):
         """Join synthetic paired BID_ASK updates to completed trade bars.
 
         Each result is (bar, update count, widest spread, minimum bid size,
@@ -954,7 +954,8 @@ class HaltResumePattern(PatternBase):
         """
         from decimal import Context, Decimal, localcontext
 
-        bars = cls._offline_resume_candles(ticks, **request)
+        bars = cls._offline_resume_candles(ticks, minutes=minutes, **request)
+        _, resumed, _ = cls._offline_halt_episode(ticks, **request)
         if type(quote_request) is not dict or type(quotes) is not tuple:
             raise ValueError("invalid BID_ASK capture")
         # IBKR HistoricalTicksRequest.ignoreSize suppresses size-only updates.
@@ -975,6 +976,7 @@ class HaltResumePattern(PatternBase):
             raise ValueError("incomplete or foreign BID_ASK request")
         # Both tapes share the replay observation cutoff.
         cutoff = request["observed_at"].timestamp()
+        resume = int(resumed.timestamp())
         start = int(bars[0].timestamp.timestamp())
         end = start + 10 * len(bars)
         buckets = [[] for _ in bars]
@@ -988,7 +990,7 @@ class HaltResumePattern(PatternBase):
                 ):
                     raise ValueError("unmatched BID_ASK update")
                 stamp = row.get("time")
-                if type(stamp) is not int or not max(previous, start) <= stamp <= cutoff:
+                if type(stamp) is not int or not max(previous, resume) <= stamp <= cutoff:
                     raise ValueError("invalid BID_ASK time")
                 previous = stamp
                 bid, ask, bid_size, ask_size = (
@@ -999,7 +1001,10 @@ class HaltResumePattern(PatternBase):
                         or ask <= bid or row.get("bidPastLow") is not False
                         or row.get("askPastHigh") is not False):
                     raise ValueError("ambiguous BID_ASK update")
-                if stamp < end:
+                # Validate but exclude the partial reopening minute. Historical
+                # BID_ASK captures can begin at the second-precision resumption
+                # marker before the first complete clock minute starts.
+                if start <= stamp < end:
                     buckets[(stamp - start) // 10].append((ask - bid, bid_size, ask_size))
         if previous < end or not all(buckets):
             raise ValueError("incomplete post-resume quote window")

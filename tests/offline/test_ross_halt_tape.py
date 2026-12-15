@@ -180,6 +180,40 @@ def test_size_only_update_can_set_both_minima():
     assert liquidity(quotes)[0][1:] == (2, D(".02"), D(1), D(2))
 
 
+def partial_reopening_liquidity(quotes=None):
+    tape = list(replay(range(360, 421, 10)))
+    tape[2] = tape[2] | dict(time=START + 301)
+    tape[3] = tape[3] | dict(time=START + 301)
+    if quotes is None:
+        quote_seconds = (301, 309, 360, 370, 380, 390, 400, 410, 420)
+        quotes = tuple(dict(con_id=42, request_id=72, ordinal=i, time=START + second,
+                            bid=D("9.99"), ask=D("10.01"), bid_size=D(80),
+                            ask_size=D(90), bidPastLow=False, askPastHigh=False)
+                       for i, second in enumerate(quote_seconds))
+    return HaltResumePattern._offline_resume_liquidity(
+        tuple(tape), quotes=quotes, quote_request=dict(
+            con_id=42, request_id=72, done=True, what_to_show="BID_ASK",
+            ignore_size=False, received_count=len(quotes)),
+        **(REQUEST | dict(received_count=len(tape), observed_at=AT + timedelta(minutes=8))))
+
+
+def test_partial_reopening_quote_minute_is_validated_but_excluded():
+    rows = partial_reopening_liquidity()
+    assert tuple(row[0].timestamp for row in rows) == tuple(
+        AT + timedelta(seconds=second) for second in range(360, 420, 10))
+    assert tuple(row[1] for row in rows) == (1, 1, 1, 1, 1, 1)
+
+
+def test_quote_before_resumption_marker_is_rejected():
+    quote_seconds = (300, 309, 360, 370, 380, 390, 400, 410, 420)
+    quotes = tuple(dict(con_id=42, request_id=72, ordinal=i, time=START + second,
+                        bid=D("9.99"), ask=D("10.01"), bid_size=D(80), ask_size=D(90),
+                        bidPastLow=False, askPastHigh=False)
+                   for i, second in enumerate(quote_seconds))
+    with pytest.raises(ValueError, match="invalid BID_ASK time"):
+        partial_reopening_liquidity(quotes)
+
+
 def paired_tape():
     tape = [row.copy() for row in replay(range(310, 421, 10))]
     quotes = [row.copy() for row in QUOTES]
