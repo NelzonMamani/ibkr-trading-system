@@ -12,6 +12,7 @@ from src.config.runtime_config import RunMode
 from src.core.engines.level_engine import LevelEngine
 from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
+from src.scanner.result_models import CandidateMetrics
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
@@ -109,20 +110,61 @@ class OpeningDriveStrategy(BaseStrategy):
             self._replay_ranges.clear()
             self._replay_entries.clear()
         intents = []
-        for replay in candidates:
-            intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
+        for replay, snapshot, evidence, position, focus in self._replay_focus(candidates, snapshots, assessed_at):
+            intent = self._replay_entry(replay, snapshot, assessed_at, window, evidence)
             if intent is not None:
                 self._replay_entries.add(replay.candidate.con_id)
+                intent.setup_metadata.update(watchlist_position=position, focus_position=focus)
                 intents.append(intent)
         return intents
 
-    def _replay_entry(self, replay, snapshot, assessed_at, window):
-        evidence = validate_replay_evidence(
-            replay, snapshot, assessed_at=assessed_at,
-            spread_max_pct=POLICY_V2.liquidity_sanity_model.spread_max_pct,
-        )
-        if evidence is None:
-            return None
+    @staticmethod
+    def _replay_focus(candidates, snapshots, assessed_at):
+        """Apply P05 K/M in supplied scanner order before testing any setup.
+
+        Multiple replay templates may describe one contract. They share its
+        position in both lists. A failed trigger never frees a focus slot.
+        """
+        plan = POLICY_V2.selection_plan
+        watchlist = {}
+        vetoed = set()
+        for replay in candidates:
+            row = replay.candidate
+            if (not isinstance(row, CandidateMetrics) or not replay.symbol
+                    or type(row.con_id) is not int or row.con_id <= 0):
+                continue
+            if row.con_id not in watchlist:
+                if len(watchlist) >= plan.watchlist_limit_k:
+                    continue
+                watchlist[row.con_id] = []
+            watchlist[row.con_id].append(replay)
+            # Legacy fixtures do not carry scanner eligibility. Explicit
+            # denials cannot be bypassed by a second template for the contract.
+            if any(flag is not None and flag is not True for flag in (
+                    row.watchlist_eligible, row.focus_eligible, row.execution_eligible)):
+                vetoed.add(row.con_id)
+
+        focus = 0
+        for position, (contract, variants) in enumerate(watchlist.items(), 1):
+            if focus >= plan.focus_limit_m:
+                break
+            if contract in vetoed or len({variant.symbol for variant in variants}) != 1:
+                continue
+            selected = False
+            for replay in variants:
+                snapshot = snapshots.get(replay.symbol)
+                evidence = validate_replay_evidence(
+                    replay, snapshot, assessed_at=assessed_at,
+                    spread_max_pct=POLICY_V2.liquidity_sanity_model.spread_max_pct,
+                )
+                if evidence is None:
+                    continue
+                if not selected:
+                    focus += 1
+                    selected = True
+                yield replay, snapshot, evidence, position, focus
+
+    def _replay_entry(self, replay, snapshot, assessed_at, window, evidence):
         row, history = replay.candidate, replay.history
         con_id = row.con_id
         if con_id in self._replay_entries:
