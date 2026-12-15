@@ -942,6 +942,61 @@ class HaltResumePattern(PatternBase):
                 candles.append(Candle(*numbers, timestamp=at))
         return tuple(candles)
 
+    @classmethod
+    def _offline_resume_liquidity(cls, ticks, *, quotes, quote_request, **request):
+        """Join synthetic paired BID_ASK updates to the six completed trade bars.
+
+        Each result is (bar, update count, widest spread, minimum bid size,
+        minimum ask size). Extrema are independent, not a simultaneous book.
+        No inference of continuous coverage, entry permission or fill quality.
+        """
+        from decimal import Context, Decimal, localcontext
+
+        bars = cls._offline_resume_candles(ticks, **request)
+        if type(quote_request) is not dict or type(quotes) is not tuple:
+            raise ValueError("invalid BID_ASK capture")
+        qid = quote_request.get("request_id")
+        if (type(qid) is not int or qid < 0 or qid == request["request_id"]
+                or quote_request.get("what_to_show") != "BID_ASK"
+                or quote_request.get("done") is not True
+                or type(quote_request.get("con_id")) is not int
+                or quote_request["con_id"] != request["con_id"]
+                or type(quote_request.get("received_count")) is not int
+                or quote_request["received_count"] != len(quotes)):
+            raise ValueError("incomplete or foreign BID_ASK request")
+        # Both tapes share the replay observation cutoff.
+        cutoff = request["observed_at"].timestamp()
+        start = int(bars[0].timestamp.timestamp())
+        buckets = [[] for _ in bars]
+        previous = 0
+        with localcontext(Context(prec=50)):
+            for ordinal, row in enumerate(quotes):
+                if type(row) is not dict or any(
+                    type(row.get(key)) is not int or row[key] != expected
+                    for key, expected in (("con_id", request["con_id"]),
+                                          ("request_id", qid), ("ordinal", ordinal))
+                ):
+                    raise ValueError("unmatched BID_ASK update")
+                stamp = row.get("time")
+                if type(stamp) is not int or not max(previous, start) <= stamp <= cutoff:
+                    raise ValueError("invalid BID_ASK time")
+                previous = stamp
+                bid, ask, bid_size, ask_size = (
+                    row.get(key) for key in ("bid", "ask", "bid_size", "ask_size"))
+                if (any(type(v) is not Decimal or not v.is_finite() or v <= 0
+                        or v.adjusted() > 15 or v.as_tuple().exponent < -12
+                        for v in (bid, ask, bid_size, ask_size))
+                        or ask <= bid or row.get("bidPastLow") is not False
+                        or row.get("askPastHigh") is not False):
+                    raise ValueError("ambiguous BID_ASK update")
+                if stamp < start + 60:
+                    buckets[(stamp - start) // 10].append((ask - bid, bid_size, ask_size))
+        if previous < start + 60 or not all(buckets):
+            raise ValueError("incomplete post-resume quote window")
+        return tuple((bar, len(rows), max(r[0] for r in rows),
+                      min(r[1] for r in rows), min(r[2] for r in rows))
+                     for bar, rows in zip(bars, buckets))
+
     def evaluate(self, inputs: PatternInputs) -> PatternResult:
         return self._rejected(
             "disabled_no_halt_tape_in_pattern_inputs",

@@ -91,8 +91,8 @@ def test_completed_minute_preserves_trade_order_and_excludes_boundary_print():
 
 def test_partial_reopening_minute_excluded_even_with_prints():
     tape = list(replay(range(360, 421, 10)))
-    tape[2].update(time=START + 301)
-    tape[3].update(time=START + 301, price=D("99"))
+    tape[2] = tape[2] | dict(time=START + 301)
+    tape[3] = tape[3] | dict(time=START + 301, price=D("99"))
     bars = candles(tuple(tape))
     assert bars[0].timestamp == AT + timedelta(minutes=6)
     assert all(b.high == 10 for b in bars)
@@ -113,3 +113,52 @@ def test_bad_trade_or_second_halt_invalidates_window(changes):
     tape = replay(range(310, 361, 10))
     with pytest.raises(ValueError):
         candles(tape[:5] + (tape[5] | changes,) + tape[6:])
+
+
+QUOTES = tuple(dict(con_id=42, request_id=72, ordinal=i, time=START + s,
+                    bid=D("9.99"), ask=D("10.01"), bid_size=D(80), ask_size=D(90),
+                    bidPastLow=False, askPastHigh=False)
+               for i, s in enumerate([300, 309, 310, 320, 330, 340, 350, 360]))
+
+
+def liquidity(quotes=QUOTES, **changes):
+    tape = replay(range(310, 361, 10))
+    return HaltResumePattern._offline_resume_liquidity(
+        tape, quotes=quotes, quote_request=dict(con_id=42, request_id=72, done=True,
+            what_to_show="BID_ASK", received_count=len(quotes)) | changes,
+        **(REQUEST | dict(received_count=len(tape))))
+
+
+def test_quote_extrema_are_bucket_local_and_boundary_is_only_a_witness():
+    quotes = list(QUOTES)
+    quotes[1] = quotes[1] | dict(ask=D("10.05"), bid_size=D(9))
+    quotes[2] = quotes[2] | dict(ask_size=D(7))
+    quotes[-1] = quotes[-1] | dict(ask=D("20"))
+    result = liquidity(tuple(quotes))
+    assert tuple(r[0] for r in result) == candles(replay(range(310, 361, 10)))
+    assert result[0][1:] == (2, D(".06"), D(9), D(90))
+    assert result[1][1:] == (1, D(".02"), D(80), D(7))
+    assert result[-1][1:] == (1, D(".02"), D(80), D(90))
+
+
+@pytest.mark.parametrize("changes", [
+    dict(request_id=71), dict(request_id=True), dict(what_to_show="TRADES"),
+    dict(done=1), dict(con_id=41), dict(received_count=7)])
+def test_quote_capture_identity(changes):
+    with pytest.raises(ValueError):
+        liquidity(**changes)
+
+
+@pytest.mark.parametrize("changes", [
+    dict(con_id=43), dict(request_id=71), dict(ordinal=1), dict(time=START+308),
+    dict(time=START+320), dict(time=START+361), dict(bid=D("10.02")),
+    dict(bid=D("10.01")), dict(ask=D("NaN")), dict(bid=True), dict(ask_size=D(0)),
+    dict(bid_size=D("Infinity")), dict(askPastHigh=True), dict(bidPastLow=0)])
+def test_bad_quote_or_missing_bucket_never_forward_fills(changes):
+    with pytest.raises(ValueError):
+        liquidity(QUOTES[:2] + (QUOTES[2] | changes,) + QUOTES[3:])
+
+
+def test_quote_end_requires_own_witness():
+    with pytest.raises(ValueError):
+        liquidity(QUOTES[:-1])
