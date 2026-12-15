@@ -5,6 +5,7 @@ from math import fsum, isfinite
 from pathlib import Path
 
 from src.strategies.common.intraday_replay import aware_time
+from src.strategy_portfolio.allocation import AllocationConfig, allocate
 from . import consensus, latent_regimes, macro_regimes, market_regimes, sleeve_weights
 from .conditional_sleeves import ConditionalStudy, eligible_sleeves
 from .sleeve_book import SleeveBook, persist_rebalance, rebalance
@@ -32,6 +33,24 @@ class BookExecution:
 
 
 @dataclass(frozen=True)
+class FixedBenchmark:
+    """Predeclared fractions of the regime budget for a shadow-only comparison."""
+    capital_usd: float
+    fractions: tuple[tuple[str, float], ...]
+    fixed_at: datetime
+
+
+@dataclass(frozen=True)
+class BudgetComparison:
+    capital_usd: float
+    fixed_usd: tuple[tuple[str, float], ...]
+    adaptive_usd: tuple[tuple[str, float], ...]
+    delta_usd: tuple[tuple[str, float], ...]
+    fixed_cash_usd: float
+    adaptive_cash_usd: float
+
+
+@dataclass(frozen=True)
 class MetaRequest:
     method: str
     evidence: object
@@ -52,6 +71,7 @@ class MetaRequest:
     issuer_cap: float | None = None
     pause_drawdown: float | None = None
     resume_drawdown: float = .05
+    benchmark: FixedBenchmark | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +85,7 @@ class MetaDecision:
     cash_weight: float
     book: SleeveBook | None = None
     transfers: tuple = ()
+    comparison: BudgetComparison | None = None
 
 
 def _classify(row, now):
@@ -99,6 +120,49 @@ def _permissions(rows, state, now):
         if permission.sim_ready and permission.valid_from <= now < permission.valid_until and state in permission.allowed_states:
             eligible.add(permission.sleeve)
     return seen, eligible
+
+
+def _compare_budget(row, now, universe, eligible, budget, adaptive):
+    """Compare targets before turnover or funding. Ineligible capital stays in cash."""
+    benchmark = row.benchmark
+    if (not isinstance(benchmark, FixedBenchmark)
+            or not isinstance(benchmark.fixed_at, datetime)
+            or aware_time(benchmark.fixed_at) is None or benchmark.fixed_at > row.policy_at
+            or type(benchmark.capital_usd) not in (int, float)
+            or not isfinite(benchmark.capital_usd) or benchmark.capital_usd <= 0
+            or type(benchmark.fractions) is not tuple
+            or any(type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not str
+                   or not _fraction(pair[1]) for pair in benchmark.fractions)):
+        raise ValueError("invalid fixed budget evidence")
+    fixed = dict(benchmark.fractions)
+    if (len(fixed) != len(benchmark.fractions) or fixed.keys() != universe
+            or fsum(fixed.values()) > 1):
+        raise ValueError("inconsistent fixed budget universe")
+    target = {}
+    if eligible and budget and row.weighting != 'CASH_RESERVE':
+        names = sorted(eligible)
+        # Reuse the same point-in-time panel and controls as the adaptive solver.
+        series = sleeve_weights._series(row.returns, names, now)
+        if series is None:
+            raise ValueError("unavailable comparison history")
+        target = sleeve_weights._constrain(
+            [fixed[s] for s in names], names, series, budget, row.sleeve_cap,
+            row.pause_drawdown, row.resume_drawdown, row.exposures, row.issuer_cap, now, True)
+
+    capital = benchmark.capital_usd
+
+    def dollars(weights):
+        allocations = allocate(capital, [
+            AllocationConfig(s, weights.get(s, 0.), enabled=s in eligible)
+            for s in universe
+        ])
+        return tuple((item.strategy_id, item.budget_usd) for item in allocations)
+
+    baseline, model = dollars(target), dollars(adaptive)
+    deltas = tuple((s, new - old) for (s, old), (_, new) in zip(baseline, model, strict=True))
+    return BudgetComparison(capital, baseline, model, deltas,
+                            capital - fsum(v for _, v in baseline),
+                            capital - fsum(v for _, v in model))
 
 
 def evaluate_meta(row, now):
@@ -143,6 +207,12 @@ def evaluate_meta(row, now):
                 tail_loss_target=row.tail_loss_target,budgets=custom,strict=True,
                 exposures=row.exposures,issuer_cap=row.issuer_cap,pause_drawdown=row.pause_drawdown,
                 resume_drawdown=row.resume_drawdown)
+    comparison = None
+    if row.benchmark is not None:
+        # A comparison may never write a journal, rebalance or reserve child capital.
+        if row.execution is not None:
+            return None
+        comparison = _compare_budget(row, now, universe, eligible, budget, weights)
     book, moves = None, ()
     if row.execution is not None:
         execution = row.execution
@@ -165,4 +235,4 @@ def evaluate_meta(row, now):
         equity = book.cash + fsum(v for _,v in book.balances)
         weights = {s:v/equity for s,v in book.balances if s in eligible and equity>0}
     return MetaDecision(now,row.method,family,state,row.weighting,tuple(sorted(weights.items())),
-                        max(0.,1-fsum(weights.values())),book,moves)
+                        max(0.,1-fsum(weights.values())),book,moves,comparison)
