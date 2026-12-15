@@ -63,7 +63,7 @@ def pmh_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=False,
     for name,method in real.items():monkeypatch.setattr(h.core,name,method.__get__(h.core))
     monkeypatch.setattr(core_module,'build_recovery_plan',recovery_build)
     monkeypatch.setattr(core_module,'apply_recovery_actions',recovery_apply)
-    rows=[(10.,10.25,9.95,10.2,900)]*48+[(10.2,10.29,10.19,10.28,900),(10.31,10.55,10.30,10.53,1500)]
+    rows=[(10.,10.25,9.95,10.2,900)]*48+[(10.2,10.29,10.19,10.28,900),(10.31,10.55,10.30,10.43,1500)]
     rows[20]=(10.,10.3,9.95,10.2,900)  # Genuine PRE measured PMH; no override contract.
     end=h.life.clock.current.replace(second=0,microsecond=0)
     h.streams.clear()
@@ -82,9 +82,9 @@ def pmh_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=False,
     if market_fault.startswith('invalid_'):
         h.streams[fault_stream][-1]=replace(h.streams[fault_stream][-1],low=float('nan'))
     for row in h.rows.values():
-        row.update(premarket_high=10.3,last_price=10.53,bid=10.52,ask=10.54,
-                   spread_pct=100*.02/10.53,dollar_volume=18954000.)
-    snapshot=replace(_snapshot(symbol='JPM'),last=10.53,bid=10.52,ask=10.54)
+        row.update(premarket_high=10.3,last_price=10.43,bid=10.42,ask=10.44,
+                   spread_pct=100*.02/10.43,dollar_volume=18774000.)
+    snapshot=replace(_snapshot(symbol='JPM'),last=10.43,bid=10.42,ask=10.44)
     h.core.market_data_snapshot_manager=NS(batch_snapshots=lambda symbols:fixture_quote_batch(h,snapshot,symbols))
     from src.storage.storage_engine import StorageEngine
     from src.storage.sqlite_store import SQLiteStore

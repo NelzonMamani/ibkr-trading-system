@@ -50,3 +50,137 @@ def test_native_trigger_requires_adjacent_candles_for_its_cross(family, trigger_
         result = evaluate([previous, current])
         assert result["trigger_ready_now"]
         assert result["trigger_reason"] == "pmh_reclaim_confirmed"
+
+
+def _evaluate_batch(setups, *, low=10.05, close=10.10):
+    candles = [Candle(9.95, 10.00, 9.91, 9.97, 900),
+               Candle(10.06, 10.14, low, close, 1200)]
+    return TriggerEngine().evaluate_triggers(symbol="TEST", candles=candles,
+        setups=setups, levels={}, structure={})
+
+
+@pytest.mark.parametrize("field", ["trigger_level", "stop_level", "invalidation_level"])
+@pytest.mark.parametrize("bad", [True, float("inf"), float("nan"), 10**400, -1, 0])
+def test_bad_cup_occurrence_does_not_consume_a_valid_peer(field, bad):
+    peer, candles = _indexed_cup()
+    invalid = dict(peer, canonical_result_index=0, **{field: bad})
+    rejected, fired = TriggerEngine().evaluate_triggers(symbol="TEST", setups=[invalid, peer],
+        candles=candles, levels={}, structure={})
+    assert rejected["trigger_state"] == "BLOCKED"
+    assert not rejected["trigger_ready_now"] and not rejected["trigger_event_emitted"]
+    assert fired["trigger_state"] == "FIRED" and fired["canonical_result_index"] == 1
+    assert (fired["stop_price_reference"], fired["invalidation_price_reference"]) == (9.8, 9.9)
+
+
+def test_native_invalidation_survives_trigger_handoff_after_recovery():
+    setup = dict(setup_family_id="MOMENTUM_RECLAIM", trigger_level=10.,
+                 invalidation_level=9.9, stop_level=9.9)
+    result, = _evaluate_batch([setup], low=9.88)
+    assert result["trigger_state"] == "INVALIDATED"
+    assert result["trigger_reason"] == "shakeout_low_lost"
+    assert not result["trigger_event_emitted"] and not result["trigger_ready_now"]
+
+
+def test_blocked_setup_cannot_emit_a_ready_trigger_or_mask_its_peer():
+    setup = dict(setup_family_id="CUP_HANDLE", trigger_level=10., stop_level=9.8)
+    blocked, peer = _evaluate_batch([dict(setup, quality_flags=["BLOCKED"]), setup])
+    assert blocked["trigger_state"] == "BLOCKED"
+    assert not blocked["trigger_ready_now"] and not blocked["trigger_event_emitted"]
+    assert "FIRED" not in blocked["trigger_quality_flags"]
+    assert peer["trigger_ready_now"] and peer["trigger_event_emitted"]
+
+
+def test_cup_witness_must_follow_completed_handle_even_if_later_read():
+    from test_cup_handle_pattern import _inputs, _valid_cup_handle
+    from src.strategies.common.patterns.pattern_cup_handle import detect_cup_handle
+
+    end = datetime(2026, 10, 20, 15, 15, tzinfo=timezone.utc)
+    bars = [replace(bar, timestamp=end-timedelta(minutes=14-i))
+            for i, bar in enumerate(_valid_cup_handle())]
+    observed = end + timedelta(seconds=2)
+    result = detect_cup_handle(replace(_inputs(bars), timeframe="1m", observed_at_utc=observed))
+    assert result.detected and result.setup_metadata["structure_completed_at"] == end.isoformat()
+    setup = dict(source="canonical_pattern_result", setup_family_id=result.setup_family_id,
+                 trigger_level=result.trigger_level, stop_level=result.stop_level,
+                 invalidation_level=result.invalidation_level, setup_metadata=result.setup_metadata,
+                 execution_stream=dict(observed_at_utc=observed.isoformat(),
+                                       execution_trigger_timeframe="10s", stream_provenance="PRESENT"))
+
+    def cross(start):
+        candles = [Candle(10.49, 10.51, 10.47, 10.50, 900, start-timedelta(seconds=10)),
+                   Candle(10.50, 10.56, 10.50, 10.55, 1200, start)]
+        return TriggerEngine().evaluate_triggers(symbol="TEST", setups=[setup], candles=candles,
+                                                  levels={}, structure={})[0]
+
+    setup["canonical_result_index"] = 0
+    assert cross(end)["trigger_event_emitted"]
+    assert cross(end - timedelta(seconds=10))["trigger_reason"] == "cup_handle_unconfirmed_structure"
+    setup.pop("setup_metadata")
+    assert cross(end)["trigger_state"] == "BLOCKED"
+    for stamp in ("bad", end.replace(tzinfo=None).isoformat(), None):
+        setup["setup_metadata"] = {"structure_completed_at": stamp}
+        assert cross(end)["trigger_state"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("spread", True), ("spread", float("nan")), ("spread", -0.01),
+    ("rvol", True), ("rvol", float("inf")), ("rvol", "bad"), ("rvol", 10**400),
+])
+def test_bad_liquidity_cannot_supply_a_native_cup_trigger(field, bad):
+    from test_cup_handle_pattern import _inputs, _valid_cup_handle
+    from src.strategies.common.patterns.pattern_cup_handle import detect_cup_handle
+
+    data = _inputs(_valid_cup_handle())
+    invalid = replace(data.liquidity_context, **{field: bad})
+    result = detect_cup_handle(replace(data, liquidity_context=invalid))
+    assert not result.detected and result.trigger_level is None
+
+
+@pytest.mark.parametrize("flags", ["BLOCKED", True, [None], [["BLOCKED"]], [" blocked "]])
+def test_bad_or_blocking_setup_flags_never_authorize_breakout(flags):
+    setup = dict(setup_family_id="ABCD", trigger_level=10., stop_level=9.8)
+    blocked, peer = _evaluate_batch([dict(setup, quality_flags=flags), setup])
+    assert blocked["trigger_state"] == "BLOCKED" and not blocked["trigger_event_emitted"]
+    assert peer["trigger_ready_now"]
+
+
+def test_engine_preserves_invalidated_close_after_intrabar_high_and_discards_false_detection():
+    setup = dict(setup_family_id="OPENING_DRIVE", trigger_level=10., stop_level=9.8,
+                 invalidation_level=9.9)
+    result, = _evaluate_batch([dict(setup, setup_detected="false"), setup], low=9.83, close=9.89)
+    assert result["trigger_state"] == "INVALIDATED" and not result["trigger_event_emitted"]
+    assert result["trigger_reason"] == "at_or_below_invalidation"
+    assert "FIRED" not in result["trigger_quality_flags"]
+
+
+def test_contradictory_registered_trigger_cannot_emit_event(monkeypatch):
+    from src.strategies.common.triggers.trigger_registry import TRIGGER_EVALUATOR_REGISTRY
+    monkeypatch.setitem(TRIGGER_EVALUATOR_REGISTRY, "CUP_HANDLE", lambda *_: {
+        "trigger_state": "BLOCKED", "trigger_ready_now": True})
+    result, = _evaluate_batch([dict(setup_family_id="CUP_HANDLE", trigger_level=10.)])
+    assert result["trigger_state"] == "BLOCKED" and not result["trigger_ready_now"]
+    assert result["trigger_reason"] == "registered_trigger_state_conflict"
+
+
+def _indexed_cup():
+    start = datetime(2026, 10, 20, 15, 15, tzinfo=timezone.utc)
+    setup = dict(source="canonical_pattern_result", canonical_result_index=1,
+                 setup_family_id="CUP_HANDLE", trigger_level=10., stop_level=9.8,
+                 invalidation_level=9.9, setup_metadata={"structure_completed_at": start.isoformat()},
+                 execution_stream=dict(observed_at_utc=(start + timedelta(seconds=2)).isoformat(),
+                                       execution_trigger_timeframe="10s", stream_provenance="PRESENT"))
+    candles = [Candle(9.95, 10., 9.91, 9.97, 900, start - timedelta(seconds=10)),
+               Candle(10.06, 10.14, 10.05, 10.10, 1200, start)]
+    return setup, candles
+
+
+@pytest.mark.parametrize("changes", [{"execution_stream": None}, {"source": None},
+                                     {"canonical_result_index": False}, {"canonical_result_index": -1}])
+def test_indexed_cup_cannot_lose_native_timing_authority(changes):
+    peer, candles = _indexed_cup()
+    damaged = dict(peer, canonical_result_index=0) | changes
+    damaged = {key: value for key, value in damaged.items() if value is not None}
+    blocked, peer = TriggerEngine().evaluate_triggers(symbol="TEST", setups=[damaged, peer],
+        candles=candles, levels={}, structure={})
+    assert blocked["trigger_state"] == "BLOCKED" and not blocked["trigger_event_emitted"]
+    assert peer["trigger_event_emitted"] and peer["canonical_result_index"] == 1

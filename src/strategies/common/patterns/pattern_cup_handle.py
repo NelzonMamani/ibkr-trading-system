@@ -6,6 +6,7 @@ from datetime import timedelta
 from src.adapters.data.historical_bar_timeframes import resolve_intraday_timeframe_request
 from src.strategies.common.patterns.pullback_utils import has_contiguous_candle_history
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
+from src.strategies.common.watchlist_measurement import finite_measurement
 
 from src.strategies.ross_momentum.patterns.pattern_inputs import PatternInputs
 from src.strategies.ross_momentum.patterns.pattern_types import Direction, PatternFamily, PatternResult
@@ -16,7 +17,7 @@ from src.strategies.ross_momentum.strategy_policy import CUP_HANDLE_DESCRIPTIVE_
 def _safe_float(value: object) -> float | None:
     try:
         return None if value is None else float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -56,6 +57,7 @@ def detect_cup_handle(inputs: PatternInputs) -> PatternResult:
     ):
         return reject("missing_price_fields")
 
+    completed_at = None
     clock = inputs.observed_at_utc
     rejection = abcd_candle_rejection(candles, observed_at_utc=clock,
         require_clock=bool(inputs.timeframe_provenance))
@@ -72,14 +74,15 @@ def detect_cup_handle(inputs: PatternInputs) -> PatternResult:
         step = timedelta(seconds=request.bar_seconds)
         if any(c.timestamp + step > clock for c in window):
             return reject("incomplete_cup_handle_structure")
+        completed_at = window[-1].timestamp + step
         if not has_contiguous_candle_history(window, request.bar_seconds):
             return reject("gapped_cup_handle_structure")
 
-    spread = _safe_float(inputs.liquidity_context.spread)
-    if spread is None or spread > 0.08:
+    spread = finite_measurement(inputs.liquidity_context.spread)
+    if spread is None or not 0 <= spread <= 0.08:
         return reject("wide_spread" if spread is not None else "low_liquidity")
-    rvol = _safe_float(inputs.liquidity_context.rvol)
-    if rvol is not None and rvol < 0.8:
+    rvol = finite_measurement(inputs.liquidity_context.rvol)
+    if inputs.liquidity_context.rvol is not None and (rvol is None or rvol < 0.8):
         return reject("low_liquidity")
 
     left, base, right, handle = window[:4], window[4:9], window[9:12], window[12:]
@@ -157,6 +160,7 @@ def detect_cup_handle(inputs: PatternInputs) -> PatternResult:
         stop_level=stop_level,
         invalidation_level=stop_level,
         setup_metadata={
+            **({"structure_completed_at": completed_at.isoformat()} if completed_at else {}),
             "cup_high": resistance,
             "cup_low": cup_low,
             "cup_depth": cup_depth,

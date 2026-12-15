@@ -267,3 +267,32 @@ def test_setup_boundary_reconciles_focus_and_actual_rejection_cause(lifecycle,mo
     assert 'strategy_input_count=0' in output
     assert 'CATALYST_HANDOFF:no_valid_canonical_event' in output
     assert 'selected_but_not_evaluated' not in output
+
+
+@pytest.mark.parametrize("identity", [
+    {"company_name": "Rival Medical Inc"},
+    {"aliases": ("Rival Medical",)},
+])
+def test_article_cannot_supply_a_different_issuer_to_scanner_or_restart(lifecycle, identity):
+    life = lifecycle
+    rival = replace(life.article("Rival Medical reports earnings beat"), **identity)
+    life.provider.articles = (rival,)
+    ctx = context(life.service.get_news((CANDIDATE,), life.request, life.policy))
+    handoff = json.loads(json.dumps(ctx["catalyst_evidence"]))
+    assert handoff["evidence"][0]["headline"] == rival.headline
+    restarted = revalidate_handoff("JPM", handoff, store=life.store, request=life.request)
+    assert (ctx["ross_catalyst_valid"], restarted["qualified"]) == (False, False)
+    assert life.provider.calls == 1
+
+
+def test_candidate_alias_survives_restart_but_peer_never_qualifies_by_summary(lifecycle):
+    life = lifecycle
+    peer = replace(life.article("Rival Medical reports earnings beat", summary="$JPM"),
+                   aliases=("Rival Medical",))
+    own = replace(life.article("JPMorgan Chase reports earnings beat"), company_name=None, aliases=())
+    life.provider.articles = (peer, own)
+    handoff = json.loads(json.dumps(snapshot(life)))
+    assert len(handoff["evidence"]) == 2
+    decision = revalidate_handoff("JPM", handoff, store=life.store, request=life.request)
+    assert decision["qualified"] and decision["evidence_ids"] == [own.evidence_id]
+    assert life.provider.calls == 1

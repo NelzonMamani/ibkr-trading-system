@@ -45,7 +45,7 @@ from src.strategies.ross_momentum.policy import (
     log_validation_override_active,
     synthetic_intent_allowed,
 )
-from src.strategies.ross_momentum.patterns.setup_fidelity import claims_gap_go
+from src.strategies.ross_momentum.patterns.setup_fidelity import claims_gap_go, valid_setup_flags
 from src.strategies.ross_momentum.decision_policy import _target_model_from_setup, validate_entry_contract, validated_confidence
 from src.strategies.ross_momentum.patterns.pattern_registry import RossPatternRegistry, resolve_trace_setup_family
 from src.strategies.ross_momentum.patterns.pattern_trace import (
@@ -2335,7 +2335,7 @@ class RossMomentumStrategyV1(BaseStrategy):
         authority_statuses = {SetupImplementationStatus.TRADE_READY, SetupImplementationStatus.PROBATIONARY}
         candidates: list[dict] = []
         for result_index, result in enumerate(pattern_results or []):
-            if not bool(self._pattern_result_value(result, "detected")):
+            if self._pattern_result_value(result, "detected") is not True:
                 continue
             pattern_id = str(self._pattern_result_value(result, "pattern_id", "setup_id", "id") or "").upper()
             raw_family = self._pattern_result_value(result, "setup_family_id", "setup_family")
@@ -2360,16 +2360,16 @@ class RossMomentumStrategyV1(BaseStrategy):
                     continue
             metadata_raw = self._pattern_result_value(result, "setup_metadata")
             metadata = dict(metadata_raw) if isinstance(metadata_raw, dict) else {}
-            trigger_level = self._safe_float(
-                self._pattern_result_value(result, "trigger_level") or metadata.get("pullback_high")
-            )
-            stop_level = self._safe_float(
-                self._pattern_result_value(result, "stop_level") or metadata.get("pullback_low")
-            )
-            invalidation_level = self._safe_float(
-                self._pattern_result_value(result, "invalidation_level") or stop_level or metadata.get("pullback_low")
-            )
-            if trigger_level is None or stop_level is None or invalidation_level is None:
+            # Only absent fields may inherit structural metadata. Invalid
+            # explicit values must not borrow a different price or abort peers.
+            def contract_level(field, fallback):
+                raw = self._pattern_result_value(result, field)
+                return finite_measurement(fallback if raw is None else raw)
+
+            trigger_level = contract_level("trigger_level", metadata.get("pullback_high"))
+            stop_level = contract_level("stop_level", metadata.get("pullback_low"))
+            invalidation_level = contract_level("invalidation_level", stop_level)
+            if any(price is None or price <= 0 for price in (trigger_level, stop_level, invalidation_level)):
                 print(
                     "[ROSS][CANONICAL_PATTERN_TRIGGER][SKIP] "
                     f"symbol={symbol} setup_family={family} pattern_id={pattern_id} reason=missing_trigger_contract"
@@ -2386,10 +2386,12 @@ class RossMomentumStrategyV1(BaseStrategy):
             trigger_type = str(
                 self._pattern_result_value(result, "trigger_type") or metadata.get("trigger_type") or "PULLBACK_HIGH_BREAK"
             ).upper()
-            tags_raw = self._pattern_result_value(result, "setup_quality_tags", "tags") or []
-            quality_flags = [str(flag) for flag in list(tags_raw) if str(flag)]
-            risk_flags_raw = self._pattern_result_value(result, "risk_flags") or []
-            blocking_flags = [str(flag) for flag in list(risk_flags_raw) if str(flag)]
+            tags_raw = self._pattern_result_value(result, "setup_quality_tags", "tags")
+            risk_flags_raw = self._pattern_result_value(result, "risk_flags")
+            if not valid_setup_flags(result):
+                continue
+            quality_flags = list(tags_raw or ())
+            blocking_flags = list(risk_flags_raw or ())
             confidence = self._validated_confidence(self._pattern_result_value(result, "confidence")) or 0.0
             pattern_name = str(self._pattern_result_value(result, "pattern_name", "name") or pattern_id or family)
             candidate = {
@@ -2618,24 +2620,33 @@ class RossMomentumStrategyV1(BaseStrategy):
         selected_trigger: dict | None,
         levels: dict | None,
     ) -> dict[str, object]:
-        reference = None
+        # Select before parsing. A malformed explicit reference must not
+        # disappear in favour of a lower-priority alias or a contextual high.
         trigger_payload = selected_trigger or {}
-        for key in ("trigger_price_reference", "trigger_level", "breakout_level", "reclaim_level"):
-            value = self._safe_float(trigger_payload.get(key))
-            if value is not None and value > 0:
-                reference = value
-                break
-        if reference is None:
-            for key in ("premarket_high", "hod"):
-                value = self._safe_float((levels or {}).get(key))
-                if value is not None and value > 0:
-                    reference = value
-                    break
+        sources = (
+            (trigger_payload, ("trigger_price_reference", "trigger_level", "breakout_level", "reclaim_level")),
+            (levels or {}, ("premarket_high", "hod")),
+        )
+        raw_reference = next((row[key] for row, keys in sources for key in keys
+                              if row.get(key) is not None), None)
+        reference = finite_measurement(raw_reference)
+        if reference is not None and reference <= 0:
+            reference = None
+        entry_price = finite_measurement(entry_price)
         spread = finite_measurement(getattr(input_summary, "spread", None))
         raw_last = getattr(input_summary, "last_price", None)
         last_price = finite_measurement(entry_price if raw_last is None else raw_last)
         spread_pct = (spread / last_price) if (spread is not None and spread >= 0 and last_price is not None and last_price > 0) else None
-        extension_pct = ((entry_price - reference) / reference) if (reference and reference > 0) else None
+        # A long setup keeps its original trigger as the proposed entry. Check
+        # the larger observed extension without rewriting that order reference.
+        extension_pct = None
+        if reference is not None and entry_price is not None and entry_price > 0:
+            from decimal import Context, Decimal, localcontext
+
+            extension_price = max(entry_price, last_price) if last_price is not None else entry_price
+            with localcontext(Context(prec=32)):
+                anchor = Decimal(str(reference))
+                extension_pct = float((Decimal(str(extension_price)) - anchor) / anchor)
         blocking_reasons: list[str] = []
         if mode not in {RunMode.PAPER, RunMode.LIVE}:
             return {
@@ -2654,20 +2665,22 @@ class RossMomentumStrategyV1(BaseStrategy):
             blocking_reasons.append("INVALID_ORDERABLE_CONFIDENCE_THRESHOLD")
         elif confidence is not None and confidence < threshold:
             blocking_reasons.append("CONFIDENCE_BELOW_ORDERABLE_THRESHOLD")
+        if entry_price is None or entry_price <= 0:
+            blocking_reasons.append("INVALID_ENTRY_PRICE")
         if reference is None:
             blocking_reasons.append("MISSING_TRIGGER_REFERENCE")
         if extension_pct is not None and extension_pct > self._max_extension_pct_for_entry:
             print(
                 "[ENTRY][EXTENSION_BLOCK] "
                 f"symbol={symbol} setup={setup_family} entry_price={entry_price:.4f} "
-                f"reference={reference:.4f} extension_pct={extension_pct:.4f}"
+                f"extension_price={extension_price:.4f} reference={reference:.4f} extension_pct={extension_pct:.4f}"
             )
             blocking_reasons.append("ENTRY_TOO_EXTENDED")
         if extension_pct is not None and extension_pct > self._max_breakout_distance_pct:
             blocking_reasons.append("BREAKOUT_DISTANCE_TOO_LARGE")
         spread_threshold = (
             self._max_spread_pct_for_low_price
-            if entry_price <= self._low_price_spread_cutoff
+            if entry_price is not None and entry_price <= self._low_price_spread_cutoff
             else self._max_spread_pct_for_entry
         )
         if spread_pct is None:
@@ -2773,7 +2786,9 @@ class RossMomentumStrategyV1(BaseStrategy):
             )
             return None
 
-        if float(stop) >= float(entry):
+        entry = finite_measurement(entry)
+        stop = finite_measurement(stop)
+        if entry is None or stop is None or stop <= 0 or stop >= entry:
             if rejection_reasons is not None:
                 rejection_reasons.append("entry_stop_structure_invalid")
             print(
@@ -2782,7 +2797,20 @@ class RossMomentumStrategyV1(BaseStrategy):
             )
             return None
 
-        return float(entry), float(stop)
+        if selected_contract is not None and not getattr(selected_contract, "non_entry_signal", False):
+            # Different occurrences can share an invalidation point. Require
+            # the selected occurrence's own entry and protective stop as well.
+            for field, reference in (("trigger_level", "trigger_price_reference"),
+                                     ("stop_level", "stop_price_reference")):
+                expected = getattr(selected_contract, field, None)
+                if expected is None:
+                    continue
+                actual = finite_measurement(trigger_payload.get(reference))
+                if actual is None or actual <= 0 or actual != finite_measurement(expected):
+                    if rejection_reasons is not None:
+                        rejection_reasons.append("selected_level_authority_mismatch")
+                    return None
+        return entry, stop
 
     def _is_inactive_pattern(self, pattern_id: str) -> bool:
         return pattern_id in self._pattern_registry.inactive_pattern_ids
@@ -2800,14 +2828,15 @@ class RossMomentumStrategyV1(BaseStrategy):
             "[ROSS][CONFIRMATION][START] "
             f"symbol={symbol} pattern={selected_pattern.pattern_id}"
         )
-        selected_trace = next((trace for trace in pattern_traces if trace.pattern_id == selected_pattern.pattern_id), None)
+        # The caller already bound this trace to the selected result index.
+        # A pattern ID may occur more than once in the same scan.
         blocking_reasons: list[str] = []
         warnings: list[str] = []
-        if selected_trace and selected_trace.rejection_reason:
-            if self._is_blocking_reason(selected_trace.rejection_reason):
-                blocking_reasons.append(selected_trace.rejection_reason)
+        if selected_pattern.rejection_reason:
+            if self._is_blocking_reason(selected_pattern.rejection_reason):
+                blocking_reasons.append(selected_pattern.rejection_reason)
             else:
-                warnings.append(selected_trace.rejection_reason)
+                warnings.append(selected_pattern.rejection_reason)
         for trace in pattern_traces:
             if trace.pattern_id == selected_pattern.pattern_id:
                 continue
@@ -3229,7 +3258,7 @@ class RossMomentumStrategyV1(BaseStrategy):
     def _safe_float(value) -> float | None:
         try:
             return None if value is None else float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     def _setup_to_pattern_trace(
