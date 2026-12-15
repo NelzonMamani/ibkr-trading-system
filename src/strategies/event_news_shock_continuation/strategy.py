@@ -288,13 +288,35 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
                 candidates.append((replay, keys))
             else:
                 self._report_replay(replay, timestamp_utc, "NEWS_IDENTITY_OR_REVISION_INVALID")
-        intents = []
+        evaluated = []
+        first_proposals = {}
+        conflicts = set()
         for replay, keys in candidates:
             if any(key in self._superseded_news and self._superseded_news[key] <= assessed_at for key in keys):
-                self._report_replay(replay, timestamp_utc, "NEWS_SUPERSEDED")
-                continue
-            result = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
+                result = "NEWS_SUPERSEDED"
+            else:
+                result = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
+            proposal_key = None
             if isinstance(result, TradeIntent):
+                proposal_key = (
+                    replay.news_identity.con_id, replay.news.evidence_id,
+                    result.setup_family_id, result.trigger_id, result.pattern_name,
+                )
+                first = first_proposals.setdefault(proposal_key, result)
+                if result != first or result.entry_price != first.entry_price:
+                    conflicts.add(proposal_key)
+            evaluated.append((replay, proposal_key, result))
+
+        # Keep first-qualified precedence across distinct setups and stories.
+        intents = []
+        for replay, proposal_key, result in evaluated:
+            con_id = replay.news_identity.con_id
+            if proposal_key in conflicts:
+                result = "CONFLICTING_REPLAY_PROPOSALS"
+            elif con_id in self._replay_entries and result not in ("NEWS_SUPERSEDED", "MARKET_EVIDENCE_INVALID"):
+                result = "ALREADY_ENTERED_SESSION"
+            if isinstance(result, TradeIntent):
+                self._replay_entries.add(con_id)
                 intents.append(result)
                 self._report_replay(replay, timestamp_utc, "SETUP_CONFIRMED", result)
             else:
@@ -543,7 +565,6 @@ class EventNewsShockContinuationStrategy(BaseStrategy):
         target = quote.ask + replay.target_r * (quote.ask - stop)
         if not isfinite(target) or target <= quote.ask:
             return None
-        self._replay_entries.add(row.con_id)
         trigger_at = trigger_end.isoformat()
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.76,
