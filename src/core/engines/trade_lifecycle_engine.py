@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
+import ast
 import json
 import math
 from typing import Any
@@ -78,6 +79,10 @@ class LifecycleTrade:
     last_mark_price: float | None = None
     source_order_ids: set[str] = field(default_factory=set)
     source_execution_ids: set[str] = field(default_factory=set)
+    # Cold recovery derives these from the existing atomic event journal. They
+    # are runtime handoff facts, not a second persisted accounting ledger.
+    applied_exit_executions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    retained_exit_execution_ids: set[str] = field(default_factory=set)
     reconciliation_flags: set[str] = field(default_factory=set)
     drift_flags: set[str] = field(default_factory=set)
     notes: list[str] = field(default_factory=list)
@@ -328,40 +333,231 @@ class TradeLifecycleEngine:
         if not records:
             print("[LIFECYCLE][RECOVERY][EMPTY]")
             return {"ok": True, "open_loaded": 0, "degraded": False}
-        for row in records:
-            trade = LifecycleTrade(
-                lifecycle_trade_id=str(row["lifecycle_trade_id"]),
-                symbol=str(row.get("symbol") or ""),
-                side=str(row.get("side") or "LONG").upper(),
-                strategy_name=row.get("strategy_name"),
-                status=str(row.get("status") or "OPEN"),
-                opened_at=str(row.get("opened_at") or self._now_iso()),
-                closed_at=row.get("closed_at"),
-                quantity_open=int(row.get("quantity_open") or 0),
-                quantity_closed=int(row.get("quantity_closed") or 0),
-                entry_avg_price=float(row.get("entry_avg_price") or 0.0),
-                exit_avg_price=(
-                    float(row["exit_avg_price"]) if row.get("exit_avg_price") is not None else None
-                ),
-                stop_price=float(row["stop_price"]) if row.get("stop_price") is not None else None,
-                target_price=float(row["target_price"]) if row.get("target_price") is not None else None,
-                target_quantity=int(row.get("target_quantity") or 0),
-                target_type=row.get("target_type"),
-                gross_realized_pnl=float(row.get("gross_realized_pnl") or 0.0),
-                realized_pnl_by_exit_reason=json.loads(row.get("realized_pnl_by_exit_reason_json") or "{}"),
-                unrealized_pnl=float(row.get("unrealized_pnl") or 0.0),
-                last_mark_price=(
-                    float(row["last_mark_price"]) if row.get("last_mark_price") is not None else None
-                ),
-                take_profit_events=json.loads(row.get("take_profit_events_json") or "[]"),
-            )
-            self._trades[trade.lifecycle_trade_id] = trade
-            self._recovered_accounting_trade_ids.add(trade.lifecycle_trade_id)
-            if trade.status in OPEN_STATUSES and trade.quantity_open > 0:
-                self._symbol_to_open_trade_id[trade.symbol] = trade.lifecycle_trade_id
-        loaded = len(self._symbol_to_open_trade_id)
+        recovered: dict[str, LifecycleTrade] = {}
+        recovered_symbols: dict[str, str] = {}
+        recovered_execution_owners: dict[str, str] = {}
+        try:
+            for row in records:
+                status = str(row.get("status") or "OPEN")
+                raw_quantity_open = row.get("quantity_open")
+                raw_quantity_closed = row.get("quantity_closed")
+                if raw_quantity_open is None:
+                    raw_quantity_open = 0
+                if raw_quantity_closed is None:
+                    raw_quantity_closed = 0
+                if (type(raw_quantity_open) is not int or raw_quantity_open < 0
+                        or type(raw_quantity_closed) is not int or raw_quantity_closed < 0):
+                    raise ValueError("LIFECYCLE_RECOVERY_QUANTITY_INVALID")
+                quantity_open = raw_quantity_open
+                if status not in OPEN_STATUSES or quantity_open <= 0:
+                    continue
+                trade = LifecycleTrade(
+                    lifecycle_trade_id=str(row["lifecycle_trade_id"]),
+                    symbol=str(row.get("symbol") or ""),
+                    side=str(row.get("side") or "LONG").upper(),
+                    strategy_name=row.get("strategy_name"),
+                    status=status,
+                    opened_at=str(row.get("opened_at") or self._now_iso()),
+                    closed_at=row.get("closed_at"),
+                    quantity_open=quantity_open,
+                    quantity_closed=raw_quantity_closed,
+                    entry_avg_price=float(row.get("entry_avg_price") or 0.0),
+                    exit_avg_price=(
+                        float(row["exit_avg_price"]) if row.get("exit_avg_price") is not None else None
+                    ),
+                    stop_price=float(row["stop_price"]) if row.get("stop_price") is not None else None,
+                    target_price=float(row["target_price"]) if row.get("target_price") is not None else None,
+                    target_quantity=int(row.get("target_quantity") or 0),
+                    target_type=row.get("target_type"),
+                    gross_realized_pnl=float(row.get("gross_realized_pnl") or 0.0),
+                    realized_pnl_by_exit_reason=json.loads(
+                        row.get("realized_pnl_by_exit_reason_json") or "{}"),
+                    unrealized_pnl=float(row.get("unrealized_pnl") or 0.0),
+                    last_mark_price=(
+                        float(row["last_mark_price"]) if row.get("last_mark_price") is not None else None
+                    ),
+                    source_order_ids=self._recovered_string_set(
+                        row.get("source_order_ids_json"), "SOURCE_ORDER_IDS"),
+                    source_execution_ids=self._recovered_string_set(
+                        row.get("source_execution_ids_json"), "SOURCE_EXECUTION_IDS"),
+                    take_profit_events=json.loads(row.get("take_profit_events_json") or "[]"),
+                )
+                facts, tombstones = self._recover_exit_execution_history(row, trade)
+                trade.applied_exit_executions = facts
+                trade.retained_exit_execution_ids = tombstones
+                identities = set(facts) | tombstones
+                if any(execution_id in recovered_execution_owners for execution_id in identities):
+                    raise ValueError("LIFECYCLE_RECOVERY_CROSS_TRADE_EXECUTION_CONFLICT")
+                recovered_execution_owners.update(
+                    {execution_id: trade.lifecycle_trade_id for execution_id in identities})
+                if trade.lifecycle_trade_id in recovered or trade.symbol in recovered_symbols:
+                    raise ValueError("LIFECYCLE_RECOVERY_OPEN_IDENTITY_CONFLICT")
+                recovered[trade.lifecycle_trade_id] = trade
+                recovered_symbols[trade.symbol] = trade.lifecycle_trade_id
+        except Exception as exc:
+            print(f"[LIFECYCLE][RECOVERY][DEGRADED] reason=history_invalid error={exc}")
+            return {"ok": False, "open_loaded": 0, "degraded": True, "error": str(exc)}
+        self._trades.update(recovered)
+        self._recovered_accounting_trade_ids.update(recovered)
+        self._symbol_to_open_trade_id.update(recovered_symbols)
+        loaded = len(recovered_symbols)
         print(f"[LIFECYCLE][RECOVERY][LOADED] records={len(records)} open={loaded}")
         return {"ok": True, "open_loaded": loaded, "degraded": False}
+
+    @staticmethod
+    def _recovered_string_set(raw: Any, reason: str) -> set[str]:
+        if raw in (None, ""):
+            return set()
+        try:
+            values = ast.literal_eval(raw) if isinstance(raw, str) else raw
+        except (SyntaxError, ValueError) as exc:
+            raise ValueError(f"LIFECYCLE_RECOVERY_INVALID_{reason}") from exc
+        if (not isinstance(values, (list, tuple, set))
+                or any(type(value) is not str or not value or value != value.strip() for value in values)
+                or len(set(values)) != len(values)):
+            raise ValueError(f"LIFECYCLE_RECOVERY_INVALID_{reason}")
+        return set(values)
+
+    def _recover_exit_execution_history(
+        self,
+        row: Mapping[str, Any],
+        trade: LifecycleTrade,
+    ) -> tuple[dict[str, dict[str, Any]], set[str]]:
+        if trade.quantity_closed < 0:
+            raise ValueError("LIFECYCLE_RECOVERY_EXIT_QUANTITY_INVALID")
+        trade_reader = getattr(
+            self._persistence, "fetch_trade_lifecycle_events_for_trade", None)
+        run_reader = getattr(self._persistence, "fetch_trade_lifecycle_events", None)
+        if not callable(trade_reader) and not callable(run_reader):
+            if trade.quantity_closed == 0 and not trade.source_execution_ids:
+                return {}, set()
+            raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_UNAVAILABLE")
+        try:
+            if callable(trade_reader):
+                events = trade_reader(
+                    reference_run_id=row.get("run_id"),
+                    lifecycle_trade_id=trade.lifecycle_trade_id,
+                )
+            else:
+                events = run_reader(
+                    run_id=row.get("run_id"),
+                    lifecycle_trade_id=trade.lifecycle_trade_id,
+                )
+        except TypeError as exc:
+            raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_SCOPE_UNAVAILABLE") from exc
+        if not isinstance(events, list):
+            raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_INVALID")
+        if any(not isinstance(event, Mapping) for event in events):
+            raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_INVALID")
+
+        financial_events = [
+            event for event in events
+            if str(event.get("event_type") or "").upper()
+            in {"ENTRY_FILL", "PARTIAL_EXIT", "STOP_EXIT", "EXIT_FILL"}
+        ]
+        if not any(event.get("source") == "native_cached_fill" for event in financial_events):
+            execution_ids = [event.get("execution_id") for event in financial_events]
+            order_ids = [
+                event.get("order_id") for event in financial_events
+                if event.get("order_id") is not None
+            ]
+            if (trade.quantity_closed == 0 and financial_events
+                    and all(str(event.get("event_type") or "").upper() == "ENTRY_FILL"
+                            for event in financial_events)
+                    and all(type(value) is str and value and value == value.strip()
+                            for value in execution_ids + order_ids)
+                    and len(set(execution_ids)) == len(execution_ids)
+                    and set(execution_ids) == trade.source_execution_ids
+                    and set(order_ids) == trade.source_order_ids):
+                return {}, set()
+            if trade.quantity_closed == 0 and not financial_events:
+                # Historical entry-only rows may retain entry IDs even when
+                # their pre-atomic event write failed. With no durable exit
+                # row, there is no exit identity to reconstruct.
+                return {}, set()
+            raise ValueError("LIFECYCLE_RECOVERY_EXIT_COMMIT_UNVERIFIED")
+
+        restored: dict[str, dict[str, Any]] = {}
+        tombstones: set[str] = set()
+        financial_execution_ids: set[str] = set()
+        financial_order_ids: set[str] = set()
+        recovered_exit_quantity = 0
+        native_owner: dict[str, Any] | None = None
+        entry_order_id: str | None = None
+        for event in events:
+            if not isinstance(event, Mapping):
+                raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_INVALID")
+            if event.get("lifecycle_trade_id") != trade.lifecycle_trade_id:
+                raise ValueError("LIFECYCLE_RECOVERY_EXIT_TRADE_CONFLICT")
+            event_type = str(event.get("event_type") or "").upper()
+            if event_type not in {"ENTRY_FILL", "PARTIAL_EXIT", "STOP_EXIT", "EXIT_FILL"}:
+                continue
+            try:
+                metadata = json.loads(event.get("payload_json") or "null")
+            except (TypeError, ValueError) as exc:
+                raise ValueError("LIFECYCLE_RECOVERY_EXIT_METADATA_INVALID") from exc
+            if (not isinstance(metadata, dict) or metadata.get("native_feedback_committed") is not True
+                    or event.get("source") != "native_cached_fill"):
+                raise ValueError("LIFECYCLE_RECOVERY_EXIT_COMMIT_UNVERIFIED")
+            binding = self._native_identity(metadata.get("native_identity"))
+            owner = {key: value for key, value in binding.items() if key != "native_order_id"}
+            order_id = event.get("order_id")
+            execution_id = event.get("execution_id")
+            quantity = event.get("quantity")
+            price = event.get("price")
+            timestamp = event.get("timestamp")
+            if (binding["root_order_id"] != trade.lifecycle_trade_id
+                    or binding["strategy"] != trade.strategy_name
+                    or binding["symbol"] != event.get("symbol") or event.get("symbol") != trade.symbol
+                    or binding["side"] != str(event.get("side") or "").upper() or binding["side"] != trade.side
+                    or str(binding["native_order_id"]) != str(order_id)
+                    or type(order_id) is not str or not order_id or order_id != order_id.strip()
+                    or type(execution_id) is not str or not execution_id
+                    or execution_id != execution_id.strip() or execution_id in financial_execution_ids
+                    or type(quantity) is not int or isinstance(quantity, bool) or quantity <= 0
+                    or isinstance(price, bool) or not isinstance(price, (int, float))
+                    or not math.isfinite(float(price)) or float(price) <= 0
+                    or type(timestamp) is not str
+                    or self._authoritative_time(timestamp).isoformat() != timestamp):
+                raise ValueError("LIFECYCLE_RECOVERY_EXIT_FACTS_INVALID")
+            financial_execution_ids.add(execution_id)
+            financial_order_ids.add(order_id)
+            if event_type == "ENTRY_FILL":
+                if native_owner is None:
+                    native_owner = owner
+                    entry_order_id = binding["native_order_id"]
+                elif native_owner != owner or entry_order_id != binding["native_order_id"]:
+                    raise ValueError("LIFECYCLE_RECOVERY_ENTRY_OWNER_CONFLICT")
+                continue
+            if native_owner is None or owner != native_owner:
+                raise ValueError("LIFECYCLE_RECOVERY_EXIT_OWNER_CONFLICT")
+            recovered_exit_quantity += quantity
+            explicit_leg = metadata.get("exit_leg")
+            if event_type == "STOP_EXIT":
+                if explicit_leg not in (None, "STOP"):
+                    raise ValueError("LIFECYCLE_RECOVERY_EXIT_LEG_CONFLICT")
+                leg = "STOP"
+            elif explicit_leg == "TARGET":
+                leg = "TARGET"
+            elif explicit_leg in (None, "OTHER"):
+                tombstones.add(execution_id)
+                continue
+            else:
+                raise ValueError("LIFECYCLE_RECOVERY_EXIT_LEG_INVALID")
+            restored[execution_id] = {
+                "trade_id": trade.lifecycle_trade_id,
+                "order_id": order_id,
+                "leg": leg,
+                "quantity": quantity,
+                "price": float(price),
+                "time": timestamp,
+            }
+        if (native_owner is None
+                or financial_execution_ids != trade.source_execution_ids
+                or financial_order_ids != trade.source_order_ids
+                or recovered_exit_quantity != trade.quantity_closed):
+            raise ValueError("LIFECYCLE_RECOVERY_EXIT_SNAPSHOT_CONFLICT")
+        return restored, tombstones
 
     @staticmethod
     def _native_identity(identity: dict[str, Any] | None) -> dict[str, Any]:
@@ -1754,6 +1950,12 @@ class TradeLifecycleEngine:
                     or type(expected_quantity) is not int or expected_quantity < 0
                     or isinstance(event.price, bool) or not math.isfinite(float(event.price)) or float(event.price) <= 0):
                 raise ValueError("NATIVE_LIFECYCLE_FILL_INVALID")
+            exit_leg = metadata.get("exit_leg")
+            if (event.event_type == "ENTRY_FILL" and exit_leg is not None
+                    or event.event_type == "STOP_EXIT" and exit_leg not in (None, "STOP")
+                    or event.event_type in {"PARTIAL_EXIT", "EXIT_FILL"}
+                    and exit_leg not in (None, "TARGET", "OTHER")):
+                raise ValueError("NATIVE_LIFECYCLE_EXIT_LEG_CONFLICT")
             timestamp = self._authoritative_time(event.timestamp).isoformat()
             reserved = {"native_identity", "realized_increment", "quantity_before", "quantity_after",
                 "terminal", "terminal_timestamp", "trade_pnl_after", "native_feedback_committed",
@@ -2022,7 +2224,27 @@ class TradeLifecycleEngine:
         if event.order_id:
             trade.source_order_ids.add(str(event.order_id))
         if event.execution_id:
-            trade.source_execution_ids.add(str(event.execution_id))
+            execution_id = str(event.execution_id)
+            trade.source_execution_ids.add(execution_id)
+            if event.source == "native_cached_fill":
+                event_type = str(event.event_type or "").upper()
+                explicit_leg = event.metadata.get("exit_leg") if isinstance(event.metadata, dict) else None
+                leg = (
+                    "STOP" if event_type == "STOP_EXIT"
+                    else "TARGET" if explicit_leg == "TARGET"
+                    else None
+                )
+                if leg is None:
+                    trade.retained_exit_execution_ids.add(execution_id)
+                elif event.order_id:
+                    trade.applied_exit_executions[execution_id] = {
+                        "trade_id": trade.lifecycle_trade_id,
+                        "order_id": str(event.order_id),
+                        "leg": leg,
+                        "quantity": int(event.quantity),
+                        "price": float(event.price),
+                        "time": str(event.timestamp),
+                    }
         if trade.quantity_open == 0:
             trade.status = "CLOSED"
             trade.closed_at = event.timestamp

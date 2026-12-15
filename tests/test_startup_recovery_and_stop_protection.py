@@ -246,6 +246,222 @@ def test_startup_recovery_does_not_adopt_or_repair_a_fractional_snapshot(quantit
     assert lifecycle.get_trade("recovery:FRACTION") is None
 
 
+def test_real_cold_recovery_restores_native_stop_execution_identity(isolated_runtime_schema):
+    from src.config.config_resolver import set_config_overrides as set_src_config_overrides
+    from src.core.active_trade_registry import ActiveTradeRegistry as SrcActiveTradeRegistry
+    from src.core.engines.trade_lifecycle_engine import LifecycleEvent, TradeLifecycleEngine
+    from src.execution.post_fill_lifecycle_engine import PostFillLifecycleEngine
+    from src.execution.startup_recovery_authority import StartupRecoveryAuthority
+    from src.storage.storage_engine import StorageEngine
+
+    set_src_config_overrides({
+        "RUN_MODE": "PAPER",
+        "RUN_MODE_EFFECTIVE": "PAPER",
+        "PERSISTENCE_ENABLED": True,
+        "PERSISTENCE_BACKEND": "sqlite",
+        "PERSISTENCE_SQLITE_PATH": str(isolated_runtime_schema),
+        "PERSIST_FLUSH_EACH_CYCLE": True,
+    })
+    original_storage = StorageEngine()
+    prior_run = original_storage.run_id
+    try:
+        canonical = TradeLifecycleEngine(original_storage)
+        entry_identity = {
+            "root_order_id": "ROSS-COLD-STOP",
+            "account": "DU_SYNTHETIC",
+            "strategy_name": "RossMomentumStrategyV1",
+            "native_order_id": "1001",
+            "client_id": 71,
+            "connection_epoch": 1,
+            "con_id": 123456,
+            "symbol": "AMD",
+            "side": "LONG",
+        }
+        entry = LifecycleEvent(
+            event_id="cold-entry",
+            lifecycle_trade_id="ROSS-COLD-STOP",
+            symbol="AMD",
+            side="LONG",
+            event_type="ENTRY_FILL",
+            quantity=10,
+            price=10.0,
+            timestamp="2026-04-15T10:00:00+00:00",
+            order_id="1001",
+            execution_id="IBKR-ENTRY-COLD",
+            source="native_cached_fill",
+            metadata={"feedback_id": "cold-entry-feedback"},
+        )
+        canonical.apply_event(
+            entry,
+            strategy_name="RossMomentumStrategyV1",
+            stop_price=9.0,
+            strict=True,
+            native_identity=entry_identity,
+            expected_quantity=0,
+        )
+        canonical.complete_native_feedback("cold-entry-feedback")
+
+        stop_identity = dict(entry_identity, native_order_id="2001")
+        stop_exit = LifecycleEvent(
+            event_id="cold-stop-partial",
+            lifecycle_trade_id="ROSS-COLD-STOP",
+            symbol="AMD",
+            side="LONG",
+            event_type="STOP_EXIT",
+            quantity=4,
+            price=9.5,
+            timestamp="2026-04-15T10:00:02+00:00",
+            order_id="2001",
+            execution_id="IBKR-EXIT-COLD",
+            source="native_cached_fill",
+            metadata={"feedback_id": "cold-stop-feedback", "exit_leg": "STOP"},
+        )
+        canonical.apply_event(
+            stop_exit,
+            strategy_name="RossMomentumStrategyV1",
+            strict=True,
+            native_identity=stop_identity,
+            expected_quantity=10,
+        )
+        canonical.complete_native_feedback("cold-stop-feedback")
+        assert canonical.get_trade("ROSS-COLD-STOP").quantity_open == 6
+        durable_before = original_storage.fetch_trade_lifecycle_events(run_id=prior_run)
+    finally:
+        original_storage.shutdown()
+
+    cold_storage = StorageEngine()
+    try:
+        fresh_canonical = TradeLifecycleEngine(cold_storage)
+        position = SimpleNamespace(
+            symbol="AMD",
+            quantity=6,
+            entry_price=10.0,
+            stop_loss_price=9.0,
+            direction="LONG",
+            trader_type="MOMENTUM",
+            strategy_name="RossMomentumStrategyV1",
+        )
+        stop_order = OrderSnapshot(
+            order_id="2001",
+            symbol="AMD",
+            status="Submitted",
+            order_type="STP",
+            metadata={
+                "stop_price": 9.0,
+                "quantity": 6,
+                "side": "SELL",
+                "trade_id": "ROSS-COLD-STOP",
+            },
+        )
+        provider = _StartupRecoveryProvider([position], [stop_order])
+        post_fill = PostFillLifecycleEngine(run_mode="PAPER", execution_provider=provider)
+        authority = StartupRecoveryAuthority(
+            run_mode="PAPER",
+            provider=provider,
+            post_fill_lifecycle=post_fill,
+            trade_registry=SrcActiveTradeRegistry(),
+            trade_lifecycle_engine=fresh_canonical,
+        )
+
+        result = authority.run()
+        assert result.complete, result
+        recovered = post_fill.get_trade("ROSS-COLD-STOP")
+        assert recovered is not None and recovered.filled_qty == 6
+        assert recovered.applied_exit_executions == {
+            "IBKR-EXIT-COLD": {
+                "trade_id": "ROSS-COLD-STOP",
+                "order_id": "2001",
+                "leg": "STOP",
+                "quantity": 4,
+                "price": 9.5,
+                "time": "2026-04-15T10:00:02+00:00",
+            }
+        }
+        before = recovered.to_dict()
+        duplicate = post_fill.handle_broker_callback({
+            "event_type": "execDetails",
+            "order_id": "2001",
+            "execId": "IBKR-EXIT-COLD",
+            "shares": 4,
+            "price": 9.5,
+            "time": "2026-04-15T10:00:02+00:00",
+        })
+        conflict = post_fill.handle_broker_callback({
+            "event_type": "execDetails",
+            "order_id": "2001",
+            "execId": "IBKR-EXIT-COLD",
+            "shares": 4,
+            "price": 9.4,
+            "time": "2026-04-15T10:00:02+00:00",
+        })
+        assert duplicate.get("duplicate_execution") is True
+        assert conflict == {
+            "handled": False,
+            "trade_id": "ROSS-COLD-STOP",
+            "error": "conflicting_execution_identity",
+        }
+        assert recovered.to_dict() == before
+        assert cold_storage.fetch_trade_lifecycle_events(run_id=prior_run) == durable_before
+    finally:
+        cold_storage.shutdown()
+        set_src_config_overrides(None)
+
+
+@pytest.mark.parametrize("order_type,target_order_id,expected_leg", [
+    ("STP", None, "STOP"),
+    ("LMT", "2001", "TARGET"),
+    ("LMT", "OTHER", "OTHER"),
+])
+def test_native_feedback_records_explicit_exit_leg(order_type, target_order_id, expected_leg):
+    from src.execution.execution_engine import ExecutionEngine as SrcExecutionEngine
+
+    root = {
+        "request": {
+            "strategy_name": "RossMomentumStrategyV1",
+            "symbol": "AMD",
+            "stop_loss_price": 9.0,
+        },
+        "account": "DU_SYNTHETIC",
+        "native_client_id": 71,
+        "native_connection_epoch": 1,
+        "security_id": 123456,
+    }
+    child = {
+        "protection_parent_order_id": "ROOT",
+        "broker_order_id": "2001",
+        "notional": "0",
+    }
+    life = SimpleNamespace(
+        filled_qty=1,
+        target=(
+            SimpleNamespace(broker_order_id=target_order_id)
+            if target_order_id is not None else None
+        ),
+    )
+    owner = SimpleNamespace(
+        _native_orders={"ROOT": root},
+        post_fill_lifecycle=SimpleNamespace(get_trade=lambda _trade_id: life),
+        _native_feedback_orders=lambda: [],
+        _trade_lifecycle_engine=None,
+    )
+    request = SimpleNamespace(direction="SELL", order_type=order_type)
+
+    row = SrcExecutionEngine._prepare_native_feedback(
+        owner,
+        None,
+        "CHILD",
+        child,
+        request,
+        {"avgFillPrice": 9.5},
+        0,
+        1,
+        None,
+    )
+
+    assert row["event_type"] == ("STOP_EXIT" if order_type == "STP" else "PARTIAL_EXIT")
+    assert row["exit_leg"] == expected_leg
+
+
 def test_execution_resolves_stop_loss_when_missing_in_paper_mode() -> None:
     set_config_overrides({"RUN_MODE": "PAPER", "EXECUTION_ENABLED": True})
     try:

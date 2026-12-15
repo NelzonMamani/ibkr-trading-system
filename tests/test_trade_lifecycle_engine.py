@@ -372,7 +372,8 @@ def test_committed_fee_history_validates_exact_evidence_without_source_adoption(
 @pytest.fixture
 def native_lifecycle(isolated_runtime_schema):
     from src.storage.storage_engine import StorageEngine
-    set_config_overrides({"PERSISTENCE_SQLITE_PATH": str(isolated_runtime_schema),
+    set_config_overrides({"RUN_MODE": "PAPER", "RUN_MODE_EFFECTIVE": "PAPER",
+        "PERSISTENCE_SQLITE_PATH": str(isolated_runtime_schema),
         "PERSISTENCE_ENABLED": True, "PERSISTENCE_BACKEND": "sqlite", "PERSIST_FLUSH_EACH_CYCLE": True})
     storage = StorageEngine()
     try:
@@ -399,6 +400,353 @@ def _apply_native(engine, event, identity, before):
         expected_quantity=before, strategy_name=identity["strategy"], stop_price=10.0)
     engine.complete_native_feedback(event.metadata["feedback_id"])
     return trade
+
+
+def test_cold_recovery_tombstones_legacy_ambiguous_partial_exit(native_lifecycle):
+    engine, storage = native_lifecycle
+    entry, identity = _native_event("tombstone-entry", "ENTRY_FILL", 2, 10.5)
+    _apply_native(engine, entry, identity, 0)
+    partial, child = _native_event(
+        "tombstone-partial",
+        "PARTIAL_EXIT",
+        1,
+        10.75,
+        native_id=72,
+        timestamp="2026-10-20T13:36:00+00:00",
+    )
+    _apply_native(engine, partial, child, 2)
+
+    cold = TradeLifecycleEngine(storage)
+    recovery = cold.recover_open_state()
+    recovered = cold.get_trade("NATIVE-ROOT")
+
+    assert recovery["ok"] is True and recovery["open_loaded"] == 1
+    assert recovered is not None
+    assert recovered.applied_exit_executions == {}
+    assert recovered.retained_exit_execution_ids == {"EXEC-tombstone-partial"}
+
+
+@pytest.mark.parametrize("recovery_flush_each_cycle", [True, False])
+def test_cold_recovery_reads_native_exit_journal_across_snapshot_runs(
+        isolated_runtime_schema, recovery_flush_each_cycle):
+    from src.storage.storage_engine import StorageEngine
+
+    base_overrides = {
+        "RUN_MODE": "PAPER",
+        "RUN_MODE_EFFECTIVE": "PAPER",
+        "PERSISTENCE_SQLITE_PATH": str(isolated_runtime_schema),
+        "PERSISTENCE_ENABLED": True,
+        "PERSISTENCE_BACKEND": "sqlite",
+    }
+    set_config_overrides({**base_overrides, "PERSIST_FLUSH_EACH_CYCLE": True})
+    first = second = third = None
+    try:
+        first = StorageEngine()
+        original = TradeLifecycleEngine(first)
+        entry, identity = _native_event("cross-run-entry", "ENTRY_FILL", 2, 10.5)
+        _apply_native(original, entry, identity, 0)
+        partial, child = _native_event(
+            "cross-run-stop",
+            "STOP_EXIT",
+            1,
+            10.25,
+            native_id=72,
+            timestamp="2026-10-20T13:36:00+00:00",
+        )
+        _apply_native(original, partial, child, 2)
+        first._store.commit()
+        origin_run = first.run_id
+        first.shutdown()
+        first = None
+
+        second = StorageEngine()
+        assert second.run_id != origin_run
+        recovered_once = TradeLifecycleEngine(second)
+        first_recovery = recovered_once.recover_open_state()
+        assert first_recovery == {"ok": True, "open_loaded": 1, "degraded": False}
+        recovered_once.mark_to_market(trade_id="NATIVE-ROOT", price=10.6)
+        second._store.commit()
+        snapshot_run = second._store.connection.execute(
+            "SELECT run_id FROM trade_lifecycle_trades WHERE lifecycle_trade_id=?",
+            ("NATIVE-ROOT",),
+        ).fetchone()[0]
+        event_runs = {
+            row[0] for row in second._store.connection.execute(
+                "SELECT run_id FROM trade_lifecycle_events WHERE lifecycle_trade_id=?",
+                ("NATIVE-ROOT",),
+            ).fetchall()
+        }
+        assert snapshot_run == second.run_id
+        assert event_runs == {origin_run}
+        second.shutdown()
+        second = None
+
+        set_config_overrides({
+            **base_overrides,
+            "PERSIST_FLUSH_EACH_CYCLE": recovery_flush_each_cycle,
+        })
+        third = StorageEngine()
+        assert third.run_id not in {origin_run, snapshot_run}
+        recovered_twice = TradeLifecycleEngine(third)
+        second_recovery = recovered_twice.recover_open_state()
+        trade = recovered_twice.get_trade("NATIVE-ROOT")
+
+        assert second_recovery == {"ok": True, "open_loaded": 1, "degraded": False}
+        assert trade is not None and trade.quantity_open == 1 and trade.quantity_closed == 1
+        assert set(trade.applied_exit_executions) == {"EXEC-cross-run-stop"}
+        assert third._store.connection.in_transaction is (not recovery_flush_each_cycle)
+
+        third._store.connection.execute(
+            "UPDATE runs SET run_mode='LIVE', effective_run_mode='LIVE' WHERE run_id=?",
+            (third.run_id,),
+        )
+        third._store.connection.commit()
+        conflicted = TradeLifecycleEngine(third).recover_open_state()
+        assert conflicted["ok"] is False and conflicted["degraded"] is True
+        assert conflicted["open_loaded"] == 0
+        assert conflicted["error"] == "LIFECYCLE_RECOVERY_CURRENT_RUN_SCOPE_CONFLICT"
+
+        third._store.connection.execute(
+            "UPDATE runs SET run_mode='PAPER', effective_run_mode='PAPER' WHERE run_id=?",
+            (third.run_id,),
+        )
+        third._store.connection.execute(
+            "UPDATE runs SET effective_run_mode='LIVE' WHERE run_id=?",
+            (origin_run,),
+        )
+        third._store.connection.commit()
+        conflicted = TradeLifecycleEngine(third).recover_open_state()
+        assert conflicted["ok"] is False and conflicted["degraded"] is True
+        assert conflicted["open_loaded"] == 0
+        assert conflicted["error"] == "LIFECYCLE_RECOVERY_EVENT_RUN_SCOPE_CONFLICT"
+
+        third._store.connection.execute(
+            """UPDATE runs SET run_mode='LIVE', effective_run_mode='LIVE'
+               WHERE run_id IN (?, ?)""",
+            (origin_run, snapshot_run),
+        )
+        third._store.connection.commit()
+        reverse_conflict = TradeLifecycleEngine(third).recover_open_state()
+        assert reverse_conflict["ok"] is False and reverse_conflict["degraded"] is True
+        assert reverse_conflict["open_loaded"] == 0
+        assert reverse_conflict["error"] == "LIFECYCLE_RECOVERY_CURRENT_RUN_SCOPE_CONFLICT"
+    finally:
+        for storage in (third, second, first):
+            if storage is not None:
+                storage.shutdown()
+        set_config_overrides(None)
+
+
+def test_cold_recovery_rejects_reverted_zero_closed_snapshot_with_durable_exit(
+        native_lifecycle):
+    engine, storage = native_lifecycle
+    entry, identity = _native_event("zero-closed-entry", "ENTRY_FILL", 2, 10.5)
+    _apply_native(engine, entry, identity, 0)
+    partial, child = _native_event(
+        "zero-closed-partial",
+        "STOP_EXIT",
+        1,
+        10.25,
+        native_id=72,
+        timestamp="2026-10-20T13:36:00+00:00",
+    )
+    _apply_native(engine, partial, child, 2)
+    storage._store.connection.execute(
+        """UPDATE trade_lifecycle_trades
+           SET quantity_open=2, quantity_closed=0, exit_avg_price=NULL,
+               gross_realized_pnl=0, realized_pnl_by_exit_reason_json='{}'
+           WHERE lifecycle_trade_id='NATIVE-ROOT'"""
+    )
+    storage._store.connection.commit()
+
+    recovery = TradeLifecycleEngine(storage).recover_open_state()
+
+    assert recovery["ok"] is False and recovery["degraded"] is True
+    assert recovery["open_loaded"] == 0
+    assert recovery["error"] == "LIFECYCLE_RECOVERY_EXIT_SNAPSHOT_CONFLICT"
+
+
+def test_cold_recovery_rejects_non_native_partial_exit_without_immutable_identity():
+    class _LegacyPartialPersistence:
+        @staticmethod
+        def fetch_trade_lifecycle_trades(*, open_only=False):
+            assert open_only is True
+            return [{
+                "run_id": "legacy-run",
+                "lifecycle_trade_id": "LEGACY-PARTIAL",
+                "symbol": "LEG",
+                "side": "LONG",
+                "strategy_name": "RossMomentumStrategyV1",
+                "status": "PARTIALLY_CLOSED",
+                "opened_at": "2026-10-20T13:35:00+00:00",
+                "quantity_open": 1,
+                "quantity_closed": 1,
+                "entry_avg_price": 10.0,
+                "source_order_ids_json": "['ENTRY-ORDER', 'EXIT-ORDER']",
+                "source_execution_ids_json": "['ENTRY-EXEC', 'EXIT-EXEC']",
+            }]
+
+        @staticmethod
+        def fetch_trade_lifecycle_events(*, run_id, lifecycle_trade_id):
+            assert run_id == "legacy-run" and lifecycle_trade_id == "LEGACY-PARTIAL"
+            return [
+                {
+                    "lifecycle_trade_id": lifecycle_trade_id,
+                    "symbol": "LEG",
+                    "side": "LONG",
+                    "event_type": "ENTRY_FILL",
+                    "quantity": 2,
+                    "price": 10.0,
+                    "timestamp": "2026-10-20T13:35:00+00:00",
+                    "order_id": "ENTRY-ORDER",
+                    "execution_id": "ENTRY-EXEC",
+                    "source": "legacy_callback",
+                },
+                {
+                    "lifecycle_trade_id": lifecycle_trade_id,
+                    "symbol": "LEG",
+                    "side": "LONG",
+                    "event_type": "PARTIAL_EXIT",
+                    "quantity": 1,
+                    "price": 10.25,
+                    "timestamp": "2026-10-20T13:36:00+00:00",
+                    "order_id": "EXIT-ORDER",
+                    "execution_id": "EXIT-EXEC",
+                    "source": "legacy_callback",
+                },
+            ]
+
+    recovery = TradeLifecycleEngine(_LegacyPartialPersistence()).recover_open_state()
+
+    assert recovery["ok"] is False and recovery["degraded"] is True
+    assert recovery["open_loaded"] == 0
+    assert recovery["error"] == "LIFECYCLE_RECOVERY_EXIT_COMMIT_UNVERIFIED"
+
+
+@pytest.mark.parametrize("facet,value", [
+    ("account", "OTHER_ACCOUNT"),
+    ("client_id", 72),
+    ("connection_epoch", 4),
+    ("con_id", 999),
+    ("strategy", "OtherStrategy"),
+])
+def test_cold_recovery_rejects_exit_owner_drift(native_lifecycle, facet, value):
+    import json
+
+    engine, storage = native_lifecycle
+    entry, identity = _native_event("owner-entry", "ENTRY_FILL", 2, 10.5)
+    _apply_native(engine, entry, identity, 0)
+    partial, child = _native_event(
+        "owner-partial",
+        "STOP_EXIT",
+        1,
+        10.25,
+        native_id=72,
+        timestamp="2026-10-20T13:36:00+00:00",
+    )
+    partial.metadata["exit_leg"] = "STOP"
+    _apply_native(engine, partial, child, 2)
+
+    row = next(item for item in storage.fetch_trade_lifecycle_events()
+               if item["event_id"] == "owner-partial")
+    metadata = json.loads(row["payload_json"])
+    metadata["native_identity"][facet] = value
+    storage._store.connection.execute(
+        "UPDATE trade_lifecycle_events SET payload_json=? WHERE event_id=?",
+        (json.dumps(metadata, sort_keys=True), row["event_id"]),
+    )
+    storage._store.connection.commit()
+
+    recovery = TradeLifecycleEngine(storage).recover_open_state()
+
+    assert recovery["ok"] is False and recovery["degraded"] is True
+    assert recovery["open_loaded"] == 0
+    assert "OWNER_CONFLICT" in recovery["error"] or "FACTS_INVALID" in recovery["error"]
+
+
+@pytest.mark.parametrize("event_type,exit_leg", [
+    ("ENTRY_FILL", "ENTRY"),
+    ("STOP_EXIT", "TARGET"),
+    ("PARTIAL_EXIT", "STOP"),
+])
+def test_native_writer_rejects_contradictory_exit_leg_before_commit(
+        native_lifecycle, event_type, exit_leg):
+    engine, storage = native_lifecycle
+    before = 0
+    native_id = 71
+    if event_type != "ENTRY_FILL":
+        entry, identity = _native_event("leg-entry", "ENTRY_FILL", 2, 10.5)
+        _apply_native(engine, entry, identity, 0)
+        before = 2
+        native_id = 72
+    event, identity = _native_event(
+        "bad-leg",
+        event_type,
+        1,
+        10.25,
+        native_id=native_id,
+        timestamp="2026-10-20T13:36:00+00:00",
+    )
+    event.metadata["exit_leg"] = exit_leg
+    durable_before = storage.fetch_trade_lifecycle_events()
+
+    with pytest.raises(ValueError, match="NATIVE_LIFECYCLE_EXIT_LEG_CONFLICT"):
+        engine.apply_event(
+            event,
+            strict=True,
+            native_identity=identity,
+            expected_quantity=before,
+            strategy_name=identity["strategy"],
+            stop_price=10.0,
+        )
+
+    assert storage.fetch_trade_lifecycle_events() == durable_before
+
+
+@pytest.mark.parametrize("corrupt_closed_quantity", [0, -1, -0.5])
+def test_cold_recovery_rejects_snapshot_that_discards_committed_exit_quantity(
+        native_lifecycle, corrupt_closed_quantity):
+    engine, storage = native_lifecycle
+    entry, identity = _native_event("closed-qty-entry", "ENTRY_FILL", 10, 10.5)
+    _apply_native(engine, entry, identity, 0)
+    partial, child = _native_event(
+        "closed-qty-stop",
+        "STOP_EXIT",
+        4,
+        10.25,
+        native_id=72,
+        timestamp="2026-10-20T13:36:00+00:00",
+    )
+    partial.metadata["exit_leg"] = "STOP"
+    _apply_native(engine, partial, child, 10)
+    storage._store.connection.execute(
+        "UPDATE trade_lifecycle_trades SET quantity_closed=? WHERE lifecycle_trade_id=?",
+        (corrupt_closed_quantity, "NATIVE-ROOT"),
+    )
+    storage._store.connection.commit()
+
+    recovery = TradeLifecycleEngine(storage).recover_open_state()
+
+    assert recovery["ok"] is False and recovery["degraded"] is True
+    assert recovery["open_loaded"] == 0
+    assert ("EXIT_" in recovery["error"]
+            or recovery["error"] == "LIFECYCLE_RECOVERY_QUANTITY_INVALID")
+
+
+def test_cold_recovery_keeps_legacy_entry_only_snapshot_without_native_journal(
+        native_lifecycle):
+    engine, storage = native_lifecycle
+    engine.apply_event(_event("legacy-entry-only", "ENTRY_FILL", 3, 10.0))
+
+    cold = TradeLifecycleEngine(storage)
+    recovery = cold.recover_open_state()
+
+    assert recovery["ok"] is True and recovery["open_loaded"] == 1
+    recovered = cold.get_trade("T1")
+    assert recovered is not None and recovered.quantity_open == 3
+    assert recovered.quantity_closed == 0
+    assert recovered.applied_exit_executions == {}
+    assert recovered.retained_exit_execution_ids == set()
 
 
 @dataclass
