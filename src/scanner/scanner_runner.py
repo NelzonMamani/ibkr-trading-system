@@ -4424,7 +4424,6 @@ def _supplied_issuer_context(scan_detail):
     }
 
 
-@history_enrichment
 def _rvol_baseline_trace(symbol, context):
     """Report the selected model separately from elapsed-session telemetry."""
     return (
@@ -4441,6 +4440,7 @@ def _rvol_baseline_trace(symbol, context):
     )
 
 
+@history_enrichment
 def _build_symbol_context(
     provider: ScannerDataProvider,
     symbol: str,
