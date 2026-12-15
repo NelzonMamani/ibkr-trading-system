@@ -2030,12 +2030,19 @@ class ExecutionEngine:
     ) -> ExecutionResult | None:
         """Convert the exact retained total-one STP; never add a second SELL."""
         context = getattr(risk_decision, "relationship_context", None) or {}
-        if context.get("action") != "REDUCE" or not context.get("management_action_id"):
+        if context.get("action") != "REDUCE":
+            return None
+        action_id = context.get("management_action_id")
+        milestone = getattr(risk_decision, "rationale", None) == "TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R"
+        # Ordinary exits can be unbound. A 2R decision must identify its reservation.
+        if not milestone and (action_id is None or action_id == ""):
             return None
         manager = getattr(self, "relationship_manager", None)
-        plan = manager._relationship_plans.get(context.get("relationship_id")) if manager else None
-        action_id = context.get("management_action_id")
-        child = plan.orders.get(action_id) if plan is not None else None
+        relationship_id = context.get("relationship_id")
+        plan = (manager._relationship_plans.get(relationship_id)
+                if manager and isinstance(relationship_id, str) else None)
+        child = (plan.orders.get(action_id)
+                 if plan is not None and isinstance(action_id, str) and action_id.strip() else None)
 
         def blocked(reason):
             return ExecutionResult(symbol=getattr(risk_decision, "symbol", None)

@@ -113,8 +113,9 @@ def test_native_one_share_protection_does_not_suppress_existing_two_r_milestone(
     blocked_plan.orders[duplicate_id]=duplicate
     assert milestone(blocked) is None
 
-@pytest.mark.parametrize("milestone_order_id",[None,"foreign-milestone","PROTECT-r:STOP:0"])
-def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone_order_id):
+@pytest.mark.parametrize("milestone_order_id", [None, "foreign-milestone", "PROTECT-r:STOP:0"])
+@pytest.mark.parametrize("action_id", ["PROTECT-r:STOP:0", None, "", " ", [], {}, ["invalid"], {"id": 1}])
+def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone_order_id, action_id):
     from types import SimpleNamespace as NS
     from src.execution.execution_engine import ExecutionEngine
     from src.core.orchestrator import CoreOrchestrator
@@ -129,7 +130,7 @@ def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone
     engine._execute_trade=lambda decision: generic.append(decision)
     result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
         rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R",trader_type="MANUAL",
-        relationship_context={"relationship_id":"r","management_action_id":"PROTECT-r:STOP:0",
+        relationship_context={"relationship_id":"r","management_action_id":action_id,
             "action":"REDUCE"}))
     assert not result.attempted and result.status=="BLOCKED"
     assert result.rejection_reason=="RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID"
