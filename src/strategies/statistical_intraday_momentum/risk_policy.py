@@ -7,7 +7,7 @@ from typing import Mapping
 
 from src.strategy_portfolio.reason_codes import ReasonCode
 
-from .strategy_policy import RiskSpec, StatisticalIntradayMomentumPolicy
+from .strategy_policy import RiskSpec, StatisticalIntradayMomentumPolicy, _finite_number
 
 
 @dataclass(frozen=True)
@@ -39,7 +39,8 @@ def build_risk_request(
     context: Mapping[str, object],
     symbol: str,
 ) -> RiskRequest:
-    if "last_price" not in context:
+    price = context.get("last_price")
+    if not _finite_number(price) or price <= 0:
         return RiskRequest(
             enabled=False,
             per_trade_risk_usd=None,
