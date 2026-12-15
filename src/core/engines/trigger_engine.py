@@ -9,7 +9,9 @@ from datetime import datetime
 from src.setup_engine.registry import CANONICAL_SETUP_REGISTRY, SetupImplementationStatus
 from src.strategies.common.watchlist_measurement import finite_measurement
 from src.strategies.ross_momentum.patterns.setup_fidelity import claims_gap_go
-from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
+from src.strategies.common.triggers.execution_cross import (
+    execution_cross_candle_rejection, execution_occurrence_context,
+)
 from src.strategies.common.triggers.trigger_registry import resolve_trigger_evaluator
 
 
@@ -286,7 +288,7 @@ class TriggerEngine:
             and "execution_stream" in setup
         )
         stream = setup.get("execution_stream")
-        if isinstance(stream, dict) and stream.get("stream_provenance") not in {"PRESENT", "COMPUTED"}:
+        if isinstance(stream, dict) and stream.get("stream_provenance") not in ("PRESENT", "COMPUTED"):
             reason = "execution_stream_" + str(stream.get("stream_provenance") or "MISSING").lower()
             return False, reason, ["BLOCKED", "EXECUTION_STREAM_UNAVAILABLE"], {"execution_stream": stream}
         if last_close is None and not execution_stream_pullback:
@@ -361,11 +363,19 @@ class TriggerEngine:
                 levels={} if canonical else levels,
             )
         else:
+            # An indexed detector result must never reach the legacy breakout
+            # path after losing its source, stream or registered family.
+            if "canonical_result_index" in setup:
+                _, rejection = execution_occurrence_context(setup)
+                if rejection or not isinstance(stream, dict):
+                    return False, (rejection or "INVALID_EXECUTION_CONTEXT").lower(), ["BLOCKED"], None
             registry_trigger = self._evaluate_registered_trigger(
                 setup=setup,
                 levels=levels,
                 candles=candles,
             )
+            if registry_trigger is None and "canonical_result_index" in setup:
+                return False, "indexed_trigger_mapping_missing", ["BLOCKED"], None
             if registry_trigger is not None:
                 ready = registry_trigger.get("trigger_ready_now") is True
                 if ready and registry_trigger.get("trigger_state") != "FIRED":

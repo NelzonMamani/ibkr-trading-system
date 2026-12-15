@@ -279,3 +279,36 @@ def test_indexed_cup_cannot_lose_native_timing_authority(changes):
         candles=candles, levels={}, structure={})
     assert blocked["trigger_state"] == "BLOCKED" and not blocked["trigger_event_emitted"]
     assert peer["trigger_event_emitted"] and peer["canonical_result_index"] == 1
+
+
+@pytest.mark.parametrize("family", ["HOD_BREAK", "BULL_FLAG", "PREMARKET_HIGH_BREAK"])
+@pytest.mark.parametrize("fault", ["source", "stream", "index", "alias", "provenance"])
+def test_indexed_dispatch_cannot_fall_back_to_generic_breakout(family, fault):
+    peer, candles = _indexed_cup()
+    damaged = dict(peer, canonical_result_index=0, setup_family_id=family)
+    if fault == "source":
+        damaged["source"] = "legacy_detector"
+    elif fault == "stream":
+        del damaged["execution_stream"]
+    elif fault == "index":
+        damaged["canonical_result_index"] = True
+    elif fault == "alias":
+        damaged["setup_family_id"] = "P_" + family
+    else:
+        damaged["execution_stream"] = dict(peer["execution_stream"], stream_provenance=[])
+    blocked, valid = TriggerEngine().evaluate_triggers(
+        symbol="TEST", setups=[damaged, peer], candles=candles, levels={"rvol": 2.0}, structure={})
+    assert blocked["trigger_state"] == "BLOCKED"
+    assert blocked["trigger_event_emitted"] is False
+    assert valid["trigger_event_emitted"] and valid["canonical_result_index"] == 1
+
+
+def test_missing_indexed_evaluator_result_cannot_fire_generic_trigger(monkeypatch):
+    from src.strategies.common.triggers.trigger_registry import TRIGGER_EVALUATOR_REGISTRY
+
+    setup, candles = _indexed_cup()
+    monkeypatch.setitem(TRIGGER_EVALUATOR_REGISTRY, "CUP_HANDLE", lambda *_: None)
+    result, = TriggerEngine().evaluate_triggers(
+        symbol="TEST", setups=[setup], candles=candles, levels={}, structure={})
+    assert result["trigger_reason"] == "indexed_trigger_mapping_missing"
+    assert result["trigger_event_emitted"] is False
