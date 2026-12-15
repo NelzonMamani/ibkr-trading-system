@@ -866,7 +866,10 @@ def test_held_contract_marks_use_real_native_reads(source_bound_native_snapshot,
     monkeypatch.setattr(client, "reqPositionsMulti", positions)
     monkeypatch.setattr(client, "cancelPositionsMulti", lambda req: None)
     monkeypatch.setattr(client, "waitOnUpdate", wait)
-    client.snapshot_timeout_seconds = .02
+    # These synthetic account/position callbacks exercise ownership, not a 20 ms
+    # scheduler deadline. Only the partial-position case needs a missing end.
+    # The wrong-end quote deadline is independently set above.
+    client.snapshot_timeout_seconds = .02 if fault == "partial" else 1.0
     result = facts.manager.value_held_contracts(client, expected_account="SYNTHETIC_TEST")
     assert result.status == status
     if status == "COMPLETE":
