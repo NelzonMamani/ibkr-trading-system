@@ -42,6 +42,9 @@ class Observation:
     pmh: D
     stop: D
     cross_end: datetime | None = None
+    confirmation_close: D | None = None
+    subsequent_bars: int = 0
+    adverse_move: D | None = None
 
 
 def price(value):
@@ -141,4 +144,15 @@ def replay(bars: tuple[Bar, ...], grids: tuple[Grid, ...], *, security: int,
         raise ValueError("invalid tick evidence")
     outcome, stop, cross = GapGoPattern._offline_pmh_measurement(
         pmh, _tick_lookup(grid, contract_key, route, opening), bars[boundary-1].close, bars[boundary:])
-    return Observation(outcome, pmh, stop, cross)
+    if cross is None:
+        return Observation(outcome, pmh, stop)
+    # Fixed observation horizon, including bars after failure. Measure the
+    # price path from the completed confirmation, never a simulated position.
+    after = boundary + (cross - opening) // STEP
+    confirmation = bars[after - 1].close
+    tail = bars[after:]
+    adverse = None
+    if tail:
+        with localcontext(Context(prec=32)):
+            adverse = max(D(0), confirmation - min(bar.low for bar in tail))
+    return Observation(outcome, pmh, stop, cross, confirmation, len(tail), adverse)

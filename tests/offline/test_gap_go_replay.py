@@ -211,3 +211,27 @@ def test_opening_cross_matches_retained_pmh_without_authorizing_entry(tmp_path, 
     monkeypatch.setenv("RUN_MODE_EFFECTIVE", mode)
     summary = SimpleNamespace(all_results=[detected], conflict_flag=False, veto_flags=[])
     assert not build_trade_intents("ROSS", "TEST", summary, session="RTH_OPEN", trigger_ready_now=True)
+
+
+def test_unobserved_move_differs_from_zero_drawdown():
+    missing = run(replace(BREAK, close=D("10")))
+    assert missing.confirmation_close is missing.adverse_move is None
+    confirmed = run(BREAK)
+    assert confirmed.confirmation_close == D("10.02")
+    assert confirmed.subsequent_bars == 0 and confirmed.adverse_move is None
+    higher = replace(BREAK, start=OPEN+STEP, open=D("10.03"), low=D("10.02"))
+    assert run(BREAK, higher).adverse_move == D(0)
+
+
+def test_fixed_horizon_includes_failure_and_later_lows_without_assuming_exit():
+    from decimal import localcontext
+    before = replace(BASE, low=D("9"))
+    cross = replace(BREAK, start=OPEN+STEP)
+    failure = replace(BREAK, start=OPEN+2*STEP, low=D("9.99"))
+    after = replace(BREAK, start=OPEN+3*STEP, low=D("9.85"))
+    with localcontext() as context:
+        context.prec = 1
+        result = run(before, cross, failure, after)
+    assert result.outcome == "STOP_TOUCHED"
+    assert result.confirmation_close == D("10.02")
+    assert result.subsequent_bars == 2 and result.adverse_move == D("0.17")
