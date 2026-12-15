@@ -53,7 +53,13 @@ def evaluate_cup_handle_trigger(pattern_result, inputs):
                     "trigger_reason": "cup_handle_invalid_" + field, "trigger_quality_flags": ["BLOCKED"]}
 
     stream = payload.get("execution_stream")
-    canonical = "execution_stream" in payload and payload.get("source") == "canonical_pattern_result"
+    indexed = "canonical_result_index" in payload
+    if indexed and (payload.get("source") != "canonical_pattern_result"
+                    or type(payload["canonical_result_index"]) is not int
+                    or payload["canonical_result_index"] < 0):
+        return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
+                "trigger_reason": "cup_handle_invalid_occurrence", "trigger_quality_flags": ["BLOCKED"]}
+    canonical = indexed or ("execution_stream" in payload and payload.get("source") == "canonical_pattern_result")
     if canonical or isinstance(stream, dict):
         rejection = execution_cross_candle_rejection(candles, stream, canonical=canonical)
         if rejection:

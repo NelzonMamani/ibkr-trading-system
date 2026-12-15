@@ -62,10 +62,10 @@ def _evaluate_batch(setups, *, low=10.05, close=10.10):
 @pytest.mark.parametrize("field", ["trigger_level", "stop_level", "invalidation_level"])
 @pytest.mark.parametrize("bad", [True, float("inf"), float("nan"), 10**400, -1, 0])
 def test_bad_cup_occurrence_does_not_consume_a_valid_peer(field, bad):
-    peer = dict(setup_family_id="CUP_HANDLE", trigger_level=10., stop_level=9.8,
-                invalidation_level=9.9, canonical_result_index=1)
+    peer, candles = _indexed_cup()
     invalid = dict(peer, canonical_result_index=0, **{field: bad})
-    rejected, fired = _evaluate_batch([invalid, peer])
+    rejected, fired = TriggerEngine().evaluate_triggers(symbol="TEST", setups=[invalid, peer],
+        candles=candles, levels={}, structure={})
     assert rejected["trigger_state"] == "BLOCKED"
     assert not rejected["trigger_ready_now"] and not rejected["trigger_event_emitted"]
     assert fired["trigger_state"] == "FIRED" and fired["canonical_result_index"] == 1
@@ -160,3 +160,27 @@ def test_contradictory_registered_trigger_cannot_emit_event(monkeypatch):
     result, = _evaluate_batch([dict(setup_family_id="CUP_HANDLE", trigger_level=10.)])
     assert result["trigger_state"] == "BLOCKED" and not result["trigger_ready_now"]
     assert result["trigger_reason"] == "registered_trigger_state_conflict"
+
+
+def _indexed_cup():
+    start = datetime(2026, 10, 20, 15, 15, tzinfo=timezone.utc)
+    setup = dict(source="canonical_pattern_result", canonical_result_index=1,
+                 setup_family_id="CUP_HANDLE", trigger_level=10., stop_level=9.8,
+                 invalidation_level=9.9, setup_metadata={"structure_completed_at": start.isoformat()},
+                 execution_stream=dict(observed_at_utc=(start + timedelta(seconds=2)).isoformat(),
+                                       execution_trigger_timeframe="10s", stream_provenance="PRESENT"))
+    candles = [Candle(9.95, 10., 9.91, 9.97, 900, start - timedelta(seconds=10)),
+               Candle(10.06, 10.14, 10.05, 10.10, 1200, start)]
+    return setup, candles
+
+
+@pytest.mark.parametrize("changes", [{"execution_stream": None}, {"source": None},
+                                     {"canonical_result_index": False}, {"canonical_result_index": -1}])
+def test_indexed_cup_cannot_lose_native_timing_authority(changes):
+    peer, candles = _indexed_cup()
+    damaged = dict(peer, canonical_result_index=0) | changes
+    damaged = {key: value for key, value in damaged.items() if value is not None}
+    blocked, peer = TriggerEngine().evaluate_triggers(symbol="TEST", setups=[damaged, peer],
+        candles=candles, levels={}, structure={})
+    assert blocked["trigger_state"] == "BLOCKED" and not blocked["trigger_event_emitted"]
+    assert peer["trigger_event_emitted"] and peer["canonical_result_index"] == 1

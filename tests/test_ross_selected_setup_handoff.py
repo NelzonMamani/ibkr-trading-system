@@ -507,3 +507,14 @@ def test_identical_invalidation_cannot_transfer_entry_or_stop(monkeypatch, tmp_p
     assert strategy._build_trade_from_pattern(contract, _inputs(), selected_contract=contract,
         selected_trigger=receipt, rejection_reasons=reasons) is None
     assert reasons == ["selected_level_authority_mismatch"]
+
+
+@pytest.mark.parametrize("field", ["setup_quality_tags", "risk_flags"])
+@pytest.mark.parametrize("bad", ["BLOCKED", True, False, [None], [["BLOCKED"]]])
+def test_malformed_bridge_flags_cannot_hide_a_veto_or_consume_a_peer(monkeypatch, tmp_path, field, bad):
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    peer = _viable_micro_contract()
+    damaged = replace(peer, **{field: bad})
+    candidates = strategy._canonical_pattern_trigger_candidates(
+        [damaged, peer], symbol="TEST", existing_triggers=[])
+    assert [row["canonical_result_index"] for row in candidates] == [1]

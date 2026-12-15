@@ -2386,10 +2386,16 @@ class RossMomentumStrategyV1(BaseStrategy):
             trigger_type = str(
                 self._pattern_result_value(result, "trigger_type") or metadata.get("trigger_type") or "PULLBACK_HIGH_BREAK"
             ).upper()
-            tags_raw = self._pattern_result_value(result, "setup_quality_tags", "tags") or []
-            quality_flags = [str(flag) for flag in list(tags_raw) if str(flag)]
-            risk_flags_raw = self._pattern_result_value(result, "risk_flags") or []
-            blocking_flags = [str(flag) for flag in list(risk_flags_raw) if str(flag)]
+            tags_raw = self._pattern_result_value(result, "setup_quality_tags", "tags")
+            risk_flags_raw = self._pattern_result_value(result, "risk_flags")
+            # A scalar "BLOCKED" must not turn into seven independent flags.
+            if any(raw is not None and (
+                not isinstance(raw, (tuple, list))
+                or not all(isinstance(flag, str) and flag.strip() for flag in raw)
+            ) for raw in (tags_raw, risk_flags_raw)):
+                continue
+            quality_flags = list(tags_raw or ())
+            blocking_flags = list(risk_flags_raw or ())
             confidence = self._validated_confidence(self._pattern_result_value(result, "confidence")) or 0.0
             pattern_name = str(self._pattern_result_value(result, "pattern_name", "name") or pattern_id or family)
             candidate = {
