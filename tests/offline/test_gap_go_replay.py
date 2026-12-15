@@ -272,3 +272,19 @@ def test_comparison_does_not_report_zero_rates_without_evidence():
     for invalid in (False, 0, -1, 1.5):
         with pytest.raises(ValueError):
             compare_replays((), followup_bars=invalid)
+
+
+@pytest.mark.parametrize("changes", [
+    dict(client_id=True), dict(client_id=-1), dict(connection_epoch=False),
+    dict(connection_epoch=-1), dict(qualification_request=None),
+    dict(qualification_request=True), dict(qualification_request=-1), dict(qualification_request=0),
+    dict(request_sequence=None), dict(request_sequence=True),
+    dict(request_sequence=0), dict(request_sequence=1025),
+])
+def test_completed_rule_requires_native_request_provenance(changes):
+    with pytest.raises(ValueError, match="tick"):
+        band_run(**changes)
+
+
+def test_native_rule_permits_zero_client_and_last_available_request_slot():
+    assert band_run(client_id=0, connection_epoch=0, qualification_request=1, request_sequence=1024) == run(BREAK)
