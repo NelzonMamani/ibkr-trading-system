@@ -158,6 +158,7 @@ def validate_entry_contract(setup: Any) -> tuple[bool, str]:
         expected_reference = {"PMH_BREAK": "premarket_high", "HOD_BREAK": "hod",
                               "BREAK_AND_HOLD": "opening_range_high"}.get(getattr(setup, "trigger_type", None))
         if (expected_reference is None or metadata.get("trigger_reference_name") != expected_reference
+                or isinstance(metadata.get("trigger_reference_level"), bool)
                 or metadata.get("trigger_reference_level") != values[0]):
             return False, "gap_go_trigger_reference_mismatch"
         if values[2] >= values[0]:
