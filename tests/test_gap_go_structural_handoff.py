@@ -423,3 +423,34 @@ def test_gap_display_name_with_conflicting_orb_ids_is_still_blocked():
                      setup_id="P_ORB", setup_metadata={})
     assert result.pattern_name == "Gap & Go"
     assert validate_entry_contract(result) == (False, "gap_go_structural_stop_authority_missing")
+
+
+@pytest.mark.parametrize("name", ["trend_up", "impulse_active", "consolidation_active",
+                                  "compression_active", "continuation_pressure"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1, 0.1, 2, "unknown", []])
+def test_bad_structure_flag_cannot_enable_gap_or_fall_back_to_candles(name, value):
+    for context in ({name: value}, {"trend_up": True, name: value}):
+        result = GapGoPattern().evaluate(replace(source(), news_context=context))
+        assert not result.detected
+        assert result.rejection_reason == "GAP_GO_INVALID_STRUCTURE_CONTEXT"
+
+
+@pytest.mark.parametrize("value", [True, 1, 1.0, " active ", "YES", "true"])
+def test_explicit_gap_structure_preserves_supported_true_values(value):
+    assert GapGoPattern().evaluate(replace(source(), news_context={"trend_up": value})).detected
+
+
+@pytest.mark.parametrize("value", [False, 0, 0.0, "inactive", "no", "false"])
+def test_explicit_negative_gap_structure_prevents_candle_fallback(value):
+    result = GapGoPattern().evaluate(replace(source(), news_context={"trend_up": value}))
+    assert not result.detected and result.rejection_reason == "WEAK_STRUCTURE"
+
+
+@pytest.mark.parametrize("name", ["ema9", "vwap"])
+@pytest.mark.parametrize("value", [True, -1, 0, "bad", float("nan"), 10**400])
+def test_gap_invalid_trend_reference_rejected_before_tags_or_fallback(name, value):
+    data = source()
+    indicators = replace(data.indicators, **{name: value})
+    for context in ({}, {"trend_up": True}):
+        result = GapGoPattern().evaluate(replace(data, indicators=indicators, news_context=context))
+        assert not result.detected and result.rejection_reason == "GAP_GO_INVALID_INDICATOR_CONTEXT"
