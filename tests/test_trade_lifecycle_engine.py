@@ -372,7 +372,8 @@ def test_committed_fee_history_validates_exact_evidence_without_source_adoption(
 @pytest.fixture
 def native_lifecycle(isolated_runtime_schema):
     from src.storage.storage_engine import StorageEngine
-    set_config_overrides({"PERSISTENCE_SQLITE_PATH": str(isolated_runtime_schema),
+    set_config_overrides({"RUN_MODE": "PAPER", "RUN_MODE_EFFECTIVE": "PAPER",
+        "PERSISTENCE_SQLITE_PATH": str(isolated_runtime_schema),
         "PERSISTENCE_ENABLED": True, "PERSISTENCE_BACKEND": "sqlite", "PERSIST_FLUSH_EACH_CYCLE": True})
     storage = StorageEngine()
     try:
