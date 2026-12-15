@@ -20,9 +20,11 @@ from datetime import timedelta
 import pytest
 
 from src.config.runtime_config import RunMode
+from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.time_based_seasonality.intraday_clock import ClockPrice
 from src.strategies.time_based_seasonality.strategy import TimeBasedSeasonalityStrategy
 from src.strategies.time_based_seasonality.demo import synthetic_inputs
+from test_opening_drive_strategy_modes import configure_measured_replay
 
 
 def dispatch(strategy, candidates, quote, mode=RunMode.SIM):
@@ -66,6 +68,54 @@ def test_overlapping_decisions_are_deterministic_in_both_input_orders():
     for rows in ([base,daily],[daily,base]):
         signals = dispatch(TimeBasedSeasonalityStrategy(),rows,quote)
         assert [s.setup_family_id for s in signals] == ["SF_DAILY_TREND_PULLBACK"]
+
+
+@pytest.mark.parametrize("variant", ["revised_first", "revised_last", "agreeing"])
+def test_registered_p17_runner_requires_agreement_at_the_winning_rank(monkeypatch, variant):
+    configure_measured_replay(monkeypatch, "time_based_seasonality")
+    row, quote = synthetic_inputs()
+    marks = row.confirmation.marks
+    revised = replace(row, confirmation=replace(
+        row.confirmation, marks=(*marks[:-1], replace(marks[-1], price=99.1)),
+    ))
+    rows = {
+        "revised_first": [revised, row],
+        "revised_last": [row, revised],
+        "agreeing": [row, row],
+    }[variant]
+    peer_id = row.con_id + 1
+    peer = replace(
+        row, con_id=peer_id, symbol="PEER", study=replace(row.study, con_id=peer_id),
+        confirmation=replace(row.confirmation, marks=tuple(replace(mark, con_id=peer_id) for mark in marks)),
+    )
+    peer_quote = replace(quote, con_id=peer_id, symbol=peer.symbol)
+    runner = StrategyRunner()
+
+    def process(watchlist):
+        return runner.process(
+            strategy_key="time_based_seasonality", watchlist=watchlist,
+            snapshots={quote.symbol: quote, peer.symbol: peer_quote}, mode=RunMode.SIM,
+            session_label="RTH", session_phase="RTH_OPEN", timestamp_utc=quote.asof_utc.isoformat(),
+        )
+
+    signals = process([*rows, peer])
+    if variant == "agreeing":
+        assert [signal.symbol for signal in signals] == [row.symbol, peer.symbol]
+    else:
+        assert [signal.symbol for signal in signals] == [peer.symbol]
+        signal, = process([row])
+        assert signal.stop_loss_price == 99.2
+    assert process([row, peer]) == []
+
+
+def test_conflicted_p17_winner_does_not_fall_through_to_lower_rank():
+    base, quote = synthetic_inputs()
+    preferred, _ = family_candidate("SF_DAILY_TREND_PULLBACK")
+    marks = preferred.confirmation.marks
+    revised = replace(preferred, confirmation=replace(
+        preferred.confirmation, marks=(*marks[:-1], replace(marks[-1], price=97.9)),
+    ))
+    assert dispatch(TimeBasedSeasonalityStrategy(), [base, preferred, revised], quote) == []
 
 
 @pytest.mark.parametrize("mode",[RunMode.READ_ONLY,RunMode.PAPER,RunMode.LIVE])
