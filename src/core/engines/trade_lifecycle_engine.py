@@ -425,16 +425,21 @@ class TradeLifecycleEngine:
     ) -> tuple[dict[str, dict[str, Any]], set[str]]:
         if trade.quantity_closed < 0:
             raise ValueError("LIFECYCLE_RECOVERY_EXIT_QUANTITY_INVALID")
-        reader = getattr(self._persistence, "fetch_trade_lifecycle_events", None)
-        if not callable(reader):
+        trade_reader = getattr(
+            self._persistence, "fetch_trade_lifecycle_events_for_trade", None)
+        run_reader = getattr(self._persistence, "fetch_trade_lifecycle_events", None)
+        if not callable(trade_reader) and not callable(run_reader):
             if trade.quantity_closed == 0 and not trade.source_execution_ids:
                 return {}, set()
             raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_UNAVAILABLE")
         try:
-            events = reader(
-                run_id=row.get("run_id"),
-                lifecycle_trade_id=trade.lifecycle_trade_id,
-            )
+            if callable(trade_reader):
+                events = trade_reader(lifecycle_trade_id=trade.lifecycle_trade_id)
+            else:
+                events = run_reader(
+                    run_id=row.get("run_id"),
+                    lifecycle_trade_id=trade.lifecycle_trade_id,
+                )
         except TypeError as exc:
             raise ValueError("LIFECYCLE_RECOVERY_EXIT_JOURNAL_SCOPE_UNAVAILABLE") from exc
         if not isinstance(events, list):

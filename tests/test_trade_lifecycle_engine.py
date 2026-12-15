@@ -425,6 +425,72 @@ def test_cold_recovery_tombstones_legacy_ambiguous_partial_exit(native_lifecycle
     assert recovered.retained_exit_execution_ids == {"EXEC-tombstone-partial"}
 
 
+def test_cold_recovery_reads_native_exit_journal_across_snapshot_runs(
+        isolated_runtime_schema):
+    from src.storage.storage_engine import StorageEngine
+
+    set_config_overrides({
+        "PERSISTENCE_SQLITE_PATH": str(isolated_runtime_schema),
+        "PERSISTENCE_ENABLED": True,
+        "PERSISTENCE_BACKEND": "sqlite",
+        "PERSIST_FLUSH_EACH_CYCLE": True,
+    })
+    first = second = third = None
+    try:
+        first = StorageEngine()
+        original = TradeLifecycleEngine(first)
+        entry, identity = _native_event("cross-run-entry", "ENTRY_FILL", 2, 10.5)
+        _apply_native(original, entry, identity, 0)
+        partial, child = _native_event(
+            "cross-run-stop",
+            "STOP_EXIT",
+            1,
+            10.25,
+            native_id=72,
+            timestamp="2026-10-20T13:36:00+00:00",
+        )
+        _apply_native(original, partial, child, 2)
+        origin_run = first.run_id
+        first.shutdown()
+        first = None
+
+        second = StorageEngine()
+        assert second.run_id != origin_run
+        recovered_once = TradeLifecycleEngine(second)
+        first_recovery = recovered_once.recover_open_state()
+        assert first_recovery == {"ok": True, "open_loaded": 1, "degraded": False}
+        recovered_once.mark_to_market(trade_id="NATIVE-ROOT", price=10.6)
+        snapshot_run = second._store.connection.execute(
+            "SELECT run_id FROM trade_lifecycle_trades WHERE lifecycle_trade_id=?",
+            ("NATIVE-ROOT",),
+        ).fetchone()[0]
+        event_runs = {
+            row[0] for row in second._store.connection.execute(
+                "SELECT run_id FROM trade_lifecycle_events WHERE lifecycle_trade_id=?",
+                ("NATIVE-ROOT",),
+            ).fetchall()
+        }
+        assert snapshot_run == second.run_id
+        assert event_runs == {origin_run}
+        second.shutdown()
+        second = None
+
+        third = StorageEngine()
+        assert third.run_id not in {origin_run, snapshot_run}
+        recovered_twice = TradeLifecycleEngine(third)
+        second_recovery = recovered_twice.recover_open_state()
+        trade = recovered_twice.get_trade("NATIVE-ROOT")
+
+        assert second_recovery == {"ok": True, "open_loaded": 1, "degraded": False}
+        assert trade is not None and trade.quantity_open == 1 and trade.quantity_closed == 1
+        assert set(trade.applied_exit_executions) == {"EXEC-cross-run-stop"}
+    finally:
+        for storage in (third, second, first):
+            if storage is not None:
+                storage.shutdown()
+        set_config_overrides(None)
+
+
 def test_cold_recovery_rejects_reverted_zero_closed_snapshot_with_durable_exit(
         native_lifecycle):
     engine, storage = native_lifecycle

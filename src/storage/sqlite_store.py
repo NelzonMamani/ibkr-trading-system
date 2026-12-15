@@ -2025,6 +2025,25 @@ class SQLiteStore:
         cursor = self.connection.execute(query, params)
         return [dict(row) for row in cursor.fetchall()]
 
+    def fetch_trade_lifecycle_events_for_trade(
+        self,
+        *,
+        lifecycle_trade_id: str,
+    ) -> list[dict[str, Any]]:
+        """Read one globally identified trade's journal across process runs."""
+        if (type(lifecycle_trade_id) is not str or not lifecycle_trade_id
+                or lifecycle_trade_id != lifecycle_trade_id.strip()):
+            raise ValueError("LIFECYCLE_TRADE_ID_REQUIRED")
+        cursor = self.connection.execute(
+            """
+            SELECT * FROM trade_lifecycle_events
+            WHERE lifecycle_trade_id = ?
+            ORDER BY timestamp ASC, created_at ASC, event_id ASC
+            """,
+            (lifecycle_trade_id,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
     def fetch_committed_lifecycle_accounting(self, *, run_mode: str) -> dict[str, list[dict[str, Any]]]:
         """Read one coherent accounting snapshot without adopting runtime state."""
         if run_mode not in {"PAPER", "LIVE"}:
