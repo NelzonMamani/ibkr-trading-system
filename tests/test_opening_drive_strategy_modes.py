@@ -18,7 +18,8 @@ from src.scanner.result_models import CandidateMetrics
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.opening_drive.strategy import (
-    OpeningDriveFirstPullbackReplayCandidate, OpeningDriveReplayCandidate, OpeningDriveStrategy,
+    OpeningDriveExpansionReplayCandidate, OpeningDriveFirstPullbackReplayCandidate,
+    OpeningDriveReplayCandidate, OpeningDriveStrategy,
 )
 from test_next_session_catalyst import receipt
 
@@ -578,3 +579,35 @@ def test_opening_focus_can_reuse_a_previously_frozen_range_alongside_a_revision(
     assert _opening_cycle(runner, [before_break], snapshots, now) == []
     intent, = _opening_cycle(runner, [revised, original], snapshots, now)
     assert intent.stop_loss_price == 10.10
+
+
+@pytest.mark.parametrize("revised_first", [False, True])
+def test_opening_conflicting_targets_leave_focus_order_and_retry_intact(measured_opening, revised_first):
+    rows, snapshots, now = _opening_universe(measured_opening, 6)
+    original = rows[0]
+    revised = replace(original, target_r=original.target_r + 1)
+    variants = [revised, original] if revised_first else [original, revised]
+    runner = StrategyRunner()
+
+    intents = _opening_cycle(runner, [*variants, *rows[1:]], snapshots, now)
+    assert [intent.symbol for intent in intents] == [row.symbol for row in rows[1:5]]
+    assert [intent.setup_metadata["focus_position"] for intent in intents] == [2, 3, 4, 5]
+
+    retry, = _opening_cycle(runner, [original], snapshots, now)
+    quote = snapshots[original.symbol]
+    assert retry.take_profit_price == pytest.approx(quote.ask + original.target_r * (quote.ask - 10.10))
+    assert _opening_cycle(runner, [original], snapshots, now) == []
+
+
+@pytest.mark.parametrize("expansion_first", [False, True])
+def test_distinct_opening_setups_keep_first_qualified_precedence(measured_opening, expansion_first):
+    original, quote, now = measured_opening
+    bars = original.history.bars
+    breakout = replace(bars[-1], high=10.54, low=10.23, close=10.48)
+    original = replace(original, history=replace(original.history, bars=(*bars[:-1], breakout)))
+    expansion = OpeningDriveExpansionReplayCandidate(
+        original.candidate, original.history, original.target_r, original.maximum_hold,
+    )
+    watchlist = [expansion, original] if expansion_first else [original, expansion]
+    intent, = _opening_cycle(StrategyRunner(), watchlist, {original.symbol: quote}, now)
+    assert intent.pattern_name == ("Opening Drive Expansion" if expansion_first else "Opening Range Breakout")

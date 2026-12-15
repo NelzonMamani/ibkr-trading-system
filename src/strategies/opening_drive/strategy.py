@@ -110,13 +110,30 @@ class OpeningDriveStrategy(BaseStrategy):
             self._replay_ranges.clear()
             self._replay_entries.clear()
         intents = []
-        for replay, snapshot, evidence, opening, position, focus in self._replay_focus(
-                candidates, snapshots, assessed_at):
-            intent = self._replay_entry(replay, snapshot, assessed_at, window, evidence, opening)
-            if intent is not None:
-                self._replay_entries.add(replay.candidate.con_id)
-                intent.setup_metadata.update(watchlist_position=position, focus_position=focus)
-                intents.append(intent)
+        for contract, variants, position, focus in self._replay_focus(candidates, snapshots, assessed_at):
+            if contract in self._replay_entries:
+                continue
+            winner = None
+            winning_decision = None
+            for replay, snapshot, evidence, opening in variants:
+                # Preserve the range established before a proposal. Later
+                # templates can test their own evidence without freezing it.
+                if winner is None and opening:
+                    self._replay_ranges.setdefault(contract, opening)
+                intent = self._replay_entry(replay, snapshot, assessed_at, window, evidence, opening)
+                if intent is None:
+                    continue
+                decision = intent.decision_id, intent.setup_family_id, intent.trigger_id, intent.pattern_name
+                if winner is None:
+                    winner, winning_decision = intent, decision
+                elif decision == winning_decision and (
+                        intent != winner or intent.entry_price != winner.entry_price):
+                    winner = None
+                    break
+            if winner is not None:
+                self._replay_entries.add(contract)
+                winner.setup_metadata.update(watchlist_position=position, focus_position=focus)
+                intents.append(winner)
         return intents
 
     def _replay_focus(self, candidates, snapshots, assessed_at):
@@ -171,20 +188,17 @@ class OpeningDriveStrategy(BaseStrategy):
                 if openings and any(opening != openings[0] for opening in openings[1:]):
                     continue
             focus += 1
-            for replay, snapshot, evidence, opening in qualified:
-                yield replay, snapshot, evidence, opening, position, focus
+            yield contract, qualified, position, focus
 
     def _replay_entry(self, replay, snapshot, assessed_at, window, evidence, opening):
         row, history = replay.candidate, replay.history
         con_id = row.con_id
-        if con_id in self._replay_entries:
-            return None
         if isinstance(replay, OpeningDriveFirstPullbackReplayCandidate):
             return self._first_opening_pullback(replay, snapshot, assessed_at, window, evidence)
 
         if not opening:
             return None
-        frozen = self._replay_ranges.setdefault(con_id, opening)
+        frozen = self._replay_ranges.get(con_id, opening)
         if opening != frozen:
             return None
         retest = isinstance(replay, OpeningDriveRetestReplayCandidate)
