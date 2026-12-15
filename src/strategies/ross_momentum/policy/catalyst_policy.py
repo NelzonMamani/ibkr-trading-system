@@ -353,6 +353,24 @@ def issuer_event_time_state(item, *, now_ts, request=None):
     return 'future' if age < 0 else 'stale' if age > ISSUER_EVENT_MAX_AGE_SECONDS else 'current'
 
 
+def _label_venue_consistent(venue, candidate, metadata):
+    """Compare a headline venue with supplied listings and optional SMART routing."""
+    def normalize(value):
+        if not isinstance(value, str):
+            return None
+        name = " ".join(value.upper().split())
+        return "AMEX" if name == "NYSE AMERICAN" else name
+
+    expected = normalize(venue)
+    for route in (candidate.exchange if candidate else None, metadata.get("exchange")):
+        if route is not None and normalize(route) not in {"SMART", expected}:
+            return False
+    for primary in (metadata.get("primary_exchange"), metadata.get("primaryExchange")):
+        if primary is not None and normalize(primary) != expected:
+            return False
+    return True
+
+
 def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention_attribution=False):
     """Conservative title-clause attribution, not semantic event inference.
 
@@ -446,8 +464,15 @@ def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention
         # A display-name abbreviation is not an alias. Require the immediately
         # attached, exact security token AND a specific prefix of the supplied
         # candidate legal name, omitting only corporate/display-class suffixes.
-        labelled = re.match(r'([A-Za-z0-9][A-Za-z0-9 .,&-]*?)\s+\(\$?' + re.escape(symbol) + r'\)', text, re.I)
+        labelled = re.match(
+            r'([A-Za-z0-9][A-Za-z0-9 .,&-]*?)\s+\('
+            r'(?:(NASDAQ|NYSE(?:\s+AMERICAN)?|AMEX)\s*:\s*|\$?)'
+            + re.escape(symbol) + r'\)', text, re.I | re.ASCII)
         if labelled:
+            # Exchange notation is part of the subject only when the supplied
+            # venue facts agree and the existing legal-name checks also pass.
+            if labelled.group(2) and not _label_venue_consistent(labelled.group(2), candidate, metadata):
+                return end
             displayed = re.findall(r'[A-Z0-9]+|&', labelled.group(1).upper())
             authority = candidate.company_name if candidate else metadata.get('company_name')
             supplied = re.findall(r'[A-Z0-9]+|&', str(authority or '').upper())
