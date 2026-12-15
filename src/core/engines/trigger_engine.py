@@ -7,6 +7,8 @@ from math import isfinite
 from datetime import datetime
 
 from src.setup_engine.registry import CANONICAL_SETUP_REGISTRY, SetupImplementationStatus
+from src.strategies.common.watchlist_measurement import finite_measurement
+from src.strategies.ross_momentum.patterns.setup_fidelity import claims_gap_go
 from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 from src.strategies.common.triggers.trigger_registry import resolve_trigger_evaluator
 
@@ -49,14 +51,15 @@ class TriggerEngine:
 
         outputs: list[dict] = []
         for setup in setups:
-            if not bool(setup.get("setup_detected", True)):
+            if setup.get("setup_detected", True) is not True:
                 continue
             setup_family = str(setup.get("setup_family_id") or "").upper()
             normalized_setup_family = self._FAMILY_ALIASES.get(setup_family, setup_family)
             if normalized_setup_family in {"THREE_BAR_PULLBACK", "SECOND_PULLBACK"} and normalized_setup_family != setup_family:
                 setup = {**setup, "setup_family_id": normalized_setup_family, "setup_family": normalized_setup_family}
                 setup_family = normalized_setup_family
-            required_types = [
+            invalid_gap = self._invalid_gap_occurrence(setup)
+            required_types = ["UNRESOLVED"] if invalid_gap else [
                 str(t).upper()
                 for t in (setup.get("required_trigger_types") or [])
                 if str(t).upper() != "CONFIDENCE_GATE"
@@ -77,27 +80,31 @@ class TriggerEngine:
                 raise RuntimeError("CONFIDENCE_GATE MUST NOT REACH TRIGGER ENGINE")
 
             trigger_price_reference = self._safe_float(setup.get("trigger_level"))
-            if trigger_price_reference is None:
+            if trigger_price_reference is None and not invalid_gap:
                 trigger_price_reference = self._resolve_level_for_setup(setup_family=setup.get("setup_family_id"), levels=levels)
 
-            invalidation_price_reference = self._resolve_invalidation(
+            invalidation_price_reference = None if invalid_gap else self._resolve_invalidation(
                 setup=setup,
                 levels=levels,
                 structure=structure,
                 last_low=last_low,
             )
-            trigger_ready_now, trigger_reason, quality_flags, resolved_trigger = self._is_ready(
-                trigger_type=trigger_type,
-                trigger_price_reference=trigger_price_reference,
-                invalidation_price_reference=invalidation_price_reference,
-                last_close=last_close,
-                last_high=last_high,
-                prev_close=prev_close,
-                setup=setup,
-                levels=levels,
-                structure=structure,
-                candles=candles,
-            )
+            if invalid_gap:
+                trigger_ready_now, trigger_reason = False, "gap_go_invalid_occurrence"
+                quality_flags, resolved_trigger = ["BLOCKED"], None
+            else:
+                trigger_ready_now, trigger_reason, quality_flags, resolved_trigger = self._is_ready(
+                    trigger_type=trigger_type,
+                    trigger_price_reference=trigger_price_reference,
+                    invalidation_price_reference=invalidation_price_reference,
+                    last_close=last_close,
+                    last_high=last_high,
+                    prev_close=prev_close,
+                    setup=setup,
+                    levels=levels,
+                    structure=structure,
+                    candles=candles,
+                )
             execution_refinement_mode = str(setup.get("execution_refinement_mode") or "NONE")
             if isinstance(resolved_trigger, dict):
                 trigger_type = str(resolved_trigger.get("trigger_type") or trigger_type)
@@ -120,14 +127,34 @@ class TriggerEngine:
                 execution_refinement_mode = str(
                     resolved_trigger.get("execution_refinement_mode") or execution_refinement_mode
                 )
+            # State, signal and quality must describe the same occurrence.
+            # A native veto can survive a closing-price recovery (e.g. the
+            # reclaim low broke intrabar). Never turn that into an armed setup.
+            supplied = None if invalid_gap else setup.get("quality_flags")
+            if supplied is not None:
+                if isinstance(supplied, (tuple, list, set, frozenset)) and all(
+                    isinstance(flag, str) for flag in supplied
+                ):
+                    quality_flags.extend(supplied)
+                else:
+                    quality_flags.extend(["BLOCKED", "INVALID_SETUP_QUALITY_FLAGS"])
+            flags = {flag.strip().upper() for flag in quality_flags}
+            if "BLOCKED" in flags:
+                trigger_state = "BLOCKED"
+            elif "INVALIDATED" in flags or "NEAR_INVALIDATION" in flags:
+                trigger_state = "INVALIDATED"
+            else:
+                trigger_state = "FIRED" if trigger_ready_now else "ARMED"
+            if trigger_state in {"BLOCKED", "INVALIDATED"}:
+                if trigger_ready_now:
+                    trigger_reason = "setup_" + trigger_state.lower()
+                trigger_ready_now = False
+                quality_flags = [f for f in quality_flags if f.strip().upper() not in {"FIRED", "ARMED"}]
             if setup_family == "GAP_GO":
                 print(
                     "[TRIGGER][GAP_GO] "
                     f"symbol={symbol} trigger={trigger_type} fired={bool(trigger_ready_now)}"
                 )
-            trigger_state = "FIRED" if trigger_ready_now else "ARMED"
-            if "BLOCKED" in set(str(flag).upper() for flag in quality_flags):
-                trigger_state = "BLOCKED"
             output = {
                 "symbol": str(symbol),
                 "setup_family_id": setup.get("setup_family_id"),
@@ -142,7 +169,7 @@ class TriggerEngine:
                 "stop_price_reference": self._safe_float(setup.get("stop_level")),
                 "execution_refinement_mode": execution_refinement_mode,
                 "stop_anchor_type": str(setup.get("invalidation_anchor") or "STRUCTURE"),
-                "trigger_quality_flags": sorted(set(quality_flags + [*setup.get("quality_flags", [])])),
+                "trigger_quality_flags": sorted(set(quality_flags)),
             }
             if type(setup.get("canonical_result_index")) is int:
                 output["canonical_result_index"] = setup["canonical_result_index"]
@@ -166,9 +193,10 @@ class TriggerEngine:
 
     @staticmethod
     def _safe_float(value: Any) -> float | None:
+        # Leave supplied NaN/Inf visible to family-specific candle rejection.
         try:
             return None if value is None else float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     def _resolve_level_for_setup(self, *, setup_family: str | None, levels: dict) -> float | None:
@@ -196,6 +224,28 @@ class TriggerEngine:
             nested = levels.get(root, {}) if isinstance(levels.get(root), dict) else {}
             return self._safe_float(nested.get(child))
         return self._safe_float(levels.get(key))
+
+    @staticmethod
+    def _invalid_gap_occurrence(setup: dict) -> bool:
+        """A damaged bridge record must never fall back to a legacy diagnostic."""
+        if not claims_gap_go(setup):
+            return False
+        flags = setup.get("quality_flags", [])
+        if not isinstance(flags, (list, tuple)) or not all(isinstance(flag, str) for flag in flags):
+            return True
+        canonical = setup.get("source") == "canonical_pattern_result"
+        if (not canonical and "canonical_result_index" not in setup
+                and "execution_stream" not in setup and "setup_metadata" not in setup
+                and "CANONICAL_PATTERN_TRIGGER_AUTHORITY" not in flags):
+            return False
+        index = setup.get("canonical_result_index")
+        required = setup.get("required_trigger_types")
+        return (
+            not canonical or str(setup.get("setup_family_id")).upper() != "GAP_GO"
+            or type(index) is not int or index < 0
+            or not isinstance(required, (list, tuple)) or len(required) != 1
+            or not isinstance(required[0], str) or required[0].upper() == "CONFIDENCE_GATE"
+        )
 
     def _resolve_invalidation(self, *, setup: dict, levels: dict, structure: dict, last_low: float | None) -> float | None:
         explicit_invalidation = self._safe_float(setup.get("invalidation_level"))
@@ -317,7 +367,9 @@ class TriggerEngine:
                 candles=candles,
             )
             if registry_trigger is not None:
-                ready = bool(registry_trigger.get("trigger_ready_now"))
+                ready = registry_trigger.get("trigger_ready_now") is True
+                if ready and registry_trigger.get("trigger_state") != "FIRED":
+                    return False, "registered_trigger_state_conflict", ["BLOCKED"], registry_trigger
                 reason = str(registry_trigger.get("trigger_reason") or "registered_trigger_not_ready")
                 trigger_type = str(registry_trigger.get("trigger_type") or trigger_type)
                 flags.append(str(registry_trigger.get("trigger_state") or ("FIRED" if ready else "ARMED")))
@@ -396,6 +448,12 @@ class TriggerEngine:
                     "trigger_quality_flags": ["BLOCKED", "SETUP_TRIGGER_MAPPING_MISSING"],
                 }
             return None
+        # Reject malformed explicit prices before any family can substitute
+        # a fallback, treat a boolean as a price or overflow and lose its peers.
+        for field in ("trigger_level", "stop_level", "invalidation_level"):
+            if setup.get(field) is not None and finite_measurement(setup[field]) is None:
+                return {"trigger_state": "BLOCKED", "trigger_ready_now": False,
+                        "trigger_reason": "invalid_" + field}
         trigger_payload = evaluator(
             setup,
             {

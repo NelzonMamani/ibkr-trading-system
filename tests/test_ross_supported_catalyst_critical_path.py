@@ -152,3 +152,47 @@ def test_joined_path_never_manufactures_intents(lifecycle,monkeypatch,tmp_path,f
         assert focus
         strategy,intents=_real_pattern_intents(lifecycle,monkeypatch,tmp_path,news,focus,stale=True)
         assert intents==[] and not strategy.last_symbol_terminal_outcomes['JPM']['intent_emitted']
+
+
+@pytest.mark.parametrize('title,event_class', [
+    ('JPMorgan Chase & Co. (NYSE: JPM) reports Q3 earnings', 'EARNINGS'),
+    ('JPMorgan Chase & Co. (NYSE:JPM) wins new contract', 'CONTRACT'),
+    ('JPMorgan Chase & Co. (Nyse : JPM) launches AI platform', 'TECH_CATALYST'),
+])
+def test_exchange_labeled_subject_survives_canonical_cache_and_focus(lifecycle, monkeypatch, title, event_class):
+    news, focus, _ = _news_and_focus(lifecycle, monkeypatch, title)
+    assert news['ross_catalyst_valid'] and news['catalyst_type'] == event_class
+    assert [row['symbol'] for row in focus] == ['JPM']
+
+
+@pytest.mark.parametrize('text', [
+    'Rival Bank (NYSE: JPM) reports earnings',
+    'JPMorgan Chase & Co. (NYSE: JPM.B) reports earnings',
+    'JPMorgan Chase & Co. (NYSE: JPMX) reports earnings',
+    'JPMorgan Chase & Co. (NYSE: PEER) reports earnings',
+    'JPMorgan Chase & Co. (NYSE: JPM, PEER) reports earnings',
+    'JPMorgan Chase & Co. (OTC: JPM) reports earnings',
+    'JPMorgan Chase & Co. (NYSE: JPM) and Rival report earnings',
+    'JPMorgan Chase & Co. (NYSE: JPM) reports earnings of Rival Bank',
+    'JPMorgan Chase & Co. (NYSE: JPM) announces earnings call',
+    'JPMorgan Chase & Co. (NYSE: JPM) announces registered direct offering',
+])
+def test_exchange_label_never_substitutes_for_event_authority(lifecycle, monkeypatch, text):
+    news, focus, _ = _news_and_focus(lifecycle, monkeypatch, text)
+    assert not news['ross_catalyst_valid'] and not focus
+
+
+@pytest.mark.parametrize('venue,exchange,primary,valid', [
+    ('NYSE', 'NYSE', None, True),
+    ('NASDAQ', 'SMART', 'NASDAQ', True),
+    ('NYSE American', 'AMEX', 'AMEX', True),
+    ('AMEX', 'NYSE American', None, True),
+    ('NYSE', 'NASDAQ', None, False),
+    ('NYSE', 'SMART', 'NASDAQ', False),
+    ('NYSE', 'NYSE', 'AMEX', False),
+])
+def test_labeled_subject_respects_listing_evidence(lifecycle, venue, exchange, primary, valid):
+    from src.strategies.ross_momentum.policy.catalyst_policy import assess_issuer_event
+    candidate = replace(CANDIDATE, exchange=exchange, metadata={'primary_exchange': primary})
+    article = lifecycle.article(f'JPMorgan Chase & Co. ({venue}: JPM) reports earnings')
+    assert assess_issuer_event('JPM', article, (candidate,))['qualified'] is valid

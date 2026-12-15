@@ -80,6 +80,18 @@ def blocking_input_reason(inputs: PatternInputs, pattern_id: str | None) -> str 
     )
 
 
+def valid_setup_flags(result: Any) -> bool:
+    """Check flag containers before any bridge or policy iterates them."""
+    for field in ("setup_quality_tags", "tags", "risk_flags", "data_quality_flags"):
+        raw = result.get(field) if isinstance(result, Mapping) else getattr(result, field, None)
+        if raw is not None and (
+            not isinstance(raw, (tuple, list))
+            or not all(isinstance(flag, str) and flag.strip() for flag in raw)
+        ):
+            return False
+    return True
+
+
 def apply_detected_setup_fidelity(
     result: PatternResult,
     inputs: PatternInputs,
@@ -88,6 +100,16 @@ def apply_detected_setup_fidelity(
 ) -> PatternResult:
     if not result.detected:
         return result
+
+    if not valid_setup_flags(result):
+        # Keep explicit risk-off warnings visible to the hierarchy even when
+        # their ancillary flags are damaged. Never enrich a malformed entry.
+        if (result.non_entry_signal or result.direction == Direction.SHORT
+                or str(result.signal_class).upper() == "RISK_OFF"
+                or setup_policy_key(pattern_id, result) == "EXHAUSTION_EXIT_WARNING"):
+            return result
+        return replace(result, detected=False, confidence=0.0, rejection_reason="invalid_setup_flags",
+                       rationale_text="Rejected: invalid_setup_flags")
 
     policy_key = setup_policy_key(pattern_id, result)
     if _is_context_only_result(result):
@@ -128,17 +150,24 @@ def apply_detected_setup_fidelity(
 
 def entry_identities(setup: Any) -> set[str]:
     """Collect all declared identities for vetoes only, never for authorization."""
-    identities = [getattr(setup, field, None) for field in
+    def read(field, default=None):
+        return setup.get(field, default) if isinstance(setup, Mapping) else getattr(setup, field, default)
+
+    identities = [read(field) for field in
                   ("setup_family_id", "setup_id", "pattern_id", "pattern_name", "canonical_setup_id")]
-    requested = getattr(setup, "requested_setup_ids", ())
+    requested = read("requested_setup_ids", ())
     identities.extend(requested if isinstance(requested, (list, tuple)) else (requested,))
-    metadata = getattr(setup, "setup_metadata", None)
+    metadata = read("setup_metadata")
     if isinstance(metadata, Mapping):
         identities.append(metadata.get("canonical_setup_id"))
         requested = metadata.get("requested_setup_ids", ())
         identities.extend(requested if isinstance(requested, (list, tuple)) else (requested,))
     return {"_".join(str(value).upper().replace("-", " ").replace("_", " ").split())
             for value in identities if isinstance(value, str)}
+
+
+def claims_gap_go(setup: Any) -> bool:
+    return bool(entry_identities(setup) & {"GAP_GO", "GAP_CONTINUATION", "P_GAP_GO", "SF_GAP_GO", "GAP_&_GO"})
 
 
 def is_tradeable_entry_candidate(setup: Any, *, policy_key: str | None = None) -> tuple[bool, str]:
@@ -155,6 +184,8 @@ def is_tradeable_entry_candidate(setup: Any, *, policy_key: str | None = None) -
     if ((entry_identities(setup) | halt_claims) & _HALT_IDENTITIES
             or "K_HALT_RESUME_STABILITY_CONFIRM" in halt_claims):
         return False, "disabled_no_halt_tape_in_pattern_inputs"
+    if not valid_setup_flags(setup):
+        return False, "invalid_setup_flags"
     if _is_context_only_result(setup):
         return False, "context_non_entry"
     direction = getattr(setup, "direction", None)
@@ -189,7 +220,7 @@ def _has_pr4_block_for_setup(setup: Any, *, policy_key: str | None = None) -> bo
     if not key:
         return False
     scoped_flag = f"PATTERN_INPUT_BLOCK_{key}"
-    return scoped_flag in {str(flag).upper() for flag in list(getattr(setup, "data_quality_flags", []) or [])}
+    return scoped_flag in {flag.strip().upper() for flag in (getattr(setup, "data_quality_flags", None) or ())}
 
 
 def _is_context_only_result(result: Any) -> bool:
@@ -199,7 +230,7 @@ def _is_context_only_result(result: Any) -> bool:
 def _is_risk_off_result(result: Any) -> bool:
     signal_class = str(getattr(result, "signal_class", "") or "").upper()
     trigger_mode = str(getattr(result, "trigger_mode", "") or "").upper()
-    risk_flags = {str(flag).upper() for flag in list(getattr(result, "risk_flags", []) or [])}
+    risk_flags = {flag.strip().upper() for flag in (getattr(result, "risk_flags", None) or ())}
     return (
         bool(getattr(result, "non_entry_signal", False))
         or signal_class in _NON_ENTRY_SIGNALS
