@@ -614,3 +614,43 @@ def test_offline_report_preserves_aware_raw_callbacks(facts):
 def test_offline_bytes_bounded_and_decodable(raw):
     with pytest.raises(CompletedContextError):
         offline_atr_report(raw,expected_sha256=hashlib.sha256(raw).hexdigest())
+
+
+@pytest.mark.parametrize("required, expected", [
+    (1, SignalIntent.ENTER_LONG), (2, SignalIntent.ENTER_LONG), (3, SignalIntent.NO_TRADE),
+])
+def test_completed_signal_needs_consecutive_entry_scores(facts, required, expected):
+    policy = activated()
+    policy = replace(policy, signal=replace(policy.signal, confirmation_minutes=required))
+    context = build(facts)
+    decision = decide_completed_intent(context, policy, assessed_at=NOW)
+    assert decision.signal_intent == expected
+    assert decision.allow_state == AllowState.ALLOW
+    # The last volume surge cannot affect a score at an earlier minute.
+    scores = decision.metadata["entry_scores"]
+    assert scores == pytest.approx((.617815258866673, .737815258866673, .857815258866673)[-required:])
+    assert decision.metadata["confirmation_minutes"] == required
+
+
+def test_single_final_volume_spike_is_not_persistent_momentum(facts):
+    for bar in facts.bars[-5:-1]:
+        bar.volume = 1000
+    facts.bars[-1].volume = 31000
+    history = provider_module.get_intraday_bars(symbol='SYNTH', timeframe='1m', limit=40)
+    context = build(facts, history=history)
+    policy = activated()
+    decision = decide_completed_intent(context, policy, assessed_at=NOW)
+    assert decision.signal_intent == SignalIntent.NO_TRADE
+    prior, latest = decision.metadata["entry_scores"]
+    assert prior < policy.signal.entry_threshold <= latest
+    held = decide_completed_intent(context, policy, assessed_at=NOW, in_position=True)
+    assert held.signal_intent == SignalIntent.HOLD
+
+
+@pytest.mark.parametrize("count", [True, 0, -1, 4, 1.5, None])
+def test_unusable_confirmation_policy_never_shortens_window(facts, count):
+    policy = activated()
+    policy = replace(policy, signal=replace(policy.signal, confirmation_minutes=count))
+    decision = decide_completed_intent(build(facts), policy, assessed_at=NOW)
+    assert decision.signal_intent == SignalIntent.NO_TRADE
+    assert decision.allow_state == AllowState.DISALLOW

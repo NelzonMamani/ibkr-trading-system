@@ -8,7 +8,7 @@ from src.strategy_portfolio.contracts import AllowState, DecisionIntent, SignalI
 from src.strategy_portfolio.reason_codes import ReasonCode
 
 from .features import build_feature_vector
-from .regime import evaluate_regime
+from .regime import _minute_bucket, evaluate_regime
 from .scoring import compute_score
 from ..strategy_policy import StatisticalIntradayMomentumPolicy
 
@@ -57,12 +57,12 @@ def decide_intent(
             reasons=[ReasonCode.UNIVERSE_REJECT.value],
         )
 
-    allow_state, reasons, _ = evaluate_regime(
+    allow_state, reasons, regime_state = evaluate_regime(
         context=context,
         activation=policy.activation,
         regime=policy.regime,
     )
-    if allow_state == AllowState.DISALLOW:
+    if allow_state == AllowState.DISALLOW or regime_state is None:
         return DecisionIntent(
             allow_state=AllowState.DISALLOW,
             signal_intent=SignalIntent.NO_TRADE,
@@ -70,13 +70,8 @@ def decide_intent(
         )
 
     minutes_since_open = int(context["minutes_since_open"])
-    time_bucket = "open" if minutes_since_open < 60 else "midday" if minutes_since_open < 300 else "late"
-    features = build_feature_vector(
-        context["bars_1m"],
-        context["bars_5m"],
-        time_bucket,
-    )
-    score_state = compute_score(features, policy.signal)
+    # Reuse the exact current features that passed volatility screening.
+    score_state = compute_score(regime_state.features, policy.signal)
 
     if in_position:
         if score_state.is_exit():
@@ -97,17 +92,43 @@ def decide_intent(
             reasons=[],
         )
 
-    if score_state.is_entry():
+    # Confirmation is entry-only. Existing positions use the current score
+    # immediately, even when a new entry would be awaiting confirmation.
+    required = policy.signal.confirmation_minutes
+    if type(required) is not int or not 1 <= required <= 3:
         return DecisionIntent(
-            allow_state=AllowState.ALLOW,
-            signal_intent=SignalIntent.ENTER_LONG,
-            reasons=[],
+            allow_state=AllowState.DISALLOW,
+            signal_intent=SignalIntent.NO_TRADE,
+            reasons=[ReasonCode.MISSING_POLICY_FIELDS.value],
+            metadata={"context_rejection": "INVALID_CONFIRMATION_MINUTES"},
         )
 
+    minutes = context["bars_1m"]
+    # Each 15-minute close-to-close return requires sixteen completed closes.
+    # Do not let a short slice stand in for the earliest required lookback.
+    if len(minutes) < 16 + required - 1:
+        return DecisionIntent(
+            allow_state=AllowState.DISALLOW,
+            signal_intent=SignalIntent.NO_TRADE,
+            reasons=[ReasonCode.DATA_QUALITY_FAIL.value],
+            metadata={"context_rejection": "ENTRY_SCORE_WARMUP_INCOMPLETE"},
+        )
+
+    scores = []
+    for lag in range(required - 1, 0, -1):
+        # Completed five-minute blocks are open-aligned. Exclude any block
+        # that was still forming at this prefix's decision time.
+        prefix = minutes[:-lag]
+        five = context["bars_5m"][:len(prefix) // 5]
+        earlier = build_feature_vector(prefix, five, _minute_bucket(minutes_since_open - lag))
+        scores.append(compute_score(earlier, policy.signal))
+    scores.append(score_state)
+    confirmed = all(state.is_entry() for state in scores)
     return DecisionIntent(
         allow_state=AllowState.ALLOW,
-        signal_intent=SignalIntent.NO_TRADE,
+        signal_intent=SignalIntent.ENTER_LONG if confirmed else SignalIntent.NO_TRADE,
         reasons=[],
+        metadata={"confirmation_minutes": required, "entry_scores": tuple(s.score for s in scores)},
     )
 
 
