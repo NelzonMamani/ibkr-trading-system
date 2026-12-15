@@ -489,3 +489,50 @@ def test_pr1075_scanner_contract_rejects_genuine_live_watchlist_overflow() -> No
     assert contract["top_n"] == 2
     assert contract["watchlist_k"] == 3
     assert contract["prep_context_watchlist_symbols"] == []
+
+
+def test_premarket_volume_trace_distinguishes_decision_and_clock(monkeypatch):
+    from src.market_data import session_pct_change
+    from src.scanner import scanner_runner
+    monkeypatch.setattr(session_pct_change, "_session_elapsed_and_full_seconds", lambda phase: (1, 2))
+    context = _build_symbol_context(provider=DummyProvider(), symbol="BRK B", session_label="PRE",
+                                    float_cache={}, include_pct_change=True)
+    trace = scanner_runner._rvol_baseline_trace("BRK B", context)
+    assert "source=PHASE_MODEL " in trace
+    assert "expected_phase_volume=50000.0 " in trace
+    assert "expected_source=PHASE_RATIO:PRE " in trace
+    assert "scanner_rvol=5.0 " in trace
+    assert "telemetry_method=SESSION_NORMALIZED_RVOL " in trace
+    assert "telemetry_rvol=0.5 " in trace
+
+
+def test_volume_logging_does_not_take_over_history_attempt(monkeypatch):
+    from contextlib import contextmanager
+    from src.core import acquisition
+    from src.scanner import scanner_runner
+
+    attempts = []
+
+    @contextmanager
+    def track():
+        attempts.append("begin")
+        with original():
+            yield
+        attempts.append("end")
+
+    original = acquisition.historical_enrichment_attempt
+    monkeypatch.setattr(acquisition, "historical_enrichment_attempt", track)
+    scanner_runner._rvol_baseline_trace("BRK B", {})
+    assert attempts == []
+    class InstrumentedProvider(DummyProvider):
+        def get_quote(self, symbol):
+            attempts.append("quote")
+            return super().get_quote(symbol)
+
+    scanner_runner._build_symbol_context(provider=InstrumentedProvider(), symbol="BRK B", session_label="PRE",
+                                         float_cache={}, include_pct_change=True)
+    # Nested history helpers may also use the guard. The outer one must
+    # already be active before the first quote and close after all helpers.
+    assert attempts[:2] == ["begin", "quote"]
+    assert attempts[-1] == "end"
+    assert attempts.count("begin") == attempts.count("end")
