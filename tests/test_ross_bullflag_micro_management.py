@@ -172,6 +172,7 @@ def test_relationship_final_exit_coordinates_same_child_without_consuming_milest
         "action":"REDUCE"}
     engine=object.__new__(ExecutionEngine);engine.relationship_manager=manager
     generic=[];engine._execute_trade=lambda value:generic.append(value)
+    _offline_exit_authority(engine)
     captured=[]
     def coordinate(order_id,failure,*,decision,authorization_guard):
         captured.append((order_id,failure.copy()))
@@ -180,6 +181,8 @@ def test_relationship_final_exit_coordinates_same_child_without_consuming_milest
             "coordination_profile":failure["profile"],"native_order_id":"72",
             "total_quantity":1,"filled_at_reservation":0}
         assert authorization_guard(datetime.now(timezone.utc))
+        engine.stop_controller.is_breaker_tripped = lambda: True
+        assert not authorization_guard(datetime.now(timezone.utc))
         protection["unit_amendment"]["status"]="MKT_CONFIRMED"
         return True
     engine._request_selected_unit_exit=coordinate
@@ -358,6 +361,26 @@ def test_clean_final_reservation_reemits_original_reason_before_reason_changes()
     assert first is not None and plan.final_exit_order_id==child_id
     assert not protection.get("unit_amendment")
 
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine=object.__new__(ExecutionEngine)
+    engine.relationship_manager=manager
+    engine._execute_trade=lambda decision: pytest.fail("unexpected generic SELL")
+    _offline_exit_authority(engine)
+    attempts=[]
+    def reject_before_write(order_id,failure,*,decision,authorization_guard):
+        attempts.append((order_id,failure["final_reason"]))
+        return False
+    engine._request_selected_unit_exit=reject_before_write
+    rejected=engine.execute_trade(NS(symbol=position.symbol,direction="SELL",max_position_size=1,
+        rationale=f"TRADE_MANAGEMENT:{first.rationale}",trader_type="MANUAL",
+        allowed=True,execution_blocked=False,decision_id="mgmt-exit",
+        relationship_context={"relationship_id":"r","management_action_id":child_id,"action":"REDUCE"}))
+    assert not rejected.attempted and rejected.status=="BLOCKED"
+    assert attempts==[(plan.initial_order_id,first.rationale)]
+    assert "unit_amendment" not in protection
+
     # A prior no-write execution rejection leaves the clean reservation in
     # management state. Do not let a later evaluator reason strand or silently
     # rewrite it; retry the original exact binding first.
@@ -369,6 +392,8 @@ def test_clean_final_reservation_reemits_original_reason_before_reason_changes()
     assert replay.management_action_id==child_id
     assert replay.rationale=="MOMENTUM_WEAKNESS"
     assert plan.final_exit_reason=="MOMENTUM_WEAKNESS"
+    protection["unit_amendment"]={"status":"DISPATCH_UNCERTAIN"}
+    assert manager._evaluate_exit_rules(position,{}) is None
 
 @pytest.mark.parametrize("milestone_order_id",[None,"foreign-milestone","PROTECT-r:STOP:0"])
 def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone_order_id):
@@ -1989,3 +2014,49 @@ def test_failed_stop_resize_blocks_exits_until_exact_quantity_confirmation(resiz
     assert not plan.pending_stop_resize and not engine._failsafe_block_new_entries
     assert manager.reconcile_relationship("r",confirmed_quantity=4,pending_orders={},complete=True)
     assert manager._emit_exit_intent(manager.snapshot_positions()["FIXTURE"],qty=4,rationale="STOP_LOSS_BREAK",exit_type="STOP",stage="FINAL").quantity==4
+
+
+def _offline_exit_authority(engine, veto=None):
+    from types import SimpleNamespace as NS
+    from src.config.runtime_config import RunMode
+
+    engine.run_mode = RunMode.PAPER
+    engine._provider = NS(broker=NS(health=lambda: {"connected": True}))
+    engine.execution_enabled = True
+    engine.startup_recovery_complete = lambda: True
+    engine.stop_controller = NS(is_breaker_tripped=lambda: veto == "breaker")
+    engine._failsafe_block_new_entries = False
+    engine._native_feedback_blocks_new_entries = lambda: False
+    engine._execution_log = lambda *a, **kw: None
+    engine.trade_registry = NS(get_trade=lambda *args: None)
+    engine._blocked_execution_from_risk_decision = lambda decision, rationale: NS(rationale=rationale)
+    recovery = NS(allows_existing_position_management=veto != "recovery",
+                  recovery_status=NS(value="TEST"), rationale="offline")
+    engine.autonomous_recovery_authority = NS(current_decision=lambda: recovery)
+
+
+@pytest.mark.parametrize("veto", ["breaker", "recovery"])
+@pytest.mark.parametrize("profit", [False, True])
+def test_same_id_exit_respects_execution_veto_before_reservation(veto, profit):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    manager, _, plan, _, key, stop = protected_one_share()
+    position = manager.snapshot_positions()["FIXTURE"]
+    if profit:
+        position.current_price = plan.milestone_price
+        intent = manager._relationship_milestone(position)
+    else:
+        intent = manager._emit_exit_intent(position, qty=1, rationale="TIME_STOP", exit_type="TIME", stage="FINAL")
+    engine = object.__new__(ExecutionEngine)
+    engine.relationship_manager = manager
+    _offline_exit_authority(engine, veto)
+    engine._execute_trade = lambda *a: pytest.fail("unexpected generic route")
+    engine._request_selected_unit_exit = lambda *a, **kw: pytest.fail("veto bypassed")
+    result = engine.execute_trade(NS(symbol=position.symbol, direction="SELL", max_position_size=1,
+        rationale=f"TRADE_MANAGEMENT:{intent.rationale}", trader_type="MANUAL",
+        allowed=True, execution_blocked=False, decision_id="mgmt-exit",
+        relationship_context={"relationship_id":"r","management_action_id":key,"action":"REDUCE"}))
+    assert result.status == "BLOCKED" and not result.attempted
+    assert result.relationship_context["coordination_preflight_blocked"]
+    assert stop["close_role"] == "PROTECTION" and "unit_amendment" not in stop

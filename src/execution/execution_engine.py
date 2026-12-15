@@ -2230,6 +2230,16 @@ class ExecutionEngine:
                     or plan.final_exit_reason != management_reason))):
             return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID")
 
+        # Same-ID conversion bypasses generic routing. Check management
+        # authority before reserving the stop and again at the adapter boundary.
+        def management_permitted():
+            return (self.run_mode == RunMode.PAPER
+                    and self._autonomous_recovery_preflight_check(risk_decision) is None
+                    and self._preflight_check(risk_decision) is None)
+
+        if not management_permitted():
+            return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_BLOCKED")
+
         retained_parent = deepcopy(initial)
         retained_position = position
         failure = {
@@ -2247,7 +2257,8 @@ class ExecutionEngine:
         def authorization_guard(now):
             amendment = child.get("unit_amendment") or {}
             return bool(
-                manager._relationship_plans.get(plan.relationship_id) is plan
+                management_permitted()
+                and manager._relationship_plans.get(plan.relationship_id) is plan
                 and manager._positions.get(plan.symbol) is retained_position
                 and parent.get("request") == retained_parent
                 and plan.orders.get(action_id) is child
