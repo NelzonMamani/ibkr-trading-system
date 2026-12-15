@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import List
@@ -140,8 +141,15 @@ class StatisticalIntradayMomentum(BaseStrategy):
         intents: List[TradeIntent] = []
         considered = 0
         skipped = 0
+        # A symbol-keyed snapshot cannot disambiguate competing scanner rows.
+        # Count before evaluation so input order never selects the quote owner.
+        counts = Counter(symbol.strip().upper() for symbol in watchlist_symbols)
         for symbol, entry in symbol_rows:
             considered += 1
+            if counts[symbol.strip().upper()] > 1:
+                skipped += 1
+                print(f"[SIMOM][EVAL] symbol={symbol} decision=SKIP reasons=['DUPLICATE_WATCHLIST_SYMBOL']")
+                continue
             snapshot = snapshots.get(symbol)
             candidate = self._candidate_to_object(entry)
             intent, reasons = decide_trade_intent(

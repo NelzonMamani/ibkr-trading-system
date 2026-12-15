@@ -52,3 +52,15 @@ def test_registered_runner_skips_non_snapshot_then_evaluates_next_row(snapshot, 
     rows = [eligible_candidate(symbol="BAD"), eligible_candidate(symbol="GOOD")]
     assert [intent.symbol for intent in run(rows, {"BAD": snapshot})] == ["GOOD"]
     assert "INVALID_SNAPSHOT" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("second", ["DUP", "dup", " DUP "])
+@pytest.mark.parametrize("conflict", [True, False])
+def test_registered_runner_skips_ambiguous_symbol_without_losing_peer(second, conflict, capsys):
+    first = eligible_candidate(symbol="DUP", con_id=101)
+    other = eligible_candidate(symbol=second, con_id=202 if conflict else 101)
+    peer = eligible_candidate(symbol="GOOD", con_id=303)
+    for rows in ([first, peer, other], [other, peer, first]):
+        assert [intent.symbol for intent in run(rows, {})] == ["GOOD"]
+        assert "DUPLICATE_WATCHLIST_SYMBOL" in capsys.readouterr().out
+    assert [intent.symbol for intent in run([first], {})] == ["DUP"]
