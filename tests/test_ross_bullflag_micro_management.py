@@ -951,13 +951,14 @@ def test_native_one_share_management_veto_requires_exact_retained_owner():
         SimpleNamespace(initial_order_id="entry",orders={"entry":plain}))
 
 
-@pytest.mark.parametrize("mode,provider_live,selected,quantity,reason",[
-    ("PAPER",False,True,1,"RELATIONSHIP_UNIT_PROVIDER_SCOPE_UNAVAILABLE"),
-    ("PAPER",True,False,2,"RELATIONSHIP_UNIT_REENTRY_QUANTITY_UNSUPPORTED"),
-    ("LIVE",True,False,1,"RELATIONSHIP_UNIT_LIVE_SCOPE_UNAVAILABLE"),
+@pytest.mark.parametrize("mode,provider_live,selected,quantity,base_size,reason",[
+    ("PAPER",False,True,1,8,"RELATIONSHIP_UNIT_PROVIDER_SCOPE_UNAVAILABLE"),
+    ("PAPER",True,False,2,8,"RELATIONSHIP_UNIT_REENTRY_QUANTITY_UNSUPPORTED"),
+    ("PAPER",True,True,1,1,"RELATIONSHIP_UNIT_INITIAL_SCOPE_UNAVAILABLE"),
+    ("LIVE",True,False,1,8,"RELATIONSHIP_UNIT_LIVE_SCOPE_UNAVAILABLE"),
 ])
 def test_unsupported_relationship_unit_provider_refuses_before_reservation(
-        mode,provider_live,selected,quantity,reason):
+        mode,provider_live,selected,quantity,base_size,reason):
     from src.brokers.base_broker import BrokerOrderRequest
     from src.config.config_resolver import set_config_overrides
     from src.config.runtime_config import RunMode
@@ -977,7 +978,7 @@ def test_unsupported_relationship_unit_provider_refuses_before_reservation(
     set_config_overrides({"RUN_MODE":"PAPER","RUN_MODE_EFFECTIVE":"PAPER",
         "EXECUTION_ENABLED":True,"EXECUTION_ENABLED_EFFECTIVE":True,
         "IBKR_READONLY_ENABLED":False,"RISK_PROFILE":"SMALL",
-        "ROSS_SYNTHETIC_RELATIONSHIP_BASE_SIZE":8})
+        "ROSS_SYNTHETIC_RELATIONSHIP_BASE_SIZE":base_size})
     try:
         engine=ExecutionEngine(price_feed=FixedPrice())
         engine.run_mode=RunMode(mode);engine._provider=Provider()
@@ -990,6 +991,118 @@ def test_unsupported_relationship_unit_provider_refuses_before_reservation(
                 "action":"REENTRY","parent_id":"p","child_id":"c-new","security_id":"conId:123"})
         result=engine._route_order(request)
         assert not result.attempted and result.status=="BLOCKED" and result.rationale==reason
+        assert manager._relationship_plans=={} and storage.rows=={}
+    finally:
+        set_config_overrides(None)
+
+
+def test_live_relationship_retains_generic_owner_without_selected_unit_enrollment():
+    from datetime import datetime,timezone
+    from types import SimpleNamespace
+    from src.brokers.base_broker import BrokerOrderRequest
+    from src.config.config_resolver import set_config_overrides
+    from src.config.runtime_config import RunMode
+    from src.execution.execution_engine import ExecutionEngine
+    from src.models.execution_result import ExecutionResult
+
+    class FixedPrice:
+        def price_for(self, *args): return 10.0
+        def get_price(self, *args): return 10.0
+
+    client=SimpleNamespace(client_id=7,_position_connection_epoch=3)
+    submitted=[]
+    class Provider:
+        broker=SimpleNamespace(connection_manager=SimpleNamespace(existing_client=client))
+        @staticmethod
+        def is_live(): return True
+        @staticmethod
+        def name(): return "LIVE_OWNER_EFFECT_FIXTURE"
+        @staticmethod
+        def get_open_orders(): return []
+        @staticmethod
+        def place_order(request):
+            submitted.append(request)
+            return ExecutionResult(symbol=request.symbol,trader_type=request.trader_type,
+                attempted=True,status="Submitted",rationale="synthetic live acknowledgement",
+                direction=request.direction,quantity=request.quantity,requested_quantity=request.quantity,
+                filled_quantity=0,remaining_quantity=request.quantity,client_order_id=request.client_order_id,
+                ibkr_order_id=41,acknowledged_at=datetime.now(timezone.utc).isoformat())
+
+    set_config_overrides({"RUN_MODE":"PAPER","RUN_MODE_EFFECTIVE":"PAPER",
+        "EXECUTION_ENABLED":True,"EXECUTION_ENABLED_EFFECTIVE":True,
+        "IBKR_READONLY_ENABLED":False,"RISK_PROFILE":"SMALL",
+        "ROSS_SYNTHETIC_RELATIONSHIP_BASE_SIZE":1})
+    try:
+        engine=ExecutionEngine(price_feed=FixedPrice())
+        engine.run_mode=RunMode.LIVE;engine._provider=Provider()
+        storage_checks=[]
+        engine._storage_engine=SimpleNamespace(
+            validate_owner_effect_storage=lambda:storage_checks.append(True))
+        engine._native_scope=("LIVE123",client,datetime.now(timezone.utc))
+        storage=MemoryStorage();manager=TradeManagementEngine(persistence_adapter=storage)
+        engine.relationship_manager=manager
+        order_id="live-generic-relationship"
+        engine._prospective_decisions_by_order_id={order_id:"live-decision"}
+        request=BrokerOrderRequest(client_order_id=order_id,symbol="FIXTURE",
+            direction="LONG",quantity=1,order_type="MKT",trader_type="MOMENTUM",
+            strategy_name="RossMomentumStrategyV1",stop_loss_price=9.,selected_stop_units=False,
+            relationship_context={"profile":"BULL_FLAG_MICRO_2R_V1","relationship_id":"r-live",
+                "action":"ENTRY","parent_id":"p","child_id":"c-live","security_id":"conId:123"})
+
+        result=engine._route_order(request)
+
+        retained=manager._relationship_plans["r-live"].orders[order_id]
+        assert result.attempted and result.status=="Submitted" and submitted==[request]
+        assert retained["owner_effect_version"]==1 and retained["decision_id"]=="live-decision"
+        assert retained["account"]=="LIVE123" and retained["native_client_id"]==7
+        assert retained["native_connection_epoch"]==3 and storage_checks==[True]
+        assert retained["request"]["selected_stop_units"] is False
+        assert "unit_initial_protection_profile" not in retained
+    finally:
+        set_config_overrides(None)
+
+
+def test_native_relationship_unit_disconnected_scope_refuses_before_reservation():
+    from datetime import datetime,timezone
+    from types import SimpleNamespace
+    from src.brokers.base_broker import BrokerOrderRequest
+    from src.config.config_resolver import set_config_overrides
+    from src.config.runtime_config import RunMode
+    from src.execution.execution_engine import ExecutionEngine
+
+    class FixedPrice:
+        def price_for(self, *args): return 10.0
+        def get_price(self, *args): return 10.0
+
+    client=SimpleNamespace(client_id=7,_position_connection_epoch=3,isConnected=lambda:False)
+    class Provider:
+        broker=SimpleNamespace(connection_manager=SimpleNamespace(existing_client=client))
+        @staticmethod
+        def is_live(): return True
+        @staticmethod
+        def place_order(*args, **kwargs):
+            pytest.fail("disconnected relationship unit reached dispatch")
+
+    set_config_overrides({"RUN_MODE":"PAPER","RUN_MODE_EFFECTIVE":"PAPER",
+        "EXECUTION_ENABLED":True,"EXECUTION_ENABLED_EFFECTIVE":True,
+        "IBKR_READONLY_ENABLED":False,"RISK_PROFILE":"SMALL",
+        "ROSS_SYNTHETIC_RELATIONSHIP_BASE_SIZE":8})
+    try:
+        engine=ExecutionEngine(price_feed=FixedPrice())
+        engine.run_mode=RunMode.PAPER;engine._provider=Provider()
+        engine._native_scope=("DU123",client,datetime.now(timezone.utc))
+        storage=MemoryStorage();manager=TradeManagementEngine(persistence_adapter=storage)
+        engine.relationship_manager=manager
+        request=BrokerOrderRequest(client_order_id="disconnected-selected-unit",symbol="FIXTURE",
+            direction="LONG",quantity=1,order_type="MKT",trader_type="MOMENTUM",
+            strategy_name="RossMomentumStrategyV1",stop_loss_price=9.,selected_stop_units=True,
+            relationship_context={"profile":"BULL_FLAG_MICRO_2R_V1","relationship_id":"r-disconnected",
+                "action":"ENTRY","parent_id":"p","child_id":"c-new","security_id":"conId:123"})
+
+        result=engine._route_order(request)
+
+        assert not result.attempted and result.status=="BLOCKED"
+        assert result.rationale=="RELATIONSHIP_UNIT_INITIAL_SCOPE_UNAVAILABLE"
         assert manager._relationship_plans=={} and storage.rows=={}
     finally:
         set_config_overrides(None)

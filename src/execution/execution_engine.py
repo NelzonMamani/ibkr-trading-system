@@ -1220,20 +1220,35 @@ class ExecutionEngine:
         state = manager._persistence.fetch_management_state(manager._state_namespace) or {}
         return state.get("plans", {}).get(plan.relationship_id, {}).get("orders", {}).get(order_id, {})
 
-    def _retain_relationship_unit_request(self, request, plan):
-        scope = self._native_scope
-        client = self._native_callback_client()
-        from src.config.runtime_config import get_ibkr_snapshot_max_age_seconds
-        from src.strategies.ross_momentum.strategy_policy import (selected_relationship_unit_stop_profile,
-            RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE)
+    def _relationship_unit_request_scope_available(self, request):
+        from src.strategies.ross_momentum.strategy_policy import selected_relationship_unit_stop_profile
         from src.config.config_resolver import get_ross_synthetic_relationship_base_size
         base_size = get_ross_synthetic_relationship_base_size()
         if (not selected_relationship_unit_stop_profile(asdict(request))
                 or base_size <= 1
-                or type(request.quantity) is not int or not 1 <= request.quantity <= base_size
-                or scope is None or scope[1] is not client or not client.isConnected()
-                or type(client._position_connection_epoch) is not int or type(client.client_id) is not int
-                or not 0 <= (datetime.now(timezone.utc)-scope[2]).total_seconds() <= get_ibkr_snapshot_max_age_seconds()
+                or type(request.quantity) is not int or not 1 <= request.quantity <= base_size):
+            return False
+        scope = getattr(self, "_native_scope", None)
+        try:
+            client = self._native_callback_client()
+        except Exception:
+            return False
+        if (type(scope) is not tuple or len(scope) != 3 or scope[1] is not client
+                or client is None or type(getattr(client, "_position_connection_epoch", None)) is not int
+                or type(getattr(client, "client_id", None)) is not int):
+            return False
+        try:
+            connected = client.isConnected()
+            age_seconds = (datetime.now(timezone.utc) - scope[2]).total_seconds()
+        except Exception:
+            return False
+        return connected is True and 0 <= age_seconds <= get_ibkr_snapshot_max_age_seconds()
+
+    def _retain_relationship_unit_request(self, request, plan):
+        scope = self._native_scope
+        client = self._native_callback_client()
+        from src.strategies.ross_momentum.strategy_policy import RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE
+        if (not self._relationship_unit_request_scope_available(request)
                 or plan.initial_order_id != request.client_order_id):
             raise RuntimeError("RELATIONSHIP_UNIT_INITIAL_SCOPE_UNAVAILABLE")
         original = plan.orders[request.client_order_id]
@@ -2721,12 +2736,13 @@ class ExecutionEngine:
         context = request.relationship_context or {}
         from src.config.config_resolver import get_ross_synthetic_relationship_base_size
         from src.strategies.ross_momentum.strategy_policy import BULL_FLAG_MICRO_MANAGEMENT_PROFILE
+        relationship_base_size = get_ross_synthetic_relationship_base_size()
         relationship_unit_shape = (
             context.get("profile") == BULL_FLAG_MICRO_MANAGEMENT_PROFILE
             and context.get("action") in {"ENTRY", "REENTRY"}
             and request.take_profit_price is None
             and type(request.quantity) is int and request.quantity > 0
-            and get_ross_synthetic_relationship_base_size() > 1
+            and relationship_base_size > 1
         )
         if self.run_mode == RunMode.LIVE and relationship_unit_shape:
             reason = "RELATIONSHIP_UNIT_LIVE_SCOPE_UNAVAILABLE"
@@ -2739,18 +2755,24 @@ class ExecutionEngine:
             self._release_strategy_allocation_for_order(request, reason=reason)
             self._release_capital_for_order(request, reason=reason)
             return self._blocked_execution_from_request(request, rationale=reason)
-        # Selected relationship-unit callbacks have a PAPER-only validator and
-        # evidence owner. A direct LIVE-shaped request must fail before durable
-        # reservation or transport until an equivalent LIVE callback contract
-        # is deliberately implemented and certified.
-        native_owned = self.run_mode == RunMode.PAPER and self._provider.is_live()
-        if (context and request.selected_stop_units and not native_owned
+        # Generic broker/account effects retain their existing PAPER/LIVE owner.
+        # Selected relationship-unit callbacks are a narrower PAPER-only grant;
+        # LIVE must not inherit that unit-stop lifecycle from generic ownership.
+        native_owned = self.run_mode in {RunMode.PAPER, RunMode.LIVE} and self._provider.is_live()
+        relationship_units_owned = self.run_mode == RunMode.PAPER and self._provider.is_live()
+        if (context and request.selected_stop_units and relationship_units_owned
+                and not self._relationship_unit_request_scope_available(request)):
+            reason = "RELATIONSHIP_UNIT_INITIAL_SCOPE_UNAVAILABLE"
+            self._release_strategy_allocation_for_order(request, reason=reason)
+            self._release_capital_for_order(request, reason=reason)
+            return self._blocked_execution_from_request(request, rationale=reason)
+        if (context and request.selected_stop_units and not relationship_units_owned
                 and not isinstance(self._provider, PaperExecutionProvider)):
             reason = "RELATIONSHIP_UNIT_PROVIDER_SCOPE_UNAVAILABLE"
             self._release_strategy_allocation_for_order(request, reason=reason)
             self._release_capital_for_order(request, reason=reason)
             return self._blocked_execution_from_request(request, rationale=reason)
-        if context and request.selected_stop_units and not native_owned:
+        if context and request.selected_stop_units and not relationship_units_owned:
             # The in-memory PAPER provider has no broker callback/account owner
             # to retain. Preserve its established aggregate one-share stop path
             # instead of fabricating native unit ownership.
@@ -2844,7 +2866,7 @@ class ExecutionEngine:
             manager._save_relationship_state()
             if native_owned:
                 self._storage_engine.validate_owner_effect_storage()
-            if request.selected_stop_units and native_owned:
+            if request.selected_stop_units and relationship_units_owned:
                 self._retain_relationship_unit_request(request, plan)
             decisions.pop(request.client_order_id, None)
         standalone = None
