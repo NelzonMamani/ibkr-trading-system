@@ -3758,13 +3758,25 @@ class ExecutionEngine:
             for r in o.get("canonical_feedback", [])), default=0)
         old_notional = (Decimal(str(previous["entry_price"])) * prior if previous
                         else Decimal(str(order["notional"])))
+        target_order_id = (
+            getattr(getattr(life, "target", None), "broker_order_id", None)
+            if life is not None else None
+        )
+        exit_leg = (
+            "ENTRY" if entry
+            else "STOP" if request.order_type == "STP"
+            else "TARGET" if target_order_id is not None
+            and str(target_order_id) == str(order.get("broker_order_id"))
+            else "OTHER"
+        )
         row = dict(feedback_id=feedback_id, ordinal=ordinal, state="PENDING", accounting_complete=False,
             prior=prior, total=total, quantity=total-prior,
             prior_notional=str(old_notional),
             notional=str(Decimal(str(facts["avgFillPrice"])) * total-old_notional),
             quantity_before=before, quantity_after=(before+(total-prior)*(1 if entry else -1) if before is not None else None),
             event_type="ENTRY_FILL" if entry else "STOP_EXIT" if request.order_type == "STP" else "PARTIAL_EXIT",
-            identity=identity, stop_price=initial.get("stop_loss_price"), applied_execution_ids=[], reason="EXECUTION_DETAILS_PENDING")
+            exit_leg=exit_leg, identity=identity, stop_price=initial.get("stop_loss_price"),
+            applied_execution_ids=[], reason="EXECUTION_DETAILS_PENDING")
         order.setdefault("canonical_feedback", []).append(row)
         canonical = getattr(self, "_trade_lifecycle_engine", None)
         require = getattr(canonical, "require_native_feedback", None)
@@ -3878,6 +3890,8 @@ class ExecutionEngine:
                 for execution in relevant:
                     event_identity = dict(identity, con_id=execution["conId"])
                     metadata = {"feedback_id": row["feedback_id"]}
+                    if row["event_type"] != "ENTRY_FILL":
+                        metadata["exit_leg"] = row.get("exit_leg", "OTHER")
                     if order.get("broker_perm_id") is not None and execution.get("permId") == order["broker_perm_id"]:
                         metadata["broker_perm_id"] = execution["permId"]
                     event = LifecycleEvent(event_id=f"{row['feedback_id']}:{execution['execId']}",

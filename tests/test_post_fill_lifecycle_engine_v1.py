@@ -1,5 +1,8 @@
 from types import SimpleNamespace
 
+import json
+import pytest
+
 from src.execution.post_fill_lifecycle_engine import (
     ManagedTradeLifecycle,
     PostFillLifecycleEngine,
@@ -820,6 +823,39 @@ def test_startup_recovery_restores_exit_execution_identity_before_replay() -> No
     assert conflict["handled"] is False
     assert conflict["error"] == "conflicting_execution_identity"
     assert trade.to_dict() == before
+
+
+def test_startup_recovery_rejects_normalized_exit_execution_collision() -> None:
+    facts = {
+        "trade_id": "T-COLLISION",
+        "order_id": "STOP-COLLISION",
+        "leg": "STOP",
+        "quantity": 1,
+        "price": 9.5,
+        "time": "2026-04-15T10:00:02+00:00",
+    }
+    lifecycle = SimpleNamespace(
+        applied_exit_executions={
+            "EXEC-COLLISION": dict(facts),
+            " EXEC-COLLISION ": dict(facts),
+        }
+    )
+
+    with pytest.raises(ValueError, match="invalid retained exit execution history"):
+        PostFillLifecycleEngine._restore_exit_executions(
+            lifecycle,
+            trade_id="T-COLLISION",
+        )
+
+
+def test_managed_trade_snapshot_serializes_retained_execution_tombstones() -> None:
+    trade = _manual_trailing_trade()
+    trade.retained_exit_execution_ids.update({"EXEC-B", "EXEC-A"})
+
+    payload = trade.to_dict()
+
+    assert payload["retained_exit_execution_ids"] == ["EXEC-A", "EXEC-B"]
+    assert json.loads(json.dumps(payload))["retained_exit_execution_ids"] == ["EXEC-A", "EXEC-B"]
 
 
 def test_reconciliation_detects_missing_stop_and_repairs() -> None:

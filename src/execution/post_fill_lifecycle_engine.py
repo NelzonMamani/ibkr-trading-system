@@ -121,10 +121,14 @@ class ManagedTradeLifecycle:
     # with the trade so an exact replay is idempotent and a reused identity with
     # different facts fails closed before position or P&L mutation.
     applied_exit_executions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # A durable execution with an ambiguous historical leg cannot be replayed
+    # safely. Retain its identity as a mutation veto without inventing facts.
+    retained_exit_execution_ids: set[str] = field(default_factory=set)
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["state"] = self.state.value
+        payload["retained_exit_execution_ids"] = sorted(self.retained_exit_execution_ids)
         return payload
 
 
@@ -1673,6 +1677,8 @@ class PostFillLifecycleEngine:
         if execution_id is None:
             return "NEW_UNIDENTIFIED"
         for owner in self._trades.values():
+            if execution_id in owner.retained_exit_execution_ids:
+                return "RETAINED_UNVERIFIED"
             prior = owner.applied_exit_executions.get(execution_id)
             if prior is None:
                 continue
@@ -1703,6 +1709,8 @@ class PostFillLifecycleEngine:
                     or type(raw_facts) is not dict or set(raw_facts) != required):
                 raise ValueError("invalid retained exit execution history")
             execution_id = raw_execution_id.strip()
+            if raw_execution_id != execution_id or execution_id in restored:
+                raise ValueError("invalid retained exit execution history")
             quantity = raw_facts["quantity"]
             price = raw_facts["price"]
             facts_trade_id = raw_facts["trade_id"]
@@ -1726,6 +1734,20 @@ class PostFillLifecycleEngine:
                 "time": fill_time.strip(),
             }
         return restored
+
+    @staticmethod
+    def _restore_exit_execution_tombstones(
+        lifecycle: Any | None,
+        *, known_execution_ids: set[str],
+    ) -> set[str]:
+        if lifecycle is None or not hasattr(lifecycle, "retained_exit_execution_ids"):
+            return set()
+        raw = getattr(lifecycle, "retained_exit_execution_ids")
+        if (type(raw) is not set
+                or any(type(value) is not str or not value or value != value.strip() for value in raw)
+                or raw & known_execution_ids):
+            raise ValueError("invalid retained exit execution history")
+        return set(raw)
 
     def handle_broker_callback(self, payload: dict[str, Any]) -> dict[str, Any]:
         event_type = str(payload.get("event_type", "") or "").lower()
@@ -1768,6 +1790,12 @@ class PostFillLifecycleEngine:
                             "trade_id": trade.trade_id,
                             "exit_reason": "STOP_FILLED",
                             "duplicate_execution": True,
+                        }
+                    if disposition == "RETAINED_UNVERIFIED":
+                        return {
+                            "handled": False,
+                            "trade_id": trade.trade_id,
+                            "error": "retained_execution_identity_unverifiable",
                         }
                     if disposition == "CONFLICT":
                         return {
@@ -1877,6 +1905,12 @@ class PostFillLifecycleEngine:
                             "trade_id": trade.trade_id,
                             "exit_reason": "TARGET_FILLED",
                             "duplicate_execution": True,
+                        }
+                    if disposition == "RETAINED_UNVERIFIED":
+                        return {
+                            "handled": False,
+                            "trade_id": trade.trade_id,
+                            "error": "retained_execution_identity_unverifiable",
                         }
                     if disposition == "CONFLICT":
                         return {
@@ -2274,6 +2308,34 @@ class PostFillLifecycleEngine:
             for trade in (lifecycle_trades or [])
             if str(getattr(trade, "symbol", "") or "").strip()
         }
+        retained_execution_history: dict[
+            str,
+            tuple[dict[str, dict[str, Any]], set[str]],
+        ] = {}
+        retained_execution_owners: set[str] = {
+            execution_id
+            for existing in self._trades.values()
+            for execution_id in (
+                set(existing.applied_exit_executions)
+                | existing.retained_exit_execution_ids
+            )
+        }
+        for lifecycle in lifecycle_by_symbol.values():
+            lifecycle_trade_id = str(getattr(lifecycle, "lifecycle_trade_id", "") or "")
+            if not lifecycle_trade_id:
+                raise ValueError("invalid retained exit execution history")
+            restored_facts = self._restore_exit_executions(
+                lifecycle, trade_id=lifecycle_trade_id)
+            restored_tombstones = self._restore_exit_execution_tombstones(
+                lifecycle, known_execution_ids=set(restored_facts))
+            identities = set(restored_facts) | restored_tombstones
+            if identities & retained_execution_owners:
+                raise ValueError("duplicate retained exit execution identity")
+            retained_execution_owners.update(identities)
+            retained_execution_history[lifecycle_trade_id] = (
+                restored_facts,
+                restored_tombstones,
+            )
         recovered = 0
         recovery_pending = 0
         stop_adopted = 0
@@ -2412,14 +2474,8 @@ class PostFillLifecycleEngine:
             else:
                 recovered_state = PositionLifecycleState.RECOVERED
 
-            restored_exit_executions = self._restore_exit_executions(
-                lifecycle, trade_id=trade_id)
-            if any(
-                execution_id in existing.applied_exit_executions
-                for existing in self._trades.values()
-                for execution_id in restored_exit_executions
-            ):
-                raise ValueError("duplicate retained exit execution identity")
+            restored_exit_executions, restored_exit_tombstones = retained_execution_history.get(
+                trade_id, ({}, set()))
 
             trade = ManagedTradeLifecycle(
                 trade_id=trade_id,
@@ -2450,6 +2506,7 @@ class PostFillLifecycleEngine:
                 last_recovery_status=StopRecoveryClassification.STOP_RECOVERED.value,
                 high_water_mark=recovered_high_water,
                 applied_exit_executions=restored_exit_executions,
+                retained_exit_execution_ids=restored_exit_tombstones,
             )
             self._trades[trade_id] = trade
             if trailing_recovered:

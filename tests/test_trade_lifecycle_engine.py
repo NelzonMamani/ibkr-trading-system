@@ -401,6 +401,110 @@ def _apply_native(engine, event, identity, before):
     return trade
 
 
+def test_cold_recovery_tombstones_legacy_ambiguous_partial_exit(native_lifecycle):
+    engine, storage = native_lifecycle
+    entry, identity = _native_event("tombstone-entry", "ENTRY_FILL", 2, 10.5)
+    _apply_native(engine, entry, identity, 0)
+    partial, child = _native_event(
+        "tombstone-partial",
+        "PARTIAL_EXIT",
+        1,
+        10.75,
+        native_id=72,
+        timestamp="2026-10-20T13:36:00+00:00",
+    )
+    _apply_native(engine, partial, child, 2)
+
+    cold = TradeLifecycleEngine(storage)
+    recovery = cold.recover_open_state()
+    recovered = cold.get_trade("NATIVE-ROOT")
+
+    assert recovery["ok"] is True and recovery["open_loaded"] == 1
+    assert recovered is not None
+    assert recovered.applied_exit_executions == {}
+    assert recovered.retained_exit_execution_ids == {"EXEC-tombstone-partial"}
+
+
+@pytest.mark.parametrize("facet,value", [
+    ("account", "OTHER_ACCOUNT"),
+    ("client_id", 72),
+    ("connection_epoch", 4),
+    ("con_id", 999),
+    ("strategy", "OtherStrategy"),
+])
+def test_cold_recovery_rejects_exit_owner_drift(native_lifecycle, facet, value):
+    import json
+
+    engine, storage = native_lifecycle
+    entry, identity = _native_event("owner-entry", "ENTRY_FILL", 2, 10.5)
+    _apply_native(engine, entry, identity, 0)
+    partial, child = _native_event(
+        "owner-partial",
+        "STOP_EXIT",
+        1,
+        10.25,
+        native_id=72,
+        timestamp="2026-10-20T13:36:00+00:00",
+    )
+    partial.metadata["exit_leg"] = "STOP"
+    _apply_native(engine, partial, child, 2)
+
+    row = next(item for item in storage.fetch_trade_lifecycle_events()
+               if item["event_id"] == "owner-partial")
+    metadata = json.loads(row["payload_json"])
+    metadata["native_identity"][facet] = value
+    storage._store.connection.execute(
+        "UPDATE trade_lifecycle_events SET payload_json=? WHERE event_id=?",
+        (json.dumps(metadata, sort_keys=True), row["event_id"]),
+    )
+    storage._store.connection.commit()
+
+    recovery = TradeLifecycleEngine(storage).recover_open_state()
+
+    assert recovery["ok"] is False and recovery["degraded"] is True
+    assert recovery["open_loaded"] == 0
+    assert "OWNER_CONFLICT" in recovery["error"] or "FACTS_INVALID" in recovery["error"]
+
+
+@pytest.mark.parametrize("event_type,exit_leg", [
+    ("ENTRY_FILL", "ENTRY"),
+    ("STOP_EXIT", "TARGET"),
+    ("PARTIAL_EXIT", "STOP"),
+])
+def test_native_writer_rejects_contradictory_exit_leg_before_commit(
+        native_lifecycle, event_type, exit_leg):
+    engine, storage = native_lifecycle
+    before = 0
+    native_id = 71
+    if event_type != "ENTRY_FILL":
+        entry, identity = _native_event("leg-entry", "ENTRY_FILL", 2, 10.5)
+        _apply_native(engine, entry, identity, 0)
+        before = 2
+        native_id = 72
+    event, identity = _native_event(
+        "bad-leg",
+        event_type,
+        1,
+        10.25,
+        native_id=native_id,
+        timestamp="2026-10-20T13:36:00+00:00",
+    )
+    event.metadata["exit_leg"] = exit_leg
+    durable_before = storage.fetch_trade_lifecycle_events()
+
+    with pytest.raises(ValueError, match="NATIVE_LIFECYCLE_EXIT_LEG_CONFLICT"):
+        engine.apply_event(
+            event,
+            strict=True,
+            native_identity=identity,
+            expected_quantity=before,
+            strategy_name=identity["strategy"],
+            stop_price=10.0,
+        )
+
+    assert storage.fetch_trade_lifecycle_events() == durable_before
+
+
 @dataclass
 class _PriceFeedStub:
     price: float = 11.25
