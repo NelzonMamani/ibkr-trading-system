@@ -2034,15 +2034,13 @@ class ExecutionEngine:
             return None
         action_id = context.get("management_action_id")
         milestone = getattr(risk_decision, "rationale", None) == "TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R"
-        # Ordinary exits can be unbound. A 2R decision must identify its reservation.
-        if not milestone and (action_id is None or action_id == ""):
-            return None
         manager = getattr(self, "relationship_manager", None)
         relationship_id = context.get("relationship_id")
         plan = (manager._relationship_plans.get(relationship_id)
                 if manager and isinstance(relationship_id, str) else None)
         child = (plan.orders.get(action_id)
-                 if plan is not None and isinstance(action_id, str) and action_id.strip() else None)
+                 if plan is not None and isinstance(plan.orders, dict)
+                 and isinstance(action_id, str) and action_id.strip() else None)
 
         def blocked(reason):
             return ExecutionResult(symbol=getattr(risk_decision, "symbol", None)
@@ -2060,30 +2058,40 @@ class ExecutionEngine:
             return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID")
         if not isinstance(child, dict):
             return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID")
-        parent = plan.orders.get(plan.initial_order_id, {})
-        initial = parent.get("request") if isinstance(parent.get("request"), dict) else {}
         # Ordinary reductions use a fresh, unbound ``:2R:<attempt>`` row. Any
         # other retained identity is a same-ID coordination candidate; once
         # selected, malformed state must block and can never fall through to a
         # second generic SELL.
-        generic_prefix = f"{plan.relationship_id}:2R:"
+        # The management adapter also labels reserved final exits REDUCE.
+        final_exit = child.get("action") == "EXIT" and not milestone
+        generic_prefix = f"{plan.relationship_id}:exit:" if final_exit else f"{plan.relationship_id}:2R:"
         generic_suffix = (action_id[len(generic_prefix):]
             if isinstance(action_id, str) and action_id.startswith(generic_prefix) else "")
         generic_action = (
             bool(generic_suffix)
-            and generic_suffix.isdigit()
-            and str(int(generic_suffix)) == generic_suffix
+            and generic_suffix.isascii() and generic_suffix.isdecimal()
+            and (generic_suffix == "0" or not generic_suffix.startswith("0"))
             and set(child) == {"action", "requested", "filled", "notional", "terminal"}
-            and child.get("action") == "REDUCE"
+            and (final_exit or child.get("action") == "REDUCE")
             and type(child.get("requested")) is int and child["requested"] > 0
             and type(child.get("filled")) is int and child["filled"] == 0
             and type(child.get("notional")) is float and child["notional"] == 0.0
             and child.get("terminal") is False
         )
+        if final_exit and generic_action and plan.milestone_order_id != action_id:
+            if (getattr(risk_decision, "direction", None) == "SELL"
+                    and getattr(risk_decision, "symbol", None) == plan.symbol
+                    and getattr(risk_decision, "max_position_size", None) == child["requested"]):
+                return None
+            return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID")
         if plan.milestone_order_id != action_id:
             return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID")
-        if generic_action:
+        if generic_action and not final_exit:
             return None
+        parent = plan.orders.get(plan.initial_order_id) if isinstance(plan.initial_order_id, str) else None
+        if not isinstance(parent, dict) or not isinstance(parent.get("request"), dict):
+            return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID")
+        initial = parent["request"]
 
         from src.strategies.ross_momentum.strategy_policy import (
             RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE,

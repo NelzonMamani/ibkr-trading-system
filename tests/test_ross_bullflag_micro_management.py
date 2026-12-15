@@ -1527,3 +1527,42 @@ def test_failed_stop_resize_blocks_exits_until_exact_quantity_confirmation(resiz
     assert not plan.pending_stop_resize and not engine._failsafe_block_new_entries
     assert manager.reconcile_relationship("r",confirmed_quantity=4,pending_orders={},complete=True)
     assert manager._emit_exit_intent(manager.snapshot_positions()["FIXTURE"],qty=4,rationale="STOP_LOSS_BREAK",exit_type="STOP",stage="FINAL").quantity==4
+
+
+@pytest.mark.parametrize("parent", [None, "invalid", [], {"request": None}])
+def test_malformed_milestone_parent_blocks_before_dispatch(parent):
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine = object.__new__(ExecutionEngine)
+    plan = NS(relationship_id="r", symbol="FIXTURE", initial_order_id="entry",
+              milestone_order_id="stop", orders={"entry": parent, "stop": {"action": "REDUCE"}})
+    engine.relationship_manager = NS(_relationship_plans={"r": plan})
+    engine._execute_trade = lambda decision: pytest.fail("unexpected generic dispatch")
+    result = engine.execute_trade(NS(symbol="FIXTURE", direction="SELL", max_position_size=1,
+        rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R", trader_type="MANUAL",
+        relationship_context={"relationship_id": "r", "management_action_id": "stop", "action": "REDUCE"}))
+    assert not result.attempted and result.status == "BLOCKED"
+
+
+def test_reserved_final_exit_is_distinct_from_unbound_reduction():
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+
+    engine = object.__new__(ExecutionEngine)
+    key = "r:exit:1"
+    plan = NS(relationship_id="r", symbol="FIXTURE", initial_order_id="entry", milestone_order_id=None,
+              orders={"entry": {"request": {}}, key: {"action": "EXIT", "requested": 1,
+                      "filled": 0, "notional": 0.0, "terminal": False}})
+    engine.relationship_manager = NS(_relationship_plans={"r": plan})
+    calls = []
+    engine._execute_trade = lambda decision: calls.append(decision) or NS(attempted=True)
+    context = {"relationship_id": "r", "action": "REDUCE"}
+    decision = NS(symbol="FIXTURE", direction="SELL", max_position_size=1, trader_type="MANUAL",
+                  rationale="TRADE_MANAGEMENT:STOP_LOSS_BREAK", relationship_context=context)
+    assert engine.execute_trade(decision).status == "BLOCKED"
+    context["management_action_id"] = key
+    assert engine.execute_trade(decision).attempted
+    decision.rationale = "TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R"
+    assert engine.execute_trade(decision).status == "BLOCKED"
+    assert len(calls) == 1
