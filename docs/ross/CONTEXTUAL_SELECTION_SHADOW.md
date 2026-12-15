@@ -17,3 +17,9 @@ Run from repository root after capturing the usual operator ZIP
     python -m scripts.certification.ross_shadow_summary PATH_TO_ZIP
 
 The command reads terminal/stdout.log without extraction. LEGACY_FOCUS_ONLY counts older focus evaluations with missing RVOL evidence conservatively. Do not mix those counts with new observations. NO_ROWS or nonzero errors indicate insufficient evidence. Use the exact reviewed release for natural observations. Check existing production decisions alongside the trace. Count distinct opportunities separately from repeated scans.
+
+## Evidence review
+
+The offline ZIP summary separates per-row counts from distinct symbols and distinct (cycle, symbol) pairs. Duplicate rows remain in occurrence counts. The actual_stage counts distinguish focus, watchlist only, outside and unrecorded. None of these counts establish an entry. Malformed shadow rows increment errors and cannot make the reader silently substitute legacy focus results. Older V1 captures retain their originally recorded decisions. The new reader cannot retroactively validate provenance absent from those records.
+
+For scanner rows with volume evidence, check native share units, request identity, quote time and historical basis. Treat float metadata older than seven days or later than the quote as unsuitable for that observation. The seven-day window is a research setting. Replay excludes future or disordered one-minute history and requires a matching observation clock and symbol. These checks do not authorize any orders.
