@@ -167,12 +167,89 @@ def test_real_registry_child_trigger_to_production_intent(monkeypatch, tmp_path)
             trade_management_engine=manager,trade_registry=engine.trade_registry,execution_engine=engine)
         CoreOrchestrator._resolve_position_truth_cycle(sim_harness,as_of=end)
         assert plan.reconciled
+        assert not plan.orders[plan.initial_order_id]["request"]["selected_stop_units"]
         assert plan.e0==pytest.approx(float(result.average_fill_price or result.entry_price))
         assert plan.original_stop==intent.stop_loss_price
         protection=engine.post_fill_lifecycle.get_trade(plan.initial_order_id)
         assert protection.stop.trigger_price==intent.stop_loss_price
         assert protection.stop.quantity==1
         assert protection.target is None
+
+        # A genuinely later Micro child cannot become an ADD while the
+        # one-share relationship is still open; the rejected child also must
+        # remain available for reconsideration after authoritative flat truth.
+        streams["10s"]=[replace(c,timestamp=c.timestamp+timedelta(seconds=10))
+            for c in streams["10s"]]
+        assert strategy.process_watchlist(**args)==[]
+        parent=next(p for p in manager._parents.values()
+            if p["parent_id"]==intent.relationship_context["parent_id"])
+        assert parent["consumed_children"]==[intent.relationship_context["child_id"]]
+
+        # Close the first owned relationship through the actual management ->
+        # execution handoff before presenting a genuinely later Micro child.
+        # This is still the deterministic in-memory PAPER provider above: no
+        # broker adapter or connection exists in this fixture.
+        initial_relationship_id=intent.relationship_context["relationship_id"]
+        exit_intent=manager._emit_exit_intent(manager.snapshot_positions()[intent.symbol],qty=1,
+            rationale="STOP_LOSS_BREAK",exit_type="STOP",stage="FINAL")
+        exit_results=engine.execute([exit_intent])
+        assert len(exit_results)==1 and exit_results[0].filled_quantity==0
+        # The deterministic provider has no second-tick liquidity. Model the
+        # later owned callback at the engine's normal accounting boundary.
+        from src.brokers.base_broker import BrokerOrderRequest
+        from src.models.execution_result import ExecutionResult
+        exit_context={"relationship_id":initial_relationship_id,
+            "management_action_id":exit_intent.management_action_id,"action":"REDUCE"}
+        exit_request=BrokerOrderRequest(client_order_id=exit_intent.management_action_id,
+            symbol=intent.symbol,direction="SELL",quantity=1,order_type="MKT",
+            trader_type="MANUAL",strategy_name="TRADE_MANAGEMENT",
+            stop_loss_price=None,relationship_context=exit_context)
+        exit_fill=ExecutionResult(symbol=intent.symbol,trader_type="MANUAL",attempted=True,
+            status="Filled",rationale="offline later owned exit callback",filled_quantity=1,
+            remaining_quantity=0,average_fill_price=10.80)
+        engine._record_fill_and_position(exit_request,exit_fill)
+        CoreOrchestrator._apply_execution_results_to_trade_management(
+            SimpleNamespace(trade_management_engine=manager),[exit_fill])
+        engine.refresh_relationship_order_snapshot()
+        manager.reconcile_broker_snapshot(positions={},open_orders=[],complete=True,
+            as_of=end+timedelta(seconds=10),orders_as_of=end+timedelta(seconds=10))
+        assert manager._relationship_plans[initial_relationship_id].reconciled
+        assert manager.snapshot_positions()=={}
+        assert engine.trade_registry.snapshot()==[]
+
+        # Preserve the same completed Bull parent and independently measured
+        # later Micro child. The relationship owner must now derive the fresh
+        # child identity and classify it as REENTRY only after flat truth.
+        reentries=strategy.process_watchlist(**args)
+        assert len(reentries)==1, strategy.last_symbol_terminal_outcomes
+        reentry=reentries[0]
+        assert reentry.relationship_context["action"]=="REENTRY"
+        assert reentry.relationship_context["relationship_id"]!=initial_relationship_id
+        assert reentry.relationship_context["child_id"]!=intent.relationship_context["child_id"]
+
+        # Reuse the canonical risk and execution owners. Waiting past the
+        # configured tick cooldown is explicit; it is not a test bypass.
+        reentry.tick=int(intent.tick or 0)+risk.ross_overlay.cooldown_ticks+1
+        reentry_artifact=build_decision_artifact(strategy_name=strategy.name,run_mode="SIM",
+            session_phase="RTH_OPEN",intents=[reentry],source="offline-production-reentry",
+            created_at=end.isoformat())
+        reentry.decision_id=reentry_artifact.decision_id
+        reentry_decision=risk.evaluate_trade_intent(reentry)
+        assert reentry_decision.allowed, (reentry_decision.reason_code,reentry_decision.rationale)
+        assert reentry_decision.max_position_size==1
+        reentry_result=engine.execute_trade(reentry_decision)
+        assert reentry_result.filled_quantity==1, (reentry_result.status,reentry_result.rationale)
+        CoreOrchestrator._apply_execution_results_to_trade_management(
+            SimpleNamespace(trade_management_engine=manager),[reentry_result])
+        CoreOrchestrator._resolve_position_truth_cycle(sim_harness,as_of=end+timedelta(seconds=10))
+        reentry_plan=manager._relationship_plans[reentry.relationship_context["relationship_id"]]
+        assert reentry_plan.reconciled and reentry_plan.entry_terminal
+        assert not reentry_plan.orders[reentry_plan.initial_order_id]["request"]["selected_stop_units"]
+        assert reentry_plan.original_stop==reentry.stop_loss_price
+        reentry_protection=engine.post_fill_lifecycle.get_trade(reentry_plan.initial_order_id)
+        assert reentry_protection.filled_qty==reentry_protection.stop.quantity==1
+        assert reentry_protection.stop.trigger_price==reentry.stop_loss_price
+        assert reentry_protection.target is None
 
 
     finally: set_config_overrides(None)
@@ -763,21 +840,79 @@ def test_flat_terminal_relationship_refreshes_once_until_reconciled():
     assert calls==["snapshot"]
 
 
-def test_one_share_relationship_reentry_enrolls_selected_stop_units():
+@pytest.mark.parametrize("mode,provider_live,action,base_size,selected",[
+    ("PAPER",False,"ENTRY",8,False),
+    ("PAPER",False,"REENTRY",8,False),
+    ("PAPER",True,"ENTRY",8,True),
+    ("PAPER",True,"ENTRY",1,False),
+    ("PAPER",True,"REENTRY",8,False),
+    ("LIVE",True,"ENTRY",8,True),
+    ("READ_ONLY",True,"ENTRY",8,False),
+])
+def test_relationship_selected_stop_units_require_native_initial_entry(monkeypatch,mode,provider_live,action,base_size,selected):
+    from types import SimpleNamespace
+    from src.config.config_resolver import set_config_overrides
     from src.execution.execution_engine import ExecutionEngine
+    from src.config.runtime_config import RunMode
     from src.models.data_models import RiskDecision
     engine=ExecutionEngine.__new__(ExecutionEngine)
     engine.execution_enabled=True
     engine.max_shares_per_order=None
     engine._prospective_decisions_by_order_id={}
+    engine._capital_decisions_by_order_id={}
+    engine._strategy_allocation_decisions_by_order_id={}
+    engine.run_mode=RunMode(mode)
+    engine._provider=SimpleNamespace(is_live=lambda:provider_live)
     decision=RiskDecision(symbol="FIXTURE",allowed=True,max_position_size=1,risk_level="LOW",
         rationale="offline",trader_type="MOMENTUM",strategy_name="RossMomentumStrategyV1",
-        direction="LONG",stop_loss_price=9.,decision_id="reentry-decision",
-        relationship_context={"relationship_id":"r2","action":"REENTRY","parent_id":"p",
+        direction="LONG",stop_loss_price=9.,decision_id="relationship-decision",
+        relationship_context={"profile":"BULL_FLAG_MICRO_2R_V1","relationship_id":"r2","action":action,"parent_id":"p",
             "child_id":"c2","security_id":"conId:123"})
-    request=engine._order_from_risk_decision(decision,tick=5)
-    assert request.quantity==1 and request.selected_stop_units
-    assert request.relationship_context["action"]=="REENTRY"
+    monkeypatch.setenv("EXECUTION_ENV","TEST")
+    set_config_overrides({"RUN_MODE":"PAPER","RUN_MODE_EFFECTIVE":"PAPER","RISK_PROFILE":"SMALL",
+        "ROSS_SYNTHETIC_RELATIONSHIP_BASE_SIZE":base_size})
+    try:
+        request=engine._order_from_risk_decision(decision,tick=5)
+        assert request.quantity==1 and request.selected_stop_units is selected
+        assert request.relationship_context["action"]==action
+    finally: set_config_overrides(None)
+
+
+@pytest.mark.parametrize("quantity,base_size,accepted",[(1,8,True),(8,8,True),(9,8,False),(2,1,False)])
+def test_relationship_unit_retention_enforces_configured_quantity_cap(monkeypatch,quantity,base_size,accepted):
+    from datetime import datetime,timezone
+    from types import SimpleNamespace
+    from src.brokers.base_broker import BrokerOrderRequest
+    from src.config.config_resolver import set_config_overrides
+    from src.config.runtime_config import RunMode
+    from src.execution.execution_engine import ExecutionEngine
+    client=SimpleNamespace(isConnected=lambda:True,_position_connection_epoch=1,client_id=7)
+    original={"filled":0,"terminal":False,"owner_effect_version":1}
+    plan=SimpleNamespace(initial_order_id="entry",orders={"entry":original})
+    engine=ExecutionEngine.__new__(ExecutionEngine)
+    engine.run_mode=RunMode.PAPER
+    engine._native_scope=("DU123",client,datetime.now(timezone.utc))
+    engine._native_callback_client=lambda:client
+    engine._relationship_units_owned_here=set()
+    saved=[]
+    engine._save_selected_orders=saved.append
+    request=BrokerOrderRequest(client_order_id="entry",symbol="FIXTURE",direction="LONG",quantity=quantity,
+        order_type="MKT",trader_type="MOMENTUM",strategy_name="RossMomentumStrategyV1",stop_loss_price=9.,
+        relationship_context={"profile":"BULL_FLAG_MICRO_2R_V1","relationship_id":"r","action":"ENTRY",
+            "parent_id":"p","child_id":"c","security_id":"conId:123"},selected_stop_units=True)
+    monkeypatch.setenv("EXECUTION_ENV","TEST")
+    set_config_overrides({"RUN_MODE":"PAPER","RUN_MODE_EFFECTIVE":"PAPER","RISK_PROFILE":"SMALL",
+        "ROSS_SYNTHETIC_RELATIONSHIP_BASE_SIZE":base_size})
+    try:
+        if accepted:
+            engine._retain_relationship_unit_request(request,plan)
+            assert original["unit_initial_protection_profile"]=="RELATIONSHIP_UNIT_INITIAL_PROTECTION_V1"
+            assert saved==["entry"]
+        else:
+            with pytest.raises(RuntimeError,match="RELATIONSHIP_UNIT_INITIAL_SCOPE_UNAVAILABLE"):
+                engine._retain_relationship_unit_request(request,plan)
+            assert "unit_initial_protection_profile" not in original and saved==[]
+    finally: set_config_overrides(None)
 
 
 def test_definitive_predispatch_block_releases_only_unsubmitted_milestone():

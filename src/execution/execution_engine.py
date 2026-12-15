@@ -1227,7 +1227,9 @@ class ExecutionEngine:
         from src.strategies.ross_momentum.strategy_policy import (selected_relationship_unit_stop_profile,
             RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE)
         from src.config.config_resolver import get_ross_synthetic_relationship_base_size
-        if (not selected_relationship_unit_stop_profile(asdict(request)) or get_ross_synthetic_relationship_base_size() <= 1
+        base_size = get_ross_synthetic_relationship_base_size()
+        if (not selected_relationship_unit_stop_profile(asdict(request))
+                or type(request.quantity) is not int or not 1 <= request.quantity <= base_size
                 or scope is None or scope[1] is not client or not client.isConnected()
                 or type(client._position_connection_epoch) is not int or type(client.client_id) is not int
                 or not 0 <= (datetime.now(timezone.utc)-scope[2]).total_seconds() <= get_ibkr_snapshot_max_age_seconds()
@@ -2559,10 +2561,17 @@ class ExecutionEngine:
                 raise RuntimeError("SELECTED_UNIT_STOP_FAMILY_NOT_ENROLLED")
             from dataclasses import replace
             request = replace(request, selected_stop_units=True)
+        provider = getattr(self, "_provider", None)
         from src.config.config_resolver import get_ross_synthetic_relationship_base_size
-        if (request.relationship_context and request.relationship_context.get("action") in {"ENTRY", "REENTRY"}
-                and (request.quantity == 1
-                    or (request.quantity > 1 and get_ross_synthetic_relationship_base_size() > 1))):
+        native_relationship_entry = (
+            request.relationship_context
+            and request.relationship_context.get("action") == "ENTRY"
+            and get_ross_synthetic_relationship_base_size() > 1
+            and getattr(self, "run_mode", None) in {RunMode.PAPER, RunMode.LIVE}
+            and provider is not None
+            and provider.is_live()
+        )
+        if native_relationship_entry:
             from dataclasses import replace
             request = replace(request, selected_stop_units=True)
         self._prospective_decisions_by_order_id.clear()  # One execution-thread construction/handoff slot.
