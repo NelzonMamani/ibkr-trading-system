@@ -89,6 +89,7 @@ class TriggerEngine:
                 last_low=last_low,
             )
             if invalid_gap:
+                setup = {**setup, "quality_flags": []}
                 trigger_ready_now, trigger_reason = False, "gap_go_invalid_occurrence"
                 quality_flags, resolved_trigger = ["BLOCKED"], None
             else:
@@ -134,7 +135,6 @@ class TriggerEngine:
             trigger_state = "FIRED" if trigger_ready_now else "ARMED"
             if "BLOCKED" in set(str(flag).upper() for flag in quality_flags):
                 trigger_state = "BLOCKED"
-            setup_flags = [] if invalid_gap else setup.get("quality_flags", [])
             output = {
                 "symbol": str(symbol),
                 "setup_family_id": setup.get("setup_family_id"),
@@ -149,7 +149,7 @@ class TriggerEngine:
                 "stop_price_reference": self._safe_float(setup.get("stop_level")),
                 "execution_refinement_mode": execution_refinement_mode,
                 "stop_anchor_type": str(setup.get("invalidation_anchor") or "STRUCTURE"),
-                "trigger_quality_flags": sorted(set(quality_flags + [*setup_flags])),
+                "trigger_quality_flags": sorted(set(quality_flags + [*setup.get("quality_flags", [])])),
             }
             if type(setup.get("canonical_result_index")) is int:
                 output["canonical_result_index"] = setup["canonical_result_index"]
