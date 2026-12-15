@@ -40,20 +40,27 @@ def build_risk_request(
     symbol: str,
 ) -> RiskRequest:
     price = context.get("last_price")
-    if not _finite_number(price) or price <= 0:
+    risk = policy.risk
+    amount = risk.per_trade_risk_usd
+    limit = risk.max_concurrent_positions
+    price_valid = _finite_number(price) and price > 0
+    limit_valid = type(limit) is int and limit > 0
+    amount_valid = _finite_number(amount) and amount > 0
+    if not (price_valid and limit_valid and amount_valid):
+        reason = ReasonCode.MISSING_POLICY_FIELDS if price_valid else ReasonCode.MISSING_FIELD_DEFAULT
         return RiskRequest(
             enabled=False,
             per_trade_risk_usd=None,
-            max_concurrent_positions=policy.risk.max_concurrent_positions,
-            stop_model=_build_stop_model(policy.risk),
-            reasons=[ReasonCode.MISSING_FIELD_DEFAULT.value],
+            max_concurrent_positions=limit if limit_valid else 0,
+            stop_model=_build_stop_model(risk),
+            reasons=[reason.value],
         )
 
     return RiskRequest(
         enabled=True,
-        per_trade_risk_usd=policy.risk.per_trade_risk_usd,
-        max_concurrent_positions=policy.risk.max_concurrent_positions,
-        stop_model=_build_stop_model(policy.risk),
+        per_trade_risk_usd=amount,
+        max_concurrent_positions=limit,
+        stop_model=_build_stop_model(risk),
         daily_loss_limit_usd=None,
         reasons=[],
     )
