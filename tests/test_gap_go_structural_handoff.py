@@ -454,3 +454,98 @@ def test_gap_invalid_trend_reference_rejected_before_tags_or_fallback(name, valu
     for context in ({}, {"trend_up": True}):
         result = GapGoPattern().evaluate(replace(data, indicators=indicators, news_context=context))
         assert not result.detected and result.rejection_reason == "GAP_GO_INVALID_INDICATOR_CONTEXT"
+
+
+@pytest.mark.parametrize("remove,changes", [
+    (("source",), {}),
+    ((), {"source": "legacy"}),
+    (("source", "quality_flags", "stop_level", "invalidation_level"), {}),
+    (("source", "canonical_result_index"), {}),
+    (("source", "canonical_result_index", "quality_flags", "invalidation_level", "stop_level"), {}),
+    (("source", "canonical_result_index", "quality_flags", "execution_stream"), {}),
+    (("source", "canonical_result_index", "quality_flags", "setup_metadata"), {}),
+    ((), {"required_trigger_types": True}),
+    ((), {"required_trigger_types": ["CONFIDENCE_GATE"]}),
+    (("canonical_result_index",), {}),
+    ((), {"canonical_result_index": -1}),
+    ((), {"canonical_result_index": False}),
+    ((), {"canonical_result_index": "0"}),
+    ((), {"setup_family_id": "GAP_CONTINUATION"}),
+    ((), {"setup_family_id": "P_GAP_GO"}),
+    ((), {"setup_family_id": "Gap & Go"}),
+    ((), {"setup_family_id": "gap-continuation"}),
+    ((), {"setup_family_id": "PREMARKET_HIGH_BREAK"}),
+    (("required_trigger_types",), {}),
+    ((), {"required_trigger_types": []}),
+    ((), {"required_trigger_types": ["PMH_BREAK", "HOD_BREAK"]}),
+    ((), {"quality_flags": True}),
+    ((), {"quality_flags": 1}),
+    (("source", "canonical_result_index"), {"quality_flags": [[]]}),
+])
+def test_gap_occurrence_cannot_downgrade_to_legacy_trigger(remove, changes):
+    data = source()
+    result = synthetic_complete(GapGoPattern().evaluate(data))
+    setup = bridge(result)[0]
+    clock = data.observed_at_utc
+    setup["execution_stream"] = {"observed_at_utc": clock.isoformat(),
+                                 "execution_trigger_timeframe": "10s", "stream_provenance": "PRESENT"}
+    for field in remove:
+        setup.pop(field)
+    setup.update(changes)
+    candle = replace(data.candles[-1], timestamp=clock-timedelta(seconds=1))
+    out, = TriggerEngine().evaluate_triggers(symbol="GAPX", candles=[candle],
+        setups=[setup], levels={"premarket_high": 5.7}, structure={})
+    assert out["trigger_event_emitted"] is False
+    assert out["trigger_state"] == "BLOCKED"
+    assert out["trigger_reason"] == "gap_go_invalid_occurrence"
+    assert V1.__new__(V1)._candidate_trigger_readiness(0, result, [out])[0] is False
+    if "invalidation_level" in remove:
+        assert out["invalidation_price_reference"] is None
+
+
+@pytest.mark.parametrize("change", [
+    {"trigger_price_reference": 5.8}, {"trigger_price_reference": None, "trigger_level": 5.7},
+    {"stop_price_reference": 4.95}, {"stop_price_reference": None},
+    {"stop_price_reference": True}, {"invalidation_price_reference": 5.0},
+])
+def test_gap_selected_trade_preserves_all_three_prices(change):
+    data = source()
+    result = synthetic_complete(GapGoPattern().evaluate(data))
+    if change.get("stop_price_reference") is True:
+        result = replace(result, stop_level=1.0)
+    payload = dict(trigger_price_reference=result.trigger_level,
+                   stop_price_reference=result.stop_level,
+                   invalidation_price_reference=result.invalidation_level)
+    assert V1._build_trade_from_pattern(result, data, selected_contract=result,
+        selected_trigger=payload) == (5.7, result.stop_level)
+    reasons = []
+    assert V1._build_trade_from_pattern(result, data, selected_contract=result,
+        selected_trigger=payload | change, rejection_reasons=reasons) is None
+    assert reasons == ["selected_level_authority_mismatch"]
+
+
+def test_gap_selected_trade_requires_own_contract_even_with_complete_trigger():
+    data = source()
+    result = GapGoPattern().evaluate(data)
+    payload = dict(trigger_price_reference=5.7, stop_price_reference=5.0,
+                   invalidation_price_reference=5.1)
+    for contract in (None, result):
+        assert V1._build_trade_from_pattern(result, data, selected_contract=contract,
+            selected_trigger=payload) is None
+
+
+def test_gap_log_reports_final_quality_veto(capsys):
+    data = source("BREAK_AND_HOLD")
+    clock = data.observed_at_utc
+    setup, = bridge(synthetic_complete(GapGoPattern().evaluate(data)))
+    setup["execution_stream"] = {"observed_at_utc": clock.isoformat(),
+                                 "execution_trigger_timeframe": "10s", "stream_provenance": "PRESENT"}
+    current = replace(data.candles[-1], timestamp=clock-timedelta(seconds=1))
+    previous = replace(current, timestamp=current.timestamp-timedelta(seconds=10))
+    for blocked in (False, True):
+        item = dict(setup, quality_flags=["BLOCKED"]) if blocked else setup
+        result, = TriggerEngine().evaluate_triggers(symbol="GAPX", candles=[previous, current],
+            setups=[item], levels={}, structure={})
+        assert result["trigger_event_emitted"] is not blocked
+        logs = [line for line in capsys.readouterr().out.splitlines() if "[TRIGGER][GAP_GO]" in line]
+        assert len(logs) == 1 and logs[0].endswith(f"fired={not blocked}")
