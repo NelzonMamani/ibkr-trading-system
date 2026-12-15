@@ -99,7 +99,7 @@ class _Scans:
         elif self.active and line.startswith("[SCANNER][SUMMARY]"):
             self.active = False
             match = re.match(
-                r"session=(PRE|RTH|AH) candidates=([0-9]{1,6}) survivors=[0-9]{1,6} watchlist=([0-9]{1,6})(?:\s|$)",
+                r"session=(PRE|RTH|RTH_OPEN|RTH_MID|RTH_LATE|AH) candidates=([0-9]{1,6}) survivors=[0-9]{1,6} watchlist=([0-9]{1,6})(?:\s|$)",
                 line.partition(" ")[2])
             if not match or self.focus is None:
                 return

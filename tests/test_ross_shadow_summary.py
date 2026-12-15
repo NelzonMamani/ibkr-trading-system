@@ -102,3 +102,10 @@ def test_stale_boundary_and_focus_markers_stay_separate():
                         "[SCANNER][FOCUS_DROP] symbol=Y reason=DROP_NO_CATALYST", FOCUS, END])
     counts = result["paired_scans_by_session"]["PRE"]
     assert counts["scanner_markers_DROP_STALE_MARKET_DATA"] == counts["focus_markers_DROP_NO_CATALYST"] == 1
+
+
+@pytest.mark.parametrize("phase", ["RTH_OPEN", "RTH_MID", "RTH_LATE"])
+def test_scanner_keeps_intraday_phase_labels(phase):
+    result = summarize([ENTRY, FOCUS, END.replace("PRE", phase)])
+    assert result["unpaired_ross_starts"] == 0
+    assert result["paired_scans_by_session"][phase]["scans"] == 1
