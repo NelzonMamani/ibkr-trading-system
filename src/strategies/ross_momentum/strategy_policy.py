@@ -1675,6 +1675,22 @@ def selected_relationship_unit_stop_profile(request):
     return None
 
 
+# The ordinary Bull/Micro one-share 2R milestone keeps its existing TME
+# trigger. This marker grants only same-ID coordination of the already-owned
+# total-one protective STP; it does not enroll the completed-bar unit-profit
+# policy used by multi-share relationships.
+RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE = "RELATIONSHIP_ONE_SHARE_2R_SAME_ID_V1"
+
+
+def selected_relationship_one_share_2r_profile(request):
+    if (selected_relationship_unit_stop_profile(request)
+            and request.get("setup_family_id") == "BULL_FLAG"
+            and request.get("target_model") == BULL_FLAG_MICRO_MANAGEMENT_PROFILE
+            and type(request.get("quantity")) is int and request["quantity"] == 1):
+        return RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE
+    return None
+
+
 def native_multi_relationship_action_veto(manager, context):
     """Retain initial-only scope across the genuine fresh-ID REENTRY shape."""
     plans = getattr(manager, "_relationship_plans", {})

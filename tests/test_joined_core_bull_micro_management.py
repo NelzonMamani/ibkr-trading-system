@@ -34,6 +34,7 @@ from test_standalone_pmh_late_fill_protection import one_share_profit_case,enrol
     ("complete_empty","native_late_management_standalone_enrollment"),
     ("complete_empty","native_late_relationship_size"),
     ("complete_empty","native_late_relationship_profit"),
+    ("complete_empty","native_late_relationship_profit_one_share"),
     ("complete_empty","native_late_relationship_profit_mid"),
     ("complete_empty","native_late_relationship_profit_revision_prerequisite"),
     *[("complete_empty","native_late_relationship_profit_mid_"+case) for case in
@@ -74,7 +75,7 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
     relationship_oversize=transport=="native_late_relationship_oversize"
     if relationship_sizing_case:
         transport="native_late_oversize_small_cap" if relationship_oversize else "native_late_management_small_cap"
-    entry_quantity=(1 if relationship_variant=="one_share_flat_reconcile" else
+    entry_quantity=(1 if relationship_variant in {"one_share_flat_reconcile", "profit_one_share"} else
         (2 if relationship_variant=="cap_two" else 4)) if relationship_sizing_case else 1
     entry_fill_price=10.96 if relationship_profit_fault=="slip" else 10.91
     standalone_enrollment_case=transport in {"native_late_management_standalone_enrollment",
@@ -510,7 +511,7 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
                     assert get_config("RISK_PROFILE")=="SMALL" and get_config("RISK_MAX_POSITION_SIZE")== (entry_quantity if relationship_sizing_case else 2)
                     if relationship_variant=='cap_two':
                         assert raw_now[0].quantity==4 and risk_decisions[0].max_position_size==2
-                    elif relationship_variant=='one_share_flat_reconcile':
+                    elif relationship_variant in {'one_share_flat_reconcile','profit_one_share'}:
                         assert raw_now[0].quantity==4 and risk_decisions[0].max_position_size==1
                     else: assert raw_now[0].quantity==risk_decisions[0].max_position_size==entry_quantity
                 assert sent[0].stop_loss_price==pytest.approx(10.81)
@@ -841,9 +842,42 @@ def test_active_core_native_bull_micro_management_handoff(reassessment,monkeypat
                     from src.ibkr.market_data_client import HistoricalDataResult
                     from src.strategies.ross_momentum.strategy_policy import RELATIONSHIP_UNIT_PROFIT_PROFILE
                     bar_fault=relationship_profit_fault if relationship_profit_fault in {'forming','wick','below','quote_below','straddling','quote_unconfirmed'} else 'none'
+                    if relationship_profit_fault=='one_share':
+                        h.native_manager=h.core.execution_engine._provider.broker.connection_manager
+                        h.native_client=h.native_manager.existing_client
+                        h.native_open_orders=protective_orders
+                        h.native_quantity=relationship_owned
+                        h.facts=cached_facts
+                        enroll_unit_management(h,monkeypatch,relationship=True,account=account)
                     _prepare_relationship_profit_evidence(h,sent[0],life,native_orders=protective_orders,
                         native_quantity=relationship_owned,cached_statuses=cached_facts,reassessment=reassessment,
                         monkeypatch=monkeypatch,tmp_path=tmp_path,capsys=capsys,fault=bar_fault)
+                    if relationship_profit_fault=='one_share':
+                        from src.strategies.ross_momentum.strategy_policy import (
+                            RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE)
+                        assert len(sent)==1  # Same native stop ID; never a second SELL.
+                        action=h.failure_owner['unit_profit_exit']
+                        assert action['profile']==RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE
+                        assert action['leg_ids']==[plan.milestone_order_id]
+                        assert len(h.unit_writes)==len(h.unit_wires)==1
+                        protection=plan.orders[plan.milestone_order_id]
+                        assert protection['close_role']=='REDUCTION'
+                        assert protection['unit_amendment']['status']=='MKT_CONFIRMED'
+                        assert protection['unit_amendment']['native_order_id']==protection['broker_order_id']
+                        assert plan.milestone_quantity==1 and not plan.milestone_consumed
+                        stable=(len(sent),len(h.unit_writes),len(h.unit_wires))
+                        h.life.clock.current+=timedelta(seconds=1)
+                        h.core.run_once();capsys.readouterr()
+                        assert stable==(len(sent),len(h.unit_writes),len(h.unit_wires))
+                        fill_unit_ids(h,life,capsys,[int(protection['broker_order_id'])],
+                            price=plan.milestone_price)
+                        assert plan.milestone_filled==1 and plan.milestone_consumed
+                        assert life.filled_qty==0 and life.exited_qty==1
+                        assert not h.manager.snapshot_positions() and not h.core.trade_registry.snapshot()
+                        # The offline audited SDK seam records an IB modification
+                        # as placeOrder on the same ID; it is not a second order.
+                        assert no_external_activity==[] and mutations()=={'place':1,'modify':0,'cancel':0}
+                        return
                     assert not h.failure_owner.get('unit_profit_exit') and len(sent)==1
                     wire_fault=relationship_profit_fault if relationship_profit_fault in {'rejected','unknown','stale','incomplete','optout','epoch','account','second_unknown'} else 'none'
                     revision_case=relationship_profit_fault=='revision_prerequisite'

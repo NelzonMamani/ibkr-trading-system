@@ -3136,11 +3136,31 @@ class CoreOrchestrator:
 
     def _apply_execution_results_to_trade_management(self, execution_output: list[ExecutionResult]) -> None:
         for result in execution_output:
+            context = getattr(result, "relationship_context", None) or {}
+            if context.get("coordination_preflight_blocked") is True:
+                # This is a local no-write decision about an already working
+                # protective identity, never a broker status for that order.
+                reason = str(getattr(result, "rejection_reason", "") or "")
+                exact_no_write = (
+                    getattr(result, "attempted", None) is False
+                    and str(getattr(result, "status", "") or "").upper() == "BLOCKED"
+                    and getattr(result, "client_order_id", None) is None
+                    and getattr(result, "ibkr_order_id", None) is None
+                    and int(getattr(result, "filled_quantity", 0) or 0) == 0
+                    and context.get("action") == "REDUCE"
+                    and bool(context.get("relationship_id"))
+                    and bool(context.get("management_action_id"))
+                    and reason in {"RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID",
+                        "RELATIONSHIP_ONE_SHARE_2R_COORDINATION_BLOCKED"}
+                    and getattr(result, "rationale", None) == reason
+                )
+                if not exact_no_write:
+                    raise RuntimeError("RELATIONSHIP_COORDINATION_BLOCK_RESULT_INVALID")
+                continue
             native_processor = getattr(getattr(self, "execution_engine", None), "process_native_result", None)
             if callable(native_processor) and native_processor(result,
                     result_processor=lambda value: self._apply_execution_results_to_trade_management([value])):
                 continue
-            context = getattr(result, "relationship_context", None) or {}
             if context:
                 order_id = str(getattr(result, "client_order_id", "") or "")
                 plan = self.trade_management_engine._relationship_plans.get(context.get("relationship_id"))

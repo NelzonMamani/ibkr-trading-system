@@ -50,6 +50,102 @@ def test_once_only_two_r_whole_share_reduction(quantity,expected):
     assert manager._relationship_plans["r"].milestone_consumed
     if quantity>1: assert milestone(manager,13.) is None
 
+
+@pytest.mark.parametrize("entry_action", ["ENTRY", "REENTRY"])
+def test_native_one_share_protection_does_not_suppress_existing_two_r_milestone(entry_action):
+    from copy import deepcopy
+    from src.strategies.ross_momentum.strategy_policy import (
+        BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
+        RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
+    )
+
+    manager,store=opened(1);plan=manager._relationship_plans["r"]
+    original=plan.orders[plan.initial_order_id]
+    original.update(action=entry_action,owner_effect_version=1,decision_id="decision-1",account="DU123",mode="PAPER",
+        symbol=plan.symbol,side="LONG",unit_connection_epoch=3,unit_client_id=7,
+        unit_initial_protection_profile=RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
+        request={"client_order_id":plan.initial_order_id,"symbol":plan.symbol,"direction":"LONG",
+            "quantity":1,"take_profit_price":None,"selected_stop_units":True,
+            "setup_family_id":"BULL_FLAG","target_model":BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
+            "relationship_context":{"profile":BULL_FLAG_MICRO_MANAGEMENT_PROFILE,
+                "relationship_id":plan.relationship_id,"action":entry_action,"parent_id":plan.parent_id,
+                "child_id":"c1","security_id":plan.security_id}})
+    plan.protection_trade_id="PROTECT-r"
+    child_id="PROTECT-r:STOP:0"
+    protection={"action":"EXIT","requested":1,"filled":0,"notional":0.,"terminal":False,
+        "status":"Submitted","broker_order_id":"72","owner_effect_version":1,
+        "decision_id":"decision-1","account":"DU123","mode":"PAPER","symbol":plan.symbol,
+        "side":"SELL","protection_parent_order_id":plan.initial_order_id,
+        "protection_trade_id":plan.protection_trade_id,"close_role":"PROTECTION",
+        "request":{"client_order_id":child_id,"symbol":plan.symbol,"direction":"SELL","quantity":1,
+            "order_type":"STP","relationship_context":{"relationship_id":plan.relationship_id,
+                "action":"EXIT","protective_stop_fill":True}}}
+    plan.orders[child_id]=protection
+
+    intent=milestone(manager)
+
+    assert intent is not None and intent.quantity==1 and intent.exit_type=="TARGET"
+    assert intent.management_action_id==plan.milestone_order_id
+    assert plan.orders[child_id] is protection and not protection["terminal"]
+    repeated=milestone(manager)
+    assert repeated is not None and repeated.management_action_id==child_id
+    assert len(plan.orders)==2  # A pre-dispatch retry reuses, never duplicates, the stop identity.
+    recovered=TradeManagementEngine(persistence_adapter=store);recovered.restore_relationship_state()
+    assert recovered.reconcile_relationship("r",confirmed_quantity=1,pending_orders={},complete=True)
+    restored=milestone(recovered)
+    assert restored is not None and restored.management_action_id==child_id
+
+    blocked=opened(1)[0];blocked_plan=blocked._relationship_plans["r"]
+    blocked_original=blocked_plan.orders[blocked_plan.initial_order_id]
+    blocked_original.update({key:deepcopy(value) for key,value in original.items()
+        if key not in {"filled","notional","terminal","status"}})
+    blocked_plan.protection_trade_id=plan.protection_trade_id
+    malformed=deepcopy(protection);malformed["decision_id"]="foreign-decision"
+    blocked_plan.orders[child_id]=malformed
+    assert milestone(blocked) is None
+
+    # Even exact-looking protection may only exempt one working child. Two
+    # live sells could over-close the held share and must keep 2R blocked.
+    malformed["decision_id"]="decision-1"
+    duplicate_id="PROTECT-r:STOP:1"
+    duplicate=deepcopy(malformed);duplicate["broker_order_id"]="73"
+    duplicate["request"]["client_order_id"]=duplicate_id
+    blocked_plan.orders[duplicate_id]=duplicate
+    assert milestone(blocked) is None
+
+def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell():
+    from types import SimpleNamespace as NS
+    from src.execution.execution_engine import ExecutionEngine
+    from src.core.orchestrator import CoreOrchestrator
+
+    engine=object.__new__(ExecutionEngine)
+    plan=NS(relationship_id="r",symbol="FIXTURE",initial_order_id="entry",
+        milestone_order_id="PROTECT-r:STOP:0",
+        orders={"entry":{"request":{}},"PROTECT-r:STOP:0":{
+            "action":"REDUCE","broker_order_id":"72","protection_parent_order_id":"entry"}})
+    engine.relationship_manager=NS(_relationship_plans={"r":plan},_positions={})
+    generic=[]
+    engine._execute_trade=lambda decision: generic.append(decision)
+    result=engine.execute_trade(NS(symbol="FIXTURE",direction="SELL",max_position_size=1,
+        rationale="TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R",trader_type="MANUAL",
+        relationship_context={"relationship_id":"r","management_action_id":"PROTECT-r:STOP:0",
+            "action":"REDUCE"}))
+    assert not result.attempted and result.status=="BLOCKED"
+    assert result.rejection_reason=="RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID"
+    assert result.client_order_id is None
+    assert result.relationship_context["coordination_preflight_blocked"] is True
+    assert generic==[]
+    applied=[]
+    core=NS(execution_engine=NS(process_native_result=lambda *args,**kwargs:applied.append("native")),
+        trade_management_engine=NS(_relationship_plans={"r":plan},
+            on_relationship_order_update=lambda **kwargs:applied.append("relationship")))
+    CoreOrchestrator._apply_execution_results_to_trade_management(core,[result])
+    assert applied==[]
+    from copy import deepcopy
+    forged=deepcopy(result);forged.attempted=True
+    with pytest.raises(RuntimeError,match="RELATIONSHIP_COORDINATION_BLOCK_RESULT_INVALID"):
+        CoreOrchestrator._apply_execution_results_to_trade_management(core,[forged])
+
 def test_partial_milestone_restart_and_cancel_resume_only_unfilled_balance():
     manager,store=opened(8);intent=milestone(manager)
     manager.on_relationship_order_update(relationship_id="r",order_id=intent.management_action_id,cumulative_quantity=1,average_price=12.,terminal=False,status="PartiallyFilled")

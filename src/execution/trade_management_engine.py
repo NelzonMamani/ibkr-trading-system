@@ -518,6 +518,10 @@ class TradeManagementEngine:
                 plan.paused = True
                 self._save_relationship_state()
                 return
+            coordinated_milestone = bool(order_id == plan.milestone_order_id
+                and order.get("close_role") == "REDUCTION"
+                and (order.get("unit_amendment") or {}).get("coordination_profile")
+                    == "RELATIONSHIP_ONE_SHARE_2R_SAME_ID_V1")
             reduction = order["action"] in {"REDUCE", "EXIT"}
             position = self.on_exec_details(symbol=plan.symbol, shares=-delta if reduction else delta,
                 price=delta_price, exec_id=f"{relationship_id}:{order_id}:{total}",
@@ -533,7 +537,7 @@ class TradeManagementEngine:
             order["filled"], order["notional"] = total, notional
             if order_id == plan.initial_order_id:
                 plan.entry_quantity, plan.entry_notional = total, notional
-            if order["action"] == "REDUCE":
+            if order["action"] == "REDUCE" or coordinated_milestone:
                 plan.milestone_filled += delta
                 plan.milestone_consumed = plan.milestone_filled >= int(plan.milestone_quantity or 0)
         order["terminal"] = bool(terminal)
@@ -590,9 +594,21 @@ class TradeManagementEngine:
 
     def _relationship_milestone(self, position: PositionState) -> TradeIntent | None:
         plan = self._relationship_plans[position.relationship_id]
-        if not plan.reconciled or plan.paused or plan.pending_stop_resize or plan.milestone_price is None or plan.milestone_consumed:
+        if (not plan.reconciled or plan.paused or plan.pending_stop_resize or plan.pending_stop_cancel
+                or plan.milestone_price is None or plan.milestone_consumed):
             return None
-        if any(not order["terminal"] for order in plan.orders.values()):
+        # A retained native one-share stop is working protection, not an
+        # outstanding management action. The pre-existing one-share 2R path
+        # already coordinates its aggregate stop outside plan.orders; admit
+        # the exact equivalent selected-unit record without ignoring any other
+        # live ENTRY/ADD/REDUCE/EXIT request or malformed protection record.
+        working_orders = [(order_id, order) for order_id, order in plan.orders.items() if not order["terminal"]]
+        unit_protection = bool(working_orders
+                and type(position.quantity) is int
+                and position.quantity == 1
+                and len(working_orders) == 1
+                and self._one_share_unit_protection(plan, working_orders[0][1]))
+        if working_orders and not unit_protection:
             return None
         if position.current_price < plan.milestone_price:
             return None
@@ -603,6 +619,19 @@ class TradeManagementEngine:
             plan.milestone_consumed = True
             self._save_relationship_state()
             return None
+        if unit_protection:
+            # Reuse the sole owned protective identity. Execution may convert
+            # that exact STP to MKT, but must never submit a second SELL.
+            action_id = working_orders[0][0]
+            if plan.milestone_order_id not in {None, action_id}:
+                return None
+            plan.milestone_order_id = action_id
+            self._pending_exit.add(position.symbol)
+            self._save_relationship_state()
+            return TradeIntent(symbol=position.symbol, direction="SELL", quantity=remaining,
+                strategy_name=position.strategy_name, rationale="BULL_FLAG_MICRO_2R",
+                reference_order_id=position.reference_order_id, exit_type="TARGET",
+                relationship_id=plan.relationship_id, management_action_id=action_id)
         # A cancelled partial may resume only its unfilled balance, after reconciliation.
         attempt = sum(order["action"] == "REDUCE" for order in plan.orders.values())
         action_id = f"{plan.relationship_id}:2R:{attempt}"
@@ -614,6 +643,94 @@ class TradeManagementEngine:
             strategy_name=position.strategy_name, rationale="BULL_FLAG_MICRO_2R",
             reference_order_id=position.reference_order_id, exit_type="TARGET",
             relationship_id=plan.relationship_id, management_action_id=action_id)
+
+    @staticmethod
+    def _one_share_unit_protection(plan: BullFlagMicroPlan, order: dict) -> bool:
+        from src.strategies.ross_momentum.strategy_policy import (
+            RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE,
+            RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE,
+            selected_relationship_one_share_2r_profile,
+        )
+
+        original = plan.orders.get(plan.initial_order_id, {})
+        request = original.get("request")
+        request = request if isinstance(request, dict) else {}
+        context = request.get("relationship_context")
+        context = context if isinstance(context, dict) else {}
+        child_request = order.get("request")
+        child_request = child_request if isinstance(child_request, dict) else {}
+        child_context = child_request.get("relationship_context")
+        child_context = child_context if isinstance(child_context, dict) else {}
+        trade_id = order.get("protection_trade_id")
+        exact_initial = (
+            type(original.get("owner_effect_version")) is int
+            and original["owner_effect_version"] == 1
+            and type(original.get("requested")) is int
+            and original["requested"] == 1
+            and type(original.get("filled")) is int
+            and original["filled"] == 1
+            and original.get("terminal") is True
+            and str(original.get("status") or "").upper() == "FILLED"
+            and original.get("unit_initial_protection_profile")
+                == RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE
+            and original.get("side") in {"LONG", "BUY"}
+            and not any(key in original for key in (
+                "quarantine", "cached_update_in_progress", "owner_effect_pending",
+                "lifecycle_application_rejected", "unit_reconciliation_pending"))
+            and type(original.get("decision_id")) is str and bool(original["decision_id"])
+            and type(original.get("account")) is str and bool(original["account"])
+            and type(original.get("unit_connection_epoch")) is int
+            and type(original.get("unit_client_id")) is int
+            and request.get("client_order_id") == plan.initial_order_id
+            and request.get("symbol") == plan.symbol
+            and request.get("direction") == "LONG"
+            and request.get("selected_stop_units") is True
+            and type(request.get("quantity")) is int
+            and request["quantity"] == 1
+            and original.get("action") == context.get("action")
+            and context.get("action") in {"ENTRY", "REENTRY"}
+            and context.get("relationship_id") == plan.relationship_id
+            and context.get("parent_id") == plan.parent_id
+            and context.get("security_id") == plan.security_id
+            and selected_relationship_one_share_2r_profile(request)
+                == RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE
+        )
+        return bool(
+            exact_initial
+            and order.get("action") == "EXIT"
+            and order.get("close_role") == "PROTECTION"
+            and order.get("protection_parent_order_id") == plan.initial_order_id
+            and type(trade_id) is str and trade_id
+            and trade_id == plan.protection_trade_id
+            and type(order.get("owner_effect_version")) is int
+            and order["owner_effect_version"] == 1
+            and type(order.get("requested")) is int and order["requested"] == 1
+            and type(order.get("filled")) is int and order["filled"] == 0
+            and order.get("terminal") is False
+            and not any(key in order for key in (
+                "quarantine", "cached_update_in_progress", "owner_effect_pending",
+                "lifecycle_application_rejected", "submission_uncertain_at",
+                "shutdown_cancel_sent", "unit_amendment", "stop_price_revision"))
+            and str(order.get("status") or "").upper() in {"SUBMITTED", "PRESUBMITTED"}
+            and type(order.get("broker_order_id")) is str
+            and order["broker_order_id"].isdigit() and int(order["broker_order_id"]) > 0
+            and order.get("account") == original.get("account")
+            and order.get("mode") == original.get("mode") == "PAPER"
+            and order.get("symbol") == original.get("symbol") == plan.symbol
+            and order.get("side") == "SELL"
+            and order.get("decision_id") == original.get("decision_id")
+            and plan.orders.get(child_request.get("client_order_id")) is order
+            and child_request.get("client_order_id") != plan.initial_order_id
+            and child_request.get("symbol") == plan.symbol
+            and child_request.get("direction") == "SELL"
+            and type(child_request.get("quantity")) is int and child_request["quantity"] == 1
+            and child_request.get("order_type") == "STP"
+            and child_context == {
+                "relationship_id": plan.relationship_id,
+                "action": "EXIT",
+                "protective_stop_fill": True,
+            }
+        )
 
     def on_exec_details(
         self, *, symbol: str, shares: int, price: float, exec_id: str | None,

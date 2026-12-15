@@ -2008,6 +2008,9 @@ class ExecutionEngine:
         )
 
     def execute_trade(self, risk_decision: Optional[RiskDecision]) -> ExecutionResult:
+        coordinated = self._execute_relationship_one_share_milestone(risk_decision)
+        if coordinated is not None:
+            return coordinated
         result = self._execute_trade(risk_decision)
         context = getattr(risk_decision, "relationship_context", None) or {}
         manager = getattr(self, "relationship_manager", None)
@@ -2021,6 +2024,108 @@ class ExecutionEngine:
             manager.on_relationship_order_update(relationship_id=plan.relationship_id, order_id=action_id,
                 cumulative_quantity=order["filled"], average_price=None, terminal=True, status="PRE_DISPATCH_BLOCKED")
         return result
+
+    def _execute_relationship_one_share_milestone(
+        self, risk_decision: Optional[RiskDecision]
+    ) -> ExecutionResult | None:
+        """Convert the exact retained total-one STP; never add a second SELL."""
+        context = getattr(risk_decision, "relationship_context", None) or {}
+        if context.get("action") != "REDUCE" or not context.get("management_action_id"):
+            return None
+        manager = getattr(self, "relationship_manager", None)
+        plan = manager._relationship_plans.get(context.get("relationship_id")) if manager else None
+        action_id = context.get("management_action_id")
+        child = plan.orders.get(action_id) if plan is not None else None
+        if plan is None or plan.milestone_order_id != action_id or child is None:
+            return None
+        parent = plan.orders.get(plan.initial_order_id, {})
+        initial = parent.get("request") if isinstance(parent.get("request"), dict) else {}
+        # Ordinary reductions use a fresh, unbound ``:2R:<attempt>`` row. Any
+        # other retained identity is a same-ID coordination candidate; once
+        # selected, malformed state must block and can never fall through to a
+        # second generic SELL.
+        generic_action = (action_id.startswith(f"{plan.relationship_id}:2R:")
+            and child.get("action") == "REDUCE"
+            and not child.get("broker_order_id")
+            and child.get("protection_parent_order_id") is None)
+        if generic_action:
+            return None
+
+        def blocked(reason):
+            return ExecutionResult(symbol=getattr(risk_decision, "symbol", plan.symbol),
+                trader_type=getattr(risk_decision, "trader_type", None) or "UNKNOWN",
+                attempted=False, status="BLOCKED", rationale=reason,
+                direction="SELL", quantity=1, requested_quantity=1,
+                remaining_quantity=1, fill_status="NONE", client_order_id=None,
+                relationship_context={**context, "coordination_preflight_blocked": True},
+                rejection_reason=reason)
+
+        from src.strategies.ross_momentum.strategy_policy import (
+            RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE,
+            selected_relationship_one_share_2r_profile,
+        )
+        position = manager._positions.get(plan.symbol)
+        if (selected_relationship_one_share_2r_profile(initial)
+                != RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE
+                or not manager._one_share_unit_protection(plan, child)
+                or position is None or position.relationship_id != plan.relationship_id
+                or type(position.quantity) is not int or position.quantity != 1
+                or not plan.reconciled or plan.paused or plan.pending_stop_resize or plan.pending_stop_cancel
+                or plan.milestone_consumed or plan.milestone_quantity != 1 or plan.milestone_filled != 0
+                or plan.milestone_price is None or position.current_price < plan.milestone_price
+                or getattr(risk_decision, "symbol", None) != plan.symbol
+                or getattr(risk_decision, "direction", None) != "SELL"
+                or type(getattr(risk_decision, "max_position_size", None)) is not int
+                or risk_decision.max_position_size != 1
+                or getattr(risk_decision, "rationale", None) != "TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R"):
+            return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_INVALID")
+
+        retained_parent = deepcopy(initial)
+        retained_position = position
+        failure = {
+            "profile": RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE,
+            "occurrence": initial.get("setup_metadata"),
+            "entry_fill_price": plan.e0,
+            "original_stop": plan.original_stop,
+            "milestone": plan.milestone_price,
+            "relationship_id": plan.relationship_id,
+            "management_action_id": action_id,
+        }
+
+        def authorization_guard(now):
+            amendment = child.get("unit_amendment") or {}
+            return bool(
+                manager._relationship_plans.get(plan.relationship_id) is plan
+                and manager._positions.get(plan.symbol) is retained_position
+                and parent.get("request") == retained_parent
+                and plan.orders.get(action_id) is child
+                and plan.milestone_order_id == action_id
+                and plan.reconciled and not plan.paused
+                and not plan.pending_stop_resize and not plan.pending_stop_cancel
+                and not plan.milestone_consumed and plan.milestone_quantity == 1
+                and plan.milestone_filled == 0 and plan.milestone_price == failure["milestone"]
+                and retained_position.relationship_id == plan.relationship_id
+                and type(retained_position.quantity) is int and retained_position.quantity == 1
+                and retained_position.current_price >= plan.milestone_price
+                and child.get("action") == "EXIT" and child.get("close_role") == "REDUCTION"
+                and amendment.get("coordination_profile")
+                    == RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE
+                and amendment.get("status") == "DISPATCH_UNCERTAIN"
+                and not child.get("terminal") and child.get("filled") == 0
+            )
+
+        if not self._request_selected_unit_exit(plan.initial_order_id, failure, decision=risk_decision,
+                authorization_guard=authorization_guard):
+            return blocked("RELATIONSHIP_ONE_SHARE_2R_COORDINATION_BLOCKED")
+        return ExecutionResult(symbol=plan.symbol,
+            trader_type=getattr(risk_decision, "trader_type", None) or "UNKNOWN",
+            attempted=True, status="Submitted",
+            rationale="RELATIONSHIP_ONE_SHARE_2R_SAME_ID_CONFIRMED",
+            direction="SELL", quantity=1, requested_quantity=1,
+            filled_quantity=0, remaining_quantity=1, fill_status="NONE",
+            client_order_id=action_id, ibkr_order_id=int(child["broker_order_id"]),
+            relationship_context=dict(context),
+            acknowledged_at=datetime.now(timezone.utc).isoformat())
 
     def _execute_trade(self, risk_decision: Optional[RiskDecision]) -> ExecutionResult:
         """
@@ -4527,14 +4632,19 @@ class ExecutionEngine:
             selected_completed_failure_profile,
             standalone_profit_quote_evidence, selected_owned_profit_profile, owned_selected_profit_basis,
             RELATIONSHIP_UNIT_PROFIT_PROFILE, STANDALONE_MICRO_COST_FAILURE_PROFILE,
-            selected_micro_cost_failure_profile, standalone_micro_cost_failure_basis, standalone_micro_cost_quote_evidence)
+            selected_micro_cost_failure_profile, standalone_micro_cost_failure_basis, standalone_micro_cost_quote_evidence,
+            RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE, selected_relationship_one_share_2r_profile)
         parent = self._selected_order_records()[order_id]
         initial = parent["request"]
         life = self.post_fill_lifecycle.get_trade(order_id)
-        profit = bool(selected_owned_profit_profile(initial) and failure.get("profile") == selected_owned_profit_profile(initial))
+        relationship_milestone = failure.get("profile") == RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE
+        coordination_profile = (selected_relationship_one_share_2r_profile(initial)
+            if relationship_milestone else selected_unit_management_profile(initial))
+        profit = relationship_milestone or bool(
+            selected_owned_profit_profile(initial) and failure.get("profile") == selected_owned_profit_profile(initial))
         micro_cost = failure.get("profile") == STANDALONE_MICRO_COST_FAILURE_PROFILE
         latch_key = "unit_profit_exit" if profit else "pmh_failure_exit"
-        if (self.run_mode != RunMode.PAPER or not selected_unit_management_profile(initial)
+        if (self.run_mode != RunMode.PAPER or not coordination_profile
                 or not callable(authorization_guard) or self._native_quarantined
                 or parent.get("quarantine") or parent.get("cached_update_in_progress")
                 or parent.get("pmh_management_expired") or parent.get("pmh_failure_exit")
@@ -4542,9 +4652,11 @@ class ExecutionEngine:
                 or (profit and parent.get("unit_profit_exit"))
                 or not parent.get("terminal") or parent.get("filled") != parent.get("requested")
                 or life is None or life.filled_qty <= 0 or not decision.allowed or decision.execution_blocked
-                or decision.decision_id != parent["decision_id"] or decision.direction != "SELL"
+                or (not relationship_milestone and decision.decision_id != parent["decision_id"])
+                or decision.direction != "SELL"
                 or failure.get("occurrence") != initial.get("setup_metadata")
-                or failure.get("profile") != (selected_owned_profit_profile(initial) if profit
+                or failure.get("profile") != (RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE if relationship_milestone
+                    else selected_owned_profit_profile(initial) if profit
                     else selected_micro_cost_failure_profile(initial) if micro_cost
                     else selected_completed_failure_profile(initial))):
             return False
@@ -4554,11 +4666,17 @@ class ExecutionEngine:
                 or parent["unit_connection_epoch"] != client._position_connection_epoch
                 or parent.get("unit_client_id") != client.client_id):
             return False
-        quantity = life.filled_qty // 2 if profit else life.filled_qty
+        quantity = 1 if relationship_milestone else life.filled_qty // 2 if profit else life.filled_qty
         if quantity <= 0 or decision.max_position_size != quantity:
             return False
         basis = owned_selected_profit_basis(parent, life.avg_fill_price)
-        if profit and (not basis or decision.rationale != ("RELATIONSHIP_UNIT_PROFIT_EXIT" if failure.get("profile") == RELATIONSHIP_UNIT_PROFIT_PROFILE
+        if relationship_milestone:
+            milestone = life.avg_fill_price + 2 * (life.avg_fill_price - life.selected_stop_price)
+            if (life.filled_qty != 1 or decision.rationale != "TRADE_MANAGEMENT:BULL_FLAG_MICRO_2R"
+                    or (failure.get("entry_fill_price"), failure.get("original_stop"), failure.get("milestone"))
+                        != (life.avg_fill_price, life.selected_stop_price, milestone)):
+                return False
+        elif profit and (not basis or decision.rationale != ("RELATIONSHIP_UNIT_PROFIT_EXIT" if failure.get("profile") == RELATIONSHIP_UNIT_PROFIT_PROFILE
                     else "STANDALONE_UNIT_PROFIT_EXIT")
                 or (failure.get("entry_fill_price"), failure.get("original_stop"), failure.get("milestone")) != basis
                 or not standalone_profit_quote_evidence(failure.get("profit_quote"), symbol=parent["symbol"],
@@ -4583,13 +4701,14 @@ class ExecutionEngine:
             return False
         role = "REDUCTION" if profit else "FAILURE"
         parent[latch_key] = {**deepcopy(failure), "status": "RESERVED", "role": role,
-            "coordination_profile": selected_unit_management_profile(initial),
+            "coordination_profile": coordination_profile,
             "owned_quantity": life.filled_qty, "reserved_quantity": len(selected),
             "leg_ids": [leg.leg_id for leg in selected]}
         for leg in selected:
             child = self._selected_order_records()[leg.leg_id]
             child["close_role"] = leg.close_role = role
             child["unit_amendment"] = {"status": "RESERVED", "role": role,
+                "coordination_profile": coordination_profile,
                 "native_order_id": child["broker_order_id"], "total_quantity": 1,
                 "filled_at_reservation": child["filled"]}
         self._failsafe_block_new_entries = True
@@ -4614,7 +4733,9 @@ class ExecutionEngine:
                 def final_guard(now, child=child, leg=leg, retained_action=retained_action):
                     self._validate_native_binding(order_id, parent, {})
                     self._validate_native_binding(leg.leg_id, child, {})
-                    if (not selected_unit_management_profile(initial) or parent["request"] != retained_request
+                    if (((selected_relationship_one_share_2r_profile(initial) if relationship_milestone
+                            else selected_unit_management_profile(initial)) != coordination_profile)
+                            or parent["request"] != retained_request
                             or life.filled_qty != expected_quantity or life.avg_fill_price != retained_entry_price
                             or life.selected_stop_price != retained_stop or life.target is not None
                             or not life.preserve_selected_protection or not parent.get("terminal")
