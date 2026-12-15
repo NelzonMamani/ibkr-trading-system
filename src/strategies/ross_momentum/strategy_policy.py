@@ -1432,28 +1432,45 @@ def standalone_one_share_profit_basis(order, entry_fill_price):
 
 def _owned_terminal_profit_basis(order, entry_fill_price, profile_owner):
     import math
-    from decimal import Decimal, InvalidOperation
+    from collections.abc import Mapping
+    from decimal import Context, Decimal, DecimalException, localcontext
+    if not isinstance(order, Mapping):
+        return None
     request = order.get("request", {})
+    if not isinstance(request, Mapping):
+        return None
+    relationship = request.get("relationship_context")
+    if relationship is not None and not isinstance(relationship, Mapping):
+        return None
+    try:
+        profile = profile_owner(request)
+    except (AttributeError, TypeError, ValueError):
+        return None
     stop = request.get("stop_loss_price")
-    if (not profile_owner(request)
+    if (not profile
             or type(order.get("filled")) is not int or type(order.get("requested")) is not int
             or not (order["filled"] == order["requested"] == 1
                 or (selected_unit_management_profile(request) and order["filled"] == order["requested"] > 1))
-            or not order.get("terminal")):
+            or order.get("terminal") is not True):
         return None
     try:
-        if (isinstance(entry_fill_price, bool) or isinstance(stop, bool)
-                or not math.isfinite(entry_fill_price) or not math.isfinite(stop)
-                or not 0 < stop < entry_fill_price):
+        if isinstance(entry_fill_price, bool) or isinstance(stop, bool):
             return None
-        # Decimal input-price arithmetic preserves exact-cent equality without
-        # an epsilon, tick rounding, price buffer or altered risk multiple.
-        entry_decimal, stop_decimal = Decimal(str(entry_fill_price)), Decimal(str(stop))
-        milestone = float(entry_decimal + 2 * (entry_decimal - stop_decimal))
-        if not math.isfinite(milestone):
+        with localcontext(Context(prec=50)):
+            if not math.isfinite(entry_fill_price) or not math.isfinite(stop):
+                return None
+            entry_decimal, stop_decimal = Decimal(str(entry_fill_price)), Decimal(str(stop))
+            if not Decimal(0) < stop_decimal < entry_decimal:
+                return None
+            # Isolated Decimal input-price arithmetic preserves exact-cent
+            # equality without inheriting caller traps, flags or precision.
+            milestone_decimal = entry_decimal + 2 * (entry_decimal - stop_decimal)
+            milestone = float(milestone_decimal)
+            entry_as_float = float(entry_decimal)
+        if not math.isfinite(milestone) or milestone <= entry_as_float:
             return None
         return entry_fill_price, stop, milestone
-    except (TypeError, ValueError, OverflowError, InvalidOperation):
+    except (TypeError, ValueError, OverflowError, DecimalException):
         return None
 
 
