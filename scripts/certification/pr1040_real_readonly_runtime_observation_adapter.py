@@ -2548,7 +2548,12 @@ def collect_benchmark_capture(*, manager, private_directory, shared_directory, _
                         benchmark_private_write(private_directory, symbol+"-quote.json", benchmark_json_bytes(
                             {"quote":facts["quote"],"quality":facts["quality"],"assessed_at":assessed,
                              "original_diagnostics":facts["quote_original_diagnostics"]}))
+                        # Private diagnostic only. Keep the final clock after all scope checks.
+                        scope_seconds = {}
+                        facts["quote_scope_seconds"] = scope_seconds
+                        scope_started = time.monotonic()
                         _benchmark_scope(manager, client, epoch, generation, window_fingerprint=window.fingerprint, expected_accounts=original_accounts)
+                        scope_seconds["after_snapshot"] = time.monotonic() - scope_started
                         guard = getattr(reference, "_history_ownership_guard", None)
                         if not callable(guard) or not guard() or any(
                             type(request_id) is not int or client._request_id_conflicted(request_id)
@@ -2580,15 +2585,23 @@ def collect_benchmark_capture(*, manager, private_directory, shared_directory, _
                             from src.strategies.statistical_intraday_momentum.signal_engine.features import (
                                 BENCHMARK_COMPANION_INPUT_SCHEMA, build_benchmark_completed_context)
 
+                            from src.config.config_resolver import get_config
+                            facts["quote_max_age_seconds"] = int(get_config("IBKR_SNAPSHOT_MAX_AGE_SECONDS"))
+
                             def read_companion_scope():
+                                started_scope = time.monotonic()
                                 current = _benchmark_scope(manager, client, epoch, generation,
                                     window_fingerprint=window.fingerprint, expected_accounts=original_accounts)
-                                return _benchmark_companion_scope_facts(client, generation, current)
+                                result_scope = _benchmark_companion_scope_facts(client, generation, current)
+                                scope_seconds["before_stream" if "before_stream" not in scope_seconds else "after_stream"] = (
+                                    time.monotonic() - started_scope)
+                                return result_scope
 
                             companion = acquire_benchmark_volume_companion(
                                 client, contract, quote, assessed, snapshot_scope, read_companion_scope,
                                 history_expires_at=history_expires_at)
                             assessment = datetime.now(timezone.utc)
+                            facts["quote_final_assessed_at"] = assessment.isoformat()
                             facts["volume_companion"] = companion
                             row["volume_companion"] = benchmark_private_write(private_directory,
                                 symbol+"-volume-companion.json", benchmark_json_bytes(companion))

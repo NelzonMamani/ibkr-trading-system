@@ -1244,3 +1244,31 @@ def test_capture_probe_refuses_collisions_before_child_start(tmp_path, monkeypat
         probe.run_cache_probe('unused', tmp_path, target, {}, require_capture_dependencies=True)
     assert (sentinel/'keep').read_text() == 'unchanged'
     assert not (sentinel/'child-cache-probe.json').exists()
+
+
+def test_late_companion_assessment_preserves_private_timing_and_refuses(benchmark_volume, monkeypatch):
+    component, state = benchmark_volume
+    acquire = capture.acquire_benchmark_volume_companion
+    original = capture.datetime
+
+    class LateClock(original):
+        @classmethod
+        def now(cls, tz=None):
+            capture.datetime = original
+            return original.now(tz) + timedelta(seconds=16)
+
+    def delayed(*args, **kwargs):
+        companion = acquire(*args, **kwargs)
+        monkeypatch.setattr(capture, "datetime", LateClock)
+        return companion
+
+    monkeypatch.setattr(capture, "acquire_benchmark_volume_companion", delayed)
+    result = run(component)
+    for symbol, row in zip(("SPY", "QQQ"), result["assets"], strict=True):
+        assert row["reason"] == "QUOTE_TIME_REJECTED"
+        raw = json.loads((component.private / f"{symbol}-raw.json").read_bytes())
+        assert raw["quote_final_assessed_at"] == (NOW + timedelta(seconds=16)).isoformat()
+        assert raw["quote_max_age_seconds"] == 15
+        assert set(raw["quote_scope_seconds"]) == {"after_snapshot", "before_stream", "after_stream"}
+        assert not {"quote_final_assessed_at", "quote_scope_seconds", "quote_max_age_seconds"}.intersection(row)
+    assert_benchmark_volume_dispatch(component, state, streaming=True)
