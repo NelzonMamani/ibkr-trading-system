@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from src.setup_engine.setup_families.ross_families import GapGoPattern
@@ -13,6 +14,18 @@ from src.strategies.common.triggers.execution_cross import (
     execution_cross_candle_rejection, execution_occurrence_context,
 )
 from src.strategies.common.triggers.trigger_registry import resolve_trigger_evaluator
+
+
+def _retains_evidence(original, returned):
+    """Allow additional execution measurements without replacing source facts."""
+    if type(original) is not type(returned):
+        return False
+    if isinstance(original, dict):
+        return all(k in returned and _retains_evidence(v, returned[k]) for k, v in original.items())
+    if isinstance(original, (tuple, list)):
+        return len(original) == len(returned) and all(
+            _retains_evidence(a, b) for a, b in zip(original, returned))
+    return original == returned
 
 
 class TriggerEngine:
@@ -383,7 +396,12 @@ class TriggerEngine:
                 reason = str(registry_trigger.get("trigger_reason") or "registered_trigger_not_ready")
                 trigger_type = str(registry_trigger.get("trigger_type") or trigger_type)
                 flags.append(str(registry_trigger.get("trigger_state") or ("FIRED" if ready else "ARMED")))
-                flags.extend([str(flag) for flag in (registry_trigger.get("trigger_quality_flags") or [])])
+                for key in ("trigger_quality_flags", "quality_flags"):
+                    supplied = registry_trigger.get(key, ())
+                    if not isinstance(supplied, (list, tuple, set, frozenset)) or not all(
+                            isinstance(flag, str) for flag in supplied):
+                        return False, "invalid_registered_trigger_flags", ["BLOCKED"], None
+                    flags.extend(supplied)
                 trigger_price_reference = self._safe_float(
                     registry_trigger.get("trigger_price_reference")
                 ) or trigger_price_reference
@@ -464,13 +482,34 @@ class TriggerEngine:
             if setup.get(field) is not None and finite_measurement(setup[field]) is None:
                 return {"trigger_state": "BLOCKED", "trigger_ready_now": False,
                         "trigger_reason": "invalid_" + field}
+        indexed = "canonical_result_index" in setup
         trigger_payload = evaluator(
-            setup,
+            deepcopy(setup) if indexed else setup,
             {
                 **(levels if isinstance(levels, dict) else {}),
                 "candles": list(candles or []),
             },
         )
+        if indexed and isinstance(trigger_payload, dict) and trigger_payload.get("trigger_ready_now") is True:
+            for field, expected in (
+                ("execution_stream", setup["execution_stream"]),
+                ("canonical_result_index", setup["canonical_result_index"]),
+                ("trigger_event_emitted", True),
+            ):
+                if field in trigger_payload and not _retains_evidence(expected, trigger_payload[field]):
+                    return {"trigger_state": "BLOCKED", "trigger_ready_now": False,
+                            "trigger_reason": "registered_trigger_conflict_" + field}
+            # Evaluators normalize integral prices to floats. Never normalize
+            # booleans or accept a missing price in place of a supplied stop.
+            for name in ("trigger", "stop", "invalidation"):
+                level = name + "_level"
+                if setup.get(level) is None:
+                    continue
+                expected_price = finite_measurement(setup[level])
+                for field in (level, name + "_price_reference"):
+                    if field in trigger_payload and finite_measurement(trigger_payload[field]) != expected_price:
+                        return {"trigger_state": "BLOCKED", "trigger_ready_now": False,
+                                "trigger_reason": "registered_trigger_conflict_" + field}
         if family == "BULL_FLAG" and not isinstance(trigger_payload, dict):
             print("[PIPELINE][ERROR] BULL_FLAG_WITHOUT_TRIGGER")
         return trigger_payload if isinstance(trigger_payload, dict) else None

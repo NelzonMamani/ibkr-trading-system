@@ -69,7 +69,9 @@ def test_real_contract_reaches_registered_evaluator(monkeypatch):
     monkeypatch.setitem(TRIGGER_EVALUATOR_REGISTRY, "KEY_LEVEL_BREAK", observed)
     trigger = TriggerEngine().evaluate_triggers(
         symbol="KLB", candles=candles, setups=setups, levels={}, structure={})[0]
-    assert len(seen) == 1 and seen[0][0] is setup
+    assert len(seen) == 1 and seen[0][0] == setup
+    assert seen[0][0] is not setup
+    assert seen[0][0]["execution_stream"] is not setup["execution_stream"]
     assert seen[0][1]["candles"] == candles
     assert trigger["trigger_reason"] == "key_level_break_confirmed"
     assert trigger["trigger_ready_now"]

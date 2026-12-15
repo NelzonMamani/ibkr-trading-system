@@ -269,6 +269,59 @@ def _indexed_cup():
     return setup, candles
 
 
+@pytest.mark.parametrize("fault", [
+    "stream", "missing", "nested", "event", "stop", "flags", "flag_item", "flag_number",
+    "index", "veto", "enriched", "boolean_stop",
+    "trigger", "null_trigger", "invalidation", "null_invalidation",
+])
+def test_indexed_evaluator_cannot_rewrite_occurrence(monkeypatch, fault):
+    from src.strategies.common.triggers.trigger_registry import TRIGGER_EVALUATOR_REGISTRY
+
+    peer, candles = _indexed_cup()
+    peer["execution_stream"]["scope"] = {"id": 1}
+    damaged = dict(peer, canonical_result_index=0)
+    if fault in ("enriched", "boolean_stop"):
+        damaged["stop_level"] = 1
+    original = TRIGGER_EVALUATOR_REGISTRY["CUP_HANDLE"]
+
+    def evaluate(setup, inputs):
+        result = original(setup, inputs)
+        if setup["canonical_result_index"] == 1:
+            return result
+        stream = setup["execution_stream"]
+        if fault == "nested":
+            stream["scope"]["id"] = True
+            return dict(result, execution_stream=stream)
+        return result | {
+            "stream": dict(execution_stream=dict(stream, execution_trigger_timeframe="1m")),
+            "missing": dict(execution_stream=None),
+            "event": dict(trigger_event_emitted=False),
+            "stop": dict(stop_level=9.2),
+            "boolean_stop": dict(stop_price_reference=True),
+            "trigger": dict(trigger_level=11.0),
+            "null_trigger": dict(trigger_price_reference=None),
+            "invalidation": dict(invalidation_price_reference=-1),
+            "null_invalidation": dict(invalidation_price_reference=None),
+            "flags": dict(trigger_quality_flags="BLOCKED"),
+            "flag_item": dict(trigger_quality_flags=[None]),
+            "flag_number": dict(trigger_quality_flags=1),
+            "index": dict(canonical_result_index=False),
+            "veto": dict(quality_flags=["BLOCKED"]),
+            "enriched": dict(execution_stream=dict(stream, current_volume=1200)),
+        }[fault]
+
+    monkeypatch.setitem(TRIGGER_EVALUATOR_REGISTRY, "CUP_HANDLE", evaluate)
+    first, second = TriggerEngine().evaluate_triggers(
+        symbol="TEST", setups=[damaged, peer], candles=candles, levels={}, structure={})
+    assert second["trigger_event_emitted"] is True
+    assert type(peer["execution_stream"]["scope"]["id"]) is int
+    if fault == "enriched":
+        assert first["trigger_event_emitted"] and first["execution_stream"]["current_volume"] == 1200
+    else:
+        assert first["trigger_state"] == "BLOCKED" and not first["trigger_event_emitted"]
+        assert first["execution_stream"] == peer["execution_stream"]
+
+
 @pytest.mark.parametrize("changes", [{"execution_stream": None}, {"source": None},
                                      {"canonical_result_index": False}, {"canonical_result_index": -1}])
 def test_indexed_cup_cannot_lose_native_timing_authority(changes):
