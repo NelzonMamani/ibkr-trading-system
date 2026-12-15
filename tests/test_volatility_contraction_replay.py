@@ -47,6 +47,56 @@ def _dispatch(runner, replay, quote, now, *, mode=RunMode.SIM):
                           timestamp_utc=now.isoformat(), mode=mode, session_phase="RTH_OPEN")
 
 
+def _coil_peer(replay, quote):
+    identity = replace(replay.history.contract_identity, symbol="PEER", con_id=replay.candidate.con_id + 1)
+    peer = replace(
+        replay,
+        candidate=replace(replay.candidate, symbol=identity.symbol, con_id=identity.con_id),
+        history=replace(replay.history, contract_identity=identity, dispatched_contract_identity=identity),
+    )
+    return peer, replace(quote, symbol=identity.symbol, con_id=identity.con_id)
+
+
+@pytest.mark.parametrize("revised_first", [False, True])
+def test_conflicting_coil_stops_leave_contract_available_for_later_scan(measured_coil, revised_first):
+    replay, _, quote, now = measured_coil
+    bars = replay.history.bars
+    revised_bars = (*bars[:3], *(replace(bar, low=10.08) for bar in bars[3:-1]), bars[-1])
+    revised = replace(replay, history=replace(replay.history, bars=revised_bars))
+    variants = [revised, replay] if revised_first else [replay, revised]
+    peer, peer_quote = _coil_peer(replay, quote)
+
+    runner = StrategyRunner()
+    intent, = runner.process(
+        strategy_key="volatility_contraction_breakout", watchlist=[*variants, peer],
+        snapshots={replay.symbol: quote, peer.symbol: peer_quote}, session_label="RTH",
+        timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    assert intent.symbol == peer.symbol
+    assert intent.stop_loss_price == 10.09
+
+    intent, = _dispatch(runner, replay, quote, now)
+    assert intent.symbol == replay.symbol
+    assert intent.stop_loss_price == 10.09
+    assert _dispatch(runner, replay, quote, now) == []
+
+
+def test_agreeing_coil_proposals_preserve_first_qualified_contract(measured_coil):
+    replay, _, quote, now = measured_coil
+    rejected = replace(replay, maximum_compression_ratio=0)
+    peer, peer_quote = _coil_peer(replay, quote)
+
+    runner = StrategyRunner()
+    intent, = runner.process(
+        strategy_key="volatility_contraction_breakout", watchlist=[rejected, peer, replay, peer],
+        snapshots={replay.symbol: quote, peer.symbol: peer_quote}, session_label="RTH",
+        timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_OPEN",
+    )
+    assert intent.symbol == peer.symbol
+    assert _dispatch(runner, peer, peer_quote, now) == []
+    assert _dispatch(runner, replay, quote, now)
+
+
 @pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])
 def test_measured_coil_is_sim_only(measured_coil, mode):
     replay, _, quote, now = measured_coil

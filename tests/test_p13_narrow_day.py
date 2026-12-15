@@ -42,6 +42,21 @@ def test_narrow_day_entry_and_exit(narrow, variant):
     ) == "REPLAY_NARROW_DAY_FAILED"
 
 
+def test_conflicting_narrow_day_stops_leave_contract_available_for_later_scan(narrow):
+    replay, quote, now = narrow
+    daily = replay.daily_history
+    revised_bars = (*daily.bars[:-1], replace(daily.bars[-1], low=9.94))
+    revised = replace(replay, daily_history=replace(daily, bars=revised_bars))
+    runner = StrategyRunner()
+    assert runner.process(
+        strategy_key="volatility_contraction_breakout", watchlist=[replay, revised],
+        snapshots={replay.symbol: quote}, session_label="RTH",
+        timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_OPEN",
+    ) == []
+    intent, = _dispatch(runner, replay, quote, now)
+    assert intent.stop_loss_price == 9.95
+
+
 @pytest.mark.parametrize("fault", ["wrong_interval", "missing_session", "future_receipt", "tie",
                                    "not_inside", "nr7_only", "contract", "late_entry", "paper"])
 def test_narrow_day_rejections(narrow, fault):
