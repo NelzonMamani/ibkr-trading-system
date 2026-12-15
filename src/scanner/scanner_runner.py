@@ -1790,6 +1790,7 @@ def _populate_pct_change(
         for key in ("avg_volume_20d", "average_daily_volume_window_days", "rvol",
                     "relative_volume", "rvol_discovery", "rvol_phase", "persisted_rvol",
                     "scanner_rvol", "time_normalized_rvol", "rvol_baseline",
+                    "scanner_rvol_source", "expected_volume_source",
                     "expected_phase_volume", "phase_volume_ratio"):
             context[key] = None
         context.update(historical_outcome=failure, historical_end_received=False,
@@ -4424,6 +4425,22 @@ def _supplied_issuer_context(scan_detail):
 
 
 @history_enrichment
+def _rvol_baseline_trace(symbol, context):
+    """Report the selected model separately from elapsed-session telemetry."""
+    return (
+        "[RVOL][BASELINE] "
+        f"symbol={symbol} avg_volume_20d={context.get('avg_volume_20d')} "
+        f"expected_phase_volume={context.get('expected_phase_volume')} "
+        f"source={context.get('scanner_rvol_source') or 'UNKNOWN'} "
+        f"found={context.get('avg_volume_20d') is not None} "
+        f"expected_source={context.get('expected_volume_source') or 'UNKNOWN'} "
+        f"scanner_rvol={context.get('scanner_rvol')} "
+        f"telemetry_method={context.get('rvol_method') or 'UNKNOWN'} "
+        f"telemetry_rvol={context.get('time_normalized_rvol')} "
+        f"telemetry_baseline={context.get('rvol_baseline') or 'UNKNOWN'}"
+    )
+
+
 def _build_symbol_context(
     provider: ScannerDataProvider,
     symbol: str,
@@ -4793,6 +4810,8 @@ def _build_symbol_context(
         "relative_volume": metrics_context.time_normalized_rvol,
         "rvol_baseline": metrics_context.rvol_baseline,
         "rvol_method": metrics_context.rvol_method,
+        "scanner_rvol_source": metrics_context.rvol_source,
+        "expected_volume_source": metrics_context.expected_volume_source,
         "float_shares": float_shares,
         "float_source": float_source,
         "float_asof": float_asof,
@@ -6433,16 +6452,11 @@ def run_scanner_cycle(
                     f"symbol={symbol} source=prep reference={context.get('reference_label')} "
                     f"value={context.get('pct_change')}"
                 )
-            rvol_baseline = context.get("rvol_baseline") or "UNKNOWN"
-            rvol_method = context.get("rvol_method") or "UNKNOWN"
             print(
                 "[RVOL][REQUEST] "
                 f"symbol={symbol} conId={identity.con_id} session={normalize_session_label(session_label)} source=intraday_stats"
             )
-            print(
-                "[RVOL][BASELINE] "
-                f"symbol={symbol} avg_volume_20d={context.get('avg_volume_20d')} expected_phase_volume={context.get('expected_phase_volume')} source={rvol_method} found={context.get('avg_volume_20d') is not None}"
-            )
+            print(_rvol_baseline_trace(symbol, context))
             print(
                 "[RVOL][MERGE] "
                 f"symbol={symbol} merge_target_found=True rvol_discovery={context.get('rvol_discovery')} rvol_phase={context.get('rvol_phase')}"
