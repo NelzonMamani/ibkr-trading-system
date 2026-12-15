@@ -2905,10 +2905,17 @@ class IbkrClient(EWrapper, EClient):
 
     # --- Contract resolution ---
     def resolve_contract(
-        self, symbol: str, exchange: str = "SMART", currency: str = "USD"
+        self, symbol: str, exchange: str = "SMART", currency: str = "USD", *,
+        expected_identity=None, retain_reference: bool = True,
     ) -> ContractDetails:
+        from src.market_data.candidate_identity import CandidateIdentity
+
         if not self.is_connected():
             raise RuntimeError("IBKR client is not connected.")
+        if expected_identity is not None and type(expected_identity) is not CandidateIdentity:
+            raise ValueError("invalid expected contract identity")
+        if type(retain_reference) is not bool:
+            raise ValueError("invalid contract reference retention policy")
 
         req_id = self._next_req_id()
         print(f"[IBKR] Resolving contract for symbol={symbol} req_id={req_id}")
@@ -2920,28 +2927,63 @@ class IbkrClient(EWrapper, EClient):
         contract.currency = currency
 
         event = threading.Event()
-        self._contract_events[req_id] = event
-        self._contract_details[req_id] = []
-        self._register_request(req_id, "CONTRACT_DETAILS", contract)
-        if self._stop_event.is_set():
-            raise RuntimeError("Contract resolution stopped during disconnect.")
+        try:
+            with self._lock:
+                self._contract_events[req_id] = event
+                self._contract_details[req_id] = []
+                self._register_request(req_id, "CONTRACT_DETAILS", contract)
+                if self._stop_event.is_set():
+                    raise RuntimeError("Contract resolution stopped during disconnect.")
 
-        self.reqContractDetails(req_id, contract)
+            self.reqContractDetails(req_id, contract)
 
-        if not wait_event(event, self.snapshot_timeout_seconds):
-            raise RuntimeError(f"Contract resolution failed for symbol={symbol} (timeout).")
+            if not wait_event(event, self.snapshot_timeout_seconds):
+                raise RuntimeError(f"Contract resolution failed for symbol={symbol} (timeout).")
 
-        with self._lock:
-            self._raise_if_request_id_conflicted(req_id)
-            details = list(self._contract_details.get(req_id, []))
-        if not details:
-            raise RuntimeError(f"Contract resolution failed for symbol={symbol}")
+            with self._lock:
+                self._raise_if_request_id_conflicted(req_id)
+                details = list(self._contract_details.get(req_id, []))
+                context = self._request_context_by_req_id.get(req_id, {})
+                response = context.get("reference_response")
+                deadline = context.get("reference_deadline")
+                reference_error = context.get("reference_error")
+            if (reference_error is not None or not response
+                    or not isinstance(deadline, (int, float))
+                    or response[0] > deadline
+                    or len(response[1]) != len(details)):
+                raise RuntimeError(f"Contract resolution failed for symbol={symbol}")
+            frozen_rows = response[1]
+            if expected_identity is None:
+                matches = details[:1]
+            else:
+                matches = [detail for detail, row in zip(details, frozen_rows)
+                           if (type(row.get("conId")) is int
+                               and row["conId"] == expected_identity.con_id
+                               and CandidateIdentity.from_mapping(row) == expected_identity
+                               and type(getattr(detail.contract, "conId", None)) is int
+                               and CandidateIdentity.from_contract(detail.contract)
+                               == expected_identity)]
+            if len(matches) != 1:
+                raise RuntimeError(f"Contract resolution failed for symbol={symbol}")
 
-        resolved = details[0]
-        print(
-            f"[IBKR] Resolved contract symbol={symbol} req_id={req_id} conId={resolved.contract.conId}"
-        )
-        return resolved
+            resolved = matches[0]
+            print(
+                f"[IBKR] Resolved contract symbol={symbol} req_id={req_id} conId={resolved.contract.conId}"
+            )
+            return resolved
+        finally:
+            # Callback rows and wait owners are attempt-local. Frozen reference
+            # metadata may remain for existing consumers, but HALT qualification
+            # retires even that context because its exact identity is returned.
+            with self._lock:
+                if self._contract_events.get(req_id) is event:
+                    self._contract_events.pop(req_id, None)
+                self._contract_details.pop(req_id, None)
+                if self._request_type_by_req_id.get(req_id) == "CONTRACT_DETAILS":
+                    self._request_type_by_req_id.pop(req_id, None)
+                if not retain_reference:
+                    self._request_context_by_req_id.pop(req_id, None)
+                    self._errors.pop(req_id, None)
 
     def get_contract_reference_metadata(self, contract) -> dict:
         """Reuse completed qualification evidence; never request or reconnect.
@@ -3876,16 +3918,26 @@ class IbkrClient(EWrapper, EClient):
     ):
         """Qualify once and acquire a non-authoritative TRADES/BID_ASK pair."""
         from src.ibkr.historical_tick_receipt import HaltResumeEvidenceReceipt
+        from src.market_data.candidate_identity import CandidateIdentity
 
         qualification_scope = (self.client_id, self._position_connection_epoch)
-        qualified = self.qualifyContracts(contract)
-        if (len(qualified) != 1 or self._stop_event.is_set() or not self.isConnected()
+        selected_identity = CandidateIdentity.from_contract(contract)
+        if (type(getattr(contract, "conId", None)) is not int
+                or contract.conId <= 0
+                or selected_identity.con_id != contract.conId):
+            raise RuntimeError("HALT_RESUME_CONTRACT_QUALIFICATION_FAILED")
+        try:
+            qualified_contract = self._qualify_halt_resume_contract(
+                contract, selected_identity,
+            )
+        except AcquisitionCancelled:
+            raise
+        except Exception as exc:
+            raise RuntimeError("HALT_RESUME_CONTRACT_QUALIFICATION_FAILED") from exc
+        if (CandidateIdentity.from_contract(qualified_contract) != selected_identity
+                or self._stop_event.is_set() or not self.isConnected()
                 or qualification_scope != (self.client_id, self._position_connection_epoch)):
             raise RuntimeError("HALT_RESUME_CONTRACT_QUALIFICATION_FAILED")
-        # Freeze the single qualified descriptor once for the whole pair. The
-        # caller may still hold and mutate the object returned by qualification;
-        # neither pair member may drift from that completed qualification.
-        qualified_contract = deepcopy(qualified[0])
         receipts = []
         for callback_family in ("TRADES", "BID_ASK"):
             receipt = self.request_historical_tick_receipt(
@@ -3908,6 +3960,29 @@ class IbkrClient(EWrapper, EClient):
             if qualification_scope != (self.client_id, self._position_connection_epoch):
                 raise RuntimeError("HALT_RESUME_HISTORICAL_TICK_SOURCE_SCOPE_CHANGED")
         return HaltResumeEvidenceReceipt(trades=receipts[0], bid_ask=receipts[1])
+
+    def _qualify_halt_resume_contract(self, contract, selected_identity):
+        """Return one exact selected contract without mutating the caller."""
+        from src.market_data.candidate_identity import CandidateIdentity
+
+        if (type(selected_identity) is not CandidateIdentity
+                or type(selected_identity.con_id) is not int
+                or selected_identity.con_id <= 0
+                or type(getattr(contract, "conId", None)) is not int
+                or contract.conId != selected_identity.con_id
+                or CandidateIdentity.from_contract(contract) != selected_identity):
+            raise ValueError("HALT_RESUME selected identity is not qualified")
+        details = self.resolve_contract(
+            symbol=selected_identity.symbol,
+            exchange=selected_identity.exchange or "SMART",
+            currency=selected_identity.currency or "USD",
+            expected_identity=selected_identity,
+            retain_reference=False,
+        )
+        qualified_contract = deepcopy(details.contract)
+        if CandidateIdentity.from_contract(qualified_contract) != selected_identity:
+            raise RuntimeError("HALT_RESUME exact contract qualification changed")
+        return qualified_contract
 
     def _retire_historical_tick_request(self, req_id, state):
         with self._lock:
@@ -3958,13 +4033,17 @@ class IbkrClient(EWrapper, EClient):
 
     def contractDetails(self, reqId: int, contractDetails: ContractDetails):  # type: ignore[override]
         with self._lock:
-            if self._request_id_conflicted(reqId):
+            if (self._request_id_conflicted(reqId)
+                    or self._request_type_by_req_id.get(reqId) != "CONTRACT_DETAILS"
+                    or reqId not in self._contract_events):
                 return
             self._contract_details.setdefault(reqId, []).append(contractDetails)
 
     def contractDetailsEnd(self, reqId: int):  # type: ignore[override]
         with self._lock:
-            if self._request_id_conflicted(reqId):
+            if (self._request_id_conflicted(reqId)
+                    or self._request_type_by_req_id.get(reqId) != "CONTRACT_DETAILS"
+                    or reqId not in self._contract_events):
                 return
             context = getattr(self, "_request_context_by_req_id", {}).get(reqId, {})
             if "reference_deadline" in context and "reference_response" not in context:

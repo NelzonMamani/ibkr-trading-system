@@ -1,6 +1,7 @@
 """Synthetic historical-tick request ownership; no broker connection or orders."""
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import threading
@@ -9,7 +10,7 @@ import sqlite3
 
 import pytest
 from ibapi.client import EClient
-from ibapi.contract import Contract
+from ibapi.contract import Contract, ContractDetails
 
 from src.adapters.brokers.ibkr import ibkr_client as native_module
 from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
@@ -20,6 +21,7 @@ from src.core.acquisition import (
     acquisition_scope,
 )
 from src.ibkr.historical_pacing import HistoricalPacingOwner
+from src.market_data.candidate_identity import CandidateIdentity
 
 
 def contract():
@@ -71,7 +73,11 @@ def client(monkeypatch):
     # budget to reach the callback path they are exercising.
     value.snapshot_timeout_seconds = 0.2
     monkeypatch.setattr(value, "isConnected", lambda: True)
-    monkeypatch.setattr(value, "qualifyContracts", lambda *contracts: list(contracts))
+    monkeypatch.setattr(
+        value, "_qualify_halt_resume_contract",
+        lambda selected, identity: deepcopy(selected)
+        if CandidateIdentity.from_contract(selected) == identity else None,
+    )
     return value
 
 
@@ -85,6 +91,31 @@ def assert_no_active_lease(client):
     assert not native_module._HISTORICAL_ACTIVE_OWNERS
     with sqlite3.connect(client._historical_pacing_owner.path) as connection:
         assert connection.execute("SELECT COUNT(*) FROM historical_active").fetchone()[0] == 0
+
+
+def contract_detail(value):
+    detail = ContractDetails()
+    detail.contract = value
+    detail.longName = "Synthetic exact issuer"
+    detail.validExchanges = "SMART,NASDAQ"
+    detail.marketRuleIds = "26,26"
+    return detail
+
+
+def assert_qualification_clean(client, req_id):
+    assert req_id not in client._contract_events
+    assert req_id not in client._contract_details
+    assert req_id not in client._request_type_by_req_id
+    assert req_id not in client._request_context_by_req_id
+    assert req_id not in client._errors
+
+
+def restore_native_halt_qualification(client, monkeypatch):
+    monkeypatch.setattr(
+        client,
+        "_qualify_halt_resume_contract",
+        IbkrClient._qualify_halt_resume_contract.__get__(client, IbkrClient),
+    )
 
 
 class FailingRegistration(dict):
@@ -621,10 +652,114 @@ def test_acquisition_deadline_crossed_during_pacing_prevents_sdk_dispatch(
     assert_no_active_lease(client)
 
 
+def test_halt_qualification_selects_exact_second_row_and_retires_success(
+    client, monkeypatch,
+):
+    restore_native_halt_qualification(client, monkeypatch)
+    selected = contract()
+    original = CandidateIdentity.from_contract(selected)
+    rival = deepcopy(selected)
+    rival.conId = 99
+    rival.primaryExchange = "NYSE"
+
+    def respond(self, req_id, _requested):
+        self.contractDetails(req_id, contract_detail(rival))
+        self.contractDetails(req_id, contract_detail(deepcopy(selected)))
+        self.contractDetailsEnd(req_id)
+
+    monkeypatch.setattr(EClient, "reqContractDetails", respond)
+    qualified = client._qualify_halt_resume_contract(selected, original)
+    req_id = client._req_id
+
+    assert CandidateIdentity.from_contract(qualified) == original
+    assert qualified is not selected
+    assert (selected.conId, selected.primaryExchange) == (42, "NASDAQ")
+    assert_qualification_clean(client, req_id)
+
+
+@pytest.mark.parametrize("rows", ["RIVAL_ONLY", "DUPLICATE_EXACT", "STRING_EXACT"])
+def test_halt_qualification_rejects_missing_or_ambiguous_exact_identity(
+    client, monkeypatch, rows,
+):
+    restore_native_halt_qualification(client, monkeypatch)
+    selected = contract()
+    original = CandidateIdentity.from_contract(selected)
+    rival = deepcopy(selected)
+    rival.conId = 99
+    rival.primaryExchange = "NYSE"
+
+    def respond(self, req_id, _requested):
+        string_exact = deepcopy(selected)
+        string_exact.conId = "42"
+        returned = ([rival] if rows == "RIVAL_ONLY" else
+                    [string_exact] if rows == "STRING_EXACT" else
+                    [deepcopy(selected), deepcopy(selected)])
+        for value in returned:
+            self.contractDetails(req_id, contract_detail(value))
+        self.contractDetailsEnd(req_id)
+
+    monkeypatch.setattr(EClient, "reqContractDetails", respond)
+    with pytest.raises(RuntimeError, match="Contract resolution failed"):
+        client._qualify_halt_resume_contract(selected, original)
+    assert (selected.conId, selected.primaryExchange) == (42, "NASDAQ")
+    assert_qualification_clean(client, client._req_id)
+
+
+def test_halt_qualification_retires_error_owner(client, monkeypatch):
+    restore_native_halt_qualification(client, monkeypatch)
+    selected = contract()
+
+    def fail(self, req_id, _requested):
+        # A partial exact row is not qualification without a genuine end.
+        self.contractDetails(req_id, contract_detail(deepcopy(selected)))
+        self.error(req_id, 200, "synthetic qualification error")
+
+    monkeypatch.setattr(EClient, "reqContractDetails", fail)
+    with pytest.raises(RuntimeError, match="Contract resolution failed"):
+        client._qualify_halt_resume_contract(
+            selected, CandidateIdentity.from_contract(selected),
+        )
+    assert_qualification_clean(client, client._req_id)
+
+
+def test_halt_qualification_retires_timeout_and_ignores_late_callbacks(
+    client, monkeypatch,
+):
+    restore_native_halt_qualification(client, monkeypatch)
+    selected = contract()
+    client.snapshot_timeout_seconds = .001
+    monkeypatch.setattr(EClient, "reqContractDetails", lambda *_args: None)
+
+    with pytest.raises(RuntimeError, match="timeout"):
+        client._qualify_halt_resume_contract(
+            selected, CandidateIdentity.from_contract(selected),
+        )
+    req_id = client._req_id
+    assert_qualification_clean(client, req_id)
+
+    client.contractDetails(req_id, contract_detail(deepcopy(selected)))
+    client.contractDetailsEnd(req_id)
+    assert_qualification_clean(client, req_id)
+
+
+@pytest.mark.parametrize("con_id", [True, "42"])
+def test_halt_acquisition_rejects_non_literal_retained_contract_id(
+    client, cutoff, con_id,
+):
+    selected = contract()
+    selected.conId = con_id
+    with pytest.raises(RuntimeError, match="HALT_RESUME_CONTRACT_QUALIFICATION_FAILED"):
+        client.acquire_halt_resume_evidence(selected, end_at_utc=cutoff)
+    assert client._req_id == 0
+
+
 def test_qualification_failure_sends_no_historical_tick_request(
     client, cutoff, monkeypatch,
 ):
-    monkeypatch.setattr(client, "qualifyContracts", lambda *_contracts: [])
+    def reject(*_args):
+        raise RuntimeError("synthetic qualification failure")
+
+    monkeypatch.setattr(client, "_qualify_halt_resume_contract", reject)
     with pytest.raises(RuntimeError, match="HALT_RESUME_CONTRACT_QUALIFICATION_FAILED"):
         client.acquire_halt_resume_evidence(contract(), end_at_utc=cutoff)
     assert client._req_id == 0

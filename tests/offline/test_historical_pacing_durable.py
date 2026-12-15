@@ -12,6 +12,7 @@ import time
 
 import pytest
 
+from src.ibkr import historical_pacing as pacing
 from src.ibkr.historical_pacing import HistoricalPacingOwner
 
 
@@ -62,6 +63,145 @@ def test_first_initialization_creates_complete_schema_before_quarantine(tmp_path
         assert connection.execute(
             "SELECT id,schema_version,saved_at,quarantine_until FROM pacing_meta"
         ).fetchall() == [(1, 1, 100.0, 700.0)]
+
+
+@pytest.mark.skipif(
+    not pacing._POSIX_STORAGE_PERMISSIONS,
+    reason="POSIX owner-only mode enforcement",
+)
+def test_posix_storage_requires_private_directory_and_repairs_file(tmp_path):
+    directory = tmp_path / "private-state"
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o700)
+    path = directory / "pacing.sqlite3"
+    trusted_ledger(path, 100.0)
+    path.chmod(0o666)
+    identical, burst = digests()
+
+    owner = HistoricalPacingOwner(
+        path, clock=lambda: 100.0, monotonic=lambda: 1.0,
+    )
+    assert owner.reserve(
+        identical_hash=identical, burst_hash=burst, weight=1, deadline=2.0,
+    ) is None
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(
+    not pacing._POSIX_STORAGE_PERMISSIONS,
+    reason="POSIX owner-only mode enforcement",
+)
+def test_posix_explicit_shared_directory_fails_without_repermissioning(tmp_path):
+    directory = tmp_path / "shared-state"
+    directory.mkdir(mode=0o777)
+    directory.chmod(0o777)
+    path = directory / "pacing.sqlite3"
+    identical, burst = digests()
+
+    owner = HistoricalPacingOwner(
+        path, clock=lambda: 100.0, monotonic=lambda: 1.0,
+    )
+    assert owner.reserve(
+        identical_hash=identical, burst_hash=burst, weight=1, deadline=2.0,
+    ) == "PACING_STATE_UNAVAILABLE"
+    assert directory.stat().st_mode & 0o777 == 0o777
+    assert not path.exists()
+
+
+@pytest.mark.skipif(
+    not pacing._POSIX_STORAGE_PERMISSIONS,
+    reason="POSIX owner-only mode enforcement",
+)
+def test_posix_default_dedicated_directory_is_repaired(tmp_path, monkeypatch):
+    base = tmp_path / "local-state"
+    directory = base / "ibkr-trading-system"
+    directory.mkdir(parents=True, mode=0o777)
+    directory.chmod(0o777)
+    monkeypatch.setenv("LOCALAPPDATA", str(base))
+    monkeypatch.delenv("IBKR_HISTORICAL_PACING_STATE_PATH", raising=False)
+    identical, burst = digests()
+
+    owner = HistoricalPacingOwner(
+        clock=lambda: 100.0, monotonic=lambda: 1.0,
+    )
+    assert owner.reserve(
+        identical_hash=identical, burst_hash=burst, weight=1, deadline=2.0,
+    ) == "STARTUP_QUARANTINE_10_MINUTES"
+    assert owner.path == directory / "historical-pacing.sqlite3"
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert owner.path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(
+    not pacing._POSIX_STORAGE_PERMISSIONS,
+    reason="POSIX owner-only mode enforcement",
+)
+@pytest.mark.parametrize("denied_mode", (0o700, 0o600))
+def test_posix_permission_hardening_failure_refuses_pacing_state(
+    tmp_path, monkeypatch, denied_mode,
+):
+    path = tmp_path / f"deny-{denied_mode:o}" / "pacing.sqlite3"
+    identical, burst = digests()
+    real_fchmod = pacing.os.fchmod
+
+    def reject_selected_mode(descriptor, mode):
+        if mode == denied_mode:
+            raise PermissionError("synthetic permission refusal")
+        real_fchmod(descriptor, mode)
+
+    monkeypatch.setattr(pacing.os, "fchmod", reject_selected_mode)
+    owner = HistoricalPacingOwner(
+        path, clock=lambda: 100.0, monotonic=lambda: 1.0,
+    )
+    assert owner.reserve(
+        identical_hash=identical, burst_hash=burst, weight=1, deadline=2.0,
+    ) == "PACING_STATE_UNAVAILABLE"
+
+
+@pytest.mark.skipif(
+    not pacing._POSIX_STORAGE_PERMISSIONS,
+    reason="POSIX owner-only mode enforcement",
+)
+def test_posix_unchanged_insecure_mode_refuses_pacing_state(tmp_path, monkeypatch):
+    directory = tmp_path / "unchanged-mode"
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o700)
+    path = directory / "pacing.sqlite3"
+    trusted_ledger(path, 100.0)
+    path.chmod(0o666)
+    identical, burst = digests()
+
+    monkeypatch.setattr(pacing.os, "fchmod", lambda _descriptor, _mode: None)
+    owner = HistoricalPacingOwner(
+        path, clock=lambda: 100.0, monotonic=lambda: 1.0,
+    )
+    assert owner.reserve(
+        identical_hash=identical, burst_hash=burst, weight=1, deadline=2.0,
+    ) == "PACING_STATE_UNAVAILABLE"
+    assert path.stat().st_mode & 0o777 == 0o666
+
+
+def test_non_posix_storage_uses_native_platform_security(tmp_path, monkeypatch):
+    path = tmp_path / "native-security" / "pacing.sqlite3"
+    identical, burst = digests()
+    monkeypatch.setattr(pacing, "_POSIX_STORAGE_PERMISSIONS", False)
+
+    def unexpected_posix_permission_call(*_args, **_kwargs):
+        raise AssertionError("POSIX permission primitive used on non-POSIX storage")
+
+    monkeypatch.setattr(
+        pacing.os, "fchmod", unexpected_posix_permission_call, raising=False,
+    )
+    owner = HistoricalPacingOwner(
+        path, clock=lambda: 100.0, monotonic=lambda: 1.0,
+    )
+    assert owner.reserve(
+        identical_hash=identical, burst_hash=burst, weight=1, deadline=2.0,
+    ) == "STARTUP_QUARANTINE_10_MINUTES"
+    assert pacing_tables(path) == {
+        "pacing_meta", "pacing_reservations", "historical_active",
+    }
 
 
 @pytest.mark.parametrize(

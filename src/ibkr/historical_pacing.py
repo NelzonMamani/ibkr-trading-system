@@ -7,12 +7,17 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import time
 
 
 SCHEMA_VERSION = 1
 STARTUP_QUARANTINE_SECONDS = 600.0
 ACTIVE_LIMIT = 50
+
+_POSIX_STORAGE_PERMISSIONS = os.name == "posix"
+_PRIVATE_DIRECTORY_MODE = 0o700
+_PRIVATE_FILE_MODE = 0o600
 
 _REQUIRED_TABLES = frozenset({
     "pacing_meta",
@@ -35,9 +40,10 @@ class HistoricalPacingOwner:
 
     def __init__(self, path: Path | None = None, *, clock=None, monotonic=None):
         base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "state"))
-        configured = os.environ.get("IBKR_HISTORICAL_PACING_STATE_PATH")
+        configured = os.environ.get("IBKR_HISTORICAL_PACING_STATE_PATH") or None
         self.path = Path(path or configured or
                          (base / "ibkr-trading-system" / "historical-pacing.sqlite3"))
+        self._managed_directory = path is None and configured is None
         self._clock = clock or time.time
         self._monotonic = monotonic or time.monotonic
 
@@ -45,8 +51,67 @@ class HistoricalPacingOwner:
     def digest(value) -> str:
         return hashlib.sha256(repr(value).encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _secure_descriptor(descriptor, *, directory, repair_mode):
+        expected_mode = _PRIVATE_DIRECTORY_MODE if directory else _PRIVATE_FILE_MODE
+        details = os.fstat(descriptor)
+        expected_kind = stat.S_ISDIR if directory else stat.S_ISREG
+        if not expected_kind(details.st_mode):
+            raise PermissionError("historical pacing storage has the wrong type")
+        if hasattr(os, "geteuid") and details.st_uid != os.geteuid():
+            raise PermissionError("historical pacing storage has a foreign owner")
+        if repair_mode:
+            os.fchmod(descriptor, expected_mode)
+            details = os.fstat(descriptor)
+        if stat.S_IMODE(details.st_mode) != expected_mode:
+            raise PermissionError("historical pacing storage is not owner-only")
+
+    def _secure_storage(self):
+        directory_existed = self.path.parent.exists()
+        self.path.parent.mkdir(
+            parents=True, exist_ok=True, mode=_PRIVATE_DIRECTORY_MODE,
+        )
+        # Windows chmod does not secure ACLs. LocalAppData retains the user's
+        # native ACL; do not apply POSIX mode assumptions on that platform.
+        if not _POSIX_STORAGE_PERMISSIONS:
+            return
+
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        close_on_exec = getattr(os, "O_CLOEXEC", 0)
+        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | no_follow | close_on_exec
+        directory_descriptor = os.open(self.path.parent, directory_flags)
+        try:
+            # The default application directory is dedicated to this ledger.
+            # For an explicit path, never chmod an unrelated existing parent;
+            # require the operator-provided directory to already be private.
+            self._secure_descriptor(
+                directory_descriptor,
+                directory=True,
+                repair_mode=self._managed_directory or not directory_existed,
+            )
+        finally:
+            os.close(directory_descriptor)
+
+        file_flags = os.O_RDWR | no_follow | close_on_exec
+        try:
+            file_descriptor = os.open(self.path, file_flags)
+        except FileNotFoundError:
+            try:
+                file_descriptor = os.open(
+                    self.path, file_flags | os.O_CREAT | os.O_EXCL,
+                    _PRIVATE_FILE_MODE,
+                )
+            except FileExistsError:
+                file_descriptor = os.open(self.path, file_flags)
+        try:
+            self._secure_descriptor(
+                file_descriptor, directory=False, repair_mode=True,
+            )
+        finally:
+            os.close(file_descriptor)
+
     def _connect(self, remaining):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._secure_storage()
         connection = sqlite3.connect(
             self.path, timeout=max(0.0, min(0.05, remaining)), isolation_level=None,
         )
