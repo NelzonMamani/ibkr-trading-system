@@ -2620,30 +2620,30 @@ class RossMomentumStrategyV1(BaseStrategy):
         selected_trigger: dict | None,
         levels: dict | None,
     ) -> dict[str, object]:
-        reference = None
+        # Select before parsing. A malformed explicit reference must not
+        # disappear in favour of a lower-priority alias or a contextual high.
         trigger_payload = selected_trigger or {}
-        for key in ("trigger_price_reference", "trigger_level", "breakout_level", "reclaim_level"):
-            value = self._safe_float(trigger_payload.get(key))
-            if value is not None and value > 0:
-                reference = value
-                break
-        if reference is None:
-            for key in ("premarket_high", "hod"):
-                value = self._safe_float((levels or {}).get(key))
-                if value is not None and value > 0:
-                    reference = value
-                    break
+        sources = (
+            (trigger_payload, ("trigger_price_reference", "trigger_level", "breakout_level", "reclaim_level")),
+            (levels or {}, ("premarket_high", "hod")),
+        )
+        raw_reference = next((row[key] for row, keys in sources for key in keys
+                              if row.get(key) is not None), None)
+        reference = finite_measurement(raw_reference)
+        if reference is not None and reference <= 0:
+            reference = None
+        entry_price = finite_measurement(entry_price)
         spread = finite_measurement(getattr(input_summary, "spread", None))
         raw_last = getattr(input_summary, "last_price", None)
         last_price = finite_measurement(entry_price if raw_last is None else raw_last)
         spread_pct = (spread / last_price) if (spread is not None and spread >= 0 and last_price is not None and last_price > 0) else None
         # A long setup keeps its original trigger as the proposed entry. Check
         # the larger observed extension without rewriting that order reference.
-        extension_price = max(entry_price, last_price) if last_price is not None else entry_price
         extension_pct = None
-        if reference and reference > 0 and isfinite(reference):
+        if reference is not None and entry_price is not None and entry_price > 0:
             from decimal import Context, Decimal, localcontext
 
+            extension_price = max(entry_price, last_price) if last_price is not None else entry_price
             with localcontext(Context(prec=32)):
                 anchor = Decimal(str(reference))
                 extension_pct = float((Decimal(str(extension_price)) - anchor) / anchor)
@@ -2665,6 +2665,8 @@ class RossMomentumStrategyV1(BaseStrategy):
             blocking_reasons.append("INVALID_ORDERABLE_CONFIDENCE_THRESHOLD")
         elif confidence is not None and confidence < threshold:
             blocking_reasons.append("CONFIDENCE_BELOW_ORDERABLE_THRESHOLD")
+        if entry_price is None or entry_price <= 0:
+            blocking_reasons.append("INVALID_ENTRY_PRICE")
         if reference is None:
             blocking_reasons.append("MISSING_TRIGGER_REFERENCE")
         if extension_pct is not None and extension_pct > self._max_extension_pct_for_entry:
@@ -2678,7 +2680,7 @@ class RossMomentumStrategyV1(BaseStrategy):
             blocking_reasons.append("BREAKOUT_DISTANCE_TOO_LARGE")
         spread_threshold = (
             self._max_spread_pct_for_low_price
-            if entry_price <= self._low_price_spread_cutoff
+            if entry_price is not None and entry_price <= self._low_price_spread_cutoff
             else self._max_spread_pct_for_entry
         )
         if spread_pct is None:

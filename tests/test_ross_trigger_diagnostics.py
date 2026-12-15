@@ -495,3 +495,18 @@ def test_selected_breakout_cannot_hide_market_extension_at_trigger_price(mode, l
     assert assessment["tradeable"] is (not expected)
     assert assessment["extension_pct"] == pytest.approx((last - 10.) / 10.)
     assert entry == receipt["trigger_price_reference"] == 10.
+
+
+@pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.LIVE])
+@pytest.mark.parametrize("bad", [True, math.nan, math.inf, 0, -1, 10**400])
+@pytest.mark.parametrize("field,reason", [("entry", "INVALID_ENTRY_PRICE"),
+                                         ("reference", "MISSING_TRIGGER_REFERENCE")])
+def test_invalid_extension_evidence_cannot_borrow_a_different_level(mode, bad, field, reason):
+    summary = SimpleNamespace(last_price=10., spread=.02, rvol=6., pct_change=15.)
+    assessment = RossMomentumStrategyV1().evaluate_tradeable_entry(
+        symbol="TEST", mode=mode, setup_family="HOD_BREAK", pattern_confidence=.9,
+        entry_price=bad if field == "entry" else 10., input_summary=summary,
+        selected_trigger={"trigger_price_reference": bad if field == "reference" else 10.,
+                          "trigger_level": 10.}, levels={"hod": 10.})
+    assert not assessment["tradeable"] and reason in assessment["blocking_reasons"]
+    assert assessment["extension_pct"] is None
