@@ -165,4 +165,11 @@ def test_each_shared_ross_rejection_caller_retains_metadata_and_blocks(cause,no_
     assert event.event_type=="TRADE_BLOCKED"
     assert event.payload["reason_code"]==expected
     assert event.payload["human_readable_rationale"]==result.rationale
+    if cause=="cooldown":
+        # A refused intent is not a trading attempt. Preserve the accepted
+        # attempt anchor and budget so a fresh setup can be reconsidered once
+        # the configured cooldown has elapsed.
+        assert overlay._attempt_counts[intent.symbol]==1
+        assert overlay._last_attempt_tick[intent.symbol]==100
+        assert overlay.evaluate(intent,RiskContext(100+overlay.cooldown_ticks)) is None
     assert no_external_activity==[] and mutations()=={"place":0,"modify":0,"cancel":0}
