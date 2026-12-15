@@ -1620,10 +1620,42 @@ def native_multi_relationship_initial(plan):
         return False
     original = plan.orders.get(plan.initial_order_id, {})
     version = original.get("owner_effect_version")
-    return (bool(original.get("unit_initial_protection_profile"))
-        or original.get("request", {}).get("selected_stop_units") is True
-        or (version is not None and not (type(version) is int and version == 1
-            and type(original.get("requested")) is int and original["requested"] == 1)))
+    requested = original.get("requested")
+    request = original.get("request")
+    request = request if isinstance(request, dict) else {}
+    native_markers = (
+        bool(original.get("unit_initial_protection_profile")),
+        request.get("selected_stop_units") is True,
+        original.get("unit_connection_epoch") is not None,
+        original.get("unit_client_id") is not None,
+    )
+    exact_plain_one_share = (not any(native_markers)
+        and type(version) is int and version == 1
+        and type(requested) is int and requested == 1)
+    if exact_plain_one_share:
+        return False
+    if not any(native_markers) and version is None:
+        return False
+    # Lift the multi/unknown-owner veto only for the exact retained one-share
+    # native contract. Partial markers, cross-field drift and malformed values
+    # remain fail-closed as unsupported ownership.
+    context = request.get("relationship_context")
+    context = context if isinstance(context, dict) else {}
+    exact_retained_one_share = (
+        type(version) is int and version == 1
+        and type(requested) is int and requested == 1
+        and original.get("unit_initial_protection_profile")
+            == RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE
+        and request.get("selected_stop_units") is True
+        and type(request.get("quantity")) is int and request["quantity"] == 1
+        and original.get("action") == context.get("action")
+        and context.get("action") in {"ENTRY", "REENTRY"}
+        and selected_relationship_unit_stop_profile(request)
+            == RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE
+        and type(original.get("unit_connection_epoch")) is int
+        and type(original.get("unit_client_id")) is int
+    )
+    return not exact_retained_one_share
 
 
 # Initial native multi-share relationships use the EXISTING total-one unit
@@ -1636,8 +1668,46 @@ RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE = "RELATIONSHIP_UNIT_INITIAL_PROTEC
 def selected_relationship_unit_stop_profile(request):
     context = request.get("relationship_context") or {}
     if (request.get("selected_stop_units") is True and context.get("profile") == BULL_FLAG_MICRO_MANAGEMENT_PROFILE
-            and context.get("action") == "ENTRY" and request.get("take_profit_price") is None):
+            and (context.get("action") == "ENTRY"
+                or (context.get("action") == "REENTRY" and request.get("quantity") == 1))
+            and request.get("take_profit_price") is None):
         return RELATIONSHIP_UNIT_INITIAL_PROTECTION_PROFILE
+    return None
+
+
+# The ordinary Bull/Micro one-share 2R milestone keeps its existing TME
+# trigger. This marker grants only same-ID coordination of the already-owned
+# total-one protective STP; it does not enroll the completed-bar unit-profit
+# policy used by multi-share relationships.
+RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE = "RELATIONSHIP_ONE_SHARE_2R_SAME_ID_V1"
+
+
+def selected_relationship_one_share_2r_profile(request):
+    if (selected_relationship_unit_stop_profile(request)
+            and request.get("setup_family_id") == "BULL_FLAG"
+            and request.get("target_model") == BULL_FLAG_MICRO_MANAGEMENT_PROFILE
+            and type(request.get("quantity")) is int and request["quantity"] == 1):
+        return RELATIONSHIP_ONE_SHARE_2R_COORDINATION_PROFILE
+    return None
+
+
+# Transport-only companion for the relationship manager's existing final-exit
+# decisions. It grants no new exit trigger or price rule: once the manager has
+# independently selected a full close, the already-working total-one protective
+# identity is converted in place instead of submitting an overlapping SELL.
+RELATIONSHIP_ONE_SHARE_FINAL_PROFILE = "RELATIONSHIP_ONE_SHARE_FINAL_SAME_ID_V1"
+RELATIONSHIP_ONE_SHARE_EXIT_COORDINATION_PROFILE = RELATIONSHIP_ONE_SHARE_FINAL_PROFILE
+RELATIONSHIP_ONE_SHARE_EXIT_REASONS = frozenset({
+    "STOP_LOSS_HIT", "STOP_LOSS_BREAK", "TARGET_HIT",
+    "NO_IMMEDIATE_FOLLOW_THROUGH", "STALL_AT_LEVEL", "MOMENTUM_WEAKNESS",
+    "VOLUME_REVERSAL", "MACD_INVALID", "TRAILING_STOP_BROKEN",
+    "MAX_HOLD_TIME_EXCEEDED", "TIME_STOP",
+})
+
+
+def selected_relationship_one_share_exit_profile(request):
+    if selected_relationship_one_share_2r_profile(request):
+        return RELATIONSHIP_ONE_SHARE_EXIT_COORDINATION_PROFILE
     return None
 
 
