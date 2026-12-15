@@ -66,3 +66,30 @@ def test_regime_filters_cash_trend_and_full_universe():
     prices = [100.]*231+[104.]*22
     assert allow_regime("DUAL_CASH_12_1",closes=prices,cash_closes=[100.]*253)
     assert not allow_regime("DUAL_CASH_12_1",closes=prices,cash_closes=[100.]*231+[106.]*22)
+
+
+@pytest.mark.parametrize("field", ["close", "high"])
+def test_high_proximity_refuses_prices_outside_float_range(field):
+    closes = [100.] * 252
+    highs = [125.] + closes[1:]
+    prices = closes if field == "close" else highs
+    prices[0] = 10**400
+
+    assert extended_score("HIGH_52W_PROXIMITY", closes, highs=highs) is None
+
+
+def test_relative_strength_refuses_benchmark_outside_float_range():
+    benchmark = [100.] * 65
+    closes = benchmark[:-1] + [105.]
+    benchmark[0] = 10**400
+
+    assert extended_score("RS_LINE_BREAKOUT", closes, benchmark_closes=benchmark) is None
+
+
+def test_regime_refuses_benchmark_outside_float_range():
+    from src.strategies.cross_sectional_relative_strength_rotation.regime import allow_regime
+
+    benchmark = [100.] * 199 + [105.]
+    benchmark[0] = 10**400
+
+    assert not allow_regime("MARKET_TREND_200", closes=None, benchmark_closes=benchmark)
