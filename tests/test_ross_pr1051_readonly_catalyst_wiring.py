@@ -449,3 +449,13 @@ def test_pr1051_focus_stage_catalyst_drop_precedes_earlier_unknown_float() -> No
     assert diagnostics["focus_empty_explanation"] == "USABLE_MARKET_DATA_BUT_CATALYST_NEWS_FAILURE"
     assert diagnostics["usable_market_data_but_unknown_float_symbols"] == ["FLUNKF"]
     assert diagnostics["usable_market_data_but_catalyst_news_failure_symbols"] == ["PR51A"]
+
+
+def test_readonly_cycle_logs_without_bypassing_catalyst(monkeypatch, tmp_path, capsys):
+    payload = _run_cycle(monkeypatch, tmp_path, news_enabled=False, headlines=[])
+    traces = [json.loads(line.split(" ", 1)[1]) for line in capsys.readouterr().out.splitlines()
+              if line.startswith("[ROSS][SHADOW_V1] ")]
+    assert len(traces) == 1
+    assert traces[0]["decision"] == "RECOVER_DATA"
+    assert traces[0]["actual_drop"] == "DROP_NO_CATALYST"
+    assert payload["focus_m_symbols"] == []
