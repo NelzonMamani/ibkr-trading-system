@@ -885,7 +885,9 @@ class TradeManagementEngine:
                 or (request.get("relationship_context") and not (revision_proof or (profit and selected_relationship_unit_profit_profile(request))))
                 or request.get("take_profit_price") is not None or not seconds
                 or not request.get("management_session_plan") or request["management_session_plan"] != session_plan
-                or not order.get("terminal") or not (order.get("protection_confirmed") or order.get("unit_close_coverage_confirmed"))
+                or order.get("terminal") is not True
+                or (order.get("protection_confirmed") is not True
+                    and order.get("unit_close_coverage_confirmed") is not True)
                 or type(metadata.get("canonical_result_index")) is not int
                 or metadata["canonical_result_index"] < 0
                 or not metadata.get("source_metadata") or not order.get("last_accounted_entry_fill_at")):
@@ -922,8 +924,14 @@ class TradeManagementEngine:
                 normalized.append(Candle(*[float(v) for v in values], timestamp=normalize_timestamp_utc(raw_stamp)))
             if abcd_candle_rejection(normalized, observed_at_utc=observed_at, require_clock=True):
                 return None
+            # Increasing timestamps can still describe overlapping retained
+            # bars. Reject the entire ambiguous stream before choosing a close.
+            interval = timedelta(seconds=seconds)
+            if any(current.timestamp - previous.timestamp < interval
+                   for previous, current in zip(normalized, normalized[1:])):
+                return None
             for bar in normalized:
-                if bar.timestamp < stamp or bar.timestamp + timedelta(seconds=seconds) > observed_at:
+                if bar.timestamp < stamp or bar.timestamp + interval > observed_at:
                     continue
                 if _timeframe_provenance([bar], timeframe, PatternInputPolicy.from_policy_v2(),
                         symbol=order["symbol"], now_utc=observed_at) != "PRESENT":
