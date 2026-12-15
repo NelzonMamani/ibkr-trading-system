@@ -63,7 +63,7 @@ def pmh_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=False,
     for name,method in real.items():monkeypatch.setattr(h.core,name,method.__get__(h.core))
     monkeypatch.setattr(core_module,'build_recovery_plan',recovery_build)
     monkeypatch.setattr(core_module,'apply_recovery_actions',recovery_apply)
-    rows=[(10.,10.25,9.95,10.2,900)]*48+[(10.2,10.29,10.19,10.28,900),(10.31,10.55,10.30,10.43,1500)]
+    rows=[(10.,10.25,9.95,10.2,900)]*48+[(10.2,10.29,10.19,10.28,900),(10.31,10.55,10.30,10.53,1500)]
     rows[20]=(10.,10.3,9.95,10.2,900)  # Genuine PRE measured PMH; no override contract.
     end=h.life.clock.current.replace(second=0,microsecond=0)
     h.streams.clear()
