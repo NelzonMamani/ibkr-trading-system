@@ -74,7 +74,57 @@ def _source_attempts(line):
     return result
 
 
+class _Scans:
+    """Pair serial Ross scanner summaries independently of shadow rows."""
+
+    def __init__(self):
+        self.sessions = {}
+        self.started = self.completed = 0
+        self.active = False
+
+    def feed(self, line):
+        if line.startswith("[SCANNER][ENTRY]"):
+            self.active = line.split()[1:2] == ["strategy=ROSS_MOMENTUM"]
+            self.started += int(self.active)
+            self.focus = None
+            self.markers = Counter()
+        elif self.active and line.startswith("[ROSS][FOCUS][SUMMARY]"):
+            match = re.fullmatch(
+                r"evaluated=([0-9]{1,6}) accepted=([0-9]{1,6}) rejected=([0-9]{1,6}) ranked_out=([0-9]{1,6})",
+                line.partition(" ")[2].strip())
+            if not match or self.focus is not None:
+                self.active = False
+                return
+            self.focus = tuple(map(int, match.groups()))
+        elif self.active and line.startswith("[SCANNER][SUMMARY]"):
+            self.active = False
+            match = re.match(
+                r"session=(PRE|RTH|RTH_OPEN|RTH_MID|RTH_LATE|AH) candidates=([0-9]{1,6}) survivors=[0-9]{1,6} watchlist=([0-9]{1,6})(?:\s|$)",
+                line.partition(" ")[2])
+            if not match or self.focus is None:
+                return
+            session, candidates, watched = match.groups()
+            evaluated, accepted, rejected, ranked_out = self.focus
+            if evaluated != int(watched) or evaluated != accepted + rejected + ranked_out:
+                return
+            self.completed += 1
+            totals = self.sessions.setdefault(session, Counter())
+            totals.update(scans=1, candidates=int(candidates), watchlist=evaluated,
+                          accepted=accepted, rejected=rejected, ranked_out=ranked_out)
+            totals.update(self.markers)
+        elif self.active and line.startswith(("[SCANNER][DROP] ", "[SCANNER][FOCUS_DROP] ")):
+            # Marker occurrences can overlap. They are not unique rejected symbols.
+            reason = line.partition(" reason=")[2].partition(" ")[0].strip()
+            if reason not in ("DROP_FLOAT_MAX", "DROP_FLOAT_UNKNOWN", "DROP_NO_CATALYST",
+                              "DROP_PCT_CHANGE", "DROP_RVOL_DISCOVERY", "DROP_SNAPSHOT_TIMEOUT",
+                              "DROP_STALE_MARKET_DATA"):
+                reason = "OTHER"
+            stage = "focus" if line.startswith("[SCANNER][FOCUS_DROP]") else "scanner"
+            self.markers[f"{stage}_markers_{reason}"] += 1
+
+
 def summarize(lines):
+    scans = _Scans()
     live, legacy, issues, failures = Counter(), Counter(), Counter(), Counter()
     stages = {k: Counter() for k in ("OUTSIDE", "WATCH_ONLY", "FOCUS", "UNRECORDED")}
     evidence = {k: Counter() for k in PILLARS}
@@ -85,6 +135,7 @@ def summarize(lines):
     malformed_news = 0
     shadow_seen = False
     for line in lines:
+        scans.feed(line)
         if line.startswith("[NEWS][RETRIEVAL_DIAGNOSTICS] "):
             try:
                 attempts.update(_source_attempts(line))
@@ -124,6 +175,7 @@ def summarize(lines):
                 failed=dict(failures), distinct_symbols=len(symbols), distinct_cycles=len(cycles),
                 distinct_cycle_symbols=len(seen), duplicate_cycle_rows=duplicates,
                 pillar_status=evidence, actual_stage=stages, event_reasons_by_stage=event_counts,
+                paired_scans_by_session=scans.sessions, unpaired_ross_starts=scans.started - scans.completed,
                 news_diagnostic_errors=malformed_news,
                 source_attempts={group: {code: count for (g, code), count in attempts.items() if g == group}
                                  for group in sorted({g for g, _ in attempts})},

@@ -72,3 +72,40 @@ def test_feed_attempts_keep_errors_separate_from_catalyst_decisions():
                                          "OTHER": {"OTHER_FAILURE": 1}}
     assert output["news_diagnostic_errors"] == 1 and output["errors"] == 0
     assert "PRIVATE" not in json.dumps(output)
+
+
+ENTRY = "[SCANNER][ENTRY] strategy=ROSS_MOMENTUM"
+FOCUS = "[ROSS][FOCUS][SUMMARY] evaluated=3 accepted=1 rejected=1 ranked_out=1"
+END = "[SCANNER][SUMMARY] session=PRE candidates=50 survivors=3 watchlist=3"
+
+
+def test_session_totals_exclude_trailing_scan_and_never_export_raw_values():
+    drop = "[SCANNER][DROP] symbol=PRIVATE reason=PRIVATE"
+    result = summarize(iter([ENTRY, drop, FOCUS, END, ENTRY, FOCUS, END.replace("PRE", "RTH"), ENTRY, drop]))
+    assert result["unpaired_ross_starts"] == 1
+    totals = dict(scans=1, candidates=50, watchlist=3, accepted=1, rejected=1, ranked_out=1)
+    assert result["paired_scans_by_session"] == {"PRE": dict(totals, scanner_markers_OTHER=1), "RTH": totals}
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("middle", [[], [FOCUS, FOCUS], [FOCUS.replace("accepted=1", "accepted=2")],
+    [FOCUS, ENTRY.replace("ROSS_MOMENTUM", "OTHER")], [FOCUS, END.replace("watchlist=3", "watchlist=2")],
+    [FOCUS + "bad"], [FOCUS, END.replace("PRE", "PRIVATE")]])
+def test_invalid_scan_does_not_borrow_next_summary(middle):
+    result = summarize([ENTRY, *middle, END, ENTRY, FOCUS, END])
+    assert result["unpaired_ross_starts"] == 1
+    assert result["paired_scans_by_session"]["PRE"]["scans"] == 1
+
+
+def test_stale_boundary_and_focus_markers_stay_separate():
+    result = summarize([ENTRY, "[SCANNER][DROP] symbol=X reason=DROP_STALE_MARKET_DATA boundary=shortlist_refresh",
+                        "[SCANNER][FOCUS_DROP] symbol=Y reason=DROP_NO_CATALYST", FOCUS, END])
+    counts = result["paired_scans_by_session"]["PRE"]
+    assert counts["scanner_markers_DROP_STALE_MARKET_DATA"] == counts["focus_markers_DROP_NO_CATALYST"] == 1
+
+
+@pytest.mark.parametrize("phase", ["RTH_OPEN", "RTH_MID", "RTH_LATE"])
+def test_scanner_keeps_intraday_phase_labels(phase):
+    result = summarize([ENTRY, FOCUS, END.replace("PRE", phase)])
+    assert result["unpaired_ross_starts"] == 0
+    assert result["paired_scans_by_session"][phase]["scans"] == 1
