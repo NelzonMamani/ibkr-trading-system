@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from decimal import Inexact, Overflow, Underflow, localcontext
 from pathlib import Path
 import sys
 from uuid import uuid4
@@ -247,3 +248,43 @@ def test_after_costs_cent_precision_and_coverage(gross, fee, net, available):
         assert metrics["average_loser"] is None
         assert metrics["expectancy"] == net
     assert _summarize_trades([])["after_costs"] is None
+
+
+@pytest.mark.parametrize("ambient_precision", [1, 2, 10, 28])
+def test_after_costs_reconciliation_ignores_ambient_decimal_precision(
+        ambient_precision):
+    from performance.storage_reports import _normalize_trade_outcomes, _summarize_trades
+
+    def metrics(net):
+        rows = _normalize_trade_outcomes([dict(
+            gross_realised_pnl=123456789.03,
+            commission=.005,
+            net_realised_pnl=net,
+        )])
+        return _summarize_trades(rows)["after_costs"]
+
+    with localcontext() as context:
+        context.prec = ambient_precision
+        assert metrics(123456789.02) is not None
+        assert metrics(123456789.04) is None
+
+
+def test_after_costs_reconciliation_ignores_ambient_range_and_traps():
+    from performance.storage_reports import _normalize_trade_outcomes, _summarize_trades
+
+    def metrics(gross, net):
+        rows = _normalize_trade_outcomes([dict(
+            gross_realised_pnl=gross,
+            commission=0,
+            net_realised_pnl=net,
+        )])
+        return _summarize_trades(rows)["after_costs"]
+
+    with localcontext() as context:
+        context.prec = 2
+        context.Emin = -9
+        context.Emax = 9
+        for signal in (Inexact, Overflow, Underflow):
+            context.traps[signal] = True
+        assert metrics(1e20, 1e20) is not None
+        assert metrics(1e-20, 1e-20) is not None
