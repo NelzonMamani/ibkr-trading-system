@@ -1,6 +1,6 @@
 """GAP_GO completed source cadence; synthetic fixtures only."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import timedelta
 
 import pytest
@@ -40,6 +40,21 @@ def test_gap_go_excludes_forming_tail_before_source_continuity_check():
     assert result.detected is True
     assert result.setup_metadata["source_bar_count"] == len(inputs.candles) + 1
     assert result.setup_metadata["completed_bar_count"] == len(inputs.candles)
+
+
+def test_gap_go_continuity_validation_preserves_mapping_candles():
+    inputs = source()
+    candles = [asdict(candle) for candle in inputs.candles]
+
+    rejection, retained = GapGoPattern.validated_candles(
+        candles,
+        clock=inputs.observed_at_utc,
+        timeframe="1m",
+        require_clock=True,
+    )
+
+    assert rejection is None
+    assert retained == candles
 
 
 def test_gap_go_intrabar_execution_validation_does_not_require_contiguous_history():
