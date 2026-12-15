@@ -6,6 +6,7 @@ from src.setup_engine.setup_families.ross_families import GapGoPattern
 from math import isfinite
 from datetime import datetime
 
+from src.strategies.ross_momentum.patterns.setup_fidelity import claims_gap_go
 from src.setup_engine.registry import CANONICAL_SETUP_REGISTRY, SetupImplementationStatus
 from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
 from src.strategies.common.triggers.trigger_registry import resolve_trigger_evaluator
@@ -56,7 +57,8 @@ class TriggerEngine:
             if normalized_setup_family in {"THREE_BAR_PULLBACK", "SECOND_PULLBACK"} and normalized_setup_family != setup_family:
                 setup = {**setup, "setup_family_id": normalized_setup_family, "setup_family": normalized_setup_family}
                 setup_family = normalized_setup_family
-            required_types = [
+            invalid_gap = self._invalid_gap_occurrence(setup)
+            required_types = ["UNRESOLVED"] if invalid_gap else [
                 str(t).upper()
                 for t in (setup.get("required_trigger_types") or [])
                 if str(t).upper() != "CONFIDENCE_GATE"
@@ -77,27 +79,32 @@ class TriggerEngine:
                 raise RuntimeError("CONFIDENCE_GATE MUST NOT REACH TRIGGER ENGINE")
 
             trigger_price_reference = self._safe_float(setup.get("trigger_level"))
-            if trigger_price_reference is None:
+            if trigger_price_reference is None and not invalid_gap:
                 trigger_price_reference = self._resolve_level_for_setup(setup_family=setup.get("setup_family_id"), levels=levels)
 
-            invalidation_price_reference = self._resolve_invalidation(
+            invalidation_price_reference = None if invalid_gap else self._resolve_invalidation(
                 setup=setup,
                 levels=levels,
                 structure=structure,
                 last_low=last_low,
             )
-            trigger_ready_now, trigger_reason, quality_flags, resolved_trigger = self._is_ready(
-                trigger_type=trigger_type,
-                trigger_price_reference=trigger_price_reference,
-                invalidation_price_reference=invalidation_price_reference,
-                last_close=last_close,
-                last_high=last_high,
-                prev_close=prev_close,
-                setup=setup,
-                levels=levels,
-                structure=structure,
-                candles=candles,
-            )
+            if invalid_gap:
+                setup = {**setup, "quality_flags": []}
+                trigger_ready_now, trigger_reason = False, "gap_go_invalid_occurrence"
+                quality_flags, resolved_trigger = ["BLOCKED"], None
+            else:
+                trigger_ready_now, trigger_reason, quality_flags, resolved_trigger = self._is_ready(
+                    trigger_type=trigger_type,
+                    trigger_price_reference=trigger_price_reference,
+                    invalidation_price_reference=invalidation_price_reference,
+                    last_close=last_close,
+                    last_high=last_high,
+                    prev_close=prev_close,
+                    setup=setup,
+                    levels=levels,
+                    structure=structure,
+                    candles=candles,
+                )
             execution_refinement_mode = str(setup.get("execution_refinement_mode") or "NONE")
             if isinstance(resolved_trigger, dict):
                 trigger_type = str(resolved_trigger.get("trigger_type") or trigger_type)
@@ -196,6 +203,28 @@ class TriggerEngine:
             nested = levels.get(root, {}) if isinstance(levels.get(root), dict) else {}
             return self._safe_float(nested.get(child))
         return self._safe_float(levels.get(key))
+
+    @staticmethod
+    def _invalid_gap_occurrence(setup: dict) -> bool:
+        """A damaged bridge record must never fall back to a legacy diagnostic."""
+        if not claims_gap_go(setup):
+            return False
+        flags = setup.get("quality_flags", [])
+        if not isinstance(flags, (list, tuple)) or not all(isinstance(flag, str) for flag in flags):
+            return True
+        canonical = setup.get("source") == "canonical_pattern_result"
+        if (not canonical and "canonical_result_index" not in setup
+                and "execution_stream" not in setup and "setup_metadata" not in setup
+                and "CANONICAL_PATTERN_TRIGGER_AUTHORITY" not in flags):
+            return False
+        index = setup.get("canonical_result_index")
+        required = setup.get("required_trigger_types")
+        return (
+            not canonical or str(setup.get("setup_family_id")).upper() != "GAP_GO"
+            or type(index) is not int or index < 0
+            or not isinstance(required, (list, tuple)) or len(required) != 1
+            or not isinstance(required[0], str) or required[0].upper() == "CONFIDENCE_GATE"
+        )
 
     def _resolve_invalidation(self, *, setup: dict, levels: dict, structure: dict, last_low: float | None) -> float | None:
         explicit_invalidation = self._safe_float(setup.get("invalidation_level"))

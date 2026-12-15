@@ -45,6 +45,7 @@ from src.strategies.ross_momentum.policy import (
     log_validation_override_active,
     synthetic_intent_allowed,
 )
+from src.strategies.ross_momentum.patterns.setup_fidelity import claims_gap_go
 from src.strategies.ross_momentum.decision_policy import _target_model_from_setup, validate_entry_contract, validated_confidence
 from src.strategies.ross_momentum.patterns.pattern_registry import RossPatternRegistry, resolve_trace_setup_family
 from src.strategies.ross_momentum.patterns.pattern_trace import (
@@ -2706,14 +2707,22 @@ class RossMomentumStrategyV1(BaseStrategy):
     ):
         levels = getattr(inputs, "levels", None)
         trigger_payload = selected_trigger or {}
-        if (selected_contract is not None and
+        gap_contract = selected_contract is not None and claims_gap_go(selected_contract)
+        if not gap_contract and (claims_gap_go(pattern) or claims_gap_go(trigger_payload)):
+            if rejection_reasons is not None:
+                rejection_reasons.append("gap_go_missing_selected_contract")
+            return None
+        if gap_contract or (selected_contract is not None and
                 str(getattr(selected_contract, "setup_family_id", "")).upper() == "PREMARKET_HIGH_BREAK"):
             valid, reason = validate_entry_contract(selected_contract)
             fields = (("trigger_level", "trigger_price_reference"),
                       ("stop_level", "stop_price_reference"),
                       ("invalidation_level", "invalidation_price_reference"))
-            if valid and any(trigger_payload.get(reference) != getattr(selected_contract, field, None)
-                             for field, reference in fields):
+            if valid and any(
+                isinstance(trigger_payload.get(reference), bool)
+                or trigger_payload.get(reference) != getattr(selected_contract, field, None)
+                for field, reference in fields
+            ):
                 valid, reason = False, "selected_level_authority_mismatch"
             if not valid:
                 if rejection_reasons is not None:
