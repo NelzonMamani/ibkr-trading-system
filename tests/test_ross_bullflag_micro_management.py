@@ -410,6 +410,8 @@ def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone
     class StringSpoof:
         def __init__(self,value): self.value=value
         def __str__(self): return self.value
+    class EqualitySpoof:
+        def __eq__(self,other): return True
     for field,value in (
         ("status",StringSpoof("BLOCKED")),
         ("rejection_reason",StringSpoof(result.rejection_reason)),
@@ -419,6 +421,13 @@ def test_corrupt_same_id_milestone_never_falls_through_to_generic_sell(milestone
         forged=deepcopy(result);setattr(forged,field,value)
         with pytest.raises(RuntimeError,match="RELATIONSHIP_COORDINATION_BLOCK_RESULT_INVALID"):
             CoreOrchestrator._apply_execution_results_to_trade_management(core,[forged])
+    for field in ("direction","fill_status"):
+        forged=deepcopy(result);setattr(forged,field,EqualitySpoof())
+        with pytest.raises(RuntimeError,match="RELATIONSHIP_COORDINATION_BLOCK_RESULT_INVALID"):
+            CoreOrchestrator._apply_execution_results_to_trade_management(core,[forged])
+    forged=deepcopy(result);forged.relationship_context["action"]=EqualitySpoof()
+    with pytest.raises(RuntimeError,match="RELATIONSHIP_COORDINATION_BLOCK_RESULT_INVALID"):
+        CoreOrchestrator._apply_execution_results_to_trade_management(core,[forged])
     for relationship_id,action_id in ((["r"],"retained-stop"),("r",{"id":"retained-stop"})):
         forged=deepcopy(result)
         forged.relationship_context["relationship_id"]=relationship_id

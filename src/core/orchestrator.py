@@ -3151,6 +3151,7 @@ class CoreOrchestrator:
                     and getattr(result, "ibkr_order_id", None) is None
                     and type(getattr(result, "filled_quantity", None)) is int
                     and getattr(result, "filled_quantity", None) == 0
+                    and type(getattr(result, "direction", None)) is str
                     and getattr(result, "direction", None) == "SELL"
                     and type(getattr(result, "quantity", None)) is int
                     and getattr(result, "quantity", None) == 1
@@ -3158,7 +3159,9 @@ class CoreOrchestrator:
                     and getattr(result, "requested_quantity", None) == 1
                     and type(getattr(result, "remaining_quantity", None)) is int
                     and getattr(result, "remaining_quantity", None) == 1
+                    and type(getattr(result, "fill_status", None)) is str
                     and getattr(result, "fill_status", None) == "NONE"
+                    and type(context.get("action")) is str
                     and context.get("action") == "REDUCE"
                     and type(relationship_id) is str and bool(relationship_id.strip())
                     and type(action_id) is str and bool(action_id.strip())
