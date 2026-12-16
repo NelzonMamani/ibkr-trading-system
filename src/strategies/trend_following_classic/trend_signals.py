@@ -24,8 +24,17 @@ def _sign(value):
     return int(value > 0) - int(value < 0)
 
 
+def _finite_mean(values):
+    try:
+        return fmean(values)
+    except OverflowError:
+        # Finite inputs can overflow the sum even when their mean is representable.
+        scale = max(abs(value) for value in values)
+        return fmean(value / scale for value in values) * scale
+
+
 def _ema_series(prices, period):
-    result = [fmean(prices[:period])]
+    result = [_finite_mean(prices[:period])]
     weight = 2 / (period + 1)
     for price in prices[period:]:
         result.append(result[-1] + weight * (price - result[-1]))
@@ -53,7 +62,7 @@ def _state(rule, prices, periods):
     if rule.endswith("EMA"):
         averages = [_ema_series(prices, period)[-1] for period in periods]
     else:
-        averages = [fmean(prices[-period:]) for period in periods]
+        averages = [_finite_mean(prices[-period:]) for period in periods]
     if len(averages) == 1:
         return _sign(prices[-1] - averages[0])
     if all(a > b for a, b in zip(averages, averages[1:])):
@@ -90,7 +99,10 @@ def trend_transition(method, closes, periods=None):
         needed = periods[1] + periods[2] - 1
     if len(closes) <= needed:
         return 0
-    if any(type(x) not in (int, float) or not isfinite(x) or x <= 0 for x in closes):
+    try:
+        if any(type(x) not in (int, float) or not isfinite(x) or x <= 0 for x in closes):
+            return 0
+    except OverflowError:
         return 0
     current = _state(method, closes, periods)
     return current if current and current != _state(method, closes[:-1], periods) else 0
