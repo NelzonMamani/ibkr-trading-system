@@ -4196,7 +4196,8 @@ class IbkrClient(EWrapper, EClient):
             if (not self.isConnected() or self._stop_event.is_set()
                     or native_stock_volume_rejection(
                         evidence, client_id=scope[0], connection_epoch=scope[1],
-                    ) or evidence["server_version"] != scope[2]):
+                    ) or evidence["server_version"] != scope[2]
+                    or self._request_id_conflicted(evidence["request_id"])):
                 return False
             if evidence.get("calibration_id") or os.environ.get("ROSS_PAPER_RELEASE_ENABLED") == "1":
                 calibration = self._paper_volume_calibration()
@@ -4214,7 +4215,8 @@ class IbkrClient(EWrapper, EClient):
                 return False
             latest = next((sample for sample in reversed(retained.values())
                            if sample["con_id"] == evidence["con_id"]), None)
-            return latest is not None and native_stock_volume_rejection(latest) is None
+            return (latest is not None and native_stock_volume_rejection(latest) is None
+                    and not self._request_id_conflicted(latest["request_id"]))
 
     def verify_us_stock_share_volume(self, sample, *, reference_shares, observed_at, con_id,
                                      send_us_stock_market_data_in_lots):

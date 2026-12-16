@@ -215,7 +215,7 @@ def test_new_request_does_not_inherit_old_quote_assessment(monkeypatch):
     scanner._stale_market_data_drop(original)
     assert original["quote_time_assessments"]["MD_STALE"]["request_id"] == 101
     refreshed = dict(context(age=0), quote_request_id=102)
-    quote = NS(symbol="ONE", timestamp_utc=refreshed["quote_timestamp_utc"], timestamp_source="LAST_TRADE")
+    quote = NS(symbol="ONE", request_id=102, timestamp_utc=refreshed["quote_timestamp_utc"], timestamp_source="LAST_TRADE")
     monkeypatch.setattr(scanner, "_build_symbol_context", lambda *a, **kw: refreshed)
     scanner._refresh_shortlisted_quote(original, NS(refresh_quote=lambda _: quote), "RTH", {})
     assert original["quote_request_id"] == 102
@@ -241,3 +241,29 @@ def test_refresh_does_not_reacquire_or_mix_snapshot_volume(monkeypatch):
         provider.intraday_stats_from_quote("OTHER", quote)
     quote.symbol = "OTHER"
     assert scanner._build_symbol_context(provider, "ONE", "RTH_MID", quote_override=quote) is None
+
+
+@pytest.mark.parametrize("received_id, rebuilt_request", [
+    (101, 101), (None, None), (True, True), (-1, -1), (102, 101), (102, None), (1, True),
+])
+def test_stale_request_cannot_be_replaced_by_unbound_snapshot(monkeypatch, received_id, rebuilt_request):
+    original = dict(context(), quote_request_id=101)
+    old_time = original["quote_timestamp_utc"]
+    refreshed = dict(context(age=0), quote_request_id=rebuilt_request)
+    quote = NS(symbol="ONE", request_id=received_id, timestamp_utc=refreshed["quote_timestamp_utc"],
+               timestamp_source="LAST_TRADE")
+    monkeypatch.setattr(scanner, "_build_symbol_context", lambda *a, **kw: refreshed)
+    scanner._refresh_shortlisted_quote(original, NS(refresh_quote=lambda _: quote), "RTH", {})
+    assert original["quote_timestamp_utc"] == old_time
+    assert original["quote_request_id"] == 101
+    assert original["focus_eligible"] is original["execution_eligible"] is False
+    assert scanner._stale_market_data_drop(original) == "DROP_STALE_MARKET_DATA"
+
+
+def test_native_refresh_requires_request_even_when_original_is_anonymous(monkeypatch):
+    original = context()
+    quote = NS(symbol="ONE", timestamp_utc=context(age=0)["quote_timestamp_utc"], timestamp_source="LAST_TRADE")
+    provider = NS(source_name="IBKR", refresh_quote=lambda _: quote)
+    monkeypatch.setattr(scanner, "_build_symbol_context", lambda *a, **kw: pytest.fail("anonymous refresh"))
+    scanner._refresh_shortlisted_quote(original, provider, "RTH", {})
+    assert scanner._stale_market_data_drop(original) == "DROP_STALE_MARKET_DATA"

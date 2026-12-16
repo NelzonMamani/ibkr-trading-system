@@ -1070,9 +1070,11 @@ def test_live_stock_volume_is_joined_to_exact_comparator_and_current_request(nat
     assert not native.ross_volume_source_current(good)
 
 
-@pytest.mark.parametrize("replace_after_preflight", [False, True])
+@pytest.mark.parametrize("replace_after_preflight,conflict", [
+    (False, None), (True, None), (False, "original"), (False, "latest"), (False, "history"),
+])
 def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_completed_adv20(
-        native, monkeypatch, tmp_path, replace_after_preflight):
+        native, monkeypatch, tmp_path, replace_after_preflight, conflict):
     from hashlib import sha256
     import json
     from src.domain.volume_evidence import ross_entry_volume_rejection, verified_volume_shares
@@ -1152,6 +1154,15 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
     evidence["adv20_volume_basis"] = adv20.volume_basis
     assert ross_entry_volume_rejection(intent, "PAPER") is None
     assert native.ross_volume_source_current(evidence)
+    if conflict:
+        latest = native.get_market_snapshot(selected.symbol).volume_evidence
+        assert latest["request_id"] != evidence["request_id"]
+        assert native.ross_volume_source_current(evidence)
+        collided = {"original": evidence, "latest": latest, "history": adv20.volume_basis}[conflict]
+        native._observe_order_id(collided["request_id"])
+        assert native._request_id_conflicted(collided["request_id"])
+        assert not native.ross_volume_source_current(evidence)
+        return
 
     selected.conId = 456
     assert verified_volume_shares(native.get_market_snapshot(selected.symbol).volume_evidence) is None

@@ -5001,6 +5001,13 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
             stage = "REFRESH_FUTURE_TIMESTAMP"
             if quote_time_rejection(quote.timestamp_utc, quote.timestamp_source, now=datetime.now(timezone.utc)) == "MD_TIMESTAMP_FUTURE":
                 raise ValueError("refresh has future broker timestamp")
+            # A fresh timestamp cannot rehabilitate a retired request. Legacy
+            # sources without request IDs may remain anonymous on both sides.
+            stage = "REFRESH_REQUEST"
+            request_id = getattr(quote, "request_id", None)
+            if before_request is not None or request_id is not None or getattr(provider, "source_name", None) == "IBKR":
+                if type(request_id) is not int or request_id < 0 or request_id == before_request:
+                    raise ValueError("refresh request missing, invalid or reused")
             stage = "REFRESH_REBUILD"
             rebuilt = _build_symbol_context(
                 provider, symbol, session_label, float_cache=float_cache,
@@ -5009,6 +5016,10 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
             stage = "REFRESH_IDENTITY"
             if rebuilt is None or _context_identity(rebuilt).key != _context_identity(context).key:
                 raise ValueError("refresh identity mismatch or unavailable")
+            stage = "REFRESH_REBUILT_REQUEST"
+            rebuilt_id = rebuilt.get("quote_request_id")
+            if type(rebuilt_id) is not type(request_id) or rebuilt_id != request_id:
+                raise ValueError("refresh request changed during rebuild")
             checkpoint()
         # Replace the old quote-derived contract, including stale eligibility.
         # Do not retain supplemental prices with unknown timestamp authority.

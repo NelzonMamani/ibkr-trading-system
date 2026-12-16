@@ -60,3 +60,32 @@ def test_restart_after_veto_rejects_changed_reason_before_retry(veto):
     assert set(recovered_plan.orders) == set(plan.orders)
     assert recovered_plan.orders[child]["close_role"] == "PROTECTION"
     assert "unit_amendment" not in recovered_plan.orders[child]
+
+
+@pytest.mark.parametrize("amendment", [
+    {"status": "RESERVED"}, {"status": "DISPATCH_UNCERTAIN"},
+    {"status": "MKT_CONFIRMED"}, {}, None, False,
+])
+def test_restart_with_persisted_amendment_blocks_final_exit_replay(amendment):
+    manager, store, plan, _, child, protection = protected_one_share()
+    position = manager.snapshot_positions()["FIXTURE"]
+    first = manager._emit_exit_intent(
+        position, qty=1, rationale="TIME_STOP", exit_type="TIME", stage="FINAL"
+    )
+    assert first.management_action_id == child
+    protection["unit_amendment"] = amendment
+    manager._save_relationship_state()
+
+    restored = TradeManagementEngine(persistence_adapter=store)
+    restored.restore_relationship_state()
+    recovered = restored.snapshot_positions()["FIXTURE"]
+    assert restored._evaluate_exit_rules(recovered, {}) is None
+    assert restored.reconcile_relationship("r", confirmed_quantity=1, pending_orders={}, complete=True)
+    assert restored._evaluate_exit_rules(recovered, {}) is None
+    assert restored._emit_exit_intent(
+        recovered, qty=1, rationale="MOMENTUM_WEAKNESS", exit_type="WEAKNESS", stage="FINAL"
+    ) is None
+    recovered_plan = restored._relationship_plans["r"]
+    assert recovered_plan.final_exit_reason == "TIME_STOP"
+    assert set(recovered_plan.orders) == set(plan.orders)
+    assert recovered_plan.orders[child]["unit_amendment"] == amendment

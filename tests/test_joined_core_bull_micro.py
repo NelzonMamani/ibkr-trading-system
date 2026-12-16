@@ -72,7 +72,7 @@ def joined(reassessment, monkeypatch, tmp_path, *, news_fault="none", peer=False
     if market_fault=="focus_rvol":
         rows["JPM"].update(rvol=2.,rvol_phase=2.,rvol_discovery=2.)
     def rebuild(provider,symbol,session,**kwargs):
-        return dict(deepcopy(rows[symbol]),quote_timestamp_utc=kwargs["quote_override"].timestamp_utc)
+        return dict(deepcopy(rows[symbol]),quote_request_id=kwargs["quote_override"].request_id, quote_timestamp_utc=kwargs["quote_override"].timestamp_utc)
     monkeypatch.setattr(ross,"_build_symbol_context",rebuild)  # Synthetic broker facts, never news/Focus flags.
     bundle=c.payload["ross_watchlist_reassessment"]
     bundle.update(date=life.clock.current.date().isoformat(),session=session,contexts=list(rows.values()))
