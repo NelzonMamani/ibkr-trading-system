@@ -55,7 +55,7 @@ INVALID_INPUTS and ERROR do not establish that a setup failed. EVALUATED
 means a chart was assessed, regardless of its outcome.
 The automatic path runs only in genuine Ross READ_ONLY scans with a watchlist,
 empty official Focus and no injected inputs. The existing read-only client may
-request one hour of one-minute TRADES bars for one same-cycle qualified US stock,
+request the longer of one hour or the elapsed session in one-minute TRADES bars for one same-cycle qualified US stock,
 including extended hours. The decision minute is frozen before dispatch. The
 request has a two-second local budget and respects earlier acquisition deadlines,
 cancellation and native pacing. Attempts rotate among eligible names with a
@@ -70,3 +70,27 @@ Other chart quality errors still veto replay. Missing costs keep room_after_cost
 false. Missing VWAP is never filled with a short-window average. Unverified
 RVOL retains its unit_unverified_reason when available. No review or chart
 changes Focus, triggers, risk permissions or orders.
+
+## Session VWAP, modeled costs and setup review
+
+For a session VWAP the native callback retains the WAP separately from the
+OHLCV fields. Require every completed minute from the start of PRE, RTH or
+AH, positive volume and in-range WAP for the same symbol and contract. Compute
+the volume-weighted mean before limiting the chart to 50 candles. The chart
+records vwap_source. Only the diagnostic copy can use this derived value.
+
+When no cost map is supplied, the unpriced decision remains unchanged.
+The separate modeled_review uses the higher of two one-share round trips
+(FIXED and TIERED_FIRST). The calculation crosses the quoted spread once,
+uses the existing momentum slippage model on each leg and estimates base
+commission on each fill. This sensitivity check excludes external fees,
+FX and market movement. It cannot establish actual costs or profitability.
+
+Qualified watch charts can reach the existing flat-top, consolidation,
+ascending triangle and range breakout detectors. A detected setup needs a
+valid entry contract to appear as a trigger candidate. This records neither
+a fired trigger nor an intent. The ZIP summary keeps OFFLINE_MODEL separate
+from SUPPLIED counts and rejects pattern reports claiming execution authority.
+An unresolved RVOL pillar still blocks these candidates. Calibrate each stock
+independently. A contract-specific intraday comparison cannot authorize a
+different stock or substitute for paired historical and current volume proof.

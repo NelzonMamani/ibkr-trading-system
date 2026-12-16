@@ -47,3 +47,46 @@ def test_native_calibration_diagnosis(native, monkeypatch, case, reason):
     else:
         assert "unit_unverified_reason" not in evidence
         assert verified_volume_shares(evidence) == 123456
+
+
+def test_component_witnesses_are_contract_bound_and_revoked_together(native, monkeypatch):
+    monkeypatch.delenv("ROSS_TWS_VOLUME_COMPARATOR_PATH", raising=False)
+    monkeypatch.delenv("ROSS_PAPER_RELEASE_ENABLED", raising=False)
+    monkeypatch.setattr(native, "isConnected", lambda: True)
+    native.serverVersion_ = 221
+
+    def snapshot(symbol, con_id, exchange="NASDAQ"):
+        target = contract()
+        target.symbol, target.conId, target.primaryExchange = symbol, con_id, exchange
+        ticker = native.reqMktData(target, snapshot=True)
+        native.marketDataType(ticker.reqId, 1)
+        native.tickString(ticker.reqId, 45, str(datetime.now(timezone.utc).timestamp()))
+        native.tickSize(ticker.reqId, 8, Decimal(150000 + con_id))
+        return native.snapshot_volume_evidence(ticker)
+
+    def verify(sample, shares):
+        return native.verify_us_stock_share_volume(
+            sample, reference_shares=shares, observed_at=datetime.now(timezone.utc),
+            con_id=sample["con_id"], send_us_stock_market_data_in_lots=False)
+
+    for symbol, cid in (("AAA", 101), ("BBB", 102)):
+        sample = snapshot(symbol, cid)
+        assert verified_volume_shares(sample) is None
+        assert verify(sample, 150000 + cid)
+    assert verified_volume_shares(snapshot("CCC", 101)) is None
+    assert verified_volume_shares(snapshot("AAA", 101, "NYSE")) is None
+    for symbol, cid in (("AAA", 101), ("BBB", 102)):
+        sample = snapshot(symbol, cid)
+        assert verified_volume_shares(sample) == 150000 + cid
+        assert native.ross_volume_source_current(sample)
+        assert "calibration_id" not in sample
+
+    monkeypatch.setenv("ROSS_PAPER_RELEASE_ENABLED", "1")
+    assert verified_volume_shares(snapshot("AAA", 101)) is None
+    monkeypatch.delenv("ROSS_PAPER_RELEASE_ENABLED")
+    assert not verify(snapshot("BBB", 102), 1)
+    assert verified_volume_shares(snapshot("BBB", 102)) is None
+    assert verified_volume_shares(snapshot("AAA", 101)) is None
+    assert verify(snapshot("AAA", 101), 150101)
+    native._invalidate_position_queries()
+    assert verified_volume_shares(snapshot("AAA", 101)) is None

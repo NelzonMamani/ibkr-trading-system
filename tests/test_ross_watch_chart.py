@@ -38,3 +38,21 @@ def test_real_prior_levels_and_completed_only():
 ])
 def test_bad_history_returns_no_chart(bars):
     assert build_watch_chart(ROW, bars, as_of=NOW) is None
+
+
+@pytest.mark.parametrize("hour,session", [(10, "PRE"), (15, "RTH"), (22, "AH")])
+def test_full_session_volume_weighting_precedes_indicator_truncation(hour, session):
+    from src.scanner.ross_watch_history import WatchMinute
+    end = END.replace(hour=hour, minute=30 if session == "RTH" else 0)
+    row = dict(ROW, session=session, con_id=789)
+    bars = [WatchMinute(2, 4, 1, 2, 1, end-timedelta(minutes=i), "TEST", 789, 2.)
+            for i in range(61, 0, -1)]
+    bars[0] = replace(bars[0], wap=1., volume=1000)
+    bars[1] = replace(bars[1], wap=3., volume=59)
+    chart = build_watch_chart(row, bars, as_of=end)
+    assert len(chart.candles) == 50 and chart.indicators.vwap == 2.5
+    assert chart.indicator_provenance["vwap"] == "IBKR_TRADES_1M_WAP_" + session
+    assert build_watch_chart(row, bars[2:], as_of=end).indicators.vwap is None
+    assert build_watch_chart(dict(row, con_id=790), bars, as_of=end).indicators.vwap is None
+    bars[1] = replace(bars[1], wap=5.)
+    assert build_watch_chart(row, bars, as_of=end).indicators.vwap is None

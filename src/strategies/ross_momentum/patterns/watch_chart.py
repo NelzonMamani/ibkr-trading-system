@@ -1,7 +1,7 @@
 """Completed intraday charts for observational watchlist replay only."""
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from math import isfinite
+from math import fsum, isfinite
 
 from src.market_data.session_pct_change import resolve_market_session_label
 from src.strategies.common.candles.candle_types import Candle
@@ -11,6 +11,22 @@ from .pattern_trace import _ema
 
 def _positive(value):
     return type(value) in (float, int) and 0 < value < 2**63 and isfinite(value)
+
+
+def _session_vwap(row, completed, end, label):
+    from src.scanner.ross_watch_history import WatchMinute, session_window
+
+    session, count = session_window(end)
+    if (not count or len(completed) < count or type(row.get("con_id")) is not int
+            or row["con_id"] <= 0 or _session_context_for(label) != _session_context_for(session)):
+        return None, {}
+    window = completed[-count:]
+    if any(type(bar) is not WatchMinute or bar.symbol != row["symbol"] or bar.con_id != row["con_id"]
+           or not _positive(bar.wap) or not bar.low <= bar.wap <= bar.high for bar in window):
+        return None, {}
+    # All bars are contiguous by construction. A rolling chart cannot replace the session.
+    value = fsum(bar.wap * bar.volume for bar in window) / fsum(bar.volume for bar in window)
+    return value, {"vwap": f"IBKR_TRADES_1M_WAP_{session}"}
 
 
 def build_watch_chart(row, bars, *, as_of) -> PatternInputs | None:
@@ -43,11 +59,12 @@ def build_watch_chart(row, bars, *, as_of) -> PatternInputs | None:
         completed.append(bar)
     if len(completed) < 20 or completed[-1].timestamp != end - timedelta(minutes=1):
         return None
+    session = row.get("session") or resolve_market_session_label(clock)
+    vwap, provenance = _session_vwap(row, completed, end, session)
     completed = completed[-50:]
     closes = [bar.close for bar in completed]
     bid, ask = row.get("bid"), row.get("ask")
     spread = ask - bid if _positive(bid) and _positive(ask) and ask >= bid else None
-    session = row.get("session") or resolve_market_session_label(clock)
     flags = row.get("data_quality_flags") or []
     if not isinstance(flags, (list, tuple, set)):
         return None
@@ -61,7 +78,8 @@ def build_watch_chart(row, bars, *, as_of) -> PatternInputs | None:
         ),
         indicators=IndicatorSet(ema9=_ema(closes, 9), ema20=_ema(closes, 20),
                                 ema50=_ema(closes, 50) if len(closes) >= 50 else None,
-                                vwap=row.get("vwap") if _positive(row.get("vwap")) else None),
+                                vwap=vwap),
+        indicator_provenance=provenance,
         liquidity_context=LiquidityContext(spread=spread),
         timeframe_provenance={"1m": "READ_ONLY_WATCH_COMPLETED"},
     )

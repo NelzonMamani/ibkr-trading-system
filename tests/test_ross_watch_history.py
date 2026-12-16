@@ -40,12 +40,12 @@ def scope():
     def send(target, **kw):
         calls.append((target, kw, bounded_timeout(10)))
         bars = tuple(SimpleNamespace(date=str(int(NOW.timestamp())-39-n*60),
-                     open=1., high=2., low=.99, close=1.5, volume=400) for n in range(60, 0, -1))
+                     open=1., high=2., low=.99, close=1.5, volume=400, wap=1.22) for n in range(60, 0, -1))
         spec = historical_request_spec(end_date_time="20261216-15:21:00", duration_str="3600 S",
             bar_size_setting="1 min", what_to_show="TRADES", use_rth=0, format_date=2,
             keep_up_to_date=False, chart_options=[])
         return HistoricalDataResult(**{**dict(status="COMPLETE_BARS", bars=bars, end_received=True,
-            request_id=5, source_bar_count=60, raw_source_bars=historical_bar_facts(bars),
+            request_id=5, source_bar_count=60, raw_source_waps=(1.22,)*60, raw_source_bars=historical_bar_facts(bars),
             contract_identity=identity, dispatched_contract_identity=identity, request_spec=spec), **overrides})
 
     native.reqHistoricalData = send
@@ -191,3 +191,26 @@ def test_native_response_to_ross_archive_summary(scope, monkeypatch, tmp_path, c
     assert report["watch_only_replay_status"] == {"EVALUATED": 1}
     assert report["watch_only_technical_review_occurrences"] == 0
     assert report["missing"] == {"rvol": 1, "catalyst": 1}
+
+
+@pytest.mark.parametrize("detached,expected", [
+    ((1.22,)*60, 1.22), (None, None), ((1.22,)*59, None),
+    ((1.22,)*59+(1.21,), None), ((1.22,)*59+(True,), None),
+])
+def test_native_wap_must_match_detached_values(scope, detached, expected):
+    from src.strategies.ross_momentum.patterns.watch_chart import build_watch_chart
+    acquire, _, _, overrides = scope
+    overrides["raw_source_waps"] = detached
+    bars, status = acquire()
+    assert status == "COMPLETE_BARS"
+    chart = build_watch_chart(dict(ROW, session="MORNING"), bars["TEST"], as_of=NOW)
+    assert chart.indicators.vwap == expected
+    assert chart.indicator_provenance == ({"vwap": "IBKR_TRADES_1M_WAP_RTH"} if expected else {})
+
+
+def test_late_session_expands_one_request_only(scope):
+    acquire, calls, _, _ = scope
+    # The fixture returns a mismatched original request. Never accept it.
+    assert not acquire(as_of=NOW+timedelta(hours=2))[0]
+    assert len(calls) == 1
+    assert calls[0][1]["durationStr"] == "10260 S"

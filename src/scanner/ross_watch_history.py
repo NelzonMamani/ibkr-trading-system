@@ -1,4 +1,6 @@
 """One optional, bounded READ_ONLY chart request using existing scanner ownership."""
+from dataclasses import dataclass
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 from threading import Lock
@@ -11,6 +13,42 @@ from src.core.acquisition import (
     contract_key, cycle_cache,
 )
 from src.market_data.candidate_identity import CandidateIdentity
+
+from src.market_data.session_pct_change import resolve_market_session_context, _session_elapsed_and_full_seconds
+from src.strategies.common.candles.candle_types import Candle
+
+
+@dataclass(frozen=True)
+class WatchMinute(Candle):
+    symbol: str = ""
+    con_id: int = 0
+    wap: float | None = None
+
+
+def session_window(end):
+    session = resolve_market_session_context(end).coarse
+    if session not in ("PRE", "RTH", "AH"):
+        return None, 0
+    elapsed, _ = _session_elapsed_and_full_seconds(session, end)
+    return session, elapsed // 60
+
+
+def _with_waps(history, normalized, identity):
+    """Use only the detached native receipt. Absent WAP leaves the chart usable."""
+    waps = history.raw_source_waps
+    if not isinstance(waps, tuple) or len(waps) != len(normalized):
+        return normalized.bars
+    result = []
+    for value, raw, bar in zip(waps, history, normalized):
+        current = getattr(raw, "wap", None)
+        if (type(value) not in (int, float, Decimal) or type(current) is not type(value)
+                or (type(value) is Decimal and not value.is_finite())
+                or value != current or not 0 < value < 2**63 or not bar.low <= float(value) <= bar.high):
+            result.append(bar)
+            continue
+        result.append(WatchMinute(**vars(bar), symbol=identity.symbol, con_id=identity.con_id, wap=float(value)))
+    return tuple(result)
+
 
 # Keep optional work subordinate to the scanner. The native history owner also
 # enforces durable broker pacing across all consumers and cancels on timeout.
@@ -111,8 +149,12 @@ def _acquire(watch, focus, client, as_of):
         return {}, "NO_QUALIFIED_WATCH"
     identity = CandidateIdentity.from_contract(contract)
     end = as_of.astimezone(timezone.utc).replace(second=0, microsecond=0)
+    _, elapsed = session_window(end)
+    # Cover all elapsed session minutes without changing dispatch count or timeout.
+    minutes = max(60, elapsed)
+    duration = f"{minutes * 60} S"
     wire_end = end.strftime("%Y%m%d-%H:%M:%S")
-    spec = historical_request_spec(end_date_time=wire_end, duration_str="3600 S",
+    spec = historical_request_spec(end_date_time=wire_end, duration_str=duration,
         bar_size_setting="1 min", what_to_show="TRADES", use_rth=0, format_date=2,
         keep_up_to_date=False, chart_options=[])
     with _lock:
@@ -122,7 +164,7 @@ def _acquire(watch, focus, client, as_of):
             return {}, "COOLDOWN"
         _next_attempt[native] = (now + 60, identity.symbol)
     history = client._history_request(contract, expected_client=native, expected_connection_epoch=epoch,
-        endDateTime=wire_end, durationStr="3600 S", barSizeSetting="1 min", whatToShow="TRADES",
+        endDateTime=wire_end, durationStr=duration, barSizeSetting="1 min", whatToShow="TRADES",
         useRTH=False, formatDate=2)
     checkpoint()
     if not valid() or CandidateIdentity.from_contract(contract) != identity:
@@ -134,11 +176,11 @@ def _acquire(watch, focus, client, as_of):
             or history.dispatched_contract_identity != identity or history.request_spec != spec
             or type(history.request_id) is not int or history.request_id <= 0
             or native._request_id_conflicted(history.request_id)
-            or not 0 < len(history) <= 60 or history.source_bar_count != len(history)
+            or not 0 < len(history) <= minutes or history.source_bar_count != len(history)
             or history.raw_source_bars is None or history.partial_count or history.error_code is not None):
         return {}, "INVALID_HISTORY"
-    normalized = _normalize_intraday_history(history, contract=contract, requested_bars=60, retain_all=True)
+    normalized = _normalize_intraday_history(history, contract=contract, requested_bars=minutes, retain_all=True)
     if normalized.normalization_rejected_count or any(
-            not end - timedelta(hours=1) <= bar.timestamp < end for bar in normalized.bars):
+            not end - timedelta(minutes=minutes) <= bar.timestamp < end for bar in normalized.bars):
         return {}, "INVALID_BARS"
-    return {identity.symbol: normalized.bars}, "COMPLETE_BARS"
+    return {identity.symbol: _with_waps(history, normalized, identity)}, "COMPLETE_BARS"

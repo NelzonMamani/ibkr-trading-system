@@ -450,7 +450,23 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
     risk = price - b.low
     room = bool(resistance and cost is not None and cost >= 0 and risk > 0
                 and resistance - price - cost >= 2 * (risk + cost))
+    # Use completed session evidence only inside this diagnostic. Never write
+    # a derived value back to the scanner's authoritative quote or watchlist.
+    vwap_source = "QUOTE" if (number(row.get("vwap")) or 0) > 0 else "MISSING"
+    if inputs.timeframe_provenance.get("1m") == "READ_ONLY_WATCH_COMPLETED":
+        from src.scanner.ross_watch_history import WatchMinute, session_window
+        session, elapsed = session_window(as_of.replace(second=0, microsecond=0))
+        source = inputs.indicator_provenance.get("vwap")
+        if (elapsed and source == f"IBKR_TRADES_1M_WAP_{session}"
+                and type(row.get("con_id")) is int and row["con_id"] > 0
+                and finite(indicators.vwap) and indicators.vwap > 0
+                and all(type(bar) is WatchMinute and bar.symbol == symbol
+                        and bar.con_id == row["con_id"]
+                        for bar in inputs.timeframe_candles["1m"][-elapsed:])):
+            row = dict(row, vwap=indicators.vwap)
+            vwap_source = source
     result = compare(row, news, dict(
+        vwap=number(row.get("vwap")), vwap_source=vwap_source,
         prior_event=event, continuation=continuation, higher_lows=a.low < b.low < last.low,
         breakout=last.close > max(a.high, b.high),
         volume_expansion=last.volume > max(a.volume, b.volume) and last.close > last.open,
@@ -489,7 +505,42 @@ def _watch_result(row, news, inputs_by_symbol, as_of, costs, priors, cycle):
         status = "EVALUATED"
     result.update(replay_status=status, watched=True, focused=False, cycle=cycle,
                   event_reasons=event_reasons(evidence))
+    if status == "EVALUATED" and inputs.timeframe_provenance.get("1m") == "READ_ONLY_WATCH_COMPLETED":
+        try:
+            _review_measured_watch(result, row, evidence, inputs, as_of, costs, priors)
+        except Exception as exc:
+            # Optional measurement must not remove the original selection evidence.
+            result["pattern_review"] = dict(status="ERROR", error=type(exc).__name__,
+                                            execution_allowed=False)
     return result
+
+
+def _review_measured_watch(result, row, evidence, inputs, as_of, costs, priors):
+    from src.execution.commission_model import one_share_cost_scenarios
+    from src.strategies.ross_momentum.patterns.watch_patterns import review_watch_patterns
+
+    symbol = result["symbol"]
+    selection = result
+    basis = "SUPPLIED"
+    if costs is None:
+        scenarios = one_share_cost_scenarios(bid=row.get("bid"), ask=row.get("ask"))
+        result["cost_scenarios"] = scenarios
+        basis = "NO_COST_EVIDENCE"
+        if set(scenarios) == {"FIXED", "TIERED_FIRST"}:
+            # Room after costs decreases monotonically. Require the higher
+            # modeled cost to pass and retain the original unpriced verdict.
+            worst = max(v["round_trip_cost"] for v in scenarios.values())
+            measured = replay(row, evidence, inputs, as_of=as_of, prior=(priors or {}).get(symbol),
+                              round_trip_cost=worst)
+            selection = dict(result, **measured)
+            basis = "OFFLINE_MODEL"
+            result["modeled_review"] = dict(
+                round_trip_cost=worst, room_after_costs=measured["chart"]["room_after_costs"],
+                technical_review=measured["technical_review"], shadow_focus=measured["shadow_focus"])
+    elif not result["chart"]["costs_available"]:
+        basis = "NO_COST_EVIDENCE"
+    report = review_watch_patterns(selection, inputs)
+    result["pattern_review"] = dict(report, cost_basis=basis)
 
 
 def replay_watchlist(watch, focus, news, inputs_by_symbol, *, as_of, costs=None, priors=None, cycle=None):
