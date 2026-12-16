@@ -124,6 +124,9 @@ def assess(row, news):
         if (isinstance(reason, str) and reason.startswith("ROSS_VOLUME_")
                 and len(reason) <= 80 and reason.replace("_", "").isalnum() and reason.isupper()):
             pillars["rvol"]["unit_unverified_reason"] = reason
+    # Unit or freshness failures must not hide a second, tiny denominator.
+    if expected is not None and expected < MIN_EXPECTED:
+        pillars["rvol"]["baseline_review"] = True
     if issue == "ROSS_VOLUME_STALE_OR_UNTIMED":
         pillars["rvol"].update(status="STALE", reason="STALE_VOLUME")
     # Match the scanner's quote-time precedence, including retained rejection flags.

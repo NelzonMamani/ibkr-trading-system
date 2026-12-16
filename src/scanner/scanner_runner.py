@@ -3274,6 +3274,15 @@ def _empty_news_context_from_summary(
         news_status = "budget_exhausted"
         news_available = False
         notes = "News retrieval budget exhausted before full source coverage"
+    elif summary is not None and summary.diagnostics.get("objective_news_status") in (
+        "partial_coverage_no_match_observed", "coverage_unknown",
+    ):
+        # An explicit incomplete-coverage fact is more precise than generic
+        # unresolved-symbol unavailability, but never masks hard provider or
+        # budget failures handled above.
+        news_status = summary.diagnostics["objective_news_status"]
+        news_available = False
+        notes = news_status
     elif retrieval_unavailable:
         news_status = "provider_unavailable"
         news_available = False

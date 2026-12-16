@@ -2365,6 +2365,12 @@ def acquire_benchmark_volume_companion(client, contract, quote, assessed, snapsh
                                 or not assessed <= started_at <= received_at <= copied_at):
                             raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED")
                         evidence = client.snapshot_volume_evidence(ticker, retain_for_calibration=False)
+                        # Preserve the strict benchmark schema. Only the redundant
+                        # Ross diagnostic for this non-calibrating read may be omitted.
+                        if (type(evidence) is dict and evidence.get("unit_unverified_reason")
+                                == "ROSS_VOLUME_CALIBRATION_NOT_ATTEMPTED"):
+                            evidence = evidence.copy()
+                            del evidence["unit_unverified_reason"]
                         completion = "live_tick8_observed"
                         break
                     failure = "BENCHMARK_VOLUME_COMPANION_VALUE_UNUSABLE"

@@ -357,3 +357,14 @@ def test_bound_minute_and_ten_second_receipts_reach_summary_without_focus(scope,
     summary = summarize(lines, include_symbols=True)
     assert summary["errors"] == 0
     assert summary["watch_only_evidence_by_symbol"]["TEST"]["trigger_reviews_by_cost_basis"]["OFFLINE_MODEL"]["CONFIRMED"] >= 1
+
+
+@pytest.mark.parametrize("waps", [None, (), (0.,) * 60, (1.23,) * 60])
+def test_missing_or_untrusted_wap_preserves_minute_identity(scope, waps):
+    from src.scanner.ross_watch_history import WatchMinute
+    acquire, _, _, overrides = scope
+    overrides["raw_source_waps"] = waps
+    result, status = acquire()
+    assert status == "COMPLETE_BARS"
+    assert all(type(bar) is WatchMinute and bar.symbol == "TEST" and bar.con_id == 789
+               and bar.wap is None for bar in result["TEST"])

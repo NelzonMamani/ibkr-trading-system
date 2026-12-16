@@ -310,6 +310,7 @@ def test_missing_snapshot_volume_uses_distinct_owned_witness_and_replays_both_as
         assert witness["local_cancel_and_retirement_verified"] is True
         assert witness["request_mode"] == "STREAMING"
         native_volume = witness["native_volume"]
+        assert "unit_unverified_reason" not in native_volume
         assert native_volume["request_id"] == stream_req and stream_req != snapshot_req
         assert native_volume["con_id"] == con_id and native_volume["connection_epoch"] == 23
         assert native_volume["symbol"] == symbol and native_volume["client_id"] == 71

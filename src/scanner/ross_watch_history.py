@@ -45,7 +45,7 @@ def _with_waps(history, normalized, identity):
     """Use only the detached native receipt. Absent WAP leaves the chart usable."""
     waps = history.raw_source_waps
     if not isinstance(waps, tuple) or len(waps) != len(normalized):
-        return normalized.bars
+        waps = (None,) * len(normalized)
     result = []
     for value, raw, bar in zip(waps, history, normalized):
         current = getattr(raw, "wap", None)
@@ -53,7 +53,7 @@ def _with_waps(history, normalized, identity):
                 or (type(value) is Decimal and not value.is_finite())
                 or (type(current) is Decimal and not current.is_finite())
                 or value != current or not 0 < value < 2**63 or not bar.low <= float(value) <= bar.high):
-            result.append(bar)
+            result.append(WatchMinute(**vars(bar), symbol=identity.symbol, con_id=identity.con_id))
             continue
         result.append(WatchMinute(**vars(bar), symbol=identity.symbol, con_id=identity.con_id, wap=float(value)))
     return tuple(result)

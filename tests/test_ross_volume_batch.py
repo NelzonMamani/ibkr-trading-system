@@ -138,3 +138,19 @@ def test_private_batch_command_does_not_invoke_transport(tmp_path, monkeypatch, 
     assert str(tmp_path) not in line
     assert set(calibration.read_only_batch(root, line.split()[-1])) == {101, 102}
     assert cli.main() == 2  # existing outputs never overwritten
+
+
+def test_batch_size_limit_matches_read_only_loader(tmp_path):
+    from src.ibkr.volume_calibration import batch_digest, read_only_batch
+
+    inputs = [pair(tmp_path, cid) for cid in range(101, 152)]
+    directory = tmp_path / "output"
+    with pytest.raises(RuntimeError, match="BATCH_TOO_LARGE"):
+        prepare_volume_calibration_batch(inputs, directory, now=NOW)
+    assert not directory.exists()
+
+    result = prepare_volume_calibration_batch(inputs[:50], directory, now=NOW)
+    assert read_only_batch(directory, batch_digest(result), now=NOW) == result
+    paths = list(directory.iterdir())
+    with pytest.raises(RuntimeError, match="BATCH_TOO_LARGE"):
+        load_volume_calibration_batch(paths + [tmp_path / "missing"], now=NOW)

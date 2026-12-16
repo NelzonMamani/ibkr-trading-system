@@ -16,6 +16,7 @@ from src.domain.volume_evidence import _valid_raw_volume, native_stock_volume_re
 SCHEMA = "ROSS_IBKR_EXACT_CONTRACT_VOLUME_V2"
 HISTORICAL_BASIS = "IBKR_RTH_TRADES_DAILY"
 _MAX_BYTES = 32768
+_MAX_BATCH_SIZE = 50
 _NY = ZoneInfo("America/New_York")
 
 
@@ -136,6 +137,7 @@ def load_paper_volume_calibration(path, *, now=None):
 
 def _batch_clock(items, now):
     _require(isinstance(items, (list, tuple)) and items, "BATCH_EMPTY_OR_INVALID")
+    _require(len(items) <= _MAX_BATCH_SIZE, "BATCH_TOO_LARGE")
     if now is None:
         now = datetime.now(timezone.utc)
     _require(isinstance(now, datetime) and now.utcoffset() is not None, "BATCH_CLOCK")
@@ -203,8 +205,8 @@ def read_only_batch(directory, digest, *, now=None):
     """Bounded local validation for the optional READ_ONLY scanner."""
     from itertools import islice
     root = Path(directory)
-    paths = list(islice(root.iterdir(), 51))
-    _require(0 < len(paths) <= 50 and all(
+    paths = list(islice(root.iterdir(), _MAX_BATCH_SIZE + 1))
+    _require(0 < len(paths) <= _MAX_BATCH_SIZE and all(
         re.fullmatch(r"[1-9][0-9]*\.json", p.name) and not p.is_symlink() for p in paths),
         "BATCH_CONTENTS")
     receipts = load_volume_calibration_batch(paths, now=now)
