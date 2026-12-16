@@ -51,3 +51,33 @@ def test_gross_only_close_matches_factory_net_at_subcent_fees(gross_key, fee):
     assert row.net_pnl == outcome.net_realised_pnl == 0.
     assert row.total_commissions == fee
     assert (row.wins, row.losses, row.flats) == (0, 0, 1)
+
+def test_consistent_explicit_close_remains_shared_across_strategies():
+    tracker = StrategyPerformanceTracker()
+    tracker.record_trade_close({
+        "strategy_name": "statistical_intraday_momentum",
+        "gross_realised_pnl": 1.0,
+        "net_realised_pnl": .97,
+        "commission": .03,
+    })
+    row, = tracker.snapshot()
+    assert row.strategy_name == "statistical_intraday_momentum"
+    assert row.gross_pnl == pytest.approx(1.0)
+    assert row.net_pnl == pytest.approx(.97)
+    assert row.total_commissions == pytest.approx(.03)
+    assert (row.wins, row.losses, row.flats) == (1, 0, 0)
+
+
+@pytest.mark.parametrize("gross,net,commission", [
+    (100., 1., 1.),
+    (1., .98, .03),
+])
+def test_contradictory_explicit_close_is_rejected(gross, net, commission):
+    tracker = StrategyPerformanceTracker()
+    tracker.record_trade_close({
+        "strategy_name": "ross_momentum",
+        "gross_realised_pnl": gross,
+        "net_realised_pnl": net,
+        "commission": commission,
+    })
+    assert tracker.snapshot() == []

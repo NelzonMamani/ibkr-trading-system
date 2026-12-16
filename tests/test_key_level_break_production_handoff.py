@@ -56,10 +56,23 @@ def test_real_contract_reaches_registered_evaluator(monkeypatch):
         seen.append((payload, inputs))
         return original(payload, inputs)
     monkeypatch.setitem(TRIGGER_EVALUATOR_REGISTRY, "KEY_LEVEL_BREAK", observed)
-    trigger = TriggerEngine().evaluate_triggers(
-        symbol="KLB", candles=_base_inputs().candles, setups=setups, levels={}, structure={})[0]
-    assert len(seen) == 1 and seen[0][0] is setup
-    assert seen[0][1]["candles"] == _base_inputs().candles
+    from datetime import datetime, timedelta, timezone
+    clock = datetime(2026, 12, 16, 15, 0, tzinfo=timezone.utc)
+    candles = [replace(bar, timestamp=clock - timedelta(minutes=2-i))
+               for i, bar in enumerate(_base_inputs().candles)]
+    engine = TriggerEngine()
+    missing = engine.evaluate_triggers(
+        symbol="KLB", candles=candles, setups=setups, levels={}, structure={})[0]
+    assert not seen and not missing["trigger_ready_now"]
+    setup["execution_stream"] = {
+        "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT",
+        "observed_at_utc": clock.isoformat(),
+    }
+    trigger = engine.evaluate_triggers(
+        symbol="KLB", candles=candles, setups=setups, levels={}, structure={})[0]
+    assert len(seen) == 1 and seen[0][0] == setup and seen[0][0] is not setup
+    assert seen[0][0]["execution_stream"] is not setup["execution_stream"]
+    assert seen[0][1]["candles"] == candles
     assert trigger["trigger_reason"] == "key_level_break_confirmed"
     assert trigger["trigger_ready_now"]
     assert trigger["canonical_result_index"] == 0

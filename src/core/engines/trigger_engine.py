@@ -1,15 +1,31 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from src.setup_engine.setup_families.ross_families import GapGoPattern
 from math import isfinite
 from datetime import datetime
 
-from src.strategies.ross_momentum.patterns.setup_fidelity import claims_gap_go
 from src.setup_engine.registry import CANONICAL_SETUP_REGISTRY, SetupImplementationStatus
-from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
+from src.strategies.common.watchlist_measurement import finite_measurement
+from src.strategies.ross_momentum.patterns.setup_fidelity import claims_gap_go
+from src.strategies.common.triggers.execution_cross import (
+    execution_cross_candle_rejection, execution_occurrence_context,
+)
 from src.strategies.common.triggers.trigger_registry import resolve_trigger_evaluator
+
+
+def _retains_evidence(original, returned):
+    """Allow additional execution measurements without replacing source facts."""
+    if type(original) is not type(returned):
+        return False
+    if isinstance(original, dict):
+        return all(k in returned and _retains_evidence(v, returned[k]) for k, v in original.items())
+    if isinstance(original, (tuple, list)):
+        return len(original) == len(returned) and all(
+            _retains_evidence(a, b) for a, b in zip(original, returned))
+    return original == returned
 
 
 class TriggerEngine:
@@ -50,7 +66,7 @@ class TriggerEngine:
 
         outputs: list[dict] = []
         for setup in setups:
-            if not bool(setup.get("setup_detected", True)):
+            if setup.get("setup_detected", True) is not True:
                 continue
             setup_family = str(setup.get("setup_family_id") or "").upper()
             normalized_setup_family = self._FAMILY_ALIASES.get(setup_family, setup_family)
@@ -89,6 +105,8 @@ class TriggerEngine:
                 last_low=last_low,
             )
             if invalid_gap:
+                # Preserve the existing GAP_GO fail-closed path verbatim. Its
+                # damaged bridge flags cannot replace the bounded reason.
                 setup = {**setup, "quality_flags": []}
                 trigger_ready_now, trigger_reason = False, "gap_go_invalid_occurrence"
                 quality_flags, resolved_trigger = ["BLOCKED"], None
@@ -127,14 +145,34 @@ class TriggerEngine:
                 execution_refinement_mode = str(
                     resolved_trigger.get("execution_refinement_mode") or execution_refinement_mode
                 )
+            # State, signal and quality must describe the same occurrence.
+            # A native veto can survive a closing-price recovery (e.g. the
+            # reclaim low broke intrabar). Never turn that into an armed setup.
+            supplied = None if invalid_gap else setup.get("quality_flags")
+            if supplied is not None:
+                if isinstance(supplied, (tuple, list, set, frozenset)) and all(
+                    isinstance(flag, str) for flag in supplied
+                ):
+                    quality_flags.extend(supplied)
+                else:
+                    quality_flags.extend(["BLOCKED", "INVALID_SETUP_QUALITY_FLAGS"])
+            flags = {flag.strip().upper() for flag in quality_flags}
+            if "BLOCKED" in flags:
+                trigger_state = "BLOCKED"
+            elif "INVALIDATED" in flags or "NEAR_INVALIDATION" in flags:
+                trigger_state = "INVALIDATED"
+            else:
+                trigger_state = "FIRED" if trigger_ready_now else "ARMED"
+            if trigger_state in {"BLOCKED", "INVALIDATED"}:
+                if trigger_ready_now:
+                    trigger_reason = "setup_" + trigger_state.lower()
+                trigger_ready_now = False
+                quality_flags = [f for f in quality_flags if f.strip().upper() not in {"FIRED", "ARMED"}]
             if setup_family == "GAP_GO":
                 print(
                     "[TRIGGER][GAP_GO] "
                     f"symbol={symbol} trigger={trigger_type} fired={bool(trigger_ready_now)}"
                 )
-            trigger_state = "FIRED" if trigger_ready_now else "ARMED"
-            if "BLOCKED" in set(str(flag).upper() for flag in quality_flags):
-                trigger_state = "BLOCKED"
             output = {
                 "symbol": str(symbol),
                 "setup_family_id": setup.get("setup_family_id"),
@@ -149,7 +187,7 @@ class TriggerEngine:
                 "stop_price_reference": self._safe_float(setup.get("stop_level")),
                 "execution_refinement_mode": execution_refinement_mode,
                 "stop_anchor_type": str(setup.get("invalidation_anchor") or "STRUCTURE"),
-                "trigger_quality_flags": sorted(set(quality_flags + [*setup.get("quality_flags", [])])),
+                "trigger_quality_flags": sorted(set(quality_flags)),
             }
             if type(setup.get("canonical_result_index")) is int:
                 output["canonical_result_index"] = setup["canonical_result_index"]
@@ -173,9 +211,10 @@ class TriggerEngine:
 
     @staticmethod
     def _safe_float(value: Any) -> float | None:
+        # Leave supplied NaN/Inf visible to family-specific candle rejection.
         try:
             return None if value is None else float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     def _resolve_level_for_setup(self, *, setup_family: str | None, levels: dict) -> float | None:
@@ -265,7 +304,17 @@ class TriggerEngine:
             and "execution_stream" in setup
         )
         stream = setup.get("execution_stream")
-        if isinstance(stream, dict) and stream.get("stream_provenance") not in {"PRESENT", "COMPUTED"}:
+        canonical_authority_present = (
+            "canonical_result_index" in setup
+            or setup.get("ross_occurrence_authority") is True
+        )
+        if canonical_authority_present:
+            valid_occurrence, rejection = execution_occurrence_context(setup)
+            if not valid_occurrence or rejection:
+                if rejection == "INVALID_EXECUTION_CONTEXT" and setup.get("setup_family_id") == "GAP_GO":
+                    return False, "gap_go_invalid_execution_stream", ["BLOCKED"], None
+                return False, (rejection or "INVALID_EXECUTION_CONTEXT").lower(), ["BLOCKED"], None
+        if isinstance(stream, dict) and stream.get("stream_provenance") not in ("PRESENT", "COMPUTED"):
             reason = "execution_stream_" + str(stream.get("stream_provenance") or "MISSING").lower()
             return False, reason, ["BLOCKED", "EXECUTION_STREAM_UNAVAILABLE"], {"execution_stream": stream}
         if last_close is None and not execution_stream_pullback:
@@ -340,17 +389,33 @@ class TriggerEngine:
                 levels={} if canonical else levels,
             )
         else:
+            # An indexed detector result must never reach the legacy breakout
+            # path after losing its source, stream or registered family.
             registry_trigger = self._evaluate_registered_trigger(
                 setup=setup,
                 levels=levels,
                 candles=candles,
             )
+            if registry_trigger is None and "canonical_result_index" in setup:
+                return False, "indexed_trigger_mapping_missing", ["BLOCKED"], None
             if registry_trigger is not None:
-                ready = bool(registry_trigger.get("trigger_ready_now"))
+                ready = registry_trigger.get("trigger_ready_now") is True
+                state = registry_trigger.get("trigger_state")
+                emitted_supplied = "trigger_event_emitted" in registry_trigger
+                emitted = registry_trigger.get("trigger_event_emitted")
+                if ((ready and (state != "FIRED"
+                                or (emitted_supplied and emitted is not True)))
+                        or (not ready and (state == "FIRED" or emitted is True))):
+                    return False, "registered_trigger_state_conflict", ["BLOCKED"], registry_trigger
                 reason = str(registry_trigger.get("trigger_reason") or "registered_trigger_not_ready")
                 trigger_type = str(registry_trigger.get("trigger_type") or trigger_type)
                 flags.append(str(registry_trigger.get("trigger_state") or ("FIRED" if ready else "ARMED")))
-                flags.extend([str(flag) for flag in (registry_trigger.get("trigger_quality_flags") or [])])
+                for key in ("trigger_quality_flags", "quality_flags"):
+                    supplied = registry_trigger.get(key, ())
+                    if not isinstance(supplied, (list, tuple, set, frozenset)) or not all(
+                            isinstance(flag, str) for flag in supplied):
+                        return False, "invalid_registered_trigger_flags", ["BLOCKED"], None
+                    flags.extend(supplied)
                 trigger_price_reference = self._safe_float(
                     registry_trigger.get("trigger_price_reference")
                 ) or trigger_price_reference
@@ -425,13 +490,61 @@ class TriggerEngine:
                     "trigger_quality_flags": ["BLOCKED", "SETUP_TRIGGER_MAPPING_MISSING"],
                 }
             return None
+        # Reject malformed explicit prices before any family can substitute
+        # a fallback, treat a boolean as a price or overflow and lose its peers.
+        for field in ("trigger_level", "stop_level", "invalidation_level"):
+            if setup.get(field) is not None:
+                measured = finite_measurement(setup[field])
+                if measured is None or measured <= 0:
+                    return {"trigger_state": "BLOCKED", "trigger_ready_now": False,
+                            "trigger_event_emitted": False,
+                            "trigger_reason": "invalid_" + field}
+        indexed = "canonical_result_index" in setup
         trigger_payload = evaluator(
-            setup,
+            deepcopy(setup) if indexed else setup,
             {
                 **(levels if isinstance(levels, dict) else {}),
                 "candles": list(candles or []),
             },
         )
+        if indexed and isinstance(trigger_payload, dict):
+            for field, expected in (
+                ("execution_stream", setup["execution_stream"]),
+                ("canonical_result_index", setup["canonical_result_index"]),
+                ("source", setup["source"]),
+                ("setup_family_id", setup.get("setup_family_id")),
+            ):
+                if field in trigger_payload and not _retains_evidence(expected, trigger_payload[field]):
+                    return {"trigger_state": "BLOCKED", "trigger_ready_now": False,
+                            "trigger_event_emitted": False,
+                            "trigger_reason": "registered_trigger_conflict_" + field}
+            ready = trigger_payload.get("trigger_ready_now") is True
+            state = trigger_payload.get("trigger_state")
+            emitted_supplied = "trigger_event_emitted" in trigger_payload
+            emitted = trigger_payload.get("trigger_event_emitted")
+            if ((ready and (state != "FIRED"
+                            or (emitted_supplied and emitted is not True)))
+                    or (not ready and (state == "FIRED" or emitted is True))):
+                return {"trigger_state": "BLOCKED", "trigger_ready_now": False,
+                        "trigger_event_emitted": False,
+                        "trigger_reason": "registered_trigger_state_conflict"}
+            # Evaluators normalize integral prices to floats. Never normalize
+            # booleans or accept a missing price in place of a supplied stop.
+            for name in ("trigger", "stop", "invalidation"):
+                level = name + "_level"
+                for field in (level, name + "_price_reference"):
+                    if field not in trigger_payload:
+                        continue
+                    returned_price = finite_measurement(trigger_payload[field])
+                    if returned_price is None or returned_price <= 0:
+                        return {"trigger_state": "BLOCKED", "trigger_ready_now": False,
+                                "trigger_event_emitted": False,
+                                "trigger_reason": "invalid_registered_" + field}
+                    expected_price = finite_measurement(setup.get(level))
+                    if expected_price is not None and returned_price != expected_price:
+                        return {"trigger_state": "BLOCKED", "trigger_ready_now": False,
+                                "trigger_event_emitted": False,
+                                "trigger_reason": "registered_trigger_conflict_" + field}
         if family == "BULL_FLAG" and not isinstance(trigger_payload, dict):
             print("[PIPELINE][ERROR] BULL_FLAG_WITHOUT_TRIGGER")
         return trigger_payload if isinstance(trigger_payload, dict) else None

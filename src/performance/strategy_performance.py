@@ -67,17 +67,21 @@ class StrategyPerformanceTracker:
         if any(isinstance(v, bool) for v in (net, gross, commission)):
             return
         try:
-            fee = float(commission)
+            fee = round(float(commission), 4)
             if net is None:
                 gross_value = round(float(gross), 2)
-                # Match TradeExitEngine and TradeOutcomeFactory before classifying.
                 net_value = round(gross_value - fee, 2)
             else:
                 net_value = round(float(net), 2)
-                gross_value = float(gross) if gross is not None else net_value + fee
+                gross_value = (round(float(gross), 2) if gross is not None
+                               else round(net_value + fee, 2))
         except (TypeError, ValueError, OverflowError):
             return
         if not all(isfinite(v) for v in (gross_value, net_value, fee)):
+            return
+        # When both values are authoritative, reject contradictory accounting
+        # instead of silently recording a bucket whose gross-fees != net.
+        if gross is not None and net is not None and round(gross_value - fee, 2) != net_value:
             return
         bucket = self._bucket_for(strategy_name)
         bucket["closed"] += 1

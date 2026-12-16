@@ -2335,7 +2335,7 @@ class RossMomentumStrategyV1(BaseStrategy):
         authority_statuses = {SetupImplementationStatus.TRADE_READY, SetupImplementationStatus.PROBATIONARY}
         candidates: list[dict] = []
         for result_index, result in enumerate(pattern_results or []):
-            if not bool(self._pattern_result_value(result, "detected")):
+            if self._pattern_result_value(result, "detected") is not True:
                 continue
             pattern_id = str(self._pattern_result_value(result, "pattern_id", "setup_id", "id") or "").upper()
             raw_family = self._pattern_result_value(result, "setup_family_id", "setup_family")
@@ -2360,16 +2360,17 @@ class RossMomentumStrategyV1(BaseStrategy):
                     continue
             metadata_raw = self._pattern_result_value(result, "setup_metadata")
             metadata = dict(metadata_raw) if isinstance(metadata_raw, dict) else {}
-            trigger_level = self._safe_float(
-                self._pattern_result_value(result, "trigger_level") or metadata.get("pullback_high")
-            )
-            stop_level = self._safe_float(
-                self._pattern_result_value(result, "stop_level") or metadata.get("pullback_low")
-            )
-            invalidation_level = self._safe_float(
-                self._pattern_result_value(result, "invalidation_level") or stop_level or metadata.get("pullback_low")
-            )
-            if trigger_level is None or stop_level is None or invalidation_level is None:
+            # Only absent fields may inherit structural metadata. Invalid
+            # explicit values must not borrow a different occurrence's price.
+            def contract_level(field, fallback):
+                raw = self._pattern_result_value(result, field)
+                return finite_measurement(fallback if raw is None else raw)
+
+            trigger_level = contract_level("trigger_level", metadata.get("pullback_high"))
+            stop_level = contract_level("stop_level", metadata.get("pullback_low"))
+            invalidation_level = contract_level("invalidation_level", stop_level)
+            if any(price is None or price <= 0 for price in (
+                    trigger_level, stop_level, invalidation_level)):
                 print(
                     "[ROSS][CANONICAL_PATTERN_TRIGGER][SKIP] "
                     f"symbol={symbol} setup_family={family} pattern_id={pattern_id} reason=missing_trigger_contract"
@@ -2409,6 +2410,7 @@ class RossMomentumStrategyV1(BaseStrategy):
                 "trigger_level": trigger_level,
                 "setup_detected": True,
                 "source": "canonical_pattern_result",
+                "ross_occurrence_authority": True,
                 "canonical_result_index": result_index,
                 "setup_metadata": metadata,
                 "execution_refinement_mode": str(self._pattern_result_value(result, "trigger_mode") or "NONE"),
@@ -2773,7 +2775,9 @@ class RossMomentumStrategyV1(BaseStrategy):
             )
             return None
 
-        if float(stop) >= float(entry):
+        entry = finite_measurement(entry)
+        stop = finite_measurement(stop)
+        if entry is None or stop is None or stop <= 0 or stop >= entry:
             if rejection_reasons is not None:
                 rejection_reasons.append("entry_stop_structure_invalid")
             print(
@@ -2782,7 +2786,20 @@ class RossMomentumStrategyV1(BaseStrategy):
             )
             return None
 
-        return float(entry), float(stop)
+        if selected_contract is not None and not getattr(selected_contract, "non_entry_signal", False):
+            # Same-family occurrences can share an invalidation point. Entry
+            # and protective stop must still come from the selected occurrence.
+            for field, reference in (("trigger_level", "trigger_price_reference"),
+                                     ("stop_level", "stop_price_reference")):
+                expected = finite_measurement(getattr(selected_contract, field, None))
+                if expected is None:
+                    continue
+                actual = finite_measurement(trigger_payload.get(reference))
+                if actual is None or actual <= 0 or actual != expected:
+                    if rejection_reasons is not None:
+                        rejection_reasons.append("selected_level_authority_mismatch")
+                    return None
+        return entry, stop
 
     def _is_inactive_pattern(self, pattern_id: str) -> bool:
         return pattern_id in self._pattern_registry.inactive_pattern_ids
@@ -2800,14 +2817,15 @@ class RossMomentumStrategyV1(BaseStrategy):
             "[ROSS][CONFIRMATION][START] "
             f"symbol={symbol} pattern={selected_pattern.pattern_id}"
         )
-        selected_trace = next((trace for trace in pattern_traces if trace.pattern_id == selected_pattern.pattern_id), None)
+        # The caller already bound this trace to the selected result index.
+        # A pattern ID may occur more than once in the same scan.
         blocking_reasons: list[str] = []
         warnings: list[str] = []
-        if selected_trace and selected_trace.rejection_reason:
-            if self._is_blocking_reason(selected_trace.rejection_reason):
-                blocking_reasons.append(selected_trace.rejection_reason)
+        if selected_pattern.rejection_reason:
+            if self._is_blocking_reason(selected_pattern.rejection_reason):
+                blocking_reasons.append(selected_pattern.rejection_reason)
             else:
-                warnings.append(selected_trace.rejection_reason)
+                warnings.append(selected_pattern.rejection_reason)
         for trace in pattern_traces:
             if trace.pattern_id == selected_pattern.pattern_id:
                 continue
