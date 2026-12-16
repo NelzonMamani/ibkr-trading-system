@@ -33,3 +33,23 @@ def test_shadow_rvol_uses_selected_daily_receipt(average, days, reason):
     pillar = assess(row, {})["rvol"]
     assert pillar["reason"] == reason
     assert pillar["status"] == ("PASS" if reason == "PASS" else "INVALID")
+
+
+@pytest.mark.parametrize("volume,average,expected,ratio", [
+    (73048632, 60, 12.0, 6087386.0),
+    (37138422, 133, 26.6, 1396181.28),
+    (286762, 1412, 282.4, 1015.45),
+])
+def test_late_phase_tiny_baseline_remains_visible_under_unit_failure(volume, average, expected, ratio):
+    # Reduced December 15 late-session examples. Raw counts have no unit authority.
+    phase = compute_phase_aware_rvol(session_label="RTH_LATE", session_volume=volume,
+                                     avg_volume_20d=average)
+    assert (phase.expected_phase_volume, phase.rvol_phase) == (expected, ratio)
+    row = dict(session="RTH_LATE", volume=volume, avg_volume_20d=average,
+               expected_phase_volume=expected, scanner_rvol=ratio,
+               data_quality_flags=["VOLUME_UNIT_UNVERIFIED"])
+    pillar = assess(row, {})["rvol"]
+    assert pillar["status"] == "INVALID"
+    assert pillar["reason"] == "UNVERIFIED_UNITS"
+    assert pillar["baseline_review"] is True
+    assert assess(dict(row, data_quality_flags=[]), {})["rvol"]["reason"] == "BASELINE_REVIEW"

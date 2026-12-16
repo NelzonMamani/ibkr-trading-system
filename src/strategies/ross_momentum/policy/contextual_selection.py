@@ -117,6 +117,9 @@ def assess(row, news):
                   ("rvol_phase" in row and number(row["rvol_phase"]) != phase.rvol_phase)):
                 issue = "PHASE_RVOL_MISMATCH"
     record("rvol", row.get("scanner_rvol"), lambda v: v >= STRICT_RVOL, issue, 0)
+    # Unit or freshness failures must not hide a second, tiny denominator.
+    if expected is not None and expected < MIN_EXPECTED:
+        pillars["rvol"]["baseline_review"] = True
     if issue == "ROSS_VOLUME_STALE_OR_UNTIMED":
         pillars["rvol"].update(status="STALE", reason="STALE_VOLUME")
     # Match the scanner's quote-time precedence, including retained rejection flags.

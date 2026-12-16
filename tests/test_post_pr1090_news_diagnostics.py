@@ -222,3 +222,24 @@ def test_successful_empty_retrieval_does_not_become_a_provider_failure(capsys):
                               news_available=context["news_available"], confirmed=False)
     assert decision.status.value == "ABSENT"
     assert decision.satisfied is False
+
+
+@pytest.mark.parametrize("coverage", ["partial_coverage_no_match_observed", "coverage_unknown"])
+@pytest.mark.parametrize("retrieval", ["partial", "cache_hit"])
+def test_empty_incomplete_coverage_cannot_establish_absence(coverage, retrieval):
+    from dataclasses import replace
+    from src.scanner.scanner_runner import _empty_news_context_from_summary
+    from src.strategies.ross_momentum.policy.catalyst_policy import assess_catalyst
+
+    provider = _Provider(RetrievalDiagnostics(
+        retrieval_status="available", provider_status="available", provider_available=True,
+    ))
+    result = _get(CanonicalNewsIntelligenceService(evidence_store=_Store(), retrieval_provider=provider))
+    summary = replace(result.summary_for_symbol("AEMD"), retrieval_status=retrieval,
+                      diagnostics={"objective_news_status": coverage})
+    context = _empty_news_context_from_summary("AEMD", summary, result)
+    decision = assess_catalyst(mode="READ_ONLY", news_enabled=True,
+                               news_available=context["news_available"], confirmed=False)
+    assert decision.status.value == "DATA_UNAVAILABLE"
+    assert context["news_diagnostic_status"] == coverage
+    assert context["acquisition_health"] == "degraded"

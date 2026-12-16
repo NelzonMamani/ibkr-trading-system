@@ -3272,6 +3272,13 @@ def _empty_news_context_from_summary(
         news_status = "provider_unavailable"
         news_available = False
         notes = provider_status
+    elif summary is not None and summary.diagnostics.get("objective_news_status") in (
+        "partial_coverage_no_match_observed", "coverage_unknown",
+    ):
+        # A cache hit or reachable provider cannot establish complete coverage.
+        news_status = summary.diagnostics["objective_news_status"]
+        news_available = False
+        notes = news_status
     else:
         news_status = "no_recent_news"
         news_available = True
