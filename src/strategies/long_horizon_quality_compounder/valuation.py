@@ -26,8 +26,15 @@ class ValuationReference:
     share_basis_verified: bool = False
 
 
+def _finite_number(value):
+    try:
+        return type(value) in (float, int) and isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _positive(value):
-    return type(value) in (float, int) and isfinite(value) and value > 0
+    return _finite_number(value) and value > 0
 
 
 def _aware(stamp):
@@ -48,22 +55,30 @@ def detect(method, years, price, context=None, *, con_id, as_of):
     for row in years[-3:]:
         cfo, capex = row.get("operating_cash_flow"), row.get("capex")
         income = row.get("net_income")
-        if (not _positive(cfo) or type(capex) not in (int, float)
-                or not isfinite(capex) or capex < 0 or not _positive(income)):
+        if (not _positive(cfo) or not _finite_number(capex)
+                or capex < 0 or not _positive(income)):
             return False
         if method == "OWNER_EARNINGS_YIELD":
             # Use only the issuer-disclosed annual sustaining expenditure on the
             # same filing as CFO. CFO already adjusts for noncash charges and
             # the period's changes in working capital.
             upkeep = row.get("reported_maintenance_capex")
-            if (type(upkeep) not in (int, float) or not isfinite(upkeep)
-                    or not 0 <= upkeep <= capex or upkeep >= cfo):
+            if not _finite_number(upkeep) or not 0 <= upkeep <= capex or upkeep >= cfo:
                 return False
-            owner_cash.append((cfo - upkeep) / shares)
-        elif cfo <= capex:
+            owner_cash_per_share = (cfo - upkeep) / shares
+            if not isfinite(owner_cash_per_share):
+                return False
+            owner_cash.append(owner_cash_per_share)
+            continue
+
+        if cfo <= capex:
             return False
-        free_cash.append((cfo - capex) / shares)
-        earnings.append(income / shares)
+        free_cash_per_share = (cfo - capex) / shares
+        earnings_per_share = income / shares
+        if not (isfinite(free_cash_per_share) and isfinite(earnings_per_share)):
+            return False
+        free_cash.append(free_cash_per_share)
+        earnings.append(earnings_per_share)
 
     if method == "OWNER_EARNINGS_YIELD":
         return median(owner_cash) >= .06 * price and owner_cash[-1] >= .05 * price
