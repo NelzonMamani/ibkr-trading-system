@@ -38,3 +38,31 @@ def test_buybacks_cannot_substitute_for_growing_aggregate_earnings():
     for i, r in enumerate(rows):
         r.update(net_income=8, diluted_shares=100-12*i)
     assert not detect('EPS_PER_SHARE_COMPOUNDING', rows)
+
+
+def test_revenue_growth_refuses_an_integer_outside_float_range():
+    rows = filings()
+    assert detect("DURABLE_REVENUE_GROWTH", rows)
+    rows[-1]["revenue"] = 10**400
+
+    assert not detect("DURABLE_REVENUE_GROWTH", rows)
+
+
+@pytest.mark.parametrize("method", [
+    "EPS_PER_SHARE_COMPOUNDING",
+    "FCF_PER_SHARE_COMPOUNDING",
+    "COVERED_DIVIDEND_GROWTH",
+])
+def test_growth_refuses_nonfinite_per_share_results(method):
+    rows = filings()
+    assert detect(method, rows)
+    rows[-1]["diluted_shares"] = 5e-324
+
+    assert not detect(method, rows)
+
+
+def test_fcf_growth_refuses_a_per_share_conversion_that_overflows():
+    rows = filings()
+    rows[0].update(operating_cash_flow=-(10**308), capex=10**308, diluted_shares=1)
+
+    assert not detect("FCF_PER_SHARE_COMPOUNDING", rows)
