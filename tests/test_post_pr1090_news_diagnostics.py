@@ -243,3 +243,41 @@ def test_empty_incomplete_coverage_cannot_establish_absence(coverage, retrieval)
     assert decision.status.value == "DATA_UNAVAILABLE"
     assert context["news_diagnostic_status"] == coverage
     assert context["acquisition_health"] == "degraded"
+
+def test_service_shaped_coverage_unknown_beats_generic_unavailable():
+    from dataclasses import replace
+    from src.scanner.scanner_runner import _empty_news_context_from_summary
+    from src.strategies.ross_momentum.policy.catalyst_policy import assess_catalyst
+
+    provider = _Provider(RetrievalDiagnostics(
+        retrieval_status="available", provider_status="available", provider_available=True,
+    ))
+    result = _get(CanonicalNewsIntelligenceService(evidence_store=_Store(), retrieval_provider=provider))
+    summary = replace(
+        result.summary_for_symbol("AEMD"),
+        retrieval_status="unknown",
+        provider_status="coverage_unknown",
+        provider_available=None,
+        diagnostics={"objective_news_status": "coverage_unknown"},
+    )
+    result = replace(
+        result,
+        summaries_by_symbol={"AEMD": summary},
+        diagnostics=replace(
+            result.diagnostics,
+            retrieval_status="unknown",
+            provider_status="coverage_unknown",
+            provider_available=None,
+            unresolved_symbols=("AEMD",),
+        ),
+    )
+    context = _empty_news_context_from_summary("AEMD", result.summary_for_symbol("AEMD"), result)
+    decision = assess_catalyst(
+        mode="READ_ONLY", news_enabled=True,
+        news_available=context["news_available"], confirmed=False,
+    )
+    assert decision.status.value == "DATA_UNAVAILABLE"
+    assert context["news_diagnostic_status"] == "coverage_unknown"
+    assert context["news_provider_status"] == "coverage_unknown"
+    assert context["acquisition_health"] == "degraded"
+
