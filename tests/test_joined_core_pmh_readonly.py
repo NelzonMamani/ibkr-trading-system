@@ -82,9 +82,9 @@ def pmh_joined(reassessment,monkeypatch,tmp_path,*,news_fault='none',peer=False,
     if market_fault.startswith('invalid_'):
         h.streams[fault_stream][-1]=replace(h.streams[fault_stream][-1],low=float('nan'))
     for row in h.rows.values():
-        row.update(premarket_high=10.3,last_price=10.53,bid=10.52,ask=10.54,
-                   spread_pct=100*.02/10.53,dollar_volume=18954000.)
-    snapshot=replace(_snapshot(symbol='JPM'),last=10.53,bid=10.52,ask=10.54)
+        row.update(premarket_high=10.3,last_price=10.43,bid=10.42,ask=10.44,
+                   spread_pct=100*.02/10.43,dollar_volume=18774000.)
+    snapshot=replace(_snapshot(symbol='JPM'),last=10.43,bid=10.42,ask=10.44)
     h.core.market_data_snapshot_manager=NS(batch_snapshots=lambda symbols:fixture_quote_batch(h,snapshot,symbols))
     from src.storage.storage_engine import StorageEngine
     from src.storage.sqlite_store import SQLiteStore

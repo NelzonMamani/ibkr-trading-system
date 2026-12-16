@@ -1,6 +1,6 @@
 """Synthetic market streams; actual detector, registry, V1 and registered trigger."""
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -45,6 +45,17 @@ def test_real_contract_reaches_registered_evaluator(monkeypatch):
     setups = _bridge([result])
     assert len(setups) == 1
     setup = setups[0]
+    source = _base_inputs()
+    clock = datetime(2026, 10, 20, 14, 15, tzinfo=timezone.utc)
+    candles = [
+        replace(candle, timestamp=clock - timedelta(minutes=2 - index))
+        for index, candle in enumerate(source.candles)
+    ]
+    setup["execution_stream"] = {
+        "observed_at_utc": clock.isoformat(),
+        "stream_provenance": "PRESENT",
+        "execution_trigger_timeframe": "1m",
+    }
     assert setup["canonical_result_index"] == 0
     assert setup["setup_metadata"] == result.setup_metadata
     assert setup["trigger_level"] == result.trigger_level
@@ -57,9 +68,11 @@ def test_real_contract_reaches_registered_evaluator(monkeypatch):
         return original(payload, inputs)
     monkeypatch.setitem(TRIGGER_EVALUATOR_REGISTRY, "KEY_LEVEL_BREAK", observed)
     trigger = TriggerEngine().evaluate_triggers(
-        symbol="KLB", candles=_base_inputs().candles, setups=setups, levels={}, structure={})[0]
-    assert len(seen) == 1 and seen[0][0] is setup
-    assert seen[0][1]["candles"] == _base_inputs().candles
+        symbol="KLB", candles=candles, setups=setups, levels={}, structure={})[0]
+    assert len(seen) == 1 and seen[0][0] == setup
+    assert seen[0][0] is not setup
+    assert seen[0][0]["execution_stream"] is not setup["execution_stream"]
+    assert seen[0][1]["candles"] == candles
     assert trigger["trigger_reason"] == "key_level_break_confirmed"
     assert trigger["trigger_ready_now"]
     assert trigger["canonical_result_index"] == 0

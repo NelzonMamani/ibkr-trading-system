@@ -409,7 +409,7 @@ class DecisionEngine:
     def _safe_float(value: Any) -> float | None:
         try:
             return None if value is None else float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     @staticmethod

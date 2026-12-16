@@ -543,3 +543,20 @@ def test_one_dollar_reference_cannot_be_a_boolean(variant):
     assert validate_entry_contract(valid) == (True, "ok")
     spoofed = replace(valid, setup_metadata=dict(metadata, trigger_reference_level=True))
     assert validate_entry_contract(spoofed) == (False, "gap_go_trigger_reference_mismatch")
+
+
+def test_gap_log_reports_final_quality_veto(capsys):
+    data = source("BREAK_AND_HOLD")
+    clock = data.observed_at_utc
+    setup, = bridge(synthetic_complete(GapGoPattern().evaluate(data)))
+    setup["execution_stream"] = {"observed_at_utc": clock.isoformat(),
+                                 "execution_trigger_timeframe": "10s", "stream_provenance": "PRESENT"}
+    current = replace(data.candles[-1], timestamp=clock-timedelta(seconds=1))
+    previous = replace(current, timestamp=current.timestamp-timedelta(seconds=10))
+    for blocked in (False, True):
+        item = dict(setup, quality_flags=["BLOCKED"]) if blocked else setup
+        result, = TriggerEngine().evaluate_triggers(symbol="GAPX", candles=[previous, current],
+            setups=[item], levels={}, structure={})
+        assert result["trigger_event_emitted"] is not blocked
+        logs = [line for line in capsys.readouterr().out.splitlines() if "[TRIGGER][GAP_GO]" in line]
+        assert len(logs) == 1 and logs[0].endswith(f"fired={not blocked}")

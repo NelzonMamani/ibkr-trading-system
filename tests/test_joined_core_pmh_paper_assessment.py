@@ -146,7 +146,7 @@ def test_joined_pmh_paper_admission_stops_before_provider(reassessment,monkeypat
             assert overlay.min_gap<=gap<=overlay.max_gap
             assert h.rows['JPM']['gap_pct']==h.rows['JPM']['pct_change']==pytest.approx(gap)
             assert h.rows['JPM']['prev_close']==h.rows['JPM']['reference_price']==9.4
-            assert h.rows['JPM']['last_price']==10.53
+            assert h.rows['JPM']['last_price']==10.43
             assert intent.float_millions==8. and intent.rvol==10.
             assert intent.confidence>=overlay.confidence_floor
             assert len(h.defaults)==1
