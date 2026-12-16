@@ -62,7 +62,7 @@ def _indexed_setup(index=1):
         "setup_detected": True,
         "trigger_level": 10.0,
         "stop_level": 9.8,
-        "invalidation_level": 9.9,
+        "invalidation_level": 9.8,
         "execution_stream": {
             "observed_at_utc": (start + timedelta(seconds=2)).isoformat(),
             "execution_trigger_timeframe": "10s",
