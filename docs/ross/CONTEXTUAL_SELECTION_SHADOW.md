@@ -31,3 +31,14 @@ When phase inputs are supplied, recalculate the selected phase ratio using the e
 A degraded feed may coexist with a confirmed issuer event. A shadow pass under partial coverage requires the scanner's confirmed status, matching symbol, qualification decision and evidence ID, explicit issuer qualification and no veto. Partial coverage alone cannot establish absence. The summary counts bounded article reasons once per row by actual stage. NOT_RECORDED means an older trace lacks that field. NO_DECISION means the current trace had no article decisions. Source attempts are log occurrences by group and HTTP result, including repeated retrievals. Do not equate these with unique articles, verified issuers or unique network calls.
 
 Replay can consume an optional completed five-minute series. Reject malformed or incomplete supplied series. Use the last three completed five-minute bars for nearby support, overhead resistance and trend. A falling sequence of highs and lows vetoes shadow Focus. A missing series provides no extra evidence. This replay never submits orders.
+
+## Unresolved catalyst review
+
+Only completed-bar replay can set technical_review to true. This experimental
+label requires four passing numeric pillars, unresolved catalyst coverage,
+top-three leadership, a tight spread, price and completed close above VWAP
+and the two preceding highs, a rising EMA structure (price > EMA9 > EMA20),
+higher lows, buying volume expansion and room after costs. A falling five-minute
+trend vetoes the label when that frame is present. The comparison retains
+RECOVER_DATA and shadow_focus=false. A second missing pillar, including
+unverified RVOL, prevents review. No signal is sent to operational selection.

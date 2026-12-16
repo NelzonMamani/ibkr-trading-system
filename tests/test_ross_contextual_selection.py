@@ -99,3 +99,142 @@ def test_summary_separates_historical_data_and_current_trace():
     assert summarize([old])["decisions"] == {"RECOVER_DATA": 1}
     assert summarize([old, current])["decisions"] == {"STRICT_WATCH": 1}
     assert summarize([])["source"] == "NO_ROWS"
+
+
+@pytest.mark.parametrize("patch,extra,cost,expected", [
+    ({}, {}, .01, True),
+    ({"scanner_rvol": None}, {}, .01, False),
+    ({"scanner_rvol": 4.99}, {}, .01, False),
+    ({"float_shares": None}, {}, .01, False),
+    ({"universe_rank": 4}, {}, .01, False),
+    ({"vwap": 2.3}, {}, .01, False),
+    ({"ask": 2.4}, {}, .01, False),
+    ({"halted": True}, {}, .01, False),
+    ({"ssr": True}, {}, .01, False),
+    ({}, {"adverse": True}, .01, False),
+    ({}, {"dilution_flag": True}, .01, False),
+    ({}, {"news_diagnostic_status": "stale_news"}, .01, False),
+    ({}, {}, None, False),
+    ({}, {}, .15, False),
+])
+def test_unresolved_catalyst_review_is_replay_only(patch, extra, cost, expected):
+    row = {**ROW, "catalyst_status": "DATA_UNAVAILABLE", **patch}
+    news = {"acquisition_health": "degraded", **extra}
+    result = replay(row, news, snapshot(), as_of=NOW, round_trip_cost=cost)
+    assert result["technical_review"] is expected
+    assert result["shadow_focus"] is False
+    assert result["decision"] in ("RECOVER_DATA", "BLOCKED")
+    assert result["pillars"]["catalyst"]["status"] == "UNAVAILABLE"
+    assert compare(row, news)["technical_review"] is False
+
+
+def _review_snapshot(*, bars=None, ema9=2.2, ema20=2.1, resistance=2.65, five=None):
+    base = snapshot()
+    one_minute = list(bars if bars is not None else base.timeframe_candles["1m"])
+    frames = {"1m": one_minute}
+    if five is not None:
+        frames["5m"] = five
+    return PatternInputs(
+        "TEST", "1m", one_minute, None,
+        LevelSet(resistance_levels=(resistance,)),
+        IndicatorSet(ema9=ema9, ema20=ema20),
+        LiquidityContext(.01),
+        timeframe_candles=frames,
+        observed_at_utc=NOW,
+    )
+
+
+@pytest.mark.parametrize("flags", [[], ["VOLUME_UNIT_UNVERIFIED"]])
+def test_tiny_rvol_baseline_cannot_be_hidden_by_other_volume_failure(flags):
+    row = dict(
+        ROW,
+        catalyst_status="DATA_UNAVAILABLE",
+        expected_phase_volume=999,
+        data_quality_flags=flags,
+    )
+    result = replay(
+        row, {"acquisition_health": "degraded"}, snapshot(),
+        as_of=NOW, round_trip_cost=.01,
+    )
+    assert "rvol" in result["missing"]
+    assert result["pillars"]["rvol"]["baseline_review"] is True
+    assert result["technical_review"] is False
+
+
+@pytest.mark.parametrize("status", ["ABSENT", "INVALID"])
+def test_explicit_catalyst_failure_or_invalidity_never_enters_technical_review(status):
+    result = replay(
+        dict(ROW, catalyst_status=status), NEWS, snapshot(),
+        as_of=NOW, round_trip_cost=.01,
+    )
+    assert result["technical_review"] is False
+    assert result["pillars"]["catalyst"]["status"] in ("FAIL", "INVALID")
+
+
+def test_incomplete_or_malformed_completed_bars_cannot_enter_technical_review():
+    base_bars = snapshot().timeframe_candles["1m"]
+    incomplete = _review_snapshot(bars=base_bars[:2])
+    malformed_bars = list(base_bars)
+    malformed_bars[-1] = Candle(2.20, 2.21, 2.19, 2.22, 300, NOW-timedelta(minutes=1))
+    malformed = _review_snapshot(bars=malformed_bars)
+    row = dict(ROW, catalyst_status="DATA_UNAVAILABLE")
+    news = {"acquisition_health": "degraded"}
+    for inputs in (incomplete, malformed):
+        result = replay(row, news, inputs, as_of=NOW, round_trip_cost=.01)
+        assert result["technical_review"] is False
+        assert result["chart"] is None
+
+
+@pytest.mark.parametrize("prerequisite", [
+    "ema_order", "higher_lows", "completed_breakout", "buying_volume_expansion",
+])
+def test_each_chart_prerequisite_is_independently_required(prerequisite):
+    base_bars = list(snapshot().timeframe_candles["1m"])
+    ema9, ema20 = 2.2, 2.1
+    if prerequisite == "ema_order":
+        ema9, ema20 = 2.0, 2.1
+    elif prerequisite == "higher_lows":
+        base_bars[0] = Candle(2.16, 2.19, 2.16, 2.18, 110, NOW-timedelta(minutes=3))
+    elif prerequisite == "completed_breakout":
+        base_bars[-1] = Candle(2.18, 2.29, 2.17, 2.19, 300, NOW-timedelta(minutes=1))
+    elif prerequisite == "buying_volume_expansion":
+        base_bars[-1] = Candle(2.20, 2.29, 2.19, 2.28, 100, NOW-timedelta(minutes=1))
+    result = replay(
+        dict(ROW, catalyst_status="DATA_UNAVAILABLE"),
+        {"acquisition_health": "degraded"},
+        _review_snapshot(bars=base_bars, ema9=ema9, ema20=ema20),
+        as_of=NOW,
+        round_trip_cost=.01,
+    )
+    assert result["technical_review"] is False
+
+
+def test_down_five_minute_structure_vetoes_technical_review():
+    end = NOW.replace(minute=NOW.minute - NOW.minute % 5, second=0, microsecond=0)
+    five = [
+        Candle(2.30, 2.40, 2.20, 2.30, 500, end-timedelta(minutes=15)),
+        Candle(2.20, 2.30, 2.10, 2.20, 450, end-timedelta(minutes=10)),
+        Candle(2.10, 2.20, 2.00, 2.10, 400, end-timedelta(minutes=5)),
+    ]
+    result = replay(
+        dict(ROW, catalyst_status="DATA_UNAVAILABLE"),
+        {"acquisition_health": "degraded"},
+        _review_snapshot(five=five),
+        as_of=NOW,
+        round_trip_cost=.01,
+    )
+    assert result["chart"]["trend_5m"] == "DOWN"
+    assert result["technical_review"] is False
+
+
+@pytest.mark.parametrize("resistance,expected", [(2.57, True), (2.569, False)])
+def test_two_r_room_boundary_uses_completed_pullback_low_and_costs(resistance, expected):
+    result = replay(
+        dict(ROW, catalyst_status="DATA_UNAVAILABLE"),
+        {"acquisition_health": "degraded"},
+        _review_snapshot(resistance=resistance),
+        as_of=NOW,
+        round_trip_cost=.01,
+    )
+    assert result["chart"]["room_after_costs"] is expected
+    assert result["technical_review"] is expected
