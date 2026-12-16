@@ -99,7 +99,7 @@ def test_no_catalyst_reaches_watchlist_but_not_focus() -> None:
 
     assert result.watchlist_accepted is True
     assert result.focus_accepted is False
-    assert result.no_trade_reason == "DROP_NO_CATALYST"
+    assert result.no_trade_reason == "DROP_CATALYST_UNAVAILABLE"
 
 
 @pytest.mark.parametrize(

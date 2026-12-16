@@ -109,3 +109,11 @@ def test_scanner_keeps_intraday_phase_labels(phase):
     result = summarize([ENTRY, FOCUS, END.replace("PRE", phase)])
     assert result["unpaired_ross_starts"] == 0
     assert result["paired_scans_by_session"][phase]["scans"] == 1
+
+
+def test_distinct_catalyst_drop_counts_in_completed_scan():
+    reasons = ["DROP_NO_CATALYST", "DROP_CATALYST_UNKNOWN", "DROP_CATALYST_UNAVAILABLE"]
+    markers = [f"[SCANNER][FOCUS_DROP] symbol=X{i} reason={reason}" for i, reason in enumerate(reasons)]
+    result = summarize([ENTRY, *markers, "[ROSS][FOCUS][SUMMARY] evaluated=3 accepted=0 rejected=3 ranked_out=0", END])
+    counts = result["paired_scans_by_session"]["PRE"]
+    assert all(counts[f"focus_markers_{reason}"] == 1 for reason in reasons)

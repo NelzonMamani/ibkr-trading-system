@@ -147,7 +147,7 @@ def test_missing_live_catalyst_blocks_focus() -> None:
     thresholds = _thresholds_for("RTH_OPEN", mode="LIVE")
     context = _focus_context(catalyst_present=False, catalyst_status="DATA_UNAVAILABLE")
 
-    assert _evaluate_focus_gates(context, thresholds) == "DROP_NO_CATALYST"
+    assert _evaluate_focus_gates(context, thresholds) == "DROP_CATALYST_UNAVAILABLE"
 
 
 def test_selector_gate_checks_reject_price_range_drop() -> None:
@@ -173,8 +173,8 @@ def test_forced_premarket_focus_rejects_missing_catalyst_drop() -> None:
         catalyst_status="DATA_UNAVAILABLE",
     )
 
-    assert _evaluate_focus_gates(context, thresholds) == "DROP_NO_CATALYST"
-    context["focus_drop_reason"] = "DROP_NO_CATALYST"
+    assert _evaluate_focus_gates(context, thresholds) == "DROP_CATALYST_UNAVAILABLE"
+    context["focus_drop_reason"] = "DROP_CATALYST_UNAVAILABLE"
 
     assert _forced_premarket_focus_eligible(context, thresholds, session_label="PRE") is False
 
@@ -207,3 +207,14 @@ def test_price_sweet_spot_improves_ranking_without_overriding_gates() -> None:
     )
 
     assert ranked[0]["symbol"] == "SWEET"
+
+
+@pytest.mark.parametrize("status,expected", [
+    ("ABSENT", "DROP_NO_CATALYST"),
+    ("UNKNOWN", "DROP_CATALYST_UNKNOWN"),
+    (None, "DROP_CATALYST_UNKNOWN"),
+    ("DATA_UNAVAILABLE", "DROP_CATALYST_UNAVAILABLE"),
+])
+def test_focus_catalyst_failure_preserves_evidence_status(status, expected):
+    context = _focus_context(catalyst_present=False, catalyst_status=status)
+    assert _evaluate_focus_gates(context, _thresholds_for("RTH_OPEN", mode="LIVE")) == expected

@@ -250,7 +250,7 @@ def test_pr1051_news_config_disabled_fails_closed_with_diagnostics(monkeypatch, 
     assert news["news_skipped"] is True
     assert news["provider_status"] == "provider_disabled"
     assert news["result_status_counts"] == {"provider_disabled": 1}
-    assert payload["float_focus_diagnostics"]["focus_drop_reason_counts"] == {"DROP_NO_CATALYST": 1}
+    assert payload["float_focus_diagnostics"]["focus_drop_reason_counts"] == {"DROP_CATALYST_UNAVAILABLE": 1}
 
 
 @pytest.mark.parametrize('mode,news_enabled,expected_focus,expected_status,identity_case',[
@@ -457,5 +457,5 @@ def test_readonly_cycle_logs_without_bypassing_catalyst(monkeypatch, tmp_path, c
               if line.startswith("[ROSS][SHADOW_V1] ")]
     assert len(traces) == 1
     assert traces[0]["decision"] == "RECOVER_DATA"
-    assert traces[0]["actual_drop"] == "DROP_NO_CATALYST"
+    assert traces[0]["actual_drop"] == "DROP_CATALYST_UNAVAILABLE"
     assert payload["focus_m_symbols"] == []

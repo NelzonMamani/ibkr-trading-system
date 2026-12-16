@@ -369,7 +369,7 @@ def test_pr1028_catalyst_context_is_preserved_and_missing_catalyst_blocks_select
             catalyst_status="DATA_UNAVAILABLE",
         ),
         thresholds,
-    ) == "DROP_NO_CATALYST"
+    ) == "DROP_CATALYST_UNAVAILABLE"
 
 
 def test_pr1028_catalyst_policy_status_matrix_blocks_live_like_bypass() -> None:
