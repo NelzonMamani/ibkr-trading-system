@@ -1049,10 +1049,15 @@ class HaltResumePattern(PatternBase):
         return tuple(windows)
 
     def evaluate(self, inputs: PatternInputs) -> PatternResult:
-        return self._rejected(
-            "disabled_no_halt_tape_in_pattern_inputs",
-            inputs,
-            direction=Direction.NEUTRAL,
+        return replace(
+            self._rejected(
+                "disabled_no_halt_tape_in_pattern_inputs",
+                inputs,
+                direction=Direction.NEUTRAL,
+            ),
+            setup_metadata={
+                "halt_resume_evidence": inputs.halt_resume_diagnostics.trace_summary(),
+            },
         )
 
 

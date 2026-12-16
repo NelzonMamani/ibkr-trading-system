@@ -1,6 +1,6 @@
 """Synthetic HALT_RESUME receipt measurements; no broker request or authority."""
 
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Context, Decimal as D, localcontext
 
@@ -250,6 +250,121 @@ def test_pattern_evaluation_remains_unconditionally_disabled_with_measurable_rec
     result = HaltResumePattern().evaluate(inputs)
     assert measured.minutes and not result.detected
     assert result.rejection_reason == "disabled_no_halt_tape_in_pattern_inputs"
+
+
+def test_pattern_inputs_derives_bound_measurement_and_compact_diagnostics(monkeypatch):
+    def forbidden_request(*_args, **_kwargs):
+        raise AssertionError("measurement transport must not request historical ticks")
+
+    monkeypatch.setattr("ibapi.client.EClient.reqHistoricalTicks", forbidden_request)
+    bound = receipt()
+    inputs = PatternInputs(
+        symbol="TEST", timeframe="1m", candles=[],
+        session_context=SessionContext.REGULAR,
+        levels=LevelSet(), indicators=IndicatorSet(),
+        liquidity_context=LiquidityContext(spread=None),
+        halt_resume_receipt=bound, candidate_identity=IDENTITY,
+        observed_at_utc=bound.completed_at_utc,
+    )
+
+    measured = inputs.halt_resume_measurement
+    assert measured is not None
+    assert measured.contract_identity == bound.contract_identity
+    assert measured.client_id == bound.trades.client_id
+    assert measured.connection_epoch == bound.trades.connection_epoch
+    assert measured.trades_request_id == bound.trades.request_id
+    assert measured.bid_ask_request_id == bound.bid_ask.request_id
+    assert measured.cutoff_at_utc == bound.end_at_utc
+    assert measured.completed_at_utc == bound.completed_at_utc
+    assert asdict(inputs.halt_resume_diagnostics) == {
+        "status": "MEASURED",
+        "complete": True,
+        "rejection_reason": None,
+        "window_start_at_utc": measured.window_start_at_utc,
+        "window_end_at_utc": measured.window_end_at_utc,
+        "bucket_count": 12,
+        "minute_count": 2,
+    }
+    result = HaltResumePattern().evaluate(inputs)
+    assert result.setup_metadata == {
+        "halt_resume_evidence": {
+            "status": "MEASURED",
+            "complete": True,
+            "rejection_reason": None,
+            "window_start_at_utc": measured.window_start_at_utc.isoformat(),
+            "window_end_at_utc": measured.window_end_at_utc.isoformat(),
+            "bucket_count": 12,
+            "minute_count": 2,
+        },
+    }
+    for forbidden in ("trigger_level", "stop_level", "target_level", "quantity", "order"):
+        assert not hasattr(inputs.halt_resume_diagnostics, forbidden)
+        assert forbidden not in result.setup_metadata["halt_resume_evidence"]
+    with pytest.raises(FrozenInstanceError):
+        inputs.halt_resume_diagnostics.complete = False
+    with pytest.raises((TypeError, ValueError), match="init=False"):
+        replace(inputs, halt_resume_measurement=measured)
+    with pytest.raises((TypeError, ValueError), match="init=False"):
+        replace(inputs, halt_resume_diagnostics=inputs.halt_resume_diagnostics)
+
+
+def test_valid_but_unmeasurable_receipt_retains_explicit_fail_closed_diagnostic():
+    trades, quotes = rows()
+    trades = [row for row in trades
+              if row.time != int((BASE + timedelta(seconds=100)).timestamp())]
+    bound = receipt(trades, quotes)
+    inputs = PatternInputs(
+        symbol="TEST", timeframe="1m", candles=[],
+        session_context=SessionContext.REGULAR,
+        levels=LevelSet(), indicators=IndicatorSet(),
+        liquidity_context=LiquidityContext(spread=None),
+        halt_resume_receipt=bound, candidate_identity=IDENTITY,
+        observed_at_utc=bound.completed_at_utc,
+    )
+
+    assert inputs.halt_resume_receipt is bound
+    assert inputs.halt_resume_measurement is None
+    assert inputs.halt_resume_diagnostics.status == "REJECTED"
+    assert not inputs.halt_resume_diagnostics.complete
+    assert inputs.halt_resume_diagnostics.rejection_reason == (
+        "missing completed ten-second trade bucket"
+    )
+    result = HaltResumePattern().evaluate(inputs)
+    assert result.rejection_reason == "disabled_no_halt_tape_in_pattern_inputs"
+    assert result.setup_metadata == {
+        "halt_resume_evidence": {
+            "status": "REJECTED",
+            "complete": False,
+            "rejection_reason": "missing completed ten-second trade bucket",
+            "window_start_at_utc": None,
+            "window_end_at_utc": None,
+            "bucket_count": 0,
+            "minute_count": 0,
+        },
+    }
+
+
+def test_missing_receipt_exposes_only_absent_non_authoritative_summary():
+    inputs = PatternInputs(
+        symbol="TEST", timeframe="1m", candles=[],
+        session_context=SessionContext.REGULAR,
+        levels=LevelSet(), indicators=IndicatorSet(),
+        liquidity_context=LiquidityContext(spread=None),
+    )
+    result = HaltResumePattern().evaluate(inputs)
+    assert inputs.halt_resume_measurement is None
+    assert result.rejection_reason == "disabled_no_halt_tape_in_pattern_inputs"
+    assert result.setup_metadata == {
+        "halt_resume_evidence": {
+            "status": "ABSENT",
+            "complete": False,
+            "rejection_reason": None,
+            "window_start_at_utc": None,
+            "window_end_at_utc": None,
+            "bucket_count": 0,
+            "minute_count": 0,
+        },
+    }
 
 
 def test_trade_between_halt_and_unhalt_interrupts_the_marker_pair():
