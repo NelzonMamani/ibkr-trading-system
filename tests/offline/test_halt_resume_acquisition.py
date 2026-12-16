@@ -71,10 +71,11 @@ def client(monkeypatch):
     monkeypatch.setattr(EClient, "reqHistoricalTicks", forbidden)
     monkeypatch.setattr(EClient, "cancelHistoricalData", lambda *_args: None)
     value = IbkrClient("127.0.0.1", 7497, 17, 0.02, "DELAYED", True)
-    # SQLite admission is deliberately bounded but can consume tens of
-    # milliseconds under scheduler contention; synthetic owners need enough
-    # budget to reach the callback path they are exercising.
-    value.snapshot_timeout_seconds = 0.2
+    # These cases exercise synchronous callback ownership after real durable
+    # SQLite admission. Windows suite contention has exceeded 0.2s before
+    # dispatch, so keep bounded headroom here; explicit deadline tests override
+    # or advance their own clocks.
+    value.snapshot_timeout_seconds = 2.0
     monkeypatch.setattr(value, "isConnected", lambda: True)
     monkeypatch.setattr(
         value, "_qualify_halt_resume_contract",
@@ -513,13 +514,18 @@ def test_bar_rechecks_owner_scope_after_durable_reservation(client, monkeypatch,
 def test_upstream_scope_loss_before_callback_invalidates_owner(
     client, cutoff, monkeypatch, family,
 ):
+    # Prove this reaches callback scope invalidation, not pre-dispatch timeout.
+    dispatched = []
+
     def send_ticks(self, req_id, *_args):
+        dispatched.append("TICKS")
         self.error(-1, 1100, "synthetic upstream loss")
         self.historicalTicksLast(
             req_id, [last_tick(cutoff - timedelta(seconds=1))], True,
         )
 
     def send_bars(self, req_id, *_args):
+        dispatched.append("BARS")
         self.error(-1, 1100, "synthetic upstream loss")
         self.historicalData(req_id, SimpleNamespace(date="20261215 10:00:00"))
         self.historicalDataEnd(req_id, "", "")
@@ -544,6 +550,7 @@ def test_upstream_scope_loss_before_callback_invalidates_owner(
         assert result.status == "DISCONNECTED"
         assert result.bars == () and not result.end_received
         assert client._historical_states == {}
+    assert dispatched == [family]
     assert client._position_connection_epoch == 1
     assert_no_active_lease(client)
 
