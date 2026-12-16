@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from math import isfinite
 from typing import Dict, List
 
 
@@ -54,32 +55,43 @@ class StrategyPerformanceTracker:
             return
 
         strategy_name = str(event_payload.get("strategy_name") or "UNKNOWN")
-        pnl = event_payload.get("net_realised_pnl")
-        if pnl is None:
-            pnl = event_payload.get("realised_pnl")
-        if pnl is None:
-            pnl = event_payload.get("pnl", 0.0)
-
+        # TradeOutcomeFactory has already applied commission to its net result.
+        # Older strategy events supply only a pre-commission realised amount.
+        net = event_payload.get("net_realised_pnl")
+        gross = event_payload.get("gross_realised_pnl")
+        if net is None and gross is None:
+            gross = event_payload.get("realised_pnl")
+            if gross is None:
+                gross = event_payload.get("pnl")
+        commission = event_payload.get("commission", 0.0)
+        if any(isinstance(v, bool) for v in (net, gross, commission)):
+            return
         try:
-            pnl_value = float(pnl)
-        except (TypeError, ValueError):
-            pnl_value = 0.0
-        pnl_value = round(pnl_value, 2)
-
+            fee = round(float(commission), 4)
+            if net is None:
+                gross_value = round(float(gross), 2)
+                net_value = round(gross_value - fee, 2)
+            else:
+                net_value = round(float(net), 2)
+                gross_value = (round(float(gross), 2) if gross is not None
+                               else round(net_value + fee, 2))
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not all(isfinite(v) for v in (gross_value, net_value, fee)):
+            return
+        # When both values are authoritative, reject contradictory accounting
+        # instead of silently recording a bucket whose gross-fees != net.
+        if gross is not None and net is not None and round(gross_value - fee, 2) != net_value:
+            return
         bucket = self._bucket_for(strategy_name)
         bucket["closed"] += 1
         bucket["total_trades"] += 1
-        bucket["gross_pnl"] += pnl_value
-        commission_value = event_payload.get("commission", 0.0)
-        try:
-            commission_value = float(commission_value)
-        except (TypeError, ValueError):
-            commission_value = 0.0
-        bucket["total_commissions"] += commission_value
-        bucket["net_pnl"] += pnl_value - commission_value
-        if pnl_value > 0:
+        bucket["gross_pnl"] += gross_value
+        bucket["total_commissions"] += fee
+        bucket["net_pnl"] += net_value
+        if net_value > 0:
             bucket["wins"] += 1
-        elif pnl_value < 0:
+        elif net_value < 0:
             bucket["losses"] += 1
         else:
             bucket["flats"] += 1
