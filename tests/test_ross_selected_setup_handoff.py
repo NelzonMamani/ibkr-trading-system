@@ -484,3 +484,57 @@ def test_ambiguous_legacy_binding_fails_closed_without_removing_registry_duplica
     other=replace(selected,target_suggestion=None)
     assert RossMomentumStrategyV1._resolve_selected_contract(
         decision={'selected_pattern_id':selected.setup_id},pattern_results=[other,selected]) is None
+
+
+@pytest.mark.parametrize("field", ["trigger_level", "stop_level", "invalidation_level"])
+@pytest.mark.parametrize("bad", [10**400, 0, -1, True])
+def test_invalid_explicit_price_preserves_ready_peer(monkeypatch, tmp_path, field, bad):
+    damaged = replace(_detected_three(), confidence=.99, **{field: bad})
+    valid = _viable_micro_contract()
+    _, intents, _ = _run_contracts(monkeypatch, tmp_path, [damaged, valid])
+    assert [intent.setup_family_id for intent in intents] == ["MICRO_PULLBACK"]
+    assert intents[0].stop_loss_price == valid.stop_level
+
+
+@pytest.mark.parametrize("field", ["trigger_price_reference", "stop_price_reference"])
+def test_same_invalidation_cannot_transfer_entry_or_stop(monkeypatch, tmp_path, field):
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    contract = _viable_micro_contract()
+    receipt = dict(
+        trigger_price_reference=contract.trigger_level,
+        stop_price_reference=contract.stop_level,
+        invalidation_price_reference=contract.invalidation_level,
+    )
+    receipt[field] += .01
+    reasons = []
+    assert strategy._build_trade_from_pattern(
+        contract, _inputs(), selected_contract=contract,
+        selected_trigger=receipt, rejection_reasons=reasons,
+    ) is None
+    assert reasons == ["selected_level_authority_mismatch"]
+
+
+@pytest.mark.parametrize("selected_blocked", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_confirmation_uses_only_selected_occurrence(
+        monkeypatch, tmp_path, selected_blocked, reverse):
+    micro = _viable_micro_contract()
+    reason = "structure invalid"
+    selected = replace(
+        micro, confidence=.80,
+        rejection_reason=reason if selected_blocked else None,
+    )
+    other = replace(
+        micro, confidence=.65,
+        rejection_reason=None if selected_blocked else reason,
+    )
+    contracts = [selected, other] if reverse else [other, selected]
+    strategy, intents, decisions = _run_contracts(monkeypatch, tmp_path, contracts)
+    assert decisions[0]["selected_candidate_index"] == contracts.index(selected)
+    if selected_blocked:
+        assert not intents
+        assert strategy.last_symbol_terminal_outcomes["UPC"]["reason"] == "confirmation_blocked"
+    else:
+        assert len(intents) == 1
+        assert intents[0].confidence == selected.confidence
+

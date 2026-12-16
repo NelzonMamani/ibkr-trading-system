@@ -8,6 +8,24 @@ from src.adapters.data.historical_bar_timeframes import resolve_intraday_timefra
 from src.strategies.common.triggers.trigger_abcd_continuation import abcd_candle_rejection
 
 
+def execution_occurrence_context(payload):
+    """Keep indexed detector output bound to canonical timing evidence."""
+    if not isinstance(payload, dict):
+        return False, None
+    if "canonical_result_index" in payload:
+        index = payload.get("canonical_result_index")
+        if (type(index) is not int or index < 0
+                or payload.get("source") != "canonical_pattern_result"):
+            return False, "INVALID_OCCURRENCE"
+        if not isinstance(payload.get("execution_stream"), dict):
+            return False, "INVALID_EXECUTION_CONTEXT"
+        return True, None
+    return (
+        "execution_stream" in payload
+        and payload.get("source") == "canonical_pattern_result"
+    ), None
+
+
 def execution_cross_candle_rejection(candles, stream, *, canonical: bool):
     has_stream = isinstance(stream, dict)
     if canonical and not has_stream:
@@ -31,3 +49,4 @@ def execution_cross_candle_rejection(candles, stream, *, canonical: bool):
     if current - previous != timedelta(seconds=timeframe.bar_seconds):
         return "EXECUTION_CROSS_HISTORY_MISSING"
     return None
+
