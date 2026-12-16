@@ -3185,8 +3185,9 @@ class CoreOrchestrator:
                     status = str(getattr(result, "status", "") or "").upper()
                     self.trade_management_engine.on_relationship_order_update(
                         relationship_id=plan.relationship_id, order_id=order_id,
-                        cumulative_quantity=int(getattr(result, "filled_quantity", 0) or 0),
-                        average_price=getattr(result, "average_fill_price", None) or getattr(result, "entry_price", None),
+                        cumulative_quantity=getattr(result, "filled_quantity", None),
+                        # The entry reference cannot substantiate a relationship fill.
+                        average_price=getattr(result, "average_fill_price", None),
                         terminal=(bool(context.get("deterministic_attempt_terminal"))
                             or status in {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "INACTIVE"}
                             or (status in {"SIMULATED", "NOT_FILLED"} and not bool(getattr(result, "retry_scheduled", False)))), status=status)
