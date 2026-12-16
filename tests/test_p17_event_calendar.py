@@ -81,3 +81,34 @@ def test_early_actual_publication_ends_scheduled_pre_window():
     e = event("CPI_RELEASE",t(25,14))
     actual = Publication("e",t(25,12),t(25,12),"official")
     assert at([e], t(25,12),releases=[actual]) == ["POST_CPI_RTH_OPEN"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "effective_at", "decision_at"),
+    [("ISSUER_EARNINGS", t(25, 16), t(25, 12)),
+     ("INDEX_REBALANCE", t(27, 13), t(27, 12).replace(minute=45))],
+)
+@pytest.mark.parametrize(
+    ("member_id", "decision_id", "reason"),
+    [(True, 1, "invalid event contract scope"),
+     (17.0, 17, "invalid event contract scope"),
+     (17, 17.0, "invalid decision contract ID"),
+     (1, True, "invalid decision contract ID")],
+)
+def test_scoped_windows_require_integer_contracts(
+    kind, effective_at, decision_at, member_id, decision_id, reason,
+):
+    receipt = replace(event(kind, effective_at), affected_ids=frozenset({member_id}))
+    with pytest.raises(ValueError, match=reason):
+        at([receipt], decision_at, con_id=decision_id)
+
+
+def test_visible_malformed_constituent_cannot_hide_behind_equal_revision():
+    receipt = replace(event("ISSUER_EARNINGS", t(25, 16)), affected_ids=frozenset({17}))
+    malformed = replace(receipt, affected_ids=frozenset({17.0}))
+    decision = t(25, 12)
+    with pytest.raises(ValueError, match="invalid event contract scope"):
+        at([malformed, receipt], decision, con_id=17)
+    future = replace(malformed, known_at=t(25, 13))
+    assert at([receipt, future], decision, con_id=17) == ["PRE_EARNINGS_24H"]
+    assert at([receipt], decision) == []
