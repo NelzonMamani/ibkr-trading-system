@@ -102,3 +102,24 @@ def test_unbounded_integer_feed_values_rejected():
     def bad(size):
         return replace(panel,liquidity=(replace(panel.liquidity[0],bid_shares=size),)+panel.liquidity[1:])
     assert classify('QUOTED_LIQUIDITY_STRESS',bad(10**1000),as_of=now) is None
+
+
+@pytest.mark.parametrize("method", ["VIX_TERM_STRUCTURE", "IMPLIED_REALIZED_SPREAD"])
+def test_refuses_non_string_current_volatility_symbol(method):
+    panel, now = market_fixture(method)
+    assert classify(method, panel, as_of=now) == "RISK_ON"
+    malformed = replace(panel.vol_quotes[0], symbol=["VIX"])
+    damaged = replace(panel, vol_quotes=(malformed, *panel.vol_quotes))
+    assert classify(method, damaged, as_of=now) is None
+
+
+@pytest.mark.parametrize("method", ["VIX_TERM_STRUCTURE", "IMPLIED_REALIZED_SPREAD"])
+def test_ignores_future_older_and_unrelated_volatility_quotes(method):
+    panel, now = market_fixture(method)
+    quote = panel.vol_quotes[0]
+    future = replace(quote, symbol=["VIX"], known_at=now + timedelta(seconds=1))
+    prior_close = panel.days[-2]
+    older = replace(quote, symbol=["VIX"], at=prior_close.at, known_at=prior_close.known_at)
+    unrelated = replace(quote, symbol="OTHER")
+    augmented = replace(panel, vol_quotes=(future, older, unrelated, *panel.vol_quotes))
+    assert classify(method, augmented, as_of=now) == "RISK_ON"
