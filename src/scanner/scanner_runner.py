@@ -5809,6 +5809,45 @@ def _select_ross_focus_contexts(watchlist_contexts, news_by_symbol, thresholds, 
     return focus_contexts
 
 
+def _trace_ross_watch(rows, watch, focus, news, *, run_mode, policy, strategy, mock,
+                      cycle, drop_ledger, provider, market_data_client, deadline_s,
+                      inputs, as_of, costs, priors):
+    """Observe rejected candidates only after official selection. Never delay a focused setup."""
+    if (run_mode != RunMode.READ_ONLY or mock or strategy != "ross_momentum"
+            or policy != "ROSS_MOMENTUM"):
+        return
+    from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
+
+    if inputs is None and watch and not focus and market_data_client is not None:
+        # Freeze the decision minute before history acquisition. A long scan
+        # can span several minutes, so its start is not the decision clock.
+        as_of = _utc_now()
+        inputs = {}
+        try:
+            from src.scanner.ross_watch_history import acquire_watch_history
+            from src.strategies.ross_momentum.patterns.watch_chart import build_watch_chart
+
+            history, status = acquire_watch_history(
+                watch, focus, market_data_client=market_data_client, provider=provider,
+                run_mode=run_mode, deadline_s=deadline_s, as_of=as_of,
+            )
+            for row in watch:
+                symbol = row["symbol"]
+                if symbol in history:
+                    chart = build_watch_chart(row, history[symbol], as_of=as_of)
+                    if chart is not None:
+                        inputs[symbol] = chart
+                    else:
+                        status = "INVALID_OR_INCOMPLETE_BARS"
+            print(f"[ROSS][WATCH_HISTORY] cycle={cycle} status={status} charts={len(inputs)}")
+        except Exception as exc:
+            # AcquisitionCancelled inherits BaseException and still propagates.
+            print(f"[ROSS][WATCH_HISTORY] cycle={cycle} status=ERROR type={type(exc).__name__}")
+    emit_snapshot(rows, watch, focus, news, mode=run_mode.value, policy=policy,
+                  cycle=cycle, drop_ledger=drop_ledger, inputs_by_symbol=inputs,
+                  as_of=as_of, costs=costs, priors=priors, strategy=strategy, mock=mock)
+
+
 @acquisition_cycle
 def run_scanner_cycle(
     mode: str = "integrated",
@@ -7259,12 +7298,15 @@ def run_scanner_cycle(
         )
         if (run_mode == RunMode.READ_ONLY and resolved_policy.policy_name == "ROSS_MOMENTUM"
                 and resolved_policy.ranking_intent == request.ranking_intent == "ROSS_MOMENTUM_STOCK_SELECTION"):
-            from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
-            emit_snapshot(evaluated_contexts, watchlist_contexts, focus_contexts, news_by_symbol,
-                          mode=run_mode.value, policy=request.policy_name, cycle=_SCAN_CYCLE_COUNT,
-                          drop_ledger=drop_ledger, inputs_by_symbol=ross_replay_inputs,
-                          as_of=utc_now, costs=ross_replay_costs, priors=ross_replay_priors,
-                          strategy=str(request.strategy_name).strip().lower(), mock=explicit_mock)
+            _trace_ross_watch(
+                evaluated_contexts, watchlist_contexts, focus_contexts, news_by_symbol,
+                run_mode=run_mode, policy=request.policy_name,
+                strategy=str(request.strategy_name).strip().lower(), mock=explicit_mock,
+                cycle=_SCAN_CYCLE_COUNT, drop_ledger=drop_ledger, provider=provider,
+                market_data_client=market_data_client, deadline_s=runtime_deadline_value,
+                inputs=ross_replay_inputs, as_of=utc_now, costs=ross_replay_costs,
+                priors=ross_replay_priors,
+            )
         focus_summary = _focus_summary_counts(watchlist_contexts, focus_contexts)
         print(
             "[ROSS][FOCUS][SUMMARY] "

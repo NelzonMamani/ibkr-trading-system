@@ -10,7 +10,7 @@ Experimental settings for this diagnostic only
 - Quarantine expected phase volumes below 1,000 shares and floats below 100,000 for review. These are conservative research assumptions, not verified errors. Suppress unverified volume units.
 - Use ranks 1–3 for leadership, spread up to 1% of bid and price above VWAP. Price exceptions need leadership and liquidity. Float also needs expanding volume. Gain needs higher lows and breakout. RVOL needs expanding and substantial absolute volume.
 - Replay requires existing same-clock PatternInputs and three completed adjacent one-minute candles with start timestamps. Use previous valid session data only, including a matching symbol and close. Supply the verified prior session and per-share costs as known at decision time. Shadow focus also requires EMA trend, higher lows, expanding buying volume and at least twice the risk after costs to supplied resistance. It is a research label only.
-- Natural scanner rows do not contain this full chart history. They report null chart and false shadow_focus. No extra IBKR subscriptions or historical requests are issued. Replay has no effect on operational Focus 5. There is no automated prior-event ingestion, simulated fill or return estimate in this comparison.
+- The READ_ONLY scanner may request a single completed chart under the limits below. No new streaming subscriptions are issued. Replay has no effect on operational Focus 5. There is no automated prior-event ingestion, simulated fill or return estimate in this comparison.
 
 Run from repository root after capturing the usual operator ZIP
 
@@ -52,7 +52,21 @@ optionally ross_replay_priors as maps keyed by symbol. The scan clock must
 match the observed clock in each PatternInputs. For offline inputs call
 replay_watchlist(watch, focus, news, inputs_by_symbol, as_of=clock, costs=costs).
 INVALID_INPUTS and ERROR do not establish that a setup failed. EVALUATED
-means a chart was assessed, regardless of its outcome. NEWS_DELAYED alone
-can accompany a chart for unresolved news when both sources record that
-flag. Other chart quality failures still block assessment. No new historical
-requests are made. A replay result never enters the official Focus list.
+means a chart was assessed, regardless of its outcome.
+The automatic path runs only in genuine Ross READ_ONLY scans with a watchlist,
+empty official Focus and no injected inputs. The existing read-only client may
+request one hour of one-minute TRADES bars for one same-cycle qualified US stock,
+including extended hours. The decision minute is frozen before dispatch. The
+request has a two-second local budget and respects earlier acquisition deadlines,
+cancellation and native pacing. Attempts rotate among eligible names with a
+60-second per-client cooldown. Live, paper and mock runs skip this acquisition.
+An existing focused candidate skips it too.
+
+Read [ROSS][WATCH_HISTORY] for dispatch outcomes and [ROSS][SHADOW_V1] for
+per-symbol results. Require at least 20 adjacent completed minutes ending at
+the cutoff. Chart measurements can coexist with unresolved news, volume
+or float flags only when the corresponding scanner pillar remains unresolved.
+Other chart quality errors still veto replay. Missing costs keep room_after_costs
+false. Missing VWAP is never filled with a short-window average. Unverified
+RVOL retains its unit_unverified_reason when available. No review or chart
+changes Focus, triggers, risk permissions or orders.

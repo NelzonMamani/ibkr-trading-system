@@ -19,6 +19,38 @@ def _unique(items):
     return result
 
 
+def _validate_replay(data, statuses, stage):
+    review = data.get("technical_review", False)
+    if type(review) is not bool:
+        raise ValueError("invalid review flag")
+    if "replay_status" not in data:
+        if review:
+            raise ValueError("review without replay")
+        return
+    status = data["replay_status"]
+    if stage != "WATCH_ONLY" or status not in ("MISSING_INPUTS", "INVALID_INPUTS", "EVALUATED", "ERROR"):
+        raise ValueError("invalid watch replay")
+    if type(data["technical_review"]) is not bool or type(data["shadow_focus"]) is not bool:
+        raise ValueError("missing replay flags")
+    chart = data["chart"]
+    if status != "EVALUATED":
+        if chart is not None or review or data["shadow_focus"]:
+            raise ValueError("chart evidence without evaluation")
+        return
+    checks = ("trend", "higher_lows", "breakout", "volume_expansion", "room_after_costs")
+    if not isinstance(chart, dict) or any(type(chart.get(key)) is not bool for key in checks):
+        raise ValueError("invalid chart evidence")
+    if review and (
+        data["decision"] != "RECOVER_DATA" or data["shadow_focus"]
+        or data["missing"] != ["catalyst"] or data["failed"]
+        or statuses["catalyst"] not in ("UNKNOWN", "UNAVAILABLE")
+        or data["pillars"]["catalyst"].get("value") not in (None, "UNKNOWN", "DATA_UNAVAILABLE", "UNAVAILABLE")
+        or not all(data.get(key) is True for key in ("leader", "above_vwap", "tight_spread"))
+        or not all(chart[key] for key in checks) or chart.get("trend_5m") == "DOWN"
+    ):
+        raise ValueError("inconsistent technical review")
+
+
 def _parse(line):
     data = json.loads(line.split(" ", 1)[1], object_pairs_hook=_unique)
     if data["decision"] not in DECISIONS or set(data["pillars"]) != set(PILLARS):
@@ -47,6 +79,7 @@ def _parse(line):
                 any(not isinstance(v, str) or v not in EVENT_REASONS for v in reasons)
                 or len(set(reasons)) != len(reasons) or ("NO_DECISION" in reasons and len(reasons) > 1)):
             raise ValueError("invalid event reasons")
+    _validate_replay(data, statuses, stage)
     return data, statuses, stage, symbol.strip().upper(), cycle
 
 
@@ -134,6 +167,8 @@ def summarize(lines):
     event_counts = {k: Counter() for k in stages}
     attempts = Counter()
     acquisition = Counter()
+    watch_replays, watch_missing = Counter(), Counter()
+    review_count = 0
     volume_reasons = {k: Counter() for k in stages}
     malformed_news = 0
     shadow_seen = False
@@ -164,6 +199,11 @@ def summarize(lines):
             issues.update(result["missing"])
             failures.update(result["failed"])
             stages[stage][result["decision"]] += 1
+            if stage == "WATCH_ONLY":
+                watch_replays[result.get("replay_status", "NOT_RECORDED")] += 1
+                combination = "+".join(k for k in PILLARS if k in result["missing"])
+                watch_missing[combination or "NONE"] += 1
+                review_count += int(result.get("technical_review") is True)
             # Older stale rows lost their underlying volume reason. Don't infer it.
             rvol = result["pillars"]["rvol"]
             reason = rvol.get("volume_issue", rvol.get("reason"))
@@ -195,6 +235,8 @@ def summarize(lines):
                 failed=dict(failures), distinct_symbols=len(symbols), distinct_cycles=len(cycles),
                 distinct_cycle_symbols=len(seen), duplicate_cycle_rows=duplicates,
                 pillar_status=evidence, actual_stage=stages, event_reasons_by_stage=event_counts,
+                watch_only_replay_status=watch_replays, watch_only_missing_combinations=watch_missing,
+                watch_only_technical_review_occurrences=review_count,
                 paired_scans_by_session=scans.sessions, unpaired_ross_starts=scans.started - scans.completed,
                 focus_acquisition_occurrences=acquisition, volume_issues_by_stage=volume_reasons,
                 news_diagnostic_errors=malformed_news,

@@ -117,6 +117,13 @@ def assess(row, news):
                   ("rvol_phase" in row and number(row["rvol_phase"]) != phase.rvol_phase)):
                 issue = "PHASE_RVOL_MISMATCH"
     record("rvol", row.get("scanner_rvol"), lambda v: v >= STRICT_RVOL, issue, 0)
+    if issue == "UNVERIFIED_UNITS":
+        from collections.abc import Mapping
+        evidence = row.get("volume_evidence")
+        reason = evidence.get("unit_unverified_reason") if isinstance(evidence, Mapping) else None
+        if (isinstance(reason, str) and reason.startswith("ROSS_VOLUME_")
+                and len(reason) <= 80 and reason.replace("_", "").isalnum() and reason.isupper()):
+            pillars["rvol"]["unit_unverified_reason"] = reason
     if issue == "ROSS_VOLUME_STALE_OR_UNTIMED":
         pillars["rvol"].update(status="STALE", reason="STALE_VOLUME")
     # Match the scanner's quote-time precedence, including retained rejection flags.
@@ -348,13 +355,21 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
             or not isinstance(inputs.timeframe_candles, Mapping)
             or not isinstance(inputs.indicators, IndicatorSet) or not isinstance(inputs.levels, LevelSet)):
         return compare(row, news)
-    # A news-only delay is already represented on the catalyst pillar.
-    # Preserve the flag and all other chart vetoes, including mixed failures.
-    if inputs.data_quality_flags and not (
-            inputs.data_quality_flags == ["NEWS_DELAYED"]
-            and "NEWS_DELAYED" in (row.get("data_quality_flags") or ())
-            and row.get("catalyst_status") in (None, "UNKNOWN", "DATA_UNAVAILABLE", "UNAVAILABLE")):
-        return compare(row, news)
+    # A chart can still be measured when its corresponding scanner pillar
+    # is unresolved. Both records must agree and the veto must survive assess().
+    if inputs.data_quality_flags:
+        from src.domain.volume_evidence import READ_ONLY_VOLUME_DIAGNOSTIC
+        allowed = {"NEWS_DELAYED": "catalyst", "VOLUME_UNIT_UNVERIFIED": "rvol",
+                   READ_ONLY_VOLUME_DIAGNOSTIC: "rvol", "RVOL_UNKNOWN": "rvol",
+                   "FLOAT_UNKNOWN": "float"}
+        flags = row.get("data_quality_flags") or ()
+        missing = compare(row, news)["missing"]
+        if any(not isinstance(flag, str) or flag not in flags or allowed.get(flag) not in missing
+               for flag in inputs.data_quality_flags):
+            return compare(row, news)
+        if ("NEWS_DELAYED" in inputs.data_quality_flags and
+                row.get("catalyst_status") not in (None, "UNKNOWN", "DATA_UNAVAILABLE", "UNAVAILABLE")):
+            return compare(row, news)
 
     def completed(frame, minutes):
         bars = inputs.timeframe_candles.get(frame)
@@ -441,6 +456,7 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
         volume_expansion=last.volume > max(a.volume, b.volume) and last.close > last.open,
         trend=bool(fast and slow and price > fast > slow > 0 and trend_5m != "DOWN"),
         trend_5m=trend_5m, support=support, room_after_costs=room,
+        costs_available=cost is not None and cost >= 0, observed_at_utc=as_of.isoformat(),
         resistance=resistance, ema9=fast, ema20=slow, ema50=number(indicators.ema50),
         ema200=number(indicators.ema200), macd_histogram=number(indicators.macd_histogram)))
 

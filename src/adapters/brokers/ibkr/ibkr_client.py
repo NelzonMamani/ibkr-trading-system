@@ -4166,12 +4166,16 @@ class IbkrClient(EWrapper, EClient):
             "shares": None,
         }
         if not retain_for_calibration:
+            evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_NOT_ATTEMPTED"
             return evidence
         with self._lock:
             scope = (self.client_id, self._position_connection_epoch, self.serverVersion())
             if scope == (ticker.volumeClientId, ticker.volumeConnectionEpoch, ticker.volumeServerVersion):
                 self._last_native_volume_sample = dict(evidence)
-                if native_stock_volume_rejection(evidence) is None:
+                rejection = native_stock_volume_rejection(evidence)
+                if rejection:
+                    evidence["unit_unverified_reason"] = rejection
+                else:
                     calibration = self._paper_volume_calibration()
                     witness = (*scope, evidence["con_id"])
                     if (calibration is not None and calibration["con_id"] == evidence["con_id"]
@@ -4184,11 +4188,21 @@ class IbkrClient(EWrapper, EClient):
                             and getattr(self, "_volume_unit_witness", None) == witness):
                         evidence.update(unit=VERIFIED_SHARE_UNIT, unit_source=SHARE_UNIT_SOURCE,
                                         shares=evidence["raw_value"])
+                    elif calibration is not None:
+                        evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_CONTRACT_MISMATCH"
+                    elif getattr(self, "_volume_calibration_invalidated", False):
+                        evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_INVALIDATED"
+                    elif os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH"):
+                        evidence["unit_unverified_reason"] = "ROSS_VOLUME_COMPARATOR_REJECTED"
+                    else:
+                        evidence["unit_unverified_reason"] = "ROSS_VOLUME_COMPARATOR_MISSING"
                 self._last_native_volume_sample = dict(evidence)
                 retained = self.__dict__.setdefault("_native_volume_evidence", {})
                 if len(retained) >= QuoteDiagnostics.MAX_REQUESTS:
                     retained.pop(next(iter(retained)), None)
                 retained[evidence["request_id"]] = dict(evidence)
+            else:
+                evidence["unit_unverified_reason"] = "ROSS_VOLUME_SCOPE_MISMATCH"
         return evidence
 
     def ross_volume_source_current(self, evidence):
