@@ -99,9 +99,10 @@ jobs:
     needs: verification-scope
     if: needs.verification-scope.outputs.harness_only != 'true'
     runs-on: windows-latest
-    # PR1231: full suite passed in 56m15s; unrelated controlled-process gates
-    # exceeded the shared 60m job envelope. Keep each owner's budget unchanged.
-    timeout-minutes: 60
+    # PR1231 passed in 56m15s. The larger current suite reached 87% without
+    # an assertion failure before the 60m job cancellation. Preserve every owner
+    # and allow bounded completion headroom; controlled-process stays independent.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:

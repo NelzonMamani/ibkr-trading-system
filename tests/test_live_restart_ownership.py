@@ -2,6 +2,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
 import socket
 from sqlite3 import OperationalError
 from types import SimpleNamespace
@@ -429,3 +430,113 @@ def test_restart_capture_refuses_wrong_current_client_or_unavailable_journal(liv
     result = capture_live_restart_ownership(store, observer=observer, expected_account=_ACCOUNT, timeout_seconds=.5)
     assert result == LiveRestartInspection("REFUSED", "LIVE_NATIVE_JOURNAL_UNAVAILABLE")
     assert sent == []
+
+
+@pytest.mark.parametrize("record,field,bad,reason", [
+    (_ROOT, "pending_initial_stop_identity", {"order_id": "999"}, "LIVE_RETAINED_ORDER_UNCERTAIN"),
+    (_STOP, "broker_perm_id", 2**63 - 1, "LIVE_RETAINED_STOP_PERM_ID_UNAVAILABLE"),
+    (_STOP, "broker_perm_id", 2**63, "LIVE_RETAINED_STOP_PERM_ID_UNAVAILABLE"),
+    (_STOP, "security_id", 124, "LIVE_RETAINED_STOP_CONFLICT"),
+    (_STOP, "native_client_id", 72, "LIVE_RETAINED_STOP_CONFLICT"),
+    (_STOP, "native_connection_epoch", 4, "LIVE_RETAINED_STOP_CONFLICT"),
+])
+def test_ross_restart_refuses_contradictory_retained_stop(live_restart_case, record, field, bad, reason):
+    store, original, evidence = live_restart_case
+    damaged = deepcopy(original)
+    damaged["orders"][record][field] = bad
+    if field == "broker_perm_id":
+        orders = evidence["open_orders"]
+        evidence["open_orders"] = replace(orders, rows=(replace(orders.rows[0], perm_id=bad),))
+    store.connection.execute("PRAGMA query_only = OFF")
+    run_id = store.connection.execute("SELECT run_id FROM runs").fetchone()[0]
+    store.store_execution_order_state(_NATIVE_STATE, damaged, expected=original, run_id=run_id)
+    store.connection.execute("PRAGMA query_only = ON")
+    changes = store.connection.total_changes
+    assert inspect_live_restart_ownership(store, **evidence) == LiveRestartInspection("REFUSED", reason)
+    assert store.connection.total_changes == changes
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("setup_family_id", "ABCD"), ("trigger_id", "XL_CUP_HANDLE_BREAK"),
+    ("target_model", "Unrelated target"), ("trader_type", "SWING"),
+    ("setup_family_id", None), ("trigger_id", True),
+])
+def test_ross_restart_requires_selected_stop_request_lineage(live_restart_case, field, bad):
+    store, original, evidence = live_restart_case
+    retained = deepcopy(original)
+    lineage = dict(setup_family_id="PREMARKET_HIGH_BREAK", trigger_id="XL_PREMARKET_HIGH_BREAK",
+                   target_model="HOD / next resistance", trader_type="SCALPER")
+    for record in (_ROOT, _STOP):
+        retained["orders"][record]["request"].update(lineage)
+    damaged = deepcopy(retained)
+    damaged["orders"][_STOP]["request"][field] = bad
+    run_id = store.connection.execute("SELECT run_id FROM runs").fetchone()[0]
+    for prior, state, expected in (
+        (original, retained, LiveRestartInspection("IDENTITY_MATCH_INSPECTION_ONLY",
+                                                   "LIVE_DURABLE_ENTRY_AND_STOP_IDENTITY_MATCH")),
+        (retained, damaged, LiveRestartInspection("REFUSED", "LIVE_RETAINED_STOP_CONFLICT")),
+    ):
+        store.connection.execute("PRAGMA query_only = OFF")
+        store.store_execution_order_state(_NATIVE_STATE, state, expected=prior, run_id=run_id)
+        store.connection.execute("PRAGMA query_only = ON")
+        changes = store.connection.total_changes
+        assert inspect_live_restart_ownership(store, **evidence) == expected
+        assert store.connection.total_changes == changes
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("duplicate-perm-id", "LIVE_NATIVE_JOURNAL_DUPLICATE_KEY"),
+    ("duplicate-stop-price", "LIVE_NATIVE_JOURNAL_DUPLICATE_KEY"),
+    ("child-units", "LIVE_RETAINED_STOP_CONFLICT"),
+    ("child-pending", "LIVE_RETAINED_ORDER_UNCERTAIN"),
+    ("decision-alias", "LIVE_RETAINED_STOP_CONFLICT"),
+    ("wrong-stop", "LIVE_RETAINED_STOP_CONFLICT"),
+    ("null-stop", "LIVE_RETAINED_STOP_CONFLICT"),
+    ("matching-stop", None),
+])
+def test_restart_requires_unambiguous_original_stop(live_restart_case, case, reason):
+    store, original, evidence = live_restart_case
+    durable = deepcopy(store.fetch_committed_lifecycle_accounting(run_mode="LIVE"))
+    journal = deepcopy(original)
+    entry, child = journal["orders"][_ROOT], journal["orders"][_STOP]
+    entry["request"]["stop_loss_price"] = 10.0
+    child["request"]["selected_stop_units"] = False
+    if case == "child-units":
+        child["request"]["selected_stop_units"] = True
+    elif case == "child-pending":
+        child["pending_initial_stop_identity"] = {"order_id": "999"}
+    elif case == "decision-alias":
+        entry["decision_id"], child["decision_id"] = True, 1
+    elif case in {"wrong-stop", "null-stop"}:
+        entry["request"]["stop_loss_price"] = 9.25 if case == "wrong-stop" else None
+    raw = json.dumps(journal)
+    if case == "duplicate-perm-id":
+        raw = raw.replace('"broker_perm_id": 9031', '"broker_perm_id": 456, "broker_perm_id": 9031')
+    elif case == "duplicate-stop-price":
+        raw = raw.replace('"stop_loss_price": 10.0', '"stop_loss_price": 9.25, "stop_loss_price": 10.0')
+    durable["native_states"][0]["reason"] = raw
+    reader = SimpleNamespace(fetch_committed_lifecycle_accounting=lambda **kwargs: durable)
+    result = inspect_live_restart_ownership(reader, **evidence)
+    if reason is None:
+        assert result.status == "IDENTITY_MATCH_INSPECTION_ONLY"
+    else:
+        assert result == LiveRestartInspection("REFUSED", reason)
+
+
+@pytest.mark.parametrize("historical_id", ["101", 101, "102", 102, "103"])
+def test_restart_requires_unique_entry_and_stop_ids(live_restart_case, historical_id):
+    store, original, evidence = live_restart_case
+    durable = deepcopy(store.fetch_committed_lifecycle_accounting(run_mode="LIVE"))
+    journal = deepcopy(original)
+    prior = deepcopy(journal["orders"][_ROOT])
+    prior.update(status="CANCELLED", filled=0, protection_confirmed=False,
+                 canonical_feedback=[], broker_order_id=historical_id, decision_id="prior")
+    prior["request"]["client_order_id"] = "prior"
+    journal["orders"]["prior"] = prior
+    durable["native_states"][0]["reason"] = json.dumps(journal)
+    reader = SimpleNamespace(fetch_committed_lifecycle_accounting=lambda **kwargs: durable)
+    result = inspect_live_restart_ownership(reader, **evidence)
+    if historical_id == "103":
+        assert result.status == "IDENTITY_MATCH_INSPECTION_ONLY"
+    else:
+        assert result == LiveRestartInspection("REFUSED", "LIVE_RETAINED_NATIVE_ID_CONFLICT")

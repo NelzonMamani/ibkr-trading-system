@@ -8,6 +8,8 @@ from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
 
 
 @pytest.mark.parametrize("side,patch,expected", [
+    ("tick", {"primary_exchange": []}, "ROSS_VOLUME_SOURCE_UNSUPPORTED"),
+    ("tick", {"sdk_distribution": {}}, "ROSS_VOLUME_SOURCE_UNSUPPORTED"),
     ("history", {"con_id": 4322}, "ROSS_RVOL_ADV20_BASIS_MISMATCH"),
     ("history", {"client_id": 72}, "ROSS_RVOL_ADV20_BASIS_MISMATCH"),
     ("history", {"server_version": 225}, "ROSS_RVOL_ADV20_BASIS_MISMATCH"),

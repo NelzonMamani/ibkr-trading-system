@@ -230,6 +230,14 @@ class FloatProvider:
                 timeout=8,
             )
 
+            status = getattr(response, "status_code", 200)
+            if status == 429:
+                return None, "RATE_LIMITED"
+            if status in (401, 403):
+                return None, "ACCESS_DENIED"
+            if status != 200:
+                return None, "HTTP_ERROR"
+
             soup = BeautifulSoup(response.content, "html.parser")
 
             table = soup.find("table", class_="snapshot-table2")

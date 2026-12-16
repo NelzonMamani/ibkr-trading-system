@@ -1154,6 +1154,14 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
     evidence["adv20_volume_basis"] = adv20.volume_basis
     assert ross_entry_volume_rejection(intent, "PAPER") is None
     assert native.ross_volume_source_current(evidence)
+    for field in ("request_id", "average", "sample_count", "con_id"):
+        basis = dict(adv20.volume_basis)
+        basis[field] = float(basis[field])
+        assert not native.ross_volume_source_current(dict(evidence, adv20_volume_basis=basis))
+    for invalid_id in ([], {}):
+        basis = dict(adv20.volume_basis, request_id=invalid_id)
+        assert not native.ross_volume_source_current(dict(evidence, adv20_volume_basis=basis))
+    assert native.ross_volume_source_current(evidence)
     if conflict:
         latest = native.get_market_snapshot(selected.symbol).volume_evidence
         assert latest["request_id"] != evidence["request_id"]

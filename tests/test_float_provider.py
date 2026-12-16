@@ -197,3 +197,31 @@ def test_real_scanner_selection_preserves_owned_provider_connect(monkeypatch, so
     client, connection = object(), object()
     assert isinstance(factory.build_provider(market_data_client=client, connection_manager=connection), InstalledProvider)
     assert calls == [{"connection_manager":connection, "market_data_client":client}, "connect"]
+
+
+@pytest.mark.parametrize("status,expected", [
+    (429, "RATE_LIMITED"), (403, "ACCESS_DENIED"), (503, "HTTP_ERROR"),
+])
+def test_finviz_rejects_error_pages_before_parsing(monkeypatch, status, expected):
+    import requests
+    page = b'<table class="snapshot-table2"><tr><td>Float</td><td>1M</td></tr></table>'
+    monkeypatch.setattr(requests, 'get', lambda *a, **k: SimpleNamespace(status_code=status, content=page))
+    assert FloatProvider.__new__(FloatProvider).provider_finviz("FIX") == (None, expected)
+
+
+def test_discovery_misses_cool_down_per_symbol_without_caching_a_float(tmp_path, monkeypatch):
+    from src.market_data import float_discovery_worker as workers
+    worker = workers.FloatDiscoveryWorker(tmp_path / "float.json", sqlite_path=str(tmp_path / "db"))
+    now = [1.]
+    monkeypatch.setattr(workers, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(worker._provider, "provider_yahoo", lambda s: (None, "FIELD_NOT_FOUND"))
+    monkeypatch.setattr(worker._provider, "provider_finviz", lambda s: (None, "TABLE_NOT_FOUND"))
+    monkeypatch.setattr(worker._provider, "record_discovery", lambda **k: pytest.fail("unknown float"))
+    worker._discover_and_cache("FIX")
+    assert not worker.enqueue(" fix ")
+    assert worker.enqueue("OTHER")
+    now[0] += 299
+    assert not worker.enqueue("FIX")
+    now[0] += 1
+    assert worker.enqueue("FIX")
+    assert worker.shutdown()

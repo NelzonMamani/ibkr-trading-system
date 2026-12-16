@@ -1272,6 +1272,11 @@ def _resolve_reference_snapshot(
             rth_close_price=rth_close_price,
             ibkr_change_pct=ibkr_change_pct,
             persisted_pct_change=persisted_pct_change,
+            reuse_intraday_lookback=(
+                get_run_mode() == RunMode.READ_ONLY
+                and getattr(provider, "source_name", "") == "IBKR"
+                and type(intraday_history_end_received) is bool
+            ),
             intraday_history_end_received=intraday_history_end_received,
             intraday_average_daily_volume_window_days=intraday_average_daily_volume_window_days,
         )
@@ -4999,7 +5004,8 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
             if str(getattr(quote, "symbol", "")).upper() != symbol.upper():
                 raise ValueError("refresh symbol mismatch")
             stage = "REFRESH_TIMESTAMP_PARSE"
-            stamp = datetime.fromisoformat(quote.timestamp_utc.replace("Z", "+00:00"))
+            trade_stamp = quote.timestamp_utc
+            stamp = datetime.fromisoformat(trade_stamp.replace("Z", "+00:00"))
             stage = "REFRESH_TIMESTAMP_AUTHORITY"
             if stamp.tzinfo is None or getattr(quote, "timestamp_source", "UNKNOWN") != "LAST_TRADE":
                 raise ValueError("refresh lacks broker market timestamp")
@@ -5029,6 +5035,10 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
             rebuilt_id = rebuilt.get("quote_request_id")
             if type(rebuilt_id) is not type(request_id) or rebuilt_id != request_id:
                 raise ValueError("refresh request changed during rebuild")
+            stage = "REFRESH_REBUILT_TIMESTAMP"
+            if (rebuilt.get("quote_timestamp_utc") != trade_stamp
+                    or rebuilt.get("quote_timestamp_source") != "LAST_TRADE"):
+                raise ValueError("refresh trade time changed during rebuild")
             checkpoint()
         # Replace the old quote-derived contract, including stale eligibility.
         # Do not retain supplemental prices with unknown timestamp authority.
@@ -5036,13 +5046,13 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
         # An old request's first rejection cannot describe its replacement.
         context.pop("quote_time_assessments", None)
         context.update(rebuilt)
-        _stale_market_data_drop(context)
+        time_drop = _stale_market_data_drop(context)
         print(f"[SCANNER][SHORTLIST_REFRESH] symbol={symbol} status=completed "
               f"previous_request_id={before_request} request_id={context.get('quote_request_id')} "
               f"previous_market_timestamp={before_stamp} market_timestamp={context.get('quote_timestamp_utc')} "
               f"received_at={context.get('quote_received_at_utc')} "
               f"assessed_at={datetime.now(timezone.utc).isoformat()} "
-              f"flags={context.get('data_quality_flags')}")
+              f"time_drop={time_drop or 'NONE'} flags={context.get('data_quality_flags')}")
     except Exception as exc:
         print(f"[SCANNER][SHORTLIST_REFRESH] symbol={symbol} status=failed error={type(exc).__name__} "
               f"stage={stage} request_id={getattr(quote, 'request_id', None)} "

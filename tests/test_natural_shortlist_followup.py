@@ -39,7 +39,7 @@ def test_explicit_refresh_retains_other_cycle_caches_and_broker_time(monkeypatch
 
 
 @pytest.mark.parametrize('new_age,expected_stale', [(0, False), (30, True)])
-def test_shortlist_refresh_rebuilds_then_rechecks_age(monkeypatch, new_age, expected_stale):
+def test_shortlist_refresh_rebuilds_then_rechecks_age(monkeypatch, new_age, expected_stale, capsys):
     original = context()
     refreshed = context(age=new_age)
     quote = NS(symbol='ONE', timestamp_utc=refreshed['quote_timestamp_utc'], timestamp_source='LAST_TRADE')
@@ -53,6 +53,8 @@ def test_shortlist_refresh_rebuilds_then_rechecks_age(monkeypatch, new_age, expe
     assert calls == ['ONE']
     assert original['quote_timestamp_utc'] == refreshed['quote_timestamp_utc']
     assert bool(scanner._stale_market_data_drop(original)) is expected_stale
+    expected = 'DROP_STALE_MARKET_DATA' if expected_stale else 'NONE'
+    assert f'time_drop={expected} ' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('failure', ['exception', 'identity', 'symbol', 'missing'])
@@ -335,3 +337,19 @@ def test_refresh_binds_selected_adv_after_ignored_old_sentinel(monkeypatch):
     assert (rvol["status"], rvol["reason"], rvol["volume_issue"]) == (
         "STALE", "MD_STALE", "VOLUME_REQUEST_MISMATCH")
 
+
+@pytest.mark.parametrize("age", [30, 0])
+def test_refresh_cannot_substitute_rebuild_time_for_last_trade(monkeypatch, age):
+    original = dict(context(), quote_request_id=101)
+    old_time = original["quote_timestamp_utc"]
+    refreshed = dict(context(age=0), quote_request_id=102)
+    trade = context(age=age)["quote_timestamp_utc"] if age else None
+    if not age:
+        refreshed["quote_timestamp_source"] = "RECEIVED"
+    quote = NS(symbol="ONE", request_id=102, timestamp_utc=trade or refreshed["quote_timestamp_utc"],
+               timestamp_source="LAST_TRADE")
+    monkeypatch.setattr(scanner, "_build_symbol_context", lambda *a, **kw: refreshed)
+    scanner._refresh_shortlisted_quote(original, NS(refresh_quote=lambda _: quote), "PRE", {})
+    assert original["quote_timestamp_utc"] == old_time
+    assert original["quote_request_id"] == 101
+    assert scanner._stale_market_data_drop(original) == "DROP_STALE_MARKET_DATA"

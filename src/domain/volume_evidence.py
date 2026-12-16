@@ -23,9 +23,11 @@ def native_stock_volume_rejection(evidence, *, client_id=None, connection_epoch=
     if not isinstance(evidence, Mapping):
         return "ROSS_VOLUME_EVIDENCE_MISSING"
     if (evidence.get("source") != "IBKR_NATIVE_TICK_SIZE"
+            or not isinstance(evidence.get("sdk_distribution"), str)
             or evidence.get("sdk_distribution") not in SUPPORTED_DIAGNOSTIC_SDKS
             or evidence.get("session_basis") != "IBKR_CURRENT_TRADING_DAY_CUMULATIVE"
             or evidence.get("security_type") != "STK" or evidence.get("currency") != "USD"
+            or not isinstance(evidence.get("primary_exchange"), str)
             or evidence.get("primary_exchange") not in US_PRIMARY_EXCHANGES):
         return "ROSS_VOLUME_SOURCE_UNSUPPORTED"
     if (evidence.get("market_data_status") != "LIVE" or evidence.get("tick_type") != 8

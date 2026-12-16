@@ -69,12 +69,20 @@ def _fresh(completed_at, now, max_age):
             and 0 <= (now - completed_at).total_seconds() <= max_age)
 
 
+def _unique_journal_object(pairs):
+    fields = {}
+    for key, value in pairs:
+        _require(key not in fields, "LIVE_NATIVE_JOURNAL_DUPLICATE_KEY")
+        fields[key] = value
+    return fields
+
+
 def _verified_committed_entry(durable, account, trading_day_for):
     states = durable["native_states"]
     _require(len(states) == 1, "LIVE_NATIVE_JOURNAL_UNAVAILABLE")
     state, = states
     _require(state["transition_id"] == _NATIVE_STATE, "LIVE_NATIVE_JOURNAL_SCOPE_INVALID")
-    native = json.loads(state["reason"])
+    native = json.loads(state["reason"], object_pairs_hook=_unique_journal_object)
     _require(type(native["version"]) is int and native["version"] == 1
              and native["mode"] == "LIVE" and isinstance(native["orders"], dict),
              "LIVE_NATIVE_JOURNAL_SCOPE_INVALID")
@@ -133,13 +141,30 @@ def _retained_stop(orders, parent, owner, quantity):
     request = stop["request"]
     native_id = _positive_id(stop["broker_order_id"])
     perm_id = stop.get("broker_perm_id")
-    _require(type(perm_id) is int and perm_id > 0, "LIVE_RETAINED_STOP_PERM_ID_UNAVAILABLE")
+    _require(type(perm_id) is int and 0 < perm_id < 2**63 - 1, "LIVE_RETAINED_STOP_PERM_ID_UNAVAILABLE")
+    # Retaining the initial stop consumes its pending identity. A second
+    # unresolved witness cannot corroborate an already confirmed child.
+    _require("pending_initial_stop_identity" not in parent and "pending_initial_stop_identity" not in stop,
+             "LIVE_RETAINED_ORDER_UNCERTAIN")
+    # Older standalone stop records inherit the entry binding. Any explicit
+    # child values must agree with the original session, not the new observer.
+    for field in ("security_id", "native_client_id", "native_connection_epoch"):
+        if field in stop:
+            _require(type(stop[field]) is int and stop[field] == parent[field], "LIVE_RETAINED_STOP_CONFLICT")
+    # _retain_native_selected_stops copies these optional fields from the
+    # entry. Absent on both sides is compatible with older retained orders.
+    for field in ("setup_family_id", "trigger_id", "target_model", "trader_type"):
+        expected = parent["request"].get(field)
+        _require((expected is None or (type(expected) is str and expected.strip()))
+                 and request.get(field) == expected, "LIVE_RETAINED_STOP_CONFLICT")
     _require(native_id is not None and native_id != int(owner["native_order_id"])
              and stop_id == f"{root}:stop:{native_id}" and request["client_order_id"] == stop_id
              and stop["mode"] == "LIVE" and stop["account"] == owner["account"]
              and stop["symbol"] == owner["symbol"] and stop["side"] == "SELL"
              and stop["terminal"] is False and stop["status"] in _WORKING
-             and stop["decision_id"] == parent["decision_id"] and bool(parent["decision_id"])
+             and type(parent["decision_id"]) is str and parent["decision_id"].strip()
+             and stop["decision_id"] == parent["decision_id"]
+             and request.get("selected_stop_units", False) is False
              and stop["protection_parent_order_id"] == root and stop["protection_trade_id"] == root
              and type(stop["filled"]) is int and stop["filled"] == 0
              and type(stop["requested"]) is int and stop["requested"] == quantity
@@ -148,6 +173,12 @@ def _retained_stop(orders, parent, owner, quantity):
              and type(request["quantity"]) is int and request["quantity"] == quantity
              and request["relationship_context"] is None and not stop.get("stop_price_revision"),
              "LIVE_RETAINED_STOP_CONFLICT")
+    # The native writer reserves broker IDs across all retained orders,
+    # including terminal records that no longer appear in the open snapshot.
+    reserved_ids = {str(parent["broker_order_id"]), str(native_id)}
+    _require(all(str(record.get("broker_order_id")) not in reserved_ids
+                 for key, record in orders.items() if key not in (root, stop_id)),
+             "LIVE_RETAINED_NATIVE_ID_CONFLICT")
     _require(all(not any(key in record for key in ("quarantine", "unresolved_update", "cached_update_in_progress"))
                  for record in orders.values()), "LIVE_RETAINED_ORDER_UNCERTAIN")
     return native_id, perm_id
@@ -159,7 +190,14 @@ def _verified_restart_basis(durable, account, trading_day_for):
     orders, parent, owner, trade, fills = _verified_committed_entry(durable, account, trading_day_for)
     quantity = trade["quantity_open"]
     stop_id, perm_id = _retained_stop(orders, parent, owner, quantity)
-    return _RestartBasis(owner, tuple(fills), quantity, Decimal(str(trade["stop_price"])), stop_id, perm_id)
+    stop_price = Decimal(str(trade["stop_price"]))
+    # Older retained entry requests can omit the price. Explicit evidence
+    # must match the committed stop that will be checked against the broker.
+    if "stop_loss_price" in parent["request"]:
+        original = parent["request"]["stop_loss_price"]
+        _require(type(original) in (int, float) and math.isfinite(original) and original > 0
+                 and Decimal(str(original)) == stop_price, "LIVE_RETAINED_STOP_CONFLICT")
+    return _RestartBasis(owner, tuple(fills), quantity, stop_price, stop_id, perm_id)
 
 
 def _verify_entry_reobservation(executions, owner, fills, scope, now, max_age):
