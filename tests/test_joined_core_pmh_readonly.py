@@ -3133,3 +3133,37 @@ def test_joined_continuation_execution_gap_respects_registered_trigger(reassessm
         assert all(not trigger['trigger_ready_now'] and trigger['trigger_reason']==reason
             for _,trigger in canonical),out
     no_effects(h)
+
+
+def test_competing_qualified_issuers_only_pass_focus_symbol_to_pmh(
+    reassessment, monkeypatch, tmp_path, capsys,
+):
+    h = pmh_joined(reassessment, monkeypatch, tmp_path, peer=True)
+    h.rows["PEER"].update(rvol=2., rvol_phase=2., rvol_discovery=2.)
+    cycles(h, capsys)
+    assert _cadence(h.core).watchlist.symbols == ["JPM", "PEER"]
+    assert ("PEER", "DROP_RVOL_FOCUS") in h.focus_rejections
+    assert _cadence(h.core).focus.symbols == ["JPM"]
+    assert h.core.strategy_runner.last_watchlist_symbols == ["JPM"]
+    assert h.focus_calls and all(
+        news["JPM"]["ross_catalyst_valid"] and news["PEER"]["ross_catalyst_valid"]
+        for _, news, _ in h.focus_calls
+    )
+    intent, = [item for batch in h.batches for item in batch]
+    assert intent.symbol == "JPM"
+    assert intent.setup_family_id == "PREMARKET_HIGH_BREAK"
+    source, results = h.registry_batches[-1]
+    selected = results[intent.setup_metadata["canonical_result_index"]]
+    assert source.symbol == intent.symbol and selected.detected
+    assert selected.trigger_level == intent.entry_price == 10.3
+    assert selected.stop_level == intent.stop_loss_price
+    assert any(
+        payload.get("source") == "canonical_pattern_result"
+        and payload.get("canonical_result_index") == intent.setup_metadata["canonical_result_index"]
+        and receipt["trigger_ready_now"]
+        for payload, _, receipt in h.trigger_calls
+    )
+    (raw, _, risk), = h.evaluated
+    assert raw is intent and risk.decision_id == intent.decision_id
+    assert risk.run_mode == "READ_ONLY" and not risk.allowed
+    no_effects(h)

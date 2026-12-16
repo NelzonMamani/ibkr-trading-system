@@ -6,6 +6,7 @@ from dataclasses import dataclass, asdict
 from collections.abc import Iterator
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -475,8 +476,16 @@ def _completed_context_source(*, history, identity, quote, reference):
     if not (isinstance(history, HistoricalDataResult) and isinstance(identity, CandidateIdentity)
             and isinstance(quote, MarketSnapshot) and isinstance(reference, CanonicalReferenceResult)):
         raise CompletedContextError("SOURCE_TYPE_UNKNOWN")
-    return deepcopy({key: asdict(value) for key, value in
-                     dict(history=history, identity=identity, quote=quote, reference=reference).items()})
+    source = deepcopy({key: asdict(value) for key, value in
+                       dict(history=history, identity=identity, quote=quote, reference=reference).items()})
+    # Preserve native SDK WAP precision in both private replay and fingerprint.
+    waps = source["history"]["raw_source_waps"]
+    if waps is not None:
+        source["history"]["raw_source_waps"] = tuple(
+            {"decimal": str(wap)} if type(wap) is Decimal and wap.is_finite() else wap
+            for wap in waps
+        )
+    return source
 
 
 def build_completed_context(*, history, identity, quote, reference, assessed_at):

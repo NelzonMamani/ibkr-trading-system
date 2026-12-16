@@ -614,3 +614,18 @@ def test_offline_report_preserves_aware_raw_callbacks(facts):
 def test_offline_bytes_bounded_and_decodable(raw):
     with pytest.raises(CompletedContextError):
         offline_atr_report(raw,expected_sha256=hashlib.sha256(raw).hexdigest())
+
+
+def test_native_wap_decimal_preserves_precision_in_context_fingerprint(facts):
+    from decimal import Decimal
+
+    def with_wap(value):
+        return build(facts, history=replace(facts.history,
+            raw_source_waps=(Decimal(value),) * facts.history.source_bar_count))
+
+    wap = "100.2500000000000000000100"
+    context = with_wap(wap)
+    assert context.source_facts["history"]["raw_source_waps"][0] == {"decimal": wap}
+    assert context.source_fingerprint != with_wap("100.2500000000000000000200").source_fingerprint
+    with pytest.raises(CompletedContextError):
+        with_wap("NaN")

@@ -21,6 +21,22 @@ QUERY_GROUP = "ISSUER_QUERY_RSS"
 QUERY_GROUPS = ("FAST_TRADING", "PREP_EXTENDED", QUERY_GROUP)
 
 
+def query_exchange(candidate: NewsCandidate) -> str | None:
+    """SMART is a route. Only use an unambiguous supported listing in a search term."""
+    exchange = str(candidate.exchange or "").strip().upper()
+    if exchange == "SMART":
+        metadata = candidate.metadata or {}
+        venues = [metadata[key] for key in ("primary_exchange", "primaryExchange")
+                  if key in metadata]
+        if not venues or any(not isinstance(value, str) for value in venues):
+            return None
+        normalized = {value.strip().upper() for value in venues}
+        if len(normalized) != 1:
+            return None
+        exchange = normalized.pop()
+    return exchange if exchange in {"NASDAQ", "NYSE", "AMEX"} else None
+
+
 def query_sources(candidates: Sequence[NewsCandidate]) -> list[dict[str, Any]]:
     """At most two URLs per issuer; identical URLs share one acquisition."""
     rows = {}
@@ -36,10 +52,10 @@ def query_sources(candidates: Sequence[NewsCandidate]) -> list[dict[str, Any]]:
             raise ValueError("Issuer-query RSS requires company_name for every issuer")
         if len(names) > 9 or any(not name or len(name) > 160 or '"' in name or '\\' in name for name in names):
             raise ValueError("Issuer-query RSS accepts at most 9 literal names of 160 characters without quotes/backslashes")
-        exchange = str(candidate.exchange or "").upper()
+        exchange = query_exchange(candidate)
         terms = [f'"{name}"' for name in sorted(names, key=str.casefold)]
         terms.append(f'"${symbol}"')
-        if exchange in {"NASDAQ", "NYSE", "AMEX"}:
+        if exchange:
             terms.append(f'"{exchange}:{symbol}"')
         google = "https://news.google.com/rss/search?" + urlencode({
             "q": "(" + " OR ".join(terms) + ")", "hl": "en-US", "gl": "US", "ceid": "US:en"})

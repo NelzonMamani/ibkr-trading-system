@@ -99,3 +99,30 @@ def test_summary_separates_historical_data_and_current_trace():
     assert summarize([old])["decisions"] == {"RECOVER_DATA": 1}
     assert summarize([old, current])["decisions"] == {"STRICT_WATCH": 1}
     assert summarize([])["source"] == "NO_ROWS"
+
+
+@pytest.mark.parametrize("patch,extra,cost,expected", [
+    ({}, {}, .01, True),
+    ({"scanner_rvol": None}, {}, .01, False),
+    ({"scanner_rvol": 4.99}, {}, .01, False),
+    ({"float_shares": None}, {}, .01, False),
+    ({"universe_rank": 4}, {}, .01, False),
+    ({"vwap": 2.3}, {}, .01, False),
+    ({"ask": 2.4}, {}, .01, False),
+    ({"halted": True}, {}, .01, False),
+    ({"ssr": True}, {}, .01, False),
+    ({}, {"adverse": True}, .01, False),
+    ({}, {"dilution_flag": True}, .01, False),
+    ({}, {"news_diagnostic_status": "stale_news"}, .01, False),
+    ({}, {}, None, False),
+    ({}, {}, .15, False),
+])
+def test_unresolved_catalyst_review_is_replay_only(patch, extra, cost, expected):
+    row = {**ROW, "catalyst_status": "DATA_UNAVAILABLE", **patch}
+    news = {"acquisition_health": "degraded", **extra}
+    result = replay(row, news, snapshot(), as_of=NOW, round_trip_cost=cost)
+    assert result["technical_review"] is expected
+    assert result["shadow_focus"] is False
+    assert result["decision"] in ("RECOVER_DATA", "BLOCKED")
+    assert result["pillars"]["catalyst"]["status"] == "UNAVAILABLE"
+    assert compare(row, news)["technical_review"] is False

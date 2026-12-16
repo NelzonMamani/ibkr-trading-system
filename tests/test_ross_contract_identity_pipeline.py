@@ -536,3 +536,20 @@ def test_volume_logging_does_not_take_over_history_attempt(monkeypatch):
     assert attempts[:2] == ["begin", "quote"]
     assert attempts[-1] == "end"
     assert attempts.count("begin") == attempts.count("end")
+
+
+@pytest.mark.parametrize("raw", [2**127 - 1, float(2**127 - 1), True, "100000", -1, 150000])
+def test_read_only_raw_volume_excludes_missing_sizes(monkeypatch, raw):
+    monkeypatch.setattr(scanner_runner, "get_run_mode", lambda: scanner_runner.RunMode.READ_ONLY)
+    provider = DummyProvider()
+    quote = provider.get_quote("BRK B")
+    quote.volume_evidence = {"raw_value": raw, "unit": "UNKNOWN"}
+    result = _build_symbol_context(provider, "BRK B", "PRE", quote_override=quote, float_cache={})
+    assert "VOLUME_UNIT_UNVERIFIED" in result["data_quality_flags"]
+    if raw == 150000:
+        assert result["volume"] == raw
+        assert scanner_runner.READ_ONLY_VOLUME_DIAGNOSTIC in result["data_quality_flags"]
+    else:
+        assert result["volume"] is None
+        assert scanner_runner.READ_ONLY_VOLUME_DIAGNOSTIC not in result["data_quality_flags"]
+        assert "MISSING_VOLUME" in result["data_quality_flags"]

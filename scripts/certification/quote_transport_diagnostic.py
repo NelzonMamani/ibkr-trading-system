@@ -384,6 +384,22 @@ def final_orders(put, observer_factory=None):
 
 def main():
     args = sys.argv[1:]
+    if args and args[0] == "prepare-volume-batch":
+        if not 4 <= len(args) <= 102 or len(args) % 2:
+            print("Expected output directory and 1-50 probe/comparison pairs")
+            return 2
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from src.ibkr.volume_calibration import prepare_volume_calibration_batch, batch_digest
+        try:
+            receipts = prepare_volume_calibration_batch(list(zip(args[2::2], args[3::2])), args[1])
+        except RuntimeError as exc:
+            print(str(exc))
+            return 2
+        except OSError:
+            print("VOLUME_BATCH_OUTPUT_UNAVAILABLE")
+            return 2
+        print("READ_ONLY_VOLUME_BATCH_PREPARED", len(receipts), batch_digest(receipts))
+        return 0
     if len(args) == 4 and args[0] == "prepare-volume":
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
         from src.ibkr.volume_calibration import prepare_paper_volume_calibration

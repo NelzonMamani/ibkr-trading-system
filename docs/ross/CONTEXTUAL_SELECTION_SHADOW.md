@@ -10,7 +10,7 @@ Experimental settings for this diagnostic only
 - Quarantine expected phase volumes below 1,000 shares and floats below 100,000 for review. These are conservative research assumptions, not verified errors. Suppress unverified volume units.
 - Use ranks 1–3 for leadership, spread up to 1% of bid and price above VWAP. Price exceptions need leadership and liquidity. Float also needs expanding volume. Gain needs higher lows and breakout. RVOL needs expanding and substantial absolute volume.
 - Replay requires existing same-clock PatternInputs and three completed adjacent one-minute candles with start timestamps. Use previous valid session data only, including a matching symbol and close. Supply the verified prior session and per-share costs as known at decision time. Shadow focus also requires EMA trend, higher lows, expanding buying volume and at least twice the risk after costs to supplied resistance. It is a research label only.
-- Natural scanner rows do not contain this full chart history. They report null chart and false shadow_focus. No extra IBKR subscriptions or historical requests are issued. Replay has no effect on operational Focus 5. There is no automated prior-event ingestion, simulated fill or return estimate in this comparison.
+- The READ_ONLY scanner may request a single completed chart under the limits below. No new streaming subscriptions are issued. Replay has no effect on operational Focus 5. There is no automated prior-event ingestion, simulated fill or return estimate in this comparison.
 
 Run from repository root after capturing the usual operator ZIP
 
@@ -31,3 +31,79 @@ When phase inputs are supplied, recalculate the selected phase ratio using the e
 A degraded feed may coexist with a confirmed issuer event. A shadow pass under partial coverage requires the scanner's confirmed status, matching symbol, qualification decision and evidence ID, explicit issuer qualification and no veto. Partial coverage alone cannot establish absence. The summary counts bounded article reasons once per row by actual stage. NOT_RECORDED means an older trace lacks that field. NO_DECISION means the current trace had no article decisions. Source attempts are log occurrences by group and HTTP result, including repeated retrievals. Do not equate these with unique articles, verified issuers or unique network calls.
 
 Replay can consume an optional completed five-minute series. Reject malformed or incomplete supplied series. Use the last three completed five-minute bars for nearby support, overhead resistance and trend. A falling sequence of highs and lows vetoes shadow Focus. A missing series provides no extra evidence. This replay never submits orders.
+
+## Unresolved catalyst review
+
+Only completed-bar replay can set technical_review to true. This experimental
+label requires four passing numeric pillars, unresolved catalyst coverage,
+top-three leadership, a tight spread, price and completed close above VWAP
+and the two preceding highs, a rising EMA structure (price > EMA9 > EMA20),
+higher lows, buying volume expansion and room after costs. A falling five-minute
+trend vetoes the label when that frame is present. The comparison retains
+RECOVER_DATA and shadow_focus=false. A second missing pillar, including
+unverified RVOL, prevents review. No signal is sent to operational selection.
+
+## Joining a rejected watchlist to a chart
+
+The READ_ONLY scanner trace records replay_status for watched symbols outside
+Focus. MISSING_INPUTS is expected in an ordinary scan without charts.
+For a controlled replay supply ross_replay_inputs, ross_replay_costs and
+optionally ross_replay_priors as maps keyed by symbol. The scan clock must
+match the observed clock in each PatternInputs. For offline inputs call
+replay_watchlist(watch, focus, news, inputs_by_symbol, as_of=clock, costs=costs).
+INVALID_INPUTS and ERROR do not establish that a setup failed. EVALUATED
+means a chart was assessed, regardless of its outcome.
+The automatic path runs only in genuine Ross READ_ONLY scans with a watchlist,
+empty official Focus and no injected inputs. The existing read-only client may
+request the longer of one hour or the elapsed session in one-minute TRADES bars for one same-cycle qualified US stock,
+including extended hours. The decision minute is frozen before dispatch. The
+request has a two-second local budget and respects earlier acquisition deadlines,
+cancellation and native pacing. Attempts rotate among eligible names with a
+60-second per-client cooldown. Live, paper and mock runs skip this acquisition.
+An existing focused candidate skips it too.
+
+Read [ROSS][WATCH_HISTORY] for dispatch outcomes and [ROSS][SHADOW_V1] for
+per-symbol results. Require at least 20 adjacent completed minutes ending at
+the cutoff. Chart measurements can coexist with unresolved news, volume
+or float flags only when the corresponding scanner pillar remains unresolved.
+Other chart quality errors still veto replay. Missing costs keep room_after_costs
+false. Missing VWAP is never filled with a short-window average. Unverified
+RVOL retains its unit_unverified_reason when available. No review or chart
+changes Focus, triggers, risk permissions or orders.
+
+## Session VWAP, modeled costs and setup review
+
+For a session VWAP the native callback retains the WAP separately from the
+OHLCV fields. Require every completed minute from the start of PRE, RTH or
+AH, positive volume and in-range WAP for the same symbol and contract. Compute
+the volume-weighted mean before limiting the chart to 50 candles. The chart
+records vwap_source. Only the diagnostic copy can use this derived value.
+
+When no cost map is supplied, the unpriced decision remains unchanged.
+The separate modeled_review uses the higher of two one-share round trips
+(FIXED and TIERED_FIRST). The calculation crosses the quoted spread once,
+uses the existing momentum slippage model on each leg and estimates base
+commission on each fill. This sensitivity check excludes external fees,
+FX and market movement. It cannot establish actual costs or profitability.
+
+Qualified watch charts can reach the existing flat-top, consolidation,
+ascending triangle and range breakout detectors. A detected setup needs a
+valid entry contract to appear as a trigger candidate. READ_ONLY can then request completed
+ten-second bars within the remaining history budget to evaluate the trigger.
+Confirmation is observational only. It cannot grant Focus or create an intent. The ZIP summary keeps OFFLINE_MODEL separate
+from SUPPLIED counts and rejects pattern reports claiming execution authority.
+An unresolved RVOL pillar still blocks these candidates. Calibrate each stock
+independently. A contract-specific intraday comparison cannot authorize a
+different stock or substitute for paired historical and current volume proof.
+
+## Preparing independent volume evidence
+
+Run `python -m scripts.certification.quote_transport_diagnostic prepare-volume-batch NEW_PRIVATE_DIR PROBE1 COMPARISON1 [PROBE2 COMPARISON2 ...]`
+with one to fifty pairs of same-day receipts. Keep receipts private. Set
+`ROSS_READ_ONLY_VOLUME_DIRECTORY` to that directory and
+`ROSS_READ_ONLY_VOLUME_SHA256` to the returned digest for READ_ONLY only.
+Do not combine this with single-stock comparator settings or PAPER release.
+Each selected contract needs its own matching evidence.
+
+Run `python -m scripts.certification.ross_shadow_summary --include-symbols PATH_TO_ZIP`
+for local symbol diagnostics. Omit the flag for aggregate output.

@@ -195,3 +195,123 @@ def test_distinct_catalyst_drop_counts_in_completed_scan():
     result = summarize([ENTRY, *markers, "[ROSS][FOCUS][SUMMARY] evaluated=3 accepted=0 rejected=3 ranked_out=0", END])
     counts = result["paired_scans_by_session"]["PRE"]
     assert all(counts[f"focus_markers_{reason}"] == 1 for reason in reasons)
+
+
+def _technical_trace(**changes):
+    data = compare(dict(symbol="PRIVATE", last_price=2, pct_change=15, float_shares=1500000,
+                        scanner_rvol=15, expected_phase_volume=100000, volume=1500000,
+                        catalyst_status="DATA_UNAVAILABLE", bid=2, ask=2.01, vwap=1.8, universe_rank=1),
+                   dict(acquisition_health="degraded"))
+    data.update(cycle=1, watched=True, focused=False, replay_status="EVALUATED", technical_review=True,
+                chart=dict(trend=True, higher_lows=True, breakout=True, volume_expansion=True, room_after_costs=True))
+    data.update(changes)
+    return PREFIX + json.dumps(data)
+
+
+def test_watch_replay_summary_counts_occurrences_and_preserves_legacy_uncertainty():
+    legacy = json.loads(trace()[len(PREFIX):])
+    legacy.pop("technical_review", None)
+    pairs = compare(dict(symbol="PRIVATE", last_price=2, pct_change=15, float_shares=1500000,
+                         catalyst_status="DATA_UNAVAILABLE"), {})
+    pairs.update(watched=True, focused=False, replay_status="MISSING_INPUTS")
+    result = summarize([PREFIX + json.dumps(legacy), PREFIX + json.dumps(pairs),
+                        trace(replay_status="INVALID_INPUTS"), trace(replay_status="ERROR"),
+                        trace(focused=True), trace(watched=False), _technical_trace(), _technical_trace(),
+                        _technical_trace(technical_review=False)])
+    assert result["errors"] == 0
+    assert result["watch_only_replay_status"] == {
+        "NOT_RECORDED": 1, "MISSING_INPUTS": 1, "INVALID_INPUTS": 1, "ERROR": 1, "EVALUATED": 3}
+    assert result["watch_only_missing_combinations"] == {"catalyst": 6, "rvol+catalyst": 1}
+    assert result["watch_only_technical_review_occurrences"] == 2
+    assert "PRIVATE" not in json.dumps(result)
+    legacy_only = summarize(["[ROSS][FOCUS][EVAL] symbol=PRIVATE"])
+    assert legacy_only["watch_only_replay_status"] == legacy_only["watch_only_missing_combinations"] == {}
+    assert legacy_only["watch_only_technical_review_occurrences"] == 0
+
+
+@pytest.mark.parametrize("line", [
+    trace(technical_review=True), trace(replay_status="PRIVATE"), trace(replay_status=None),
+    _technical_trace(replay_status="MISSING_INPUTS"), _technical_trace(replay_status="ERROR"),
+    _technical_trace(technical_review=1), _technical_trace(focused=True), _technical_trace(leader=False),
+    _technical_trace(shadow_focus=True), _technical_trace(chart={}), _technical_trace(decision="BLOCKED"),
+    _technical_trace(chart=dict(trend=True, higher_lows=True, breakout=False, volume_expansion=True,
+                                room_after_costs=True)),
+])
+def test_watch_summary_rejects_malformed_evidence_and_keeps_good_peer(line):
+    result = summarize([line, _technical_trace()])
+    assert result["errors"] == 1
+    assert result["watch_only_replay_status"] == {"EVALUATED": 1}
+    assert result["watch_only_technical_review_occurrences"] == 1
+    assert "PRIVATE" not in json.dumps(result)
+
+
+def test_symbol_report_is_opt_in_and_does_not_infer_calibration_or_trigger():
+    data = json.loads(trace(symbol="TEST", actual_drop="DROP_CATALYST_UNAVAILABLE")[len(PREFIX):])
+    data["pillars"]["rvol"].update(status="INVALID", reason="UNVERIFIED_UNITS")
+    data["missing"].append("rvol")
+    row = PREFIX + json.dumps(data)
+    assert "watch_only_evidence_by_symbol" not in summarize([row])
+    results = summarize([row, row, trace(symbol="OTHER", focused=True), trace(symbol="bad line")],
+                        include_symbols=True)
+    by_symbol = results["watch_only_evidence_by_symbol"]
+    assert set(by_symbol) == {"TEST"}
+    report = by_symbol["TEST"]
+    assert report["watch_rows"] == 2 and results["duplicate_cycle_rows"] == 1
+    assert report["unverified_volume_units"] == {"NOT_RECORDED": 2}
+    assert report["actual_focus_drops"] == {"DROP_CATALYST_UNAVAILABLE": 2}
+    assert report["evidence_needed"] == {"VERIFY_SAME_CONTRACT_VOLUME_UNITS": 2,
+                                          "CHECK_ISSUER_COVERAGE": 2, "CHECK_COMPLETED_1M_INPUTS": 2}
+    assert report["chart_replay"] == report["pattern_review"] == {"NOT_RECORDED": 2}
+    assert report["trigger_reviews_by_cost_basis"] == {"SUPPLIED": {}, "OFFLINE_MODEL": {}}
+
+
+def test_per_symbol_trigger_reviews_separate_costs_and_count_missing_once_per_row():
+    from test_ross_watch_patterns import _modeled
+
+    model = _modeled()
+    for candidate in model["pattern_review"]["trigger_candidates"]:
+        candidate["trigger_review"] = dict(timeframe="10s", execution_allowed=False, status="MISSING_EVIDENCE")
+    supplied = deepcopy(model)
+    supplied["pattern_review"]["cost_basis"] = "SUPPLIED"
+    supplied["chart"]["room_after_costs"] = True
+    supplied["technical_review"] = True
+    supplied.pop("modeled_review")
+    supplied.pop("cost_scenarios")
+    for candidate in supplied["pattern_review"]["trigger_candidates"]:
+        candidate["trigger_review"]["status"] = "CONFIRMED"
+    lines = [PREFIX + json.dumps(row) for row in (model, supplied)]
+    result = summarize(lines, include_symbols=True)
+    assert result["errors"] == 0
+    report = result["watch_only_evidence_by_symbol"][model["symbol"]]
+    n = len(model["pattern_review"]["trigger_candidates"])
+    assert report["trigger_reviews_by_cost_basis"] == {
+        "OFFLINE_MODEL": {"MISSING_EVIDENCE": n}, "SUPPLIED": {"CONFIRMED": n}}
+    assert report["evidence_needed"]["CHECK_10S_TRIGGER_EVIDENCE"] == 1
+    assert "CHECK_COMPLETED_1M_INPUTS" not in report["evidence_needed"]
+    assert not result["actual_stage"]["FOCUS"]
+
+
+@pytest.mark.parametrize("change", [{"execution_allowed": True}, {"timeframe": "1m"}, {"status": "FALSE_PASS"}])
+def test_trigger_claim_with_unexpected_authority_or_frame_is_rejected(change):
+    from test_ross_watch_patterns import _modeled
+
+    row = _modeled()
+    row["pattern_review"]["trigger_candidates"][0]["trigger_review"] = {
+        "timeframe": "10s", "execution_allowed": False, "status": "BLOCKED", **change}
+    result = summarize([PREFIX + json.dumps(row)], include_symbols=True)
+    assert result["errors"] == 1 and not result["watch_only_evidence_by_symbol"]
+
+
+def test_local_cli_opt_in_outputs_only_json_without_configuration(tmp_path):
+    import subprocess
+    import sys
+    from zipfile import ZipFile
+
+    archive = tmp_path / "capture.zip"
+    with ZipFile(archive, "w") as out:
+        out.writestr("terminal/stdout.log", trace(symbol="TEST"))
+    command = [sys.executable, "-m", "scripts.certification.ross_shadow_summary", str(archive)]
+    public = subprocess.check_output(command, text=True)
+    assert "watch_only_evidence_by_symbol" not in json.loads(public)
+    local = subprocess.check_output([*command, "--include-symbols"], text=True)
+    assert json.loads(local)["watch_only_evidence_by_symbol"]["TEST"]["watch_rows"] == 1

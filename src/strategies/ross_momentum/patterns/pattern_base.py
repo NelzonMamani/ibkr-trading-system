@@ -10,6 +10,7 @@ from src.strategies.ross_momentum.patterns.pattern_types import Direction, Patte
 
 
 class PatternBase(ABC):
+    observation_only: bool = False
     name: str
     pattern_id: str = ""
     family: PatternFamily
@@ -28,9 +29,10 @@ class PatternBase(ABC):
     ) -> PatternResult:
         dir_value = direction or self.direction_bias
         rationale = f"Rejected: {reason}"
-        print(
-            f"[PATTERN] {inputs.symbol} {self.name} not detected (reason={reason})"
-        )
+        if not self.observation_only:
+            print(
+                f"[PATTERN] {inputs.symbol} {self.name} not detected (reason={reason})"
+            )
         return PatternResult(
             setup_id=self.pattern_id or self.name,
             pattern_name=self.name,
@@ -125,12 +127,13 @@ class PatternBase(ABC):
         if vwap is not None and inputs.candles:
             last_close = inputs.candles[-1].close
             setup_quality_tags.append("VWAP_ABOVE" if last_close >= vwap else "VWAP_BELOW")
-        print(
-            f"[PATTERN] {inputs.symbol} {self.name} DETECTED {direction.value} "
-            f"conf={confidence:.2f}"
-        )
-        for line in rationale.split("\n"):
-            print(f"  - {line}")
+        if not self.observation_only:
+            print(
+                f"[PATTERN] {inputs.symbol} {self.name} DETECTED {direction.value} "
+                f"conf={confidence:.2f}"
+            )
+            for line in rationale.split("\n"):
+                print(f"  - {line}")
         if trigger_level is None:
             trigger_level = self._infer_trigger_level(inputs, direction)
         if stop_level is None:

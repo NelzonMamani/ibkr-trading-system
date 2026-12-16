@@ -106,7 +106,11 @@ class _ControlledProvider:
 
 
 @pytest.fixture(autouse=True)
-def _reset_state():
+def _reset_state(monkeypatch):
+    # Synthetic symbols must not send the background worker to external websites.
+    from src.market_data.float_provider import FloatProvider
+    for provider in ("provider_yahoo", "provider_finviz"):
+        monkeypatch.setattr(FloatProvider, provider, lambda self, symbol: (None, "OFFLINE_FIXTURE"))
     scanner_runner.reset_scanner_runtime_state(clear_persistent_provider=True)
     set_config_overrides({})
     yield

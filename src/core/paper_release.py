@@ -30,6 +30,16 @@ def _fresh(completed_at):
             <= get_ibkr_snapshot_max_age_seconds())
 
 
+def _consistent_stop_quantities(row):
+    """Optional account-wide status must agree with the unfilled one-share stop."""
+    filled, remaining = row.filled_quantity, row.remaining_quantity
+    if filled is None and remaining is None:
+        return True
+    return (type(filled) is Decimal and type(remaining) is Decimal
+            and filled.is_finite() and remaining.is_finite()
+            and filled == 0 and remaining == 1)
+
+
 @dataclass(frozen=True)
 class ExternalPaperInventory:
     """Operator-reviewed, strictly fractional residuals on one Paper account."""
@@ -246,7 +256,7 @@ class PaperRelease:
             meta = owned_stop.metadata
             perm_id = meta.get("perm_id")
             correct_orders = type(perm_id) is int and 0 < perm_id < 2**63 - 1 and len(orders.rows) == 1 and any(
-                type(row.perm_id) is int and
+                type(row.perm_id) is int and _consistent_stop_quantities(row) and
                 (row.account, row.order_id, row.client_id, row.perm_id, row.con_id, row.parent_id, row.order_ref,
                  row.action.upper(), row.order_type.upper(), row.status.upper(), row.total_quantity, row.stop_price)
                 == (self.expected_account, int(owned_stop.order_id), meta["client_id"], perm_id, meta["con_id"],
@@ -341,7 +351,7 @@ class PaperRelease:
             self._account_orders_observed_at = all_orders.completed_at
         return positions
 
-    def authorize(self, request, client, contract, order, now, engine):
+    def _entry_terms(self, request, contract, order):
         # The supervised long entry is limit-only. A truthy stop may still
         # be unrepresentable or already crossed at this entry price.
         stop = getattr(request, "stop_loss_price", None)
@@ -352,10 +362,20 @@ class PaperRelease:
         except OverflowError:
             protected = False
         if (request.setup_family_id != "ABCD" or request.relationship_context
-                or request.quantity != 1 or order.totalQuantity != 1 or order.action != "BUY"
+                or type(request.quantity) is not int or request.quantity != 1
+                or type(order.totalQuantity) not in (int, float, Decimal)
+                or (type(order.totalQuantity) is Decimal and not order.totalQuantity.is_finite())
+                or order.totalQuantity != 1 or order.action != "BUY"
                 or order.account != self.expected_account or contract.secType != "STK"
                 or not protected or request.take_profit_price is not None):
             raise RuntimeError("PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE")
+        terms = (stop, limit, getattr(contract, "conId", None), getattr(contract, "symbol", None),
+                 getattr(order, "orderType", None), getattr(order, "lmtPrice", None))
+        return tuple((type(value), value) for value in terms)
+
+    def authorize(self, request, client, contract, order, now, engine):
+        # Keep mutable SDK objects bound to the reviewed entry during account reads.
+        prepared = self._entry_terms(request, contract, order)
         positions = self.check_start(client, engine, now, final_entry=True)
         orders_observed_at = self._account_orders_observed_at
         con_id = getattr(contract, "conId", None)
@@ -373,6 +393,8 @@ class PaperRelease:
                     raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE")
                 if not _fresh(positions.completed_at):
                     raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
+                if self._entry_terms(request, contract, order) != prepared:
+                    raise RuntimeError("PAPER_RELEASE_ENTRY_TERMS_CHANGED")
                 self._entry_con_id = con_id
                 self.attempted = True
         return consume

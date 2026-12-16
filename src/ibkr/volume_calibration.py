@@ -16,6 +16,7 @@ from src.domain.volume_evidence import _valid_raw_volume, native_stock_volume_re
 SCHEMA = "ROSS_IBKR_EXACT_CONTRACT_VOLUME_V2"
 HISTORICAL_BASIS = "IBKR_RTH_TRADES_DAILY"
 _MAX_BYTES = 32768
+_MAX_BATCH_SIZE = 50
 _NY = ZoneInfo("America/New_York")
 
 
@@ -132,3 +133,83 @@ def prepare_paper_volume_calibration(probe_path, comparison_path, output_path, *
 def load_paper_volume_calibration(path, *, now=None):
     record, digest = _read(path)
     return {**validate_paper_volume_calibration(record, now=now), "calibration_id": digest}
+
+
+def _batch_clock(items, now):
+    _require(isinstance(items, (list, tuple)) and items, "BATCH_EMPTY_OR_INVALID")
+    _require(len(items) <= _MAX_BATCH_SIZE, "BATCH_TOO_LARGE")
+    if now is None:
+        now = datetime.now(timezone.utc)
+    _require(isinstance(now, datetime) and now.utcoffset() is not None, "BATCH_CLOCK")
+    return now
+
+
+def load_volume_calibration_batch(paths, *, now=None):
+    """Review independent exact-contract receipts at one instant, offline only."""
+    now = _batch_clock(paths, now)
+    receipts = {}
+    for path in paths:
+        receipt = load_paper_volume_calibration(path, now=now)
+        con_id = receipt["con_id"]
+        _require(con_id not in receipts, "BATCH_DUPLICATE_CONTRACT")
+        receipts[con_id] = receipt
+    return receipts
+
+
+def prepare_volume_calibration_batch(pairs, output_dir, *, now=None):
+    """Prepare separate receipts without selecting or enabling any for runtime.
+
+    Each pair supplies a native probe and an independent TWS comparison.
+    Validate every input before creating the private destination directory.
+    """
+    now = _batch_clock(pairs, now)
+    payloads = {}
+    receipts = {}
+    for pair in pairs:
+        _require(isinstance(pair, (list, tuple)) and len(pair) == 2, "BATCH_PAIR")
+        probe, _ = _read(pair[0])
+        comparison, _ = _read(pair[1])
+        record = {"schema": SCHEMA, "probe": probe, "comparison": comparison}
+        receipt = validate_paper_volume_calibration(record, now=now)
+        con_id = receipt["con_id"]
+        _require(con_id not in receipts, "BATCH_DUPLICATE_CONTRACT")
+        payload = json.dumps(record, sort_keys=True).encode("utf-8")
+        _require(len(payload) <= _MAX_BYTES, "CALIBRATION_FORMAT")
+        payloads[con_id] = payload
+        receipts[con_id] = {**receipt, "calibration_id": hashlib.sha256(payload).hexdigest()}
+
+    directory = Path(output_dir)
+    directory.mkdir(mode=0o700)
+    created = []
+    try:
+        for con_id, payload in payloads.items():
+            path = directory / f"{con_id}.json"
+            with path.open("xb") as handle:
+                created.append(path)
+                handle.write(payload)
+    except BaseException:
+        for path in created:
+            path.unlink(missing_ok=True)
+        directory.rmdir()
+        raise
+    return receipts
+
+
+def batch_digest(receipts):
+    """Bind the sorted set of individually validated contracts and file contents."""
+    data = [(cid, receipts[cid]["calibration_id"]) for cid in sorted(receipts)]
+    return hashlib.sha256(json.dumps(data, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def read_only_batch(directory, digest, *, now=None):
+    """Bounded local validation for the optional READ_ONLY scanner."""
+    from itertools import islice
+    root = Path(directory)
+    paths = list(islice(root.iterdir(), _MAX_BATCH_SIZE + 1))
+    _require(0 < len(paths) <= _MAX_BATCH_SIZE and all(
+        re.fullmatch(r"[1-9][0-9]*\.json", p.name) and not p.is_symlink() for p in paths),
+        "BATCH_CONTENTS")
+    receipts = load_volume_calibration_batch(paths, now=now)
+    _require(all(p.name == f"{cid}.json" for p, cid in zip(paths, receipts)), "BATCH_FILENAME")
+    _require(batch_digest(receipts) == digest, "BATCH_DIGEST")
+    return receipts

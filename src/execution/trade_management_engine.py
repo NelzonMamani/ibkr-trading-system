@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import math
+from decimal import Decimal
 import hashlib
 import json
 from dataclasses import dataclass, field, asdict
@@ -11,6 +12,13 @@ from typing import Callable
 from src.core.take_profit_authority import TakeProfitAuthority
 from src.core.trailing_stop_authority import TrailingStopAuthority, TrailingStopDecisionStatus
 from src.strategies.ross_momentum.exit_intelligence import ExitDecision, RossExitIntelligence
+
+
+def _valid_share_count(qty, requested: int) -> bool:
+    whole = (type(qty) is int
+             or (type(qty) is float and qty.is_integer())
+             or (type(qty) is Decimal and qty.is_finite() and qty == qty.to_integral_value()))
+    return whole and 0 <= qty <= requested
 
 
 @dataclass
@@ -459,7 +467,8 @@ class TradeManagementEngine:
                 metadata = read(order, "metadata", {}) or {}
                 identity = str(metadata.get("client_order_id") or metadata.get("order_ref") or read(order, "order_id", ""))
                 remaining = metadata.get("remaining_quantity", metadata.get("remaining"))
-                if identity not in plan.orders or remaining is None:
+                if (identity not in plan.orders or identity in observed
+                        or not _valid_share_count(remaining, plan.orders[identity]["requested"])):
                     unknown = True
                     continue
                 observed[identity] = int(remaining)
@@ -498,7 +507,15 @@ class TradeManagementEngine:
                                      terminal: bool, status: str) -> None:
         plan = self._relationship_plans[relationship_id]
         order = plan.orders[order_id]
-        total = int(cumulative_quantity)
+        # A partial or malformed callback must never truncate to a whole-share
+        # fill or release a working stop as an apparent zero-fill terminal.
+        qty = cumulative_quantity
+        if not _valid_share_count(qty, order["requested"]):
+            plan.paused = True
+            plan.reconciled = False
+            self._save_relationship_state()
+            return
+        total = int(qty)
         if order["terminal"] and not terminal and 0 <= total <= order["filled"]:
             return  # late nonterminal snapshots cannot reopen confirmed terminal truth
         if total < order["filled"] or total > order["requested"]:
@@ -510,14 +527,15 @@ class TradeManagementEngine:
             terminal = True  # late fill facts still count; terminal state is monotonic
             status = order.get("status", status)
         if delta:
-            if average_price is None or not math.isfinite(average_price) or average_price <= 0:
-                plan.paused = True
-                self._save_relationship_state()
-                return
-            notional = total * float(average_price)
-            delta_price = (notional - order["notional"]) / delta
+            try:
+                price = float(average_price) if type(average_price) in (float, int, Decimal) else math.nan
+                notional = total * price if price > 0 else math.nan
+                delta_price = (notional - order["notional"]) / delta
+            except (ValueError, OverflowError):
+                delta_price = math.nan
             if not math.isfinite(delta_price) or delta_price <= 0:
                 plan.paused = True
+                plan.reconciled = False
                 self._save_relationship_state()
                 return
             coordinated_milestone = bool(order_id == plan.milestone_order_id
