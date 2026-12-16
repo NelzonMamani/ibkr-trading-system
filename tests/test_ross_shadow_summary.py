@@ -1,4 +1,5 @@
 """Offline summaries keep occurrences, stage counts and symbol counts separate."""
+from copy import deepcopy
 import json
 
 import pytest
@@ -32,6 +33,53 @@ def test_quote_veto_retains_volume_failure_and_isolates_bad_peer(capsys):
     assert result["volume_issues_by_stage"]["OUTSIDE"] == {"UNVERIFIED_UNITS": 1}
     assert not json.loads(lines[-1][len(PREFIX):])["shadow_focus"]
     assert "volume_issue" not in row
+
+
+@pytest.mark.parametrize("average, days, expected_issue", [
+    (4000, 20, "ROSS_RVOL_ADV20_VALUE_MISMATCH"),
+    (400000, 10, "ROSS_RVOL_ADV20_WINDOW_MISMATCH"),
+])
+def test_selected_adv_mismatch_survives_quote_veto_without_focus_or_mutation(
+        average, days, expected_issue, capsys):
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
+    from src.market_data.session_pct_change import compute_phase_aware_rvol
+    from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
+
+    stamp = "2026-12-15T16:00:00+00:00"
+    scope = dict(con_id=4321, client_id=71, connection_epoch=3, server_version=226,
+                 calibration_id="fixture", unit="SHARES")
+    history = dict(scope, basis="IBKR_RTH_TRADES_DAILY", request_id=5,
+                   average=400000, sample_count=20, end_received=True)
+    tick = dict(scope, symbol="FIX", source="IBKR_NATIVE_TICK_SIZE", request_id=8,
+                sdk_distribution=OFFICIAL_SDK_VERSION,
+                session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
+                security_type="STK", currency="USD", primary_exchange="NASDAQ",
+                tick_type=8, market_data_status="LIVE", raw_value=1500000,
+                shares=1500000, unit_source="TWS_WATCHLIST_SHARE_COMPARISON",
+                scanner_session="RTH_MID", market_timestamp_utc=stamp,
+                received_at_utc=stamp)
+    phase = compute_phase_aware_rvol(
+        session_label="RTH_MID", session_volume=1500000, avg_volume_20d=average)
+    row = dict(symbol="FIX", session="RTH_MID", quote_request_id=8, con_id=4321,
+               volume_evidence=tick, adv20_volume_basis=history,
+               quote_received_at_utc=stamp, data_quality_flags=["MD_STALE"],
+               volume=1500000, avg_volume_20d=average,
+               average_daily_volume_window_days=days,
+               expected_phase_volume=phase.expected_phase_volume,
+               scanner_rvol=phase.rvol_phase)
+    original = deepcopy(row)
+
+    emit_snapshot([row], [row], [], {}, mode="READ_ONLY", policy="ROSS_MOMENTUM",
+                  strategy="ross_momentum", mock=False, cycle=1)
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith(PREFIX)]
+    assert len(lines) == 1
+    emitted = json.loads(lines[0][len(PREFIX):])
+    rvol = emitted["pillars"]["rvol"]
+    assert (rvol["status"], rvol["reason"], rvol["volume_issue"]) == (
+        "STALE", "MD_STALE", expected_issue)
+    assert emitted["watched"] and not emitted["focused"] and not emitted["shadow_focus"]
+    assert summarize(lines)["volume_issues_by_stage"]["WATCH_ONLY"] == {expected_issue: 1}
+    assert row == original and "volume_issue" not in row
 
 
 def test_acquisition_and_volume_counts_bounded_and_legacy_safe():
