@@ -306,8 +306,7 @@ class TriggerEngine:
         stream = setup.get("execution_stream")
         canonical_authority_present = (
             "canonical_result_index" in setup
-            or "execution_stream" in setup
-            or setup.get("source") == "canonical_pattern_result"
+            or setup.get("ross_occurrence_authority") is True
         )
         if canonical_authority_present:
             valid_occurrence, rejection = execution_occurrence_context(setup)

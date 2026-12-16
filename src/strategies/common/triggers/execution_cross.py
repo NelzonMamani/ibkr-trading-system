@@ -12,19 +12,15 @@ def execution_occurrence_context(payload):
     """Keep indexed detector output bound to canonical timing evidence."""
     if not isinstance(payload, dict):
         return False, None
-    if "canonical_result_index" in payload:
+    indexed = "canonical_result_index" in payload
+    ross_authority = payload.get("ross_occurrence_authority") is True
+    if indexed or ross_authority:
         index = payload.get("canonical_result_index")
         if (type(index) is not int or index < 0
                 or payload.get("source") != "canonical_pattern_result"):
             return False, "INVALID_OCCURRENCE"
         if not isinstance(payload.get("execution_stream"), dict):
             return False, "INVALID_EXECUTION_CONTEXT"
-        return True, None
-    # Canonical source facts without an exact selected index are damaged
-    # occurrence evidence, not an unindexed legacy setup.
-    if (payload.get("source") == "canonical_pattern_result"
-            or "execution_stream" in payload):
-        return False, "INVALID_OCCURRENCE"
     return True, None
 
 

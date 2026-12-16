@@ -2410,6 +2410,7 @@ class RossMomentumStrategyV1(BaseStrategy):
                 "trigger_level": trigger_level,
                 "setup_detected": True,
                 "source": "canonical_pattern_result",
+                "ross_occurrence_authority": True,
                 "canonical_result_index": result_index,
                 "setup_metadata": metadata,
                 "execution_refinement_mode": str(self._pattern_result_value(result, "trigger_mode") or "NONE"),

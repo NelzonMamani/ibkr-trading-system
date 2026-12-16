@@ -538,3 +538,10 @@ def test_confirmation_uses_only_selected_occurrence(
         assert len(intents) == 1
         assert intents[0].confidence == selected.confidence
 
+def test_ross_canonical_candidate_marks_occurrence_authority(monkeypatch, tmp_path):
+    strategy = _base_strategy(monkeypatch, tmp_path, state="ready")
+    candidate, = strategy._canonical_pattern_trigger_candidates(
+        [_detected_three()], symbol="UPC", existing_triggers=[])
+    assert candidate["source"] == "canonical_pattern_result"
+    assert candidate["ross_occurrence_authority"] is True
+    assert candidate["canonical_result_index"] == 0

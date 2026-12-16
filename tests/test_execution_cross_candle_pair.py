@@ -57,6 +57,7 @@ def _indexed_setup(index=1):
     start = datetime(2026, 10, 20, 15, 15, tzinfo=timezone.utc)
     setup = {
         "source": "canonical_pattern_result",
+        "ross_occurrence_authority": True,
         "canonical_result_index": index,
         "setup_family_id": "CUP_HANDLE",
         "setup_detected": True,
@@ -233,6 +234,26 @@ def test_incomplete_canonical_tuple_precedes_missing_last_close():
     assert result["trigger_event_emitted"] is False
 
 
+def test_non_ross_canonical_stream_without_index_keeps_legacy_compatibility(monkeypatch):
+    from src.strategies.common.triggers.trigger_registry import TRIGGER_EVALUATOR_REGISTRY
+
+    setup, candles = _indexed_setup()
+    setup.pop("canonical_result_index")
+    setup.pop("ross_occurrence_authority")
+    monkeypatch.setitem(TRIGGER_EVALUATOR_REGISTRY, "CUP_HANDLE", lambda *_: {
+        "trigger_state": "FIRED",
+        "trigger_ready_now": True,
+        "trigger_event_emitted": True,
+        "trigger_price_reference": 10.0,
+        "stop_price_reference": 9.8,
+        "invalidation_price_reference": 9.8,
+    })
+    result, = _evaluate_batch([setup], candles)
+    assert result["trigger_state"] == "FIRED"
+    assert result["trigger_ready_now"] is True
+    assert result["trigger_event_emitted"] is True
+
+
 def test_missing_indexed_evaluator_result_never_falls_back(monkeypatch):
     from src.strategies.common.triggers.trigger_registry import TRIGGER_EVALUATOR_REGISTRY
 
@@ -249,7 +270,8 @@ def test_unindexed_legacy_registered_trigger_remains_supported(monkeypatch):
 
     setup, candles = _indexed_setup()
     setup = {key: value for key, value in setup.items()
-             if key not in {"canonical_result_index", "source", "execution_stream"}}
+             if key not in {"ross_occurrence_authority", "canonical_result_index",
+                                "source", "execution_stream"}}
     monkeypatch.setitem(TRIGGER_EVALUATOR_REGISTRY, "CUP_HANDLE", lambda *_: {
         "trigger_state": "FIRED",
         "trigger_ready_now": True,
