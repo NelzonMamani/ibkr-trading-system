@@ -188,6 +188,11 @@ def historical_binding_result(result, contract, expected_spec):
     return result
 
 
+# Request headroom for weekends, holidays and the developing session.
+# Selection and the signed historical receipt still use only 20 prior dates.
+ADV20_LOOKBACK_DAYS = 35
+
+
 def average_daily_bar_volume(bars, window, *, now=None):
     """Average only uniquely dated prior NY days; leave source bars untouched.
 
@@ -1555,7 +1560,7 @@ class MarketDataClient:
         return replace(bars, bars=tuple(bars.bars[-request.requested_bars:]))
 
     def average_daily_volume_from_history(self, contract_or_symbol, *, window: int = 20, use_rth: bool = True) -> tuple[Optional[int], Optional[int]]:
-        bars = self.daily_bars_from_history(contract_or_symbol, lookback_days=max(window, 3), use_rth=use_rth)
+        bars = self.daily_bars_from_history(contract_or_symbol, lookback_days=ADV20_LOOKBACK_DAYS if window == 20 else max(window, 3), use_rth=use_rth)
         average, sample_count = average_daily_bar_volume(bars, window)
         return HistoricalVolumeResult(average, sample_count, bars)
 

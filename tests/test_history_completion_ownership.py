@@ -390,7 +390,7 @@ def test_actual_scanner_cycle_projects_reference_without_second_history_attempt(
             forced_session_label=session,forced_session_source='SYNTHETIC_OFFLINE_HISTORY_CONTROL')
         assert result is not None
         assert len(requests)==len(set(requests))==(1 if outcome in {'timeout','primary'} else 2),requests
-        assert {'20 D'}=={row[2] for row in requests}
+        assert {'35 D'}=={row[2] for row in requests}
     finally:
         ross.reset_scanner_runtime_state(clear_persistent_provider=True);set_config_overrides(None)
 

@@ -118,7 +118,15 @@ def assess(row, news):
             elif (number(row.get("scanner_rvol")) != phase.rvol_phase or
                   ("rvol_phase" in row and number(row["rvol_phase"]) != phase.rvol_phase)):
                 issue = "PHASE_RVOL_MISMATCH"
-    record("rvol", row.get("scanner_rvol"), lambda v: v >= STRICT_RVOL, issue, 0)
+    selected = row.get("scanner_rvol")
+    if "volume_evidence" in row and issue is None:
+        if row.get("average_daily_volume_window_days") != 20:
+            issue = "INCOMPLETE_ADV20"
+        else:
+            selected = number(row["volume"]) / number(row["avg_volume_20d"])
+            if "rvol_20d" in row and selected != number(row["rvol_20d"]):
+                issue = "DAILY_RVOL_MISMATCH"
+    record("rvol", selected, lambda v: v >= STRICT_RVOL, issue, 0)
     if issue == "UNVERIFIED_UNITS":
         from collections.abc import Mapping
         evidence = row.get("volume_evidence")

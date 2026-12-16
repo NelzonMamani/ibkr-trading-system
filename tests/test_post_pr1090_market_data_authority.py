@@ -1141,8 +1141,8 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
     live = native.get_market_snapshot(selected.symbol).volume_evidence
     assert verified_volume_shares(live) == 1_650_000
     assert live["request_id"] != original["request_id"]
-    pacing_now[0] += 15.0  # The second identical history request is pacing-eligible.
-    adv20 = native.reqHistoricalData(selected, durationStr="20 D")
+    pacing_now[0] += 15.0  # Use the buffered scanner request after the calibration probe.
+    adv20 = native.reqHistoricalData(selected, durationStr="35 D")
     assert adv20.volume_basis["unit"] == "SHARES"
     evidence = dict(live, scanner_session="OPENING_0_30", scanner_execution_eligible=True)
     intent = dict(strategy_name="ross_momentum", symbol=selected.symbol, volume_evidence=evidence)

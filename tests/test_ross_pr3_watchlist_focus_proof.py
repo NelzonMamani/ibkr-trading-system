@@ -381,3 +381,15 @@ def test_pre_forced_promotion_cannot_bypass_final_gates() -> None:
             thresholds,
             session_label="PRE",
         ) is False
+
+
+def test_daily_focus_cannot_be_rescued_by_phase_or_invalid_volume():
+    thresholds = _thresholds_for("RTH_OPEN")
+    assert thresholds.ross_daily_volume
+    row = _focus_context(rvol_20d=2.49, rvol_20d_reason=None, scanner_rvol=6.23)
+    assert _evaluate_focus_gates(row, thresholds) == "DROP_RVOL_FOCUS"
+    row = _focus_context(rvol_20d=5., rvol_20d_reason=None)
+    assert _evaluate_focus_gates(row, thresholds) is None
+    for reason in ("INCOMPLETE_ADV20", "VOLUME_REQUEST_MISMATCH", "UNVERIFIED_UNITS"):
+        assert _evaluate_focus_gates(_focus_context(rvol_20d=None, rvol_20d_reason=reason),
+                                     thresholds) == "DROP_MISSING_RVOL"

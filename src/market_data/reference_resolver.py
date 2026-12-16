@@ -79,6 +79,58 @@ class CanonicalReferenceResult:
     historical_outcome: Optional[str] = None
     historical_end_received: Optional[bool] = None
     adv20_outcome: Optional[str] = None
+    completed_pct: Optional[float] = None
+    completed_rvol: Optional[float] = None
+    completed_date: Optional[str] = None
+
+
+def _completed_display(bars, now):
+    """Same-series, completed RTH comparisons for closed-market preparation only."""
+    from datetime import timedelta
+    from math import isfinite
+    from src.config.config_resolver import get_config
+    from src.market_data.session_pct_change import _pct_change
+
+    if isinstance(bars, HistoricalDataResult):
+        if not bars.completed or bars.fallback_attempted:
+            return {}
+        if bars.request_spec is not None and bars.request_spec.use_rth != 1:
+            return {}
+    local = now.astimezone(ZoneInfo("America/New_York"))
+    excluded = {str(d) for d in get_config("MARKET_HOLIDAYS")}
+    day = local.date()
+    if local.hour < 16:
+        day -= timedelta(days=1)
+    dates = []
+    while len(dates) < 21:
+        if day.weekday() < 5 and day.isoformat() not in excluded:
+            dates.append(day)
+        day -= timedelta(days=1)
+    series = {}
+    for bar in bars:
+        d = _parse_trading_date(bar.trading_date)
+        if d is None or d in series or d > local.date():
+            return {}
+        series[d] = bar
+    if not all(d in series for d in dates[:2]):
+        return {}
+    close, previous = (series[d].close for d in dates[:2])
+    if not all(type(v) in (float, int) and 0 < v < 1e15 for v in (close, previous)):
+        return {}
+    pct = _pct_change(close, previous)
+    if not isfinite(pct):
+        return {}
+    result = dict(completed_date=dates[0].isoformat(), completed_pct=pct)
+    if all(d in series for d in dates):
+        # Both sides use exactly the same RTH daily bar units. Never mix a
+        # cumulative tick with historical counts or include the numerator day.
+        daily = [series[d] for d in dates]
+        cutoff = local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        if average_daily_bar_volume(daily, 21, now=cutoff)[1] == 21:
+            total = sum(int(bar.volume) for bar in daily[1:])
+            if total > 0:
+                result["completed_rvol"] = round(int(daily[0].volume) * 20 / total, 2)
+    return result
 
 
 class ReferenceCacheSizeLimitError(ValueError):
@@ -758,6 +810,8 @@ class CanonicalReferenceResolver:
             self.cache.put(cache_keys, payload)
             print(f"[REFERENCE][PERSIST] symbol={identity.symbol} identity_key={identity.key} path={self.cache.path} keys={cache_keys}")
         result = self._result_from_cache(history_identity if qualified_ok else identity, payload, session_label, current_volume, current_last_price, rth_open_price, rth_close_price, ibkr_change_pct, persisted_pct_change)
+        if normalize_session_label(session_label) in {"OVN", "WEEKEND", "HOLIDAY"}:
+            result = replace(result, **_completed_display(bars, get_us_eastern_now()))
         for key in cache_keys:
             self._cycle_cache[key] = result
             self._history_attempt_by_key[key] = history_attempt_cache()
@@ -784,7 +838,8 @@ class CanonicalReferenceResolver:
             )
             # Match the READ_ONLY scanner's ADV20 request. The history owner
             # still enforces exact contract, parameters, epoch and attempt scope.
-            days = 20 if reuse_intraday_lookback else 25
+            from src.ibkr.market_data_client import ADV20_LOOKBACK_DAYS
+            days = ADV20_LOOKBACK_DAYS if (reuse_intraday_lookback or normalize_session_label(session_label) in {"OVN", "WEEKEND", "HOLIDAY"}) else 25
             primary_kwargs = {"lookback_days": days}
             print(
                 f"[REFERENCE][HISTORICAL_REQUEST_PARAMS] identity_key={identity.key} attempt=primary "
@@ -1033,6 +1088,7 @@ class CanonicalReferenceResolver:
         avg_volume_20d = _to_int(payload.get("avg_volume_20d"))
         phase_payload = compute_phase_aware_rvol(session_label=session_label, session_volume=current_volume, avg_volume_20d=avg_volume_20d)
         rvol_discovery = compute_scanner_rvol(session_label=session_label, session_volume=current_volume, avg_volume_20d=avg_volume_20d, persisted_rvol=None)
+        closed = normalize_session_label(session_label) in {"OVN", "WEEKEND", "HOLIDAY"}
         reference_source = str(payload.get("reference_source") or "UNRESOLVED")
         cache_hit = bool(payload.get("cache_trading_date"))
         reference_quality_tier = self.REFERENCE_QUALITY_BY_SOURCE.get(reference_source, "NONE")
@@ -1071,9 +1127,9 @@ class CanonicalReferenceResolver:
             average_daily_volume_window_days=_to_int(payload.get("average_daily_volume_window_days")),
             adv20_source=str(payload.get("adv20_source") or "UNRESOLVED"),
             adv20_resolved=bool(payload.get("adv20_resolved")),
-            expected_phase_volume=phase_payload.expected_phase_volume,
-            rvol_discovery=rvol_discovery,
-            rvol_phase=phase_payload.rvol_phase,
+            expected_phase_volume=None if closed else phase_payload.expected_phase_volume,
+            rvol_discovery=None if closed else rvol_discovery,
+            rvol_phase=None if closed else phase_payload.rvol_phase,
             history_lookup_key_used=payload.get("history_lookup_key_used"),
             reference_failure_reason=payload.get("reference_failure_reason"),
             rvol_failure_reason=payload.get("rvol_failure_reason"),

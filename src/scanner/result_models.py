@@ -110,6 +110,10 @@ class CandidateMetrics:
     timestamp_utc: str = ""
     gate_checks: dict[str, bool] = field(default_factory=dict)
     selection_rationale: dict[str, object] = field(default_factory=dict)
+    rvol_20d: Optional[float] = None
+    rvol_20d_reason: Optional[str] = None
+    opening_gap_pct: Optional[float] = None
+    after_hours_pct: Optional[float] = None
 
 
 @dataclass(frozen=True)
