@@ -77,6 +77,7 @@ def test_selected_adv_mismatch_survives_quote_veto_without_focus_or_mutation(
     rvol = emitted["pillars"]["rvol"]
     assert (rvol["status"], rvol["reason"], rvol["volume_issue"]) == (
         "STALE", "MD_STALE", expected_issue)
+    assert emitted["decision"] == "RECOVER_DATA" and "rvol" in emitted["missing"]
     assert emitted["watched"] and not emitted["focused"] and not emitted["shadow_focus"]
     assert summarize(lines)["volume_issues_by_stage"]["WATCH_ONLY"] == {expected_issue: 1}
     assert row == original and "volume_issue" not in row
