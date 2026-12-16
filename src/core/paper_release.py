@@ -124,6 +124,13 @@ class ExternalPaperInventory:
         return managed, external == expected
 
 
+@dataclass(frozen=True)
+class PreparedPaperEntryTerms:
+    fingerprint: tuple
+    con_id: int
+    symbol: str
+
+
 def _paper_entry_terms(request, contract, order, expected_account):
     """Return the immutable typed terms of one reviewed standalone entry."""
     missing = object()
@@ -165,7 +172,11 @@ def _paper_entry_terms(request, contract, order, expected_account):
     values = (setup, relationship, quantity, stop, limit, target,
               security_type, con_id, symbol, action, account, order_type,
               order_quantity, order_limit)
-    return tuple((type(value), value) for value in values)
+    return PreparedPaperEntryTerms(
+        fingerprint=tuple((type(value), value) for value in values),
+        con_id=con_id,
+        symbol=symbol,
+    )
 
 
 class PaperRelease:
@@ -403,10 +414,13 @@ class PaperRelease:
         if _paper_entry_terms(request, contract, order, self.expected_account) != entry_terms:
             raise RuntimeError("PAPER_RELEASE_ENTRY_TERMS_CHANGED")
         orders_observed_at = self._account_orders_observed_at
-        con_id = contract.conId
+        # All downstream decisions use the already-validated immutable snapshot.
+        # Never re-read a mutable IB contract between fingerprint checks.
+        con_id = entry_terms.con_id
+        symbol = entry_terms.symbol
         if self.external_inventory is not None:
             if (con_id in dict(self.external_inventory.quantities)
-                    or contract.symbol.upper() in positions):
+                    or symbol.upper() in positions):
                 raise RuntimeError("PAPER_RELEASE_ENTRY_CONTRACT_OCCUPIED")
         def consume():
             with self.lock:
