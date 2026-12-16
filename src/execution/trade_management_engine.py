@@ -522,14 +522,15 @@ class TradeManagementEngine:
             terminal = True  # late fill facts still count; terminal state is monotonic
             status = order.get("status", status)
         if delta:
-            if average_price is None or not math.isfinite(average_price) or average_price <= 0:
-                plan.paused = True
-                self._save_relationship_state()
-                return
-            notional = total * float(average_price)
-            delta_price = (notional - order["notional"]) / delta
+            try:
+                price = float(average_price) if type(average_price) in (float, int, Decimal) else math.nan
+                notional = total * price if price > 0 else math.nan
+                delta_price = (notional - order["notional"]) / delta
+            except (ValueError, OverflowError):
+                delta_price = math.nan
             if not math.isfinite(delta_price) or delta_price <= 0:
                 plan.paused = True
+                plan.reconciled = False
                 self._save_relationship_state()
                 return
             coordinated_milestone = bool(order_id == plan.milestone_order_id

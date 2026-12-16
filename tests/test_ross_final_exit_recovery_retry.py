@@ -122,3 +122,28 @@ def test_whole_share_protective_fill_still_closes(quantity):
         cumulative_quantity=quantity, average_price=2.5, terminal=True, status="FILLED")
     assert protection["filled"] == 1 and protection["terminal"]
     assert "FIXTURE" not in manager.snapshot_positions()
+
+
+@pytest.mark.parametrize("price", [
+    None, True, False, 0, -1, "2.50", float("inf"), float("nan"),
+    Decimal("sNaN"), Decimal("1e-500"), 10 ** 400,
+])
+def test_bad_protective_average_never_uses_entry_price_as_exit_fill(price):
+    from src.core.orchestrator import CoreOrchestrator
+
+    manager, store, plan, _, child, protection = protected_one_share()
+    result = SimpleNamespace(
+        client_order_id=child, relationship_context=protection["request"]["relationship_context"],
+        status="FILLED", filled_quantity=1, average_fill_price=price, entry_price=11.0,
+    )
+    CoreOrchestrator._apply_execution_results_to_trade_management(
+        SimpleNamespace(trade_management_engine=manager), [result])
+    assert plan.paused and not plan.reconciled
+    assert manager.snapshot_positions()["FIXTURE"].quantity == 1
+    restored = TradeManagementEngine(persistence_adapter=store)
+    restored.restore_relationship_state()
+    recovered = restored._relationship_plans["r"]
+    assert recovered.paused and not recovered.reconciled
+    assert recovered.orders[child]["filled"] == 0
+    assert not recovered.orders[child]["terminal"]
+    assert restored.snapshot_positions()["FIXTURE"].quantity == 1
