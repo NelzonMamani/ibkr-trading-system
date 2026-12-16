@@ -1,6 +1,7 @@
 """Fresh bullish transitions on completed daily bars. Caller validates OHLC chronology."""
 
 from math import isfinite
+from sys import float_info
 
 METHODS = frozenset({"DMI_ADX_TREND", "AROON_LEADERSHIP", "ICHIMOKU_CLOUD_BREAK",
                      "ICHIMOKU_TENKAN_KIJUN"})
@@ -9,6 +10,11 @@ METHODS = frozenset({"DMI_ADX_TREND", "AROON_LEADERSHIP", "ICHIMOKU_CLOUD_BREAK"
 def _directional_states(bars, period=14):
     """Wilder smoothing, seeded by the first full period of directional moves."""
     plus = minus = 0.0
+    movement_scale = 1.0
+    # Each smoothed sum is bounded by period times the largest move.
+    # Reserve room for the DX numerator's factor of 100 as well.
+    scale_limit = 100 * (period + 1)
+    safe_movement = float_info.max / scale_limit
     dx_values = []
     adx = None
     states = []
@@ -16,11 +22,16 @@ def _directional_states(bars, period=14):
         current, prev = bars[i], bars[i-1]
         up = current.high - prev.high
         down = prev.low - current.low
+        if movement_scale == 1.0 and max(up, down) > safe_movement:
+            # A common power-of-two scale preserves DX and DI ordering.
+            movement_scale = 2.0 ** (-scale_limit.bit_length())
+            plus *= movement_scale
+            minus *= movement_scale
         if i > period:
             plus -= plus / period
             minus -= minus / period
-        plus += up if up > down and up > 0 else 0
-        minus += down if down > up and down > 0 else 0
+        plus += up * movement_scale if up > down and up > 0 else 0
+        minus += down * movement_scale if down > up and down > 0 else 0
         if i < period:
             continue
         # The common smoothed true-range denominator cancels in DX and DI ordering.

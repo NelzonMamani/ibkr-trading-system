@@ -41,3 +41,13 @@ def test_tenkan_kijun_keeps_crossover_at_large_finite_prices():
     crossover = data[:137]
     assert detect("ICHIMOKU_TENKAN_KIJUN", crossover)
     assert detect("ICHIMOKU_TENKAN_KIJUN", _scale_bars(crossover, 2.5e306))
+
+
+def test_dmi_adx_keeps_transitions_at_large_finite_prices():
+    data = bars([20] * 82 + list(range(21, 51)) + list(range(50, 36, -1)) + list(range(38, 70)))
+
+    def transitions(rows):
+        return [end for end in range(2, len(rows) + 1) if detect("DMI_ADX_TREND", rows[:end])]
+
+    assert transitions(data) == [86, 130]
+    assert transitions(_scale_bars(data, 2.0 ** 1017)) == [86, 130]
