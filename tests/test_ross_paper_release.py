@@ -464,8 +464,9 @@ def test_flat_paper_refuses_an_order_from_another_client(engine, monkeypatch, bo
         else:
             request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None, quantity=1,
                                       limit_price=10.25, stop_loss_price=10, take_profit_price=None)
-            order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
-            gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
+            order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100",
+                            orderType="LMT", lmtPrice=10.25)
+            gate.authorize(request, client, SimpleNamespace(secType="STK", conId=99, symbol="CLEAN"), order,
                            datetime.now(timezone.utc), engine)
 
     assert not client.orders and not gate.attempted
@@ -482,9 +483,10 @@ def test_flat_paper_requires_position_receipt_from_current_scope(
         (), "COMPLETE", "DU100", datetime.now(timezone.utc), scope_identity))
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None, quantity=1,
                               limit_price=10.25, stop_loss_price=10, take_profit_price=None)
-    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100",
+                            orderType="LMT", lmtPrice=10.25)
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE"):
-        gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
+        gate.authorize(request, client, SimpleNamespace(secType="STK", conId=99, symbol="CLEAN"), order,
                        datetime.now(timezone.utc), engine)
     assert not gate.attempted
 
@@ -571,7 +573,8 @@ def test_external_paper_uses_native_contract_id_and_rechecks_callbacks(engine, e
     client.callback({**event, "position": Decimal("-0.900")})
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
                               quantity=1, limit_price=10.25, stop_loss_price=10, take_profit_price=None)
-    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100",
+                            orderType="LMT", lmtPrice=10.25)
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_CONTRACT_OCCUPIED"):
         gate.authorize(request, client, SimpleNamespace(secType="STK", conId=11, symbol="RENAMED"),
                        order, datetime.now(timezone.utc), engine)
@@ -741,8 +744,9 @@ def test_final_boundary_consumes_only_one_attempt(engine, clean_account_observer
     client = Client()
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
                               quantity=1, limit_price=10.25, stop_loss_price=10, take_profit_price=None)
-    contract = SimpleNamespace(secType="STK")
-    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
+    contract = SimpleNamespace(secType="STK", conId=99, symbol="CLEAN")
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100",
+                            orderType="LMT", lmtPrice=10.25)
     consume = gate.authorize(request, client, contract, order, datetime.now(timezone.utc), engine)
     assert not gate.attempted
     consume()
@@ -758,8 +762,9 @@ def test_unexpected_activity_between_prepare_and_wire_blocks_entry(engine, clean
     client = Client()
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
                               quantity=1, limit_price=10.25, stop_loss_price=10, take_profit_price=None)
-    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
-    consume = gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100",
+                            orderType="LMT", lmtPrice=10.25)
+    consume = gate.authorize(request, client, SimpleNamespace(secType="STK", conId=99, symbol="CLEAN"), order,
                              datetime.now(timezone.utc), engine)
     client.callback({"event_type": "openOrder"})
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_UNEXPECTED_ACTIVITY"):
@@ -772,8 +777,9 @@ def test_flat_paper_requires_fresh_account_orders_at_dispatch(engine, clean_acco
     client = Client()
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
                               quantity=1, limit_price=10.25, stop_loss_price=10, take_profit_price=None)
-    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
-    consume = gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100",
+                            orderType="LMT", lmtPrice=10.25)
+    consume = gate.authorize(request, client, SimpleNamespace(secType="STK", conId=99, symbol="CLEAN"), order,
                              datetime.now(timezone.utc), engine)
     future = datetime.now(timezone.utc) + timedelta(
         seconds=paper_release.get_ibkr_snapshot_max_age_seconds() + 1)
@@ -800,8 +806,9 @@ def test_flat_paper_requires_fresh_position_receipt_at_dispatch(engine, monkeypa
         (), "COMPLETE", "DU100", now - timedelta(seconds=max_age), (7, 1, 0)))
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
                               quantity=1, limit_price=10.25, stop_loss_price=10, take_profit_price=None)
-    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
-    consume = gate.authorize(request, client, SimpleNamespace(secType="STK"), order, now, engine)
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100",
+                            orderType="LMT", lmtPrice=10.25)
+    consume = gate.authorize(request, client, SimpleNamespace(secType="STK", conId=99, symbol="CLEAN"), order, now, engine)
     now += timedelta(seconds=1)
 
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE"):
@@ -1479,3 +1486,130 @@ def test_inventory_capture_reports_failed_staging_cleanup(tmp_path, monkeypatch,
         assert target.read_bytes() == b"candidate from another observer\n"
     else:
         assert not target.exists()
+
+
+
+def _valid_prepared_entry():
+    request = SimpleNamespace(
+        setup_family_id="ABCD", relationship_context=None, quantity=1,
+        limit_price=10.25, stop_loss_price=10.0, take_profit_price=None,
+    )
+    contract = SimpleNamespace(secType="STK", conId=99, symbol="CLEAN")
+    order = SimpleNamespace(
+        totalQuantity=1, action="BUY", account="DU100",
+        orderType="LMT", lmtPrice=10.25,
+    )
+    return request, contract, order
+
+
+@pytest.mark.parametrize(("owner", "field", "value"), [
+    ("request", "setup_family_id", "ORB"),
+    ("request", "relationship_context", {}),
+    ("request", "relationship_context", False),
+    ("request", "quantity", True),
+    ("request", "quantity", 1.0),
+    ("request", "quantity", "1"),
+    ("request", "quantity", 2),
+    ("request", "stop_loss_price", True),
+    ("request", "stop_loss_price", None),
+    ("request", "stop_loss_price", 0),
+    ("request", "stop_loss_price", -1),
+    ("request", "stop_loss_price", float("inf")),
+    ("request", "stop_loss_price", float("nan")),
+    ("request", "stop_loss_price", 10 ** 400),
+    ("request", "stop_loss_price", "10"),
+    ("request", "limit_price", True),
+    ("request", "limit_price", None),
+    ("request", "limit_price", 0),
+    ("request", "limit_price", 10.0),
+    ("request", "limit_price", float("inf")),
+    ("request", "limit_price", float("nan")),
+    ("request", "limit_price", 10 ** 400),
+    ("request", "limit_price", "10.25"),
+    ("request", "take_profit_price", 11.0),
+    ("contract", "secType", "OPT"),
+    ("contract", "conId", True),
+    ("contract", "conId", 0),
+    ("contract", "conId", -1),
+    ("contract", "conId", 99.0),
+    ("contract", "conId", "99"),
+    ("contract", "symbol", True),
+    ("contract", "symbol", ""),
+    ("contract", "symbol", "   "),
+    ("order", "action", "SELL"),
+    ("order", "account", "DU101"),
+    ("order", "orderType", "MKT"),
+    ("order", "totalQuantity", True),
+    ("order", "totalQuantity", 1.0),
+    ("order", "totalQuantity", "1"),
+    ("order", "totalQuantity", 2),
+    ("order", "lmtPrice", True),
+    ("order", "lmtPrice", None),
+    ("order", "lmtPrice", 0),
+    ("order", "lmtPrice", float("inf")),
+    ("order", "lmtPrice", float("nan")),
+    ("order", "lmtPrice", 10 ** 400),
+    ("order", "lmtPrice", "10.25"),
+    ("order", "lmtPrice", 10.26),
+])
+def test_prepared_entry_requires_exact_typed_request_contract_and_order_terms(
+        engine, owner, field, value):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    request, contract, order = _valid_prepared_entry()
+    setattr({"request": request, "contract": contract, "order": order}[owner], field, value)
+
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE"):
+        gate.authorize(request, client, contract, order, datetime.now(timezone.utc), engine)
+    assert not gate.attempted
+
+
+_ENTRY_TERM_MUTATIONS = [
+    ("request", "setup_family_id", "ORB"),
+    ("request", "relationship_context", {}),
+    ("request", "quantity", 2),
+    ("request", "stop_loss_price", 9.9),
+    ("request", "limit_price", 10.5),
+    ("request", "take_profit_price", 11.0),
+    ("contract", "secType", "OPT"),
+    ("contract", "conId", 100),
+    ("contract", "symbol", "OTHER"),
+    ("order", "action", "SELL"),
+    ("order", "account", "DU101"),
+    ("order", "orderType", "MKT"),
+    ("order", "totalQuantity", 2),
+    ("order", "lmtPrice", 10.5),
+]
+
+
+@pytest.mark.parametrize(("owner", "field", "value"), _ENTRY_TERM_MUTATIONS)
+def test_prepared_entry_terms_cannot_mutate_during_account_reads(
+        engine, clean_account_observer, monkeypatch, owner, field, value):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    request, contract, order = _valid_prepared_entry()
+    original = gate.check_start
+
+    def mutate_after_account_reads(*args, **kwargs):
+        positions = original(*args, **kwargs)
+        setattr({"request": request, "contract": contract, "order": order}[owner], field, value)
+        return positions
+
+    monkeypatch.setattr(gate, "check_start", mutate_after_account_reads)
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_TERMS_CHANGED"):
+        gate.authorize(request, client, contract, order, datetime.now(timezone.utc), engine)
+    assert not gate.attempted
+
+
+@pytest.mark.parametrize(("owner", "field", "value"), _ENTRY_TERM_MUTATIONS)
+def test_prepared_entry_terms_cannot_mutate_before_attempt(
+        engine, clean_account_observer, owner, field, value):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    request, contract, order = _valid_prepared_entry()
+    consume = gate.authorize(request, client, contract, order, datetime.now(timezone.utc), engine)
+    setattr({"request": request, "contract": contract, "order": order}[owner], field, value)
+
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_TERMS_CHANGED"):
+        consume()
+    assert not gate.attempted
