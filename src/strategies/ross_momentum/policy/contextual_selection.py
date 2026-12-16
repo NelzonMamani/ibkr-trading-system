@@ -247,6 +247,7 @@ def compare(row, news, chart=None):
     return dict(symbol=row.get("symbol"), session=row.get("session"), pillars=pillars,
                 failed=failed, missing=missing,
                 marginal=[k for k in failed if marginal[k]], decision=decision, shadow_focus=focus,
+                technical_review=False,
                 leader=leader, above_vwap=above, tight_spread=liquid, chart=c or None,
                 expected=number(row.get("expected_phase_volume")), volume=number(row.get("volume")),
                 actual_drop=row.get("focus_drop_reason") or row.get("drop_reason"))
@@ -416,7 +417,7 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
     risk = price - b.low
     room = bool(resistance and cost is not None and cost >= 0 and risk > 0
                 and resistance - price - cost >= 2 * (risk + cost))
-    return compare(row, news, dict(
+    result = compare(row, news, dict(
         prior_event=event, continuation=continuation, higher_lows=a.low < b.low < last.low,
         breakout=last.close > max(a.high, b.high),
         volume_expansion=last.volume > max(a.volume, b.volume) and last.close > last.open,
@@ -424,3 +425,20 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
         trend_5m=trend_5m, support=support, room_after_costs=room,
         resistance=resistance, ema9=fast, ema20=slow, ema50=number(indicators.ema50),
         ema200=number(indicators.ema200), macd_histogram=number(indicators.macd_histogram)))
+
+    # Replay only. Missing coverage remains unresolved even for a strong chart.
+    chart = result["chart"]
+    result["technical_review"] = (
+        result["decision"] == "RECOVER_DATA"
+        and result["missing"] == ["catalyst"] and not result["failed"]
+        and result["pillars"]["catalyst"]["status"] in ("UNKNOWN", "UNAVAILABLE")
+        and row.get("catalyst_status") in (None, "UNKNOWN", "DATA_UNAVAILABLE", "UNAVAILABLE")
+        and news.get("news_diagnostic_status") != "stale_news"
+        and result["leader"] and result["above_vwap"] and result["tight_spread"]
+        and last.close > number(row.get("vwap"))
+        and price > max(a.high, b.high)
+        and all(chart[key] is True for key in (
+            "trend", "higher_lows", "breakout", "volume_expansion", "room_after_costs"
+        ))
+    )
+    return result
