@@ -47,3 +47,10 @@ def test_no_missing_or_duplicate_months():
     assert not check(data[:-1])
     assert not check(data + data[:1])
     assert check(data + [replace(data[0], known_at=NOW + timedelta(days=1))])
+
+
+@pytest.mark.parametrize("field", ["stock_gross", "cash_gross"])
+def test_unrepresentable_monthly_gross_return_is_refused(field):
+    data = rows()
+    data[-1] = replace(data[-1], **{field: 10**400})
+    assert check(data) is False

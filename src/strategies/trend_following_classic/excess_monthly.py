@@ -24,6 +24,15 @@ def _month_index(day):
     return day.year * 12 + day.month - 1
 
 
+def _positive_finite(value):
+    if type(value) not in (int, float) or value <= 0:
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
 def detect_excess_12m(receipts, *, con_id, as_of):
     """True when the most recently completed 12-month window becomes positive."""
     if (type(con_id) is not int or con_id <= 0 or not isinstance(as_of, datetime)
@@ -47,8 +56,7 @@ def detect_excess_12m(receipts, *, con_id, as_of):
         if (type(row.con_id) is not int or row.con_id != con_id or row.currency != "USD"
                 or type(row.cash_index) is not str or not row.cash_index.strip()
                 or month in observations or _month_index(row.known_at.astimezone(ny)) <= month
-                or any(type(value) not in (int, float) or not isfinite(value) or value <= 0
-                       for value in (row.stock_gross, row.cash_gross))):
+                or not (_positive_finite(row.stock_gross) and _positive_finite(row.cash_gross))):
             return False
         indices.add(row.cash_index)
         observations[month] = log(row.stock_gross) - log(row.cash_gross)
