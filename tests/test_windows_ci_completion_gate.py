@@ -84,8 +84,10 @@ def test_windows_split_preserves_required_owners_budgets_and_guards():
     suite, lifecycle, controlled, gate = (jobs[name] for name in
                               ('windows-offline-suite', 'windows-lifecycle-suite', 'windows-controlled-process', 'windows-offline'))
     assert '    timeout-minutes: 30\n' in jobs['test']
-    for owner in (suite, lifecycle, controlled):
+    assert '    timeout-minutes: 90\n' in suite
+    for owner in (lifecycle, controlled):
         assert '    timeout-minutes: 60\n' in owner
+    for owner in (suite, lifecycle, controlled):
         assert '    needs: verification-scope\n' in owner
         assert '    runs-on: windows-latest\n' in owner
         assert 'python-version: "3.13.3"' in owner

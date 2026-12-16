@@ -3,6 +3,7 @@ from __future__ import annotations
 from src.domain.quote_freshness import quote_time_rejection
 from src.domain.volume_evidence import (
     SHARE_UNIT_SOURCE, VERIFIED_SHARE_UNIT, native_stock_volume_rejection,
+    ross_adv20_volume_rejection,
 )
 from src.ibkr.quote_diagnostics import record_time_assessment
 
@@ -4203,7 +4204,8 @@ class IbkrClient(EWrapper, EClient):
                 calibration = self._paper_volume_calibration()
                 basis = evidence.get("adv20_volume_basis")
                 if (calibration is None or calibration["calibration_id"] != evidence.get("calibration_id")
-                        or not isinstance(basis, Mapping) or self._request_id_conflicted(basis.get("request_id"))
+                        or ross_adv20_volume_rejection(evidence, basis)
+                        or self._request_id_conflicted(basis["request_id"])
                         or getattr(self, "_calibrated_history_requests", {}).get(basis.get("request_id")) != basis):
                     return False
             elif (os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH")
