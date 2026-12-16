@@ -304,6 +304,15 @@ class TriggerEngine:
             and "execution_stream" in setup
         )
         stream = setup.get("execution_stream")
+        canonical_authority_present = (
+            "canonical_result_index" in setup
+            or "execution_stream" in setup
+            or setup.get("source") == "canonical_pattern_result"
+        )
+        if canonical_authority_present:
+            valid_occurrence, rejection = execution_occurrence_context(setup)
+            if not valid_occurrence or rejection:
+                return False, (rejection or "INVALID_EXECUTION_CONTEXT").lower(), ["BLOCKED"], None
         if isinstance(stream, dict) and stream.get("stream_provenance") not in ("PRESENT", "COMPUTED"):
             reason = "execution_stream_" + str(stream.get("stream_provenance") or "MISSING").lower()
             return False, reason, ["BLOCKED", "EXECUTION_STREAM_UNAVAILABLE"], {"execution_stream": stream}
@@ -381,10 +390,6 @@ class TriggerEngine:
         else:
             # An indexed detector result must never reach the legacy breakout
             # path after losing its source, stream or registered family.
-            if "canonical_result_index" in setup:
-                _, rejection = execution_occurrence_context(setup)
-                if rejection or not isinstance(stream, dict):
-                    return False, (rejection or "INVALID_EXECUTION_CONTEXT").lower(), ["BLOCKED"], None
             registry_trigger = self._evaluate_registered_trigger(
                 setup=setup,
                 levels=levels,
@@ -395,8 +400,10 @@ class TriggerEngine:
             if registry_trigger is not None:
                 ready = registry_trigger.get("trigger_ready_now") is True
                 state = registry_trigger.get("trigger_state")
+                emitted_supplied = "trigger_event_emitted" in registry_trigger
                 emitted = registry_trigger.get("trigger_event_emitted")
-                if ((ready and (state != "FIRED" or emitted is not True))
+                if ((ready and (state != "FIRED"
+                                or (emitted_supplied and emitted is not True)))
                         or (not ready and (state == "FIRED" or emitted is True))):
                     return False, "registered_trigger_state_conflict", ["BLOCKED"], registry_trigger
                 reason = str(registry_trigger.get("trigger_reason") or "registered_trigger_not_ready")
@@ -512,8 +519,10 @@ class TriggerEngine:
                             "trigger_reason": "registered_trigger_conflict_" + field}
             ready = trigger_payload.get("trigger_ready_now") is True
             state = trigger_payload.get("trigger_state")
+            emitted_supplied = "trigger_event_emitted" in trigger_payload
             emitted = trigger_payload.get("trigger_event_emitted")
-            if ((ready and (state != "FIRED" or emitted is not True))
+            if ((ready and (state != "FIRED"
+                            or (emitted_supplied and emitted is not True)))
                     or (not ready and (state == "FIRED" or emitted is True))):
                 return {"trigger_state": "BLOCKED", "trigger_ready_now": False,
                         "trigger_event_emitted": False,

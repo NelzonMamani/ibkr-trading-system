@@ -20,10 +20,12 @@ def execution_occurrence_context(payload):
         if not isinstance(payload.get("execution_stream"), dict):
             return False, "INVALID_EXECUTION_CONTEXT"
         return True, None
-    return (
-        "execution_stream" in payload
-        and payload.get("source") == "canonical_pattern_result"
-    ), None
+    # Canonical source facts without an exact selected index are damaged
+    # occurrence evidence, not an unindexed legacy setup.
+    if (payload.get("source") == "canonical_pattern_result"
+            or "execution_stream" in payload):
+        return False, "INVALID_OCCURRENCE"
+    return True, None
 
 
 def execution_cross_candle_rejection(candles, stream, *, canonical: bool):

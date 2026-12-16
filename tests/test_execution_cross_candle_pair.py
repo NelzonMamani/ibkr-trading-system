@@ -21,6 +21,7 @@ def test_native_trigger_requires_adjacent_candles_for_its_cross(family, trigger_
     current = Candle(10.02, 10.14, 10.01, 10.10, 1200, timestamp=start)
     setup = {
         "source": "canonical_pattern_result",
+        "canonical_result_index": 0,
         "setup_family_id": family,
         "setup_detected": True,
         "required_trigger_types": [trigger_type],
@@ -115,6 +116,7 @@ def test_bad_indexed_level_cannot_consume_valid_peer(field, bad):
 @pytest.mark.parametrize("changes", [
     {"execution_stream": None},
     {"source": "legacy_detector"},
+    {"canonical_result_index": None},
     {"canonical_result_index": True},
     {"canonical_result_index": -1},
 ])
@@ -128,6 +130,20 @@ def test_indexed_setup_cannot_lose_occurrence_authority(changes):
     assert blocked["trigger_event_emitted"] is False
     assert valid["trigger_event_emitted"] is True
     assert valid["canonical_result_index"] == 1
+
+
+def test_missing_registered_event_is_synthesized_for_ready_native_evaluator(monkeypatch):
+    from src.strategies.common.triggers.trigger_registry import TRIGGER_EVALUATOR_REGISTRY
+
+    setup, candles = _indexed_setup()
+    monkeypatch.setitem(TRIGGER_EVALUATOR_REGISTRY, "CUP_HANDLE", lambda *_: {
+        "trigger_state": "FIRED",
+        "trigger_ready_now": True,
+    })
+    result, = _evaluate_batch([setup], candles)
+    assert result["trigger_state"] == "FIRED"
+    assert result["trigger_ready_now"] is True
+    assert result["trigger_event_emitted"] is True
 
 
 @pytest.mark.parametrize("state,ready,emitted", [
@@ -206,6 +222,15 @@ def test_blocked_or_invalidated_setup_vetoes_ready_receipt():
     assert invalidated["trigger_state"] == "INVALIDATED"
     assert not blocked["trigger_event_emitted"] and not invalidated["trigger_event_emitted"]
     assert valid["trigger_event_emitted"] is True
+
+
+def test_incomplete_canonical_tuple_precedes_missing_last_close():
+    setup, _ = _indexed_setup()
+    del setup["canonical_result_index"]
+    result, = _evaluate_batch([setup], candles=[])
+    assert result["trigger_state"] == "BLOCKED"
+    assert result["trigger_reason"] == "invalid_occurrence"
+    assert result["trigger_event_emitted"] is False
 
 
 def test_missing_indexed_evaluator_result_never_falls_back(monkeypatch):
