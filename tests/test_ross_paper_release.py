@@ -676,15 +676,23 @@ def test_external_paper_shutdown_refuses_residual_drift_or_foreign_order(engine,
         gate.shutdown_inventory_guard(client, positions, matches, gate.position_revision)
 
 
-@pytest.mark.parametrize(("owned_perm_id", "observed_perm_id", "ready"), [
-    (770001, 770001, True),
-    (770001, 770002, False),
-    (770001, 0, False),
-    (None, 770001, False),
-    (0, 0, False),
+@pytest.mark.parametrize(("owned_perm_id", "observed_perm_id", "filled", "remaining", "ready"), [
+    (770001, 770001, None, None, True),
+    (770001, 770002, None, None, False),
+    (770001, 0, None, None, False),
+    (None, 770001, None, None, False),
+    (0, 0, None, None, False),
+    (770001, 770001, Decimal(0), Decimal(1), True),
+    (770001, 770001, Decimal(1), Decimal(0), False),
+    (770001, 770001, Decimal("0.25"), Decimal("0.75"), False),
+    (770001, 770001, Decimal(0), None, False),
+    (770001, 770001, None, Decimal(1), False),
+    (770001, 770001, False, True, False),
+    (770001, 770001, Decimal("sNaN"), Decimal(1), False),
+    (770001, 770001, Decimal(0), Decimal("Infinity"), False),
 ])
 def test_external_paper_shutdown_binds_observed_stop_permanent_id(
-        engine, external_release, monkeypatch, owned_perm_id, observed_perm_id, ready):
+        engine, external_release, monkeypatch, owned_perm_id, observed_perm_id, filled, remaining, ready):
     from src.ibkr.open_order_snapshot import BrokerOpenOrderRow
 
     gate, client, _, _ = external_release
@@ -695,6 +703,7 @@ def test_external_paper_shutdown_binds_observed_stop_permanent_id(
         account="DU100", con_id=99, symbol="CLEAN", order_id=81, client_id=client.client_id,
         perm_id=observed_perm_id, parent_id=80, order_ref="ross-one-share", action="SELL",
         order_type="STP", status="Submitted", total_quantity=Decimal(1), stop_price=Decimal("9.75"),
+        filled_quantity=filled, remaining_quantity=remaining,
     )
     metadata = dict(client_id=client.client_id, con_id=99, order_ref="ross-one-share",
                     native_quantity=Decimal(1), stop_price=Decimal("9.75"))

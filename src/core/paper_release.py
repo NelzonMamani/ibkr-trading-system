@@ -30,6 +30,16 @@ def _fresh(completed_at):
             <= get_ibkr_snapshot_max_age_seconds())
 
 
+def _consistent_stop_quantities(row):
+    """Optional account-wide status must agree with the unfilled one-share stop."""
+    filled, remaining = row.filled_quantity, row.remaining_quantity
+    if filled is None and remaining is None:
+        return True
+    return (type(filled) is Decimal and type(remaining) is Decimal
+            and filled.is_finite() and remaining.is_finite()
+            and filled == 0 and remaining == 1)
+
+
 @dataclass(frozen=True)
 class ExternalPaperInventory:
     """Operator-reviewed, strictly fractional residuals on one Paper account."""
@@ -246,7 +256,7 @@ class PaperRelease:
             meta = owned_stop.metadata
             perm_id = meta.get("perm_id")
             correct_orders = type(perm_id) is int and 0 < perm_id < 2**63 - 1 and len(orders.rows) == 1 and any(
-                type(row.perm_id) is int and
+                type(row.perm_id) is int and _consistent_stop_quantities(row) and
                 (row.account, row.order_id, row.client_id, row.perm_id, row.con_id, row.parent_id, row.order_ref,
                  row.action.upper(), row.order_type.upper(), row.status.upper(), row.total_quantity, row.stop_price)
                 == (self.expected_account, int(owned_stop.order_id), meta["client_id"], perm_id, meta["con_id"],
