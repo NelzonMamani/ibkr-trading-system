@@ -1665,7 +1665,7 @@ class IbkrClient(EWrapper, EClient):
         with self._lock:
             if getattr(self, "_volume_calibration_binding", None) is not None:
                 self._volume_calibration_invalidated = True
-            self._volume_unit_witness = None
+            self._volume_unit_witnesses = {}
             self._last_native_volume_sample = None
             self._native_volume_evidence = {}
             self._calibrated_history_requests = {}
@@ -2498,7 +2498,7 @@ class IbkrClient(EWrapper, EClient):
             self._position_connection_epoch += 1
             if getattr(self, "_volume_calibration_binding", None) is not None:
                 self._volume_calibration_invalidated = True
-            self._volume_unit_witness = None
+            self._volume_unit_witnesses = {}
             self._last_native_volume_sample = None
             self._native_volume_evidence = {}
             self._calibrated_history_requests = {}
@@ -3554,6 +3554,7 @@ class IbkrClient(EWrapper, EClient):
             callback_start=state.get("callback_start"), callback_end=state.get("callback_end"),
             raw_bar_timestamps=tuple(getattr(bar, "date", None) for bar in state["bars"]),
             source_bar_count=len(state["bars"]), raw_source_bars=historical_bar_facts(state["bars"]),
+            raw_source_waps=tuple(state.get("source_waps", ())) if state["end_received"] else None,
             volume_basis=volume_basis)
 
     def _retire_historical_request(self, req_id, state):
@@ -4166,14 +4167,17 @@ class IbkrClient(EWrapper, EClient):
             "shares": None,
         }
         if not retain_for_calibration:
+            evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_NOT_ATTEMPTED"
             return evidence
         with self._lock:
             scope = (self.client_id, self._position_connection_epoch, self.serverVersion())
             if scope == (ticker.volumeClientId, ticker.volumeConnectionEpoch, ticker.volumeServerVersion):
                 self._last_native_volume_sample = dict(evidence)
-                if native_stock_volume_rejection(evidence) is None:
+                rejection = native_stock_volume_rejection(evidence)
+                if rejection:
+                    evidence["unit_unverified_reason"] = rejection
+                else:
                     calibration = self._paper_volume_calibration()
-                    witness = (*scope, evidence["con_id"])
                     if (calibration is not None and calibration["con_id"] == evidence["con_id"]
                             and calibration["symbol"] == evidence["symbol"]
                             and calibration["primary_exchange"] == evidence["primary_exchange"]):
@@ -4181,14 +4185,24 @@ class IbkrClient(EWrapper, EClient):
                                         shares=evidence["raw_value"], calibration_id=calibration["calibration_id"])
                     elif (os.environ.get("ROSS_PAPER_RELEASE_ENABLED") != "1"
                             and not os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH")
-                            and getattr(self, "_volume_unit_witness", None) == witness):
+                            and self._has_volume_witness(evidence)):
                         evidence.update(unit=VERIFIED_SHARE_UNIT, unit_source=SHARE_UNIT_SOURCE,
                                         shares=evidence["raw_value"])
+                    elif calibration is not None:
+                        evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_CONTRACT_MISMATCH"
+                    elif getattr(self, "_volume_calibration_invalidated", False):
+                        evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_INVALIDATED"
+                    elif os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH"):
+                        evidence["unit_unverified_reason"] = "ROSS_VOLUME_COMPARATOR_REJECTED"
+                    else:
+                        evidence["unit_unverified_reason"] = "ROSS_VOLUME_COMPARATOR_MISSING"
                 self._last_native_volume_sample = dict(evidence)
                 retained = self.__dict__.setdefault("_native_volume_evidence", {})
                 if len(retained) >= QuoteDiagnostics.MAX_REQUESTS:
                     retained.pop(next(iter(retained)), None)
                 retained[evidence["request_id"]] = dict(evidence)
+            else:
+                evidence["unit_unverified_reason"] = "ROSS_VOLUME_SCOPE_MISMATCH"
         return evidence
 
     def ross_volume_source_current(self, evidence):
@@ -4209,7 +4223,7 @@ class IbkrClient(EWrapper, EClient):
                         or getattr(self, "_calibrated_history_requests", {}).get(basis.get("request_id")) != basis):
                     return False
             elif (os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH")
-                  or getattr(self, "_volume_unit_witness", None) != (*scope, evidence["con_id"])):
+                  or not self._has_volume_witness(evidence)):
                 return False
             retained = getattr(self, "_native_volume_evidence", {})
             original = retained.get(evidence["request_id"])
@@ -4220,6 +4234,21 @@ class IbkrClient(EWrapper, EClient):
             return (latest is not None and native_stock_volume_rejection(latest) is None
                     and not self._request_id_conflicted(latest["request_id"]))
 
+    @staticmethod
+    def _volume_witness_scope(sample, now):
+        return (sample["client_id"], sample["connection_epoch"], sample["server_version"],
+                sample["con_id"], sample.get("symbol"), sample["primary_exchange"],
+                sample["sdk_distribution"], now.astimezone(ZoneInfo("America/New_York")).date())
+
+    def _has_volume_witness(self, evidence):
+        witness = getattr(self, "_volume_unit_witnesses", {}).get(evidence["con_id"])
+        if not witness or getattr(self, "_volume_calibration_invalidated", False):
+            return False
+        binding, request_id = witness
+        return (binding == self._volume_witness_scope(evidence, datetime.now(timezone.utc))
+                and not self._request_id_conflicted(request_id)
+                and not self._request_id_conflicted(evidence["request_id"]))
+
     def verify_us_stock_share_volume(self, sample, *, reference_shares, observed_at, con_id,
                                      send_us_stock_market_data_in_lots):
         """Retain the existing in-process watchlist-only component witness.
@@ -4228,7 +4257,10 @@ class IbkrClient(EWrapper, EClient):
         also checks an independent historical-volume observation.
         """
         with self._lock:
-            self._volume_unit_witness = None
+            # A failed comparison can indicate a connection-wide change in
+            # units. Restore prior proofs only after another exact comparison.
+            witnesses = getattr(self, "_volume_unit_witnesses", {})
+            self._volume_unit_witnesses = {}
             now = datetime.now(timezone.utc)
             scope = (self.client_id, self._position_connection_epoch, self.serverVersion())
             if (not self.isConnected() or self._stop_event.is_set()
@@ -4239,11 +4271,19 @@ class IbkrClient(EWrapper, EClient):
                     or native_stock_volume_rejection(sample, client_id=scope[0],
                         connection_epoch=scope[1], con_id=con_id, now=now)
                     or sample["server_version"] != scope[2]
+                    or self._request_id_conflicted(sample["request_id"])
+                    or not isinstance(sample.get("symbol"), str) or not sample["symbol"].strip()
+                    or observed_at.astimezone(ZoneInfo("America/New_York")).date()
+                       != now.astimezone(ZoneInfo("America/New_York")).date()
                     or quote_time_rejection(sample["market_timestamp_utc"], "LAST_TRADE", now=observed_at)
                     or type(reference_shares) is not int or reference_shares <= 0
                     or reference_shares != sample["raw_value"]):
                 return False
-            self._volume_unit_witness = (*scope, con_id)
+            witnesses.pop(con_id, None)
+            if len(witnesses) >= QuoteDiagnostics.MAX_REQUESTS:
+                witnesses.pop(next(iter(witnesses)))
+            witnesses[con_id] = (self._volume_witness_scope(sample, now), sample["request_id"])
+            self._volume_unit_witnesses = witnesses
             return True
 
     def get_market_snapshot(self, symbol: str) -> MarketSnapshot:
@@ -4533,6 +4573,7 @@ class IbkrClient(EWrapper, EClient):
             if time.monotonic() >= state["deadline"]:
                 return
             state["bars"].append(bar)
+            state.setdefault("source_waps", []).append(getattr(bar, "wap", None))
 
     def historicalDataEnd(self, reqId: int, start: str, end: str):  # type: ignore[override]
         with self._lock:

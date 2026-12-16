@@ -195,3 +195,51 @@ def test_distinct_catalyst_drop_counts_in_completed_scan():
     result = summarize([ENTRY, *markers, "[ROSS][FOCUS][SUMMARY] evaluated=3 accepted=0 rejected=3 ranked_out=0", END])
     counts = result["paired_scans_by_session"]["PRE"]
     assert all(counts[f"focus_markers_{reason}"] == 1 for reason in reasons)
+
+
+def _technical_trace(**changes):
+    data = compare(dict(symbol="PRIVATE", last_price=2, pct_change=15, float_shares=1500000,
+                        scanner_rvol=15, expected_phase_volume=100000, volume=1500000,
+                        catalyst_status="DATA_UNAVAILABLE", bid=2, ask=2.01, vwap=1.8, universe_rank=1),
+                   dict(acquisition_health="degraded"))
+    data.update(cycle=1, watched=True, focused=False, replay_status="EVALUATED", technical_review=True,
+                chart=dict(trend=True, higher_lows=True, breakout=True, volume_expansion=True, room_after_costs=True))
+    data.update(changes)
+    return PREFIX + json.dumps(data)
+
+
+def test_watch_replay_summary_counts_occurrences_and_preserves_legacy_uncertainty():
+    legacy = json.loads(trace()[len(PREFIX):])
+    legacy.pop("technical_review", None)
+    pairs = compare(dict(symbol="PRIVATE", last_price=2, pct_change=15, float_shares=1500000,
+                         catalyst_status="DATA_UNAVAILABLE"), {})
+    pairs.update(watched=True, focused=False, replay_status="MISSING_INPUTS")
+    result = summarize([PREFIX + json.dumps(legacy), PREFIX + json.dumps(pairs),
+                        trace(replay_status="INVALID_INPUTS"), trace(replay_status="ERROR"),
+                        trace(focused=True), trace(watched=False), _technical_trace(), _technical_trace(),
+                        _technical_trace(technical_review=False)])
+    assert result["errors"] == 0
+    assert result["watch_only_replay_status"] == {
+        "NOT_RECORDED": 1, "MISSING_INPUTS": 1, "INVALID_INPUTS": 1, "ERROR": 1, "EVALUATED": 3}
+    assert result["watch_only_missing_combinations"] == {"catalyst": 6, "rvol+catalyst": 1}
+    assert result["watch_only_technical_review_occurrences"] == 2
+    assert "PRIVATE" not in json.dumps(result)
+    legacy_only = summarize(["[ROSS][FOCUS][EVAL] symbol=PRIVATE"])
+    assert legacy_only["watch_only_replay_status"] == legacy_only["watch_only_missing_combinations"] == {}
+    assert legacy_only["watch_only_technical_review_occurrences"] == 0
+
+
+@pytest.mark.parametrize("line", [
+    trace(technical_review=True), trace(replay_status="PRIVATE"), trace(replay_status=None),
+    _technical_trace(replay_status="MISSING_INPUTS"), _technical_trace(replay_status="ERROR"),
+    _technical_trace(technical_review=1), _technical_trace(focused=True), _technical_trace(leader=False),
+    _technical_trace(shadow_focus=True), _technical_trace(chart={}), _technical_trace(decision="BLOCKED"),
+    _technical_trace(chart=dict(trend=True, higher_lows=True, breakout=False, volume_expansion=True,
+                                room_after_costs=True)),
+])
+def test_watch_summary_rejects_malformed_evidence_and_keeps_good_peer(line):
+    result = summarize([line, _technical_trace()])
+    assert result["errors"] == 1
+    assert result["watch_only_replay_status"] == {"EVALUATED": 1}
+    assert result["watch_only_technical_review_occurrences"] == 1
+    assert "PRIVATE" not in json.dumps(result)
