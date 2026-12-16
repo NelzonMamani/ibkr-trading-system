@@ -1,7 +1,32 @@
 """Runtime-owned bounded RSS transport single-flight/cache, not a news engine."""
 from collections import OrderedDict
+from email.utils import parsedate_to_datetime
 import threading
 import time
+
+
+def _failure_ttl(error, minimum):
+    """Observe per-feed server backoff without sleeping a scanner worker."""
+    response = getattr(error, 'response', None)
+    if getattr(response, 'status_code', None) not in (429, 503):
+        return minimum
+    headers = getattr(response, 'headers', None)
+    raw = headers.get('Retry-After') if hasattr(headers, 'get') else None
+    if not isinstance(raw, str) or not 0 < len(raw) <= 128:
+        return minimum
+    value = raw.strip()
+    try:
+        if value.isascii() and value.isdigit():
+            delay = int(value)
+        else:
+            date = parsedate_to_datetime(value)
+            if date.utcoffset() is None:
+                return minimum
+            delay = date.timestamp() - time.time()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return minimum
+    # Bound untrusted provider advice to one day in this in-memory cache.
+    return max(minimum, min(86400, delay))
 
 
 class SharedFeedPool:
@@ -50,8 +75,9 @@ class SharedFeedPool:
                 self.requests += 1
             result = loader(max(.001, deadline-time.monotonic()))
             cached_result = {**result, '_response': None, 'transport_cache_hit': False}
+            error = result.get('error')
+            ttl = _failure_ttl(error, self.failure_backoff) if error is not None else self.ttl
             with self.lock:
-                ttl = self.failure_backoff if result.get('error') is not None else self.ttl
                 self.cache[url] = (time.monotonic()+ttl, cached_result)
                 self.cache.move_to_end(url)
                 while len(self.cache) > self.capacity:

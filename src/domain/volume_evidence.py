@@ -84,6 +84,18 @@ def ross_adv20_volume_rejection(evidence, basis):
     return None
 
 
+def ross_selected_adv20_rejection(evidence, basis, *, average, window):
+    """Bind the selected scanner denominator to its own historical receipt."""
+    reason = ross_adv20_volume_rejection(evidence, basis)
+    if reason:
+        return reason
+    if type(average) not in (int, float) or basis["average"] != average:
+        return "ROSS_RVOL_ADV20_VALUE_MISMATCH"
+    if type(window) is not int or window != basis["sample_count"]:
+        return "ROSS_RVOL_ADV20_WINDOW_MISMATCH"
+    return None
+
+
 def ross_entry_volume_rejection(intent, mode, *, client_id=None, connection_epoch=None, con_id=None):
     if str(getattr(mode, "value", mode)).upper() != "PAPER":
         return None

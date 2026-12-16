@@ -79,7 +79,7 @@ def test_pr1027_no_catalyst_is_not_silently_ignored() -> None:
     assert result.focus_accepted is False
     assert result.inputs_built is False
     assert result.trade_intent_created is False
-    assert result.no_trade_reason == "DROP_NO_CATALYST"
+    assert result.no_trade_reason == "DROP_CATALYST_UNAVAILABLE"
     assert result.diagnostics["selection_context"]["catalyst_present"] is False
     assert result.diagnostics["selection_context"]["catalyst_status"] == "DATA_UNAVAILABLE"
 
