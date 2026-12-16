@@ -11,7 +11,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from src.domain.quote_freshness import quote_time_rejection
-from src.domain.volume_evidence import native_stock_volume_rejection
+from src.domain.volume_evidence import _valid_raw_volume, native_stock_volume_rejection
 
 SCHEMA = "ROSS_IBKR_EXACT_CONTRACT_VOLUME_V2"
 HISTORICAL_BASIS = "IBKR_RTH_TRADES_DAILY"
@@ -55,7 +55,7 @@ def _time(value):
 
 
 def _same_number(api, independent):
-    return type(independent) is int and type(api) in (int, float) and independent > 0 and api == independent
+    return type(independent) is int and _valid_raw_volume(api) and independent > 0 and api == independent
 
 
 def validate_paper_volume_calibration(record, *, now=None):

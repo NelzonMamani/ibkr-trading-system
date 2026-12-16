@@ -250,7 +250,10 @@ def average_daily_bar_volume(bars, window, *, now=None):
             volumes.append(int(value))
         else:
             return None, None
-    if any(value < 0 for value in volumes):
+    # A finite SDK unset-size sentinel can look valid after division.
+    # Check each whole count before summing, retaining exact large integers.
+    from src.domain.volume_evidence import _valid_raw_volume
+    if any(not _valid_raw_volume(value) for value in volumes):
         return None, None
     if not volumes:
         return None, None
