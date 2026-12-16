@@ -1613,3 +1613,61 @@ def test_prepared_entry_terms_cannot_mutate_before_attempt(
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_TERMS_CHANGED"):
         consume()
     assert not gate.attempted
+
+
+
+class _SequencedEntryContract:
+    secType = "STK"
+
+    def __init__(self, *, con_ids, symbols):
+        self._con_ids = list(con_ids)
+        self._symbols = list(symbols)
+        self.con_id_reads = 0
+        self.symbol_reads = 0
+
+    @staticmethod
+    def _read(values, index):
+        return values[min(index, len(values) - 1)]
+
+    @property
+    def conId(self):
+        value = self._read(self._con_ids, self.con_id_reads)
+        self.con_id_reads += 1
+        return value
+
+    @property
+    def symbol(self):
+        value = self._read(self._symbols, self.symbol_reads)
+        self.symbol_reads += 1
+        return value
+
+
+def test_transient_contract_id_change_cannot_replace_validated_entry_identity(
+        engine, clean_account_observer):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    request, _, order = _valid_prepared_entry()
+    # Old behavior read the third value outside the fingerprint, then let the
+    # fourth value make the final fingerprint appear unchanged.
+    contract = _SequencedEntryContract(
+        con_ids=[99, 99, 100, 99], symbols=["CLEAN", "CLEAN", "CLEAN", "CLEAN"])
+    consume = gate.authorize(request, client, contract, order, datetime.now(timezone.utc), engine)
+
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_TERMS_CHANGED"):
+        consume()
+    assert contract.con_id_reads == 3
+    assert gate._entry_con_id is None and not gate.attempted
+
+
+def test_transient_symbol_cannot_bypass_external_inventory_occupancy(engine, external_release):
+    gate, client, _, _ = external_release
+    request, _, order = _valid_prepared_entry()
+    # The reviewed symbol is occupied. A transient third read must not replace
+    # the immutable snapshot used for the occupancy decision.
+    contract = _SequencedEntryContract(
+        con_ids=[99, 99, 99, 99], symbols=["ONE", "ONE", "CLEAN", "ONE"])
+
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_CONTRACT_OCCUPIED"):
+        gate.authorize(request, client, contract, order, datetime.now(timezone.utc), engine)
+    assert contract.symbol_reads == 2
+    assert not gate.attempted
