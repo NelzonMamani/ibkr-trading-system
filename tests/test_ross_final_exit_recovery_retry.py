@@ -1,4 +1,5 @@
 """Offline cross-boundary regression for a reserved Ross one-share final exit."""
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -89,3 +90,35 @@ def test_restart_with_persisted_amendment_blocks_final_exit_replay(amendment):
     assert recovered_plan.final_exit_reason == "TIME_STOP"
     assert set(recovered_plan.orders) == set(plan.orders)
     assert recovered_plan.orders[child]["unit_amendment"] == amendment
+
+
+@pytest.mark.parametrize("quantity", [True, False, None, "1", 0.5, 1.5, float("inf"), float("nan")])
+def test_bad_protective_fill_cannot_close_or_release_stop_after_restart(quantity):
+    from src.core.orchestrator import CoreOrchestrator
+
+    manager, store, plan, _, child, protection = protected_one_share()
+    result = SimpleNamespace(
+        client_order_id=child, relationship_context=protection["request"]["relationship_context"],
+        status="FILLED", filled_quantity=quantity, average_fill_price=2.5,
+    )
+    CoreOrchestrator._apply_execution_results_to_trade_management(
+        SimpleNamespace(trade_management_engine=manager), [result])
+    assert plan.paused and not plan.reconciled
+    assert manager.snapshot_positions()["FIXTURE"].quantity == 1
+    restored = TradeManagementEngine(persistence_adapter=store)
+    restored.restore_relationship_state()
+    recovered = restored._relationship_plans["r"]
+    assert recovered.paused and not recovered.reconciled
+    assert recovered.orders[child]["filled"] == 0
+    assert not recovered.orders[child]["terminal"]
+    assert restored.snapshot_positions()["FIXTURE"].quantity == 1
+
+
+@pytest.mark.parametrize("quantity", [1, 1.0, Decimal("1.0")])
+def test_whole_share_protective_fill_still_closes(quantity):
+    manager, _, plan, _, child, protection = protected_one_share()
+    manager.on_relationship_order_update(
+        relationship_id=plan.relationship_id, order_id=child,
+        cumulative_quantity=quantity, average_price=2.5, terminal=True, status="FILLED")
+    assert protection["filled"] == 1 and protection["terminal"]
+    assert "FIXTURE" not in manager.snapshot_positions()

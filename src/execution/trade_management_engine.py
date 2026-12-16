@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import math
+from decimal import Decimal
 import hashlib
 import json
 from dataclasses import dataclass, field, asdict
@@ -498,7 +499,18 @@ class TradeManagementEngine:
                                      terminal: bool, status: str) -> None:
         plan = self._relationship_plans[relationship_id]
         order = plan.orders[order_id]
-        total = int(cumulative_quantity)
+        # A partial or malformed callback must never truncate to a whole-share
+        # fill or release a working stop as an apparent zero-fill terminal.
+        qty = cumulative_quantity
+        whole = (type(qty) is int
+                or (type(qty) is float and qty.is_integer())
+                or (type(qty) is Decimal and qty.is_finite() and qty == qty.to_integral_value()))
+        if not whole or not 0 <= qty <= order["requested"]:
+            plan.paused = True
+            plan.reconciled = False
+            self._save_relationship_state()
+            return
+        total = int(qty)
         if order["terminal"] and not terminal and 0 <= total <= order["filled"]:
             return  # late nonterminal snapshots cannot reopen confirmed terminal truth
         if total < order["filled"] or total > order["requested"]:
