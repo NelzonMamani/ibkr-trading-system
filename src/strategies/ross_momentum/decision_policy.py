@@ -83,16 +83,31 @@ def validated_confidence(value: object) -> float | None:
 
 def _target_model_from_setup(setup: Any) -> str | None:
     explicit_target = getattr(setup, "target_suggestion", None)
+    projection = None
+    if getattr(setup, "setup_family_id", None) == "ABCD":
+        # A descriptive target cannot override contradictory detector facts.
+        # Reproduce the native detector's float operations in the same order.
+        anchors = tuple(getattr(setup, name, None) for name in
+                        ("anchor_a_price", "anchor_b_price", "anchor_c_price", "ab_length"))
+        raw_projection = getattr(setup, "d_projection", None)
+        projection = finite_measurement(raw_projection)
+        trigger = finite_measurement(getattr(setup, "trigger_level", None))
+        measured = any(value is not None for value in anchors) or (
+            isinstance(explicit_target, str) and explicit_target.strip() == "AB measured move projection from C")
+        if measured or raw_projection is not None:
+            if projection is None or trigger is None or not 0 < trigger < projection:
+                return None
+        if measured:
+            a, b, c, length = map(finite_measurement, anchors)
+            if (any(value is None or value <= 0 for value in (a, b, c, length))
+                    or length != b - a or projection != c + length):
+                return None
     if explicit_target is not None:
         if not isinstance(explicit_target, str):
             return None
         if explicit_target.strip():
             return explicit_target.strip()
-    if getattr(setup, "setup_family_id", None) != "ABCD":
-        return None
-    projection = finite_measurement(getattr(setup, "d_projection", None))
-    trigger = finite_measurement(getattr(setup, "trigger_level", None))
-    if projection is not None and trigger is not None and 0 < trigger < projection:
+    if projection is not None:
         return f"ABCD measured move projection {projection:.4f}"
     return None
 

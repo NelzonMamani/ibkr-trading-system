@@ -478,3 +478,28 @@ def test_joined_abcd_processing_latency_cannot_complete_original_witness(reasses
     assert not selected.detected and selected.rejection_reason=='NO_COMPLETED_SWING_SEQUENCE'
     assert not [i for batch in h.batches for i in batch if i.setup_family_id=='ABCD']
     no_effects(h)
+
+
+@pytest.mark.parametrize("changes", [
+    {"d_projection": None}, {"d_projection": float("nan")}, {"d_projection": True},
+    {"d_projection": 10.99}, {"d_projection": 11.}, {"d_projection": 99.},
+    {"anchor_a_price": None}, {"anchor_b_price": 11.2},
+    {"anchor_c_price": 10.30}, {"ab_length": 2.},
+    {"d_projection": 99., "target_suggestion": "Another target"},
+])
+def test_abcd_target_label_cannot_override_damaged_measurement(changes):
+    from src.strategies.ross_momentum.decision_policy import validate_entry_contract
+
+    assert validate_entry_contract(replace(result(), **changes)) == (False, "missing_target")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_abcd_invalid_target_does_not_displace_valid_peer(monkeypatch, tmp_path, reverse):
+    valid = result()
+    damaged = replace(valid, confidence=.99, d_projection=99.)
+    supplied = [valid, damaged] if reverse else [damaged, valid]
+    _, intents, _, _, _ = run(monkeypatch, tmp_path, supplied=supplied)
+    assert len(intents) == 1
+    assert intents[0].setup_metadata["canonical_result_index"] == supplied.index(valid)
+    assert intents[0].setup_metadata["d_projection"] == valid.d_projection
+    assert intents[0].take_profit_price is None
