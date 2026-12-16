@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any, Callable
 
 
@@ -408,8 +409,11 @@ class DecisionEngine:
     @staticmethod
     def _safe_float(value: Any) -> float | None:
         try:
-            return None if value is None else float(value)
-        except (TypeError, ValueError):
+            if value is None or isinstance(value, bool):
+                return None
+            parsed = float(value)
+            return parsed if isfinite(parsed) else None
+        except (TypeError, ValueError, OverflowError):
             return None
 
     @staticmethod

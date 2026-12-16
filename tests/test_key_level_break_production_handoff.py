@@ -1,6 +1,6 @@
 """Synthetic market streams; actual detector, registry, V1 and registered trigger."""
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -41,7 +41,15 @@ def _bridge(results):
 
 
 def test_real_contract_reaches_registered_evaluator(monkeypatch):
-    result = _result()
+    source = _base_inputs()
+    observed_at = datetime(2026, 12, 16, 15, 32, tzinfo=timezone.utc)
+    candles = [
+        replace(candle, timestamp=observed_at-timedelta(minutes=len(source.candles)-index))
+        for index, candle in enumerate(source.candles)
+    ]
+    data = replace(source, candles=candles, observed_at_utc=observed_at)
+    result = KeyLevelBreakPattern().evaluate(data)
+    assert result.detected and result.target_suggestion
     setups = _bridge([result])
     assert len(setups) == 1
     setup = setups[0]
@@ -50,6 +58,11 @@ def test_real_contract_reaches_registered_evaluator(monkeypatch):
     assert setup["trigger_level"] == result.trigger_level
     assert setup["stop_level"] == result.stop_level
     assert setup["invalidation_level"] == result.invalidation_level
+    setup["execution_stream"] = {
+        "execution_trigger_timeframe": "1m",
+        "stream_provenance": "PRESENT",
+        "observed_at_utc": observed_at.isoformat(),
+    }
     seen = []
     original = TRIGGER_EVALUATOR_REGISTRY["KEY_LEVEL_BREAK"]
     def observed(payload, inputs):
@@ -57,9 +70,10 @@ def test_real_contract_reaches_registered_evaluator(monkeypatch):
         return original(payload, inputs)
     monkeypatch.setitem(TRIGGER_EVALUATOR_REGISTRY, "KEY_LEVEL_BREAK", observed)
     trigger = TriggerEngine().evaluate_triggers(
-        symbol="KLB", candles=_base_inputs().candles, setups=setups, levels={}, structure={})[0]
-    assert len(seen) == 1 and seen[0][0] is setup
-    assert seen[0][1]["candles"] == _base_inputs().candles
+        symbol="KLB", candles=candles, setups=setups, levels={}, structure={})[0]
+    assert len(seen) == 1 and seen[0][0] == setup
+    assert seen[0][0] is not setup
+    assert seen[0][1]["candles"] == candles
     assert trigger["trigger_reason"] == "key_level_break_confirmed"
     assert trigger["trigger_ready_now"]
     assert trigger["canonical_result_index"] == 0

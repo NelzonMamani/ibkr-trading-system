@@ -145,6 +145,12 @@ def test_neighbor_contract_trace_and_trigger_keep_exact_occurrence():
     assert selected["canonical_result_index"] == 1
     assert selected["trigger_level"] == results[1].trigger_level
     assert selected["stop_level"] == results[1].stop_level
+    # The bridge receives its execution stream in process_watchlist.
+    # This direct evaluator fixture uses completed one-minute candles.
+    selected["execution_stream"] = {
+        "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT",
+        "observed_at_utc": data.observed_at_utc.isoformat(),
+    }
     assert selected["setup_metadata"] == results[1].setup_metadata
     evaluated = TriggerEngine().evaluate_triggers(
         symbol=data.symbol, candles=data.candles, setups=[selected], levels={}, structure={})
@@ -205,6 +211,12 @@ def test_neighbor_failure_does_not_shift_selected_occurrence(monkeypatch, outcom
     assert selected["canonical_result_index"] == index
     assert selected["trigger_level"] == contract.trigger_level
     assert selected["stop_level"] == contract.stop_level
+    # The bridge receives its execution stream in process_watchlist.
+    # This direct evaluator fixture uses completed one-minute candles.
+    selected["execution_stream"] = {
+        "execution_trigger_timeframe": "1m", "stream_provenance": "PRESENT",
+        "observed_at_utc": data.observed_at_utc.isoformat(),
+    }
     assert selected["setup_metadata"] == contract.setup_metadata
     assert TriggerEngine().evaluate_triggers(symbol=data.symbol, candles=data.candles,
         setups=[selected], levels={}, structure={})[0]["trigger_ready_now"]
