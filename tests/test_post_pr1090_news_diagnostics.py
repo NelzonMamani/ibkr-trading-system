@@ -281,3 +281,64 @@ def test_service_shaped_coverage_unknown_beats_generic_unavailable():
     assert context["news_provider_status"] == "coverage_unknown"
     assert context["acquisition_health"] == "degraded"
 
+@pytest.mark.parametrize(("summary_fields", "diagnostic_fields", "expected"), [
+    (
+        {
+            "retrieval_status": "provider_error",
+            "provider_status": "provider_request_failure",
+            "provider_available": False,
+            "budget_exhausted": False,
+        },
+        {
+            "retrieval_status": "provider_error",
+            "provider_status": "provider_request_failure",
+            "provider_available": False,
+            "budget_exhausted": False,
+        },
+        "provider_request_failure",
+    ),
+    (
+        {
+            "retrieval_status": "budget_exhausted",
+            "provider_status": "available",
+            "provider_available": True,
+            "budget_exhausted": True,
+        },
+        {
+            "retrieval_status": "budget_exhausted",
+            "provider_status": "available",
+            "provider_available": True,
+            "budget_exhausted": True,
+        },
+        "budget_exhausted",
+    ),
+])
+def test_hard_news_failures_outrank_incomplete_coverage_marker(
+    summary_fields, diagnostic_fields, expected,
+):
+    from dataclasses import replace
+    from src.scanner.scanner_runner import _empty_news_context_from_summary
+
+    provider = _Provider(RetrievalDiagnostics(
+        retrieval_status="available", provider_status="available", provider_available=True,
+    ))
+    result = _get(CanonicalNewsIntelligenceService(evidence_store=_Store(), retrieval_provider=provider))
+    summary = replace(
+        result.summary_for_symbol("AEMD"),
+        diagnostics={"objective_news_status": "coverage_unknown"},
+        **summary_fields,
+    )
+    result = replace(
+        result,
+        summaries_by_symbol={"AEMD": summary},
+        diagnostics=replace(
+            result.diagnostics,
+            unresolved_symbols=("AEMD",),
+            **diagnostic_fields,
+        ),
+    )
+    context = _empty_news_context_from_summary("AEMD", result.summary_for_symbol("AEMD"), result)
+    assert context["news_available"] is False
+    assert context["news_diagnostic_status"] == expected
+    assert context["acquisition_health"] == "degraded"
+
