@@ -1,7 +1,7 @@
 """Forward-filtered volatility states and directional CUSUM on daily benchmark returns."""
 from dataclasses import dataclass
 from datetime import datetime
-from math import exp, isfinite, log
+from math import exp, isfinite, log, log1p
 
 from src.market_data.session_pct_change import covered_opening_window
 from src.strategies.common.intraday_replay import covered_replay_close_sessions
@@ -71,18 +71,30 @@ def _returns(receipt, as_of):
     return tuple(log(b.adjusted_close)-log(a.adjusted_close) for a,b in zip(known,known[1:]))
 
 
+def _log_add(left, right):
+    return max(left, right) + log1p(exp(-abs(left - right)))
+
+
 def _stress_probability(returns, model):
-    # Initialize at the stationary probability. Predict, then update the posterior
-    # using the two Gaussian log likelihoods; no backward smoothing or future data.
-    posterior = (1-model.calm_stay)/(2-model.calm_stay-model.stress_stay)
+    log_calm_stay = log(model.calm_stay)
+    log_stress_stay = log(model.stress_stay)
+    log_calm_to_stress = log1p(-model.calm_stay)
+    log_stress_to_calm = log1p(-model.stress_stay)
+    log_switch_sum = _log_add(log_calm_to_stress, log_stress_to_calm)
+    log_calm = log_stress_to_calm - log_switch_sum
+    log_stress = log_calm_to_stress - log_switch_sum
+
+    # Keep both states in log space so a rounded posterior cannot erase a state.
     for observation in returns:
-        prior = posterior * model.stress_stay + (1-posterior)*(1-model.calm_stay)
+        calm_prior = _log_add(log_calm + log_calm_stay, log_stress + log_stress_to_calm)
+        stress_prior = _log_add(log_stress + log_stress_stay, log_calm + log_calm_to_stress)
         centered = observation-model.baseline_mean
-        log_odds = (log(prior)-log(1-prior) + log(model.calm_sigma/model.stress_sigma)
+        log_odds = (stress_prior - calm_prior + log(model.calm_sigma/model.stress_sigma)
                     + .5*((centered/model.calm_sigma)**2-(centered/model.stress_sigma)**2))
-        posterior = (1/(1+exp(-log_odds)) if log_odds >= 0
-                     else exp(log_odds)/(1+exp(log_odds)))
-    return posterior
+        normalizer = log1p(exp(-abs(log_odds)))
+        log_calm = min(0.0, -log_odds) - normalizer
+        log_stress = min(0.0, log_odds) - normalizer
+    return exp(log_stress)
 
 
 def _last_cusum(returns, model):
