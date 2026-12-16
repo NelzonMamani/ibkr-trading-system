@@ -1,6 +1,6 @@
 from datetime import date, datetime, time, timedelta
 from dataclasses import replace
-from math import exp
+from math import exp, nextafter
 import json
 from zoneinfo import ZoneInfo
 import pytest
@@ -55,6 +55,23 @@ def test_malformed_input_fails_without_numeric_overflow(monkeypatch):
     model,now = sample(monkeypatch,0)
     assert classify([],model,as_of=now) is None
     assert classify("HMM_CALM_POSTERIOR",replace(model,calm_sigma=10**1000),as_of=now) is None
+
+
+@pytest.mark.parametrize(("shock_at", "method", "expected"), [
+    (1, "HMM_CALM_POSTERIOR", "RISK_ON"),
+    (2, "HMM_STRESS_POSTERIOR", "RISK_OFF"),
+])
+def test_hmm_nearly_certain_switches_keep_both_states(monkeypatch, shock_at, method, expected):
+    model, now = sample(monkeypatch, 0)
+    shifted_close = 100 * exp(.08)
+    closes = (*model.closes[:shock_at], *(
+        replace(mark, adjusted_close=shifted_close) for mark in model.closes[shock_at:]
+    ))
+    stay = nextafter(0.0, 1.0)
+    model = replace(model, closes=closes, calm_stay=stay, stress_stay=stay)
+
+    # The shock establishes stress. Subsequent flat sessions alternate states.
+    assert classify(method, model, as_of=now) == expected
 
 
 @pytest.mark.parametrize(("contract_id", "alias"), [(900, 900.0), (1, True)])
