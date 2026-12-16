@@ -29,6 +29,7 @@ class FloatDiscoveryWorker:
         self._provider = FloatProvider(cache_path=self._cache_path, ttl_days=ttl_days, sqlite_path=sqlite_path)
         self._queue: Queue[str | None] = Queue()
         self._queued: set[str] = set()
+        self._retry_after: dict[str, float] = {}
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -67,6 +68,11 @@ class FloatDiscoveryWorker:
         with self._lock:
             if self._stop.is_set() or normalized in self._queued:
                 return False
+            now = time.monotonic()
+            if now < self._retry_after.get(normalized, 0):
+                print(f"[FLOAT][BACKOFF] symbol={normalized} scope=BACKGROUND")
+                return False
+            self._retry_after.pop(normalized, None)
             self._queued.add(normalized)
             self._queue.put(normalized)
             return True
@@ -124,6 +130,13 @@ class FloatDiscoveryWorker:
                 "[FLOAT][DISCOVERY_WORKER] "
                 f"symbol={symbol} provider={provider_name} result=FAIL reason={reason or 'UNKNOWN'}"
             )
+
+        # Both remote lookups failed. Keep the miss local to this worker,
+        # separate from positive caches and explicit foreground requests.
+        with self._lock:
+            now = time.monotonic()
+            self._retry_after = {k: v for k, v in self._retry_after.items() if v > now}
+            self._retry_after[symbol] = now + 300.0
 
 
 _WORKERS: dict[tuple[str, str], FloatDiscoveryWorker] = {}

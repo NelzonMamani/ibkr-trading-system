@@ -347,3 +347,32 @@ def test_benchmark_package_requires_original_private_cleanup_receipt(tmp_path, r
     else:
         with pytest.raises(SystemExit, match='no archive'): exec(code, ns)
     assert not (tmp_path/'ross-natural-readonly-upload.zip').exists()
+
+
+def test_pre_log_counts_are_diagnostic_only_and_do_not_export_identifiers(tmp_path):
+    count = functions(tmp_path)['pre_log_counts']
+    log = tmp_path/'stdout.log'
+    assert count(log) == {'status': 'UNAVAILABLE'}
+    log.write_text(
+        '[SCANNER][SUMMARY] session=PRE candidates=50 survivors=5 watchlist=5 true_gate_pass_count=2 degraded_fallback_survivor_count=3 backfill_count=0 seeded_count=0 focus_eligible_count=2 execution_eligible_count=1 scanner_operational=True qualification_dead=False all_backfilled=False drop_reasons={}\n'
+        '[ROSS][FOCUS][SUMMARY] evaluated=5 accepted=2 rejected=2 ranked_out=1\n'
+        '[ROSS][INTENT_RESULT] symbol=PRIVATE outcome=NOT_CREATED reason=NO_TRIGGER_OR_SETUP\n'
+        '[ROSS][BLOCKER] symbol=PRIVATE blocker=NO_SETUP_DETECTED reason=NO_TRIGGER_OR_SETUP\n'
+        '[ROSS][BLOCKER] symbol=PRIVATE reason=TRIGGER_OWNER_MISMATCH\n'
+        '[ROSS][BLOCKER] symbol=PRIVATE reason=SECRET\n'
+        '[ROSS][INTENT_RESULT] symbol=PRIVATE outcome=CREATED reason=INTENT_CREATED\n'
+        '[ROSS][INTENT_RESULT] symbol=PRIVATE outcome=CREATED reason=PAPER_MODE_FORCED_INTENT\n'
+        'duplicate [ROSS][INTENT_RESULT] symbol=PRIVATE outcome=CREATED reason=INTENT_CREATED\n'
+        '[ROSS][INTENT_RESULT] symbol=PRIVATE outcome=CREATED reason=INTENT_CREATED', encoding='utf-8')
+    result = count(log)
+    assert result['status'] == 'PARTIAL'
+    assert result['scanner_rows'] == 1 and result['candidate_occurrences'] == 50
+    assert result['watchlist_occurrences'] == 5 and result['focus_accepted_occurrences'] == 2
+    assert result['intent_created_markers'] == result['intent_not_created_markers'] == 1
+    assert result['blocker_markers'] == {'NO_TRIGGER_OR_SETUP': 1, 'TRIGGER_OWNER_MISMATCH': 1, 'OTHER': 1}
+    assert 'PRIVATE' not in str(result) and 'SECRET' not in str(result)
+    log.write_bytes(b'')
+    assert count(log)['status'] == 'NO_MARKERS'
+    log.write_bytes(b'X' * 8192 + b'[ROSS][BLOCKER] symbol=X reason=SECRET\n')
+    assert count(log)['status'] == 'PARTIAL'
+    assert not count(log)['blocker_markers']

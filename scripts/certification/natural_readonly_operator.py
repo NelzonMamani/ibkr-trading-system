@@ -59,6 +59,60 @@ from scripts.certification.pr1040_real_readonly_runtime_observation_adapter impo
 from src.config.config_registry import CONFIG_REGISTRY
 preflight_timing('adapter_and_registry_imports_complete')
 
+def pre_log_counts(path):
+    """Count complete PRE log markers only. Not unique symbols, approvals or broker outcomes."""
+    import re
+    from collections import Counter
+
+    scanner = re.compile(r'\[SCANNER\]\[SUMMARY\] session=PRE candidates=([0-9]{1,6}) '
+                         r'survivors=[0-9]{1,6} watchlist=([0-9]{1,6}) true_gate_pass_count=')
+    focus = re.compile(r'\[ROSS\]\[FOCUS\]\[SUMMARY\] evaluated=[0-9]{1,6} accepted=([0-9]{1,6}) '
+                       r'rejected=[0-9]{1,6} ranked_out=[0-9]{1,6}')
+    intent = re.compile(r'\[ROSS\]\[INTENT_RESULT\] symbol=\S+ outcome=(CREATED|NOT_CREATED) reason=(\S+)')
+    blocker = re.compile(r'\[ROSS\]\[BLOCKER\] symbol=\S+ (?:blocker=\S+ )?reason=(\S+)')
+    reasons = {'CONFLICT_FLAG', 'NO_TRIGGER_OR_SETUP', 'TRIGGER_OWNER_MISMATCH',
+               'AH_LIVE_POLICY', 'TRIGGER_WITHOUT_INTENT'}
+    counts = dict(scanner_rows=0, candidate_occurrences=0, watchlist_occurrences=0,
+                  focus_rows=0, focus_accepted_occurrences=0, intent_created_markers=0,
+                  intent_not_created_markers=0)
+    blockers = Counter()
+    partial = False
+    try:
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 64 * 1024 * 1024:
+            return {'status': 'UNAVAILABLE'}
+        with path.open('rb') as stream:
+            while raw := stream.readline(8192):
+                if not raw.endswith(b'\n'):
+                    partial = True
+                    while raw and not raw.endswith(b'\n'):
+                        raw = stream.readline(8192)
+                    continue
+                line = raw.decode('utf-8').rstrip('\r\n')
+                if match := scanner.match(line):
+                    counts['scanner_rows'] += 1
+                    counts['candidate_occurrences'] += int(match[1])
+                    counts['watchlist_occurrences'] += int(match[2])
+                elif match := focus.fullmatch(line):
+                    counts['focus_rows'] += 1
+                    counts['focus_accepted_occurrences'] += int(match[1])
+                elif match := intent.fullmatch(line):
+                    if match[1] == 'NOT_CREATED':
+                        counts['intent_not_created_markers'] += 1
+                    elif match[2] == 'INTENT_CREATED':
+                        counts['intent_created_markers'] += 1
+                    else:
+                        partial = True
+                elif match := blocker.fullmatch(line):
+                    blockers[match[1] if match[1] in reasons else 'OTHER'] += 1
+                elif line.startswith(('[SCANNER][SUMMARY]', '[ROSS][FOCUS][SUMMARY]',
+                                      '[ROSS][INTENT_RESULT]', '[ROSS][BLOCKER]')):
+                    partial = True
+    except (OSError, UnicodeError):
+        return {'status': 'UNAVAILABLE'}
+    status = 'MARKERS_ONLY' if any(counts.values()) or blockers else 'NO_MARKERS'
+    return dict(counts, blocker_markers=dict(blockers), status='PARTIAL' if partial else status)
+
+
 def _december_benchmark_review():
     # The evidence commit precedes the integration that references it.
     return (
@@ -541,6 +595,8 @@ elif phase == 'package':
             'source_integrity_status':'NOT_VERIFIED' if unchanged is None else ('PASS' if unchanged else 'FAIL'),
             'order_state_status':'NOT_VERIFIED' if operator_unchanged is None else ('PASS' if operator_unchanged else 'FAIL'),
             'tracked_source_unchanged': unchanged, 'operator_order_state_unchanged': operator_unchanged,
+            **({'pre_log_counts': pre_log_counts(evidence/'terminal'/'stdout.log')}
+               if globals().get('premarket', False) and attempted else {}),
             'blockers': blockers, 'scanner_pass': ('NOT_RUN_CAPTURE_PROFILE' if globals().get('benchmark_capture',False) else ('REQUIRES_LOG_REVIEW' if attempted else 'NOT_OBSERVED')), 'natural_issuer_acquisition': ('NOT_RUN_CAPTURE_PROFILE' if globals().get('benchmark_capture',False) else ('REQUIRES_LOG_REVIEW' if attempted else 'NOT_OBSERVED')),
             'catalyst': ('NOT_RUN_CAPTURE_PROFILE' if globals().get('benchmark_capture',False) else ('REQUIRES_LOG_REVIEW' if attempted else 'NOT_OBSERVED')), 'downstream_progression': ('NOT_RUN_CAPTURE_PROFILE' if globals().get('benchmark_capture',False) else ('REQUIRES_LOG_REVIEW' if attempted else 'NOT_OBSERVED')), 'PAPER_READY': False})
     preflight_timing('privacy_scan_begin')

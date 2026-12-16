@@ -534,6 +534,17 @@ def test_gap_selected_trade_requires_own_contract_even_with_complete_trigger():
             selected_trigger=payload) is None
 
 
+@pytest.mark.parametrize("variant", ["PMH_BREAK", "HOD_BREAK", "BREAK_AND_HOLD"])
+def test_one_dollar_reference_cannot_be_a_boolean(variant):
+    contract = synthetic_complete(GapGoPattern().evaluate(source(variant)))
+    metadata = dict(contract.setup_metadata, trigger_reference_level=1.0)
+    valid = replace(contract, trigger_level=1.0, stop_level=.92,
+                    invalidation_level=.95, setup_metadata=metadata)
+    assert validate_entry_contract(valid) == (True, "ok")
+    spoofed = replace(valid, setup_metadata=dict(metadata, trigger_reference_level=True))
+    assert validate_entry_contract(spoofed) == (False, "gap_go_trigger_reference_mismatch")
+
+
 def test_gap_log_reports_final_quality_veto(capsys):
     data = source("BREAK_AND_HOLD")
     clock = data.observed_at_utc

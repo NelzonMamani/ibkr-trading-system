@@ -39,7 +39,7 @@ def test_explicit_refresh_retains_other_cycle_caches_and_broker_time(monkeypatch
 
 
 @pytest.mark.parametrize('new_age,expected_stale', [(0, False), (30, True)])
-def test_shortlist_refresh_rebuilds_then_rechecks_age(monkeypatch, new_age, expected_stale):
+def test_shortlist_refresh_rebuilds_then_rechecks_age(monkeypatch, new_age, expected_stale, capsys):
     original = context()
     refreshed = context(age=new_age)
     quote = NS(symbol='ONE', timestamp_utc=refreshed['quote_timestamp_utc'], timestamp_source='LAST_TRADE')
@@ -53,6 +53,8 @@ def test_shortlist_refresh_rebuilds_then_rechecks_age(monkeypatch, new_age, expe
     assert calls == ['ONE']
     assert original['quote_timestamp_utc'] == refreshed['quote_timestamp_utc']
     assert bool(scanner._stale_market_data_drop(original)) is expected_stale
+    expected = 'DROP_STALE_MARKET_DATA' if expected_stale else 'NONE'
+    assert f'time_drop={expected} ' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('failure', ['exception', 'identity', 'symbol', 'missing'])
@@ -208,3 +210,146 @@ def test_expired_scanner_budget_starts_no_shortlist_requests(monkeypatch):
     result = scanner._refresh_provisional_shortlist([row], NS(refresh_quote=lambda _: pytest.fail('expired budget request')),
         'RTH', {}, 1, None, ledger, runtime_bound_reached=lambda stage: True)
     assert result == [] and ledger == {'ONE':'DROP_STALE_MARKET_DATA'}
+
+
+def test_new_request_does_not_inherit_old_quote_assessment(monkeypatch):
+    original = dict(context(), quote_request_id=101)
+    scanner._stale_market_data_drop(original)
+    assert original["quote_time_assessments"]["MD_STALE"]["request_id"] == 101
+    refreshed = dict(context(age=0), quote_request_id=102)
+    quote = NS(symbol="ONE", request_id=102, timestamp_utc=refreshed["quote_timestamp_utc"], timestamp_source="LAST_TRADE")
+    monkeypatch.setattr(scanner, "_build_symbol_context", lambda *a, **kw: refreshed)
+    scanner._refresh_shortlisted_quote(original, NS(refresh_quote=lambda _: quote), "RTH", {})
+    assert original["quote_request_id"] == 102
+    assert not original.get("quote_time_assessments")
+
+
+def test_refresh_does_not_reacquire_or_mix_snapshot_volume(monkeypatch):
+    from src.scanner.providers.ibkr_provider import IbkrScannerProvider
+    provider = object.__new__(IbkrScannerProvider)
+    provider.last_scan_details = {}
+    provider.get_quote = lambda _: pytest.fail("duplicate quote lookup")
+    provider._average_daily_volume = lambda _: (None, None)
+    quote = NS(symbol="ONE", last=3, bid=2.99, ask=3.01, volume=125000, data_quality_flags=[])
+    class ReachedReference(Exception):
+        pass
+    def reference(**kwargs):
+        assert kwargs["current_volume"] == 125000
+        raise ReachedReference
+    monkeypatch.setattr(scanner, "_resolve_reference_snapshot", reference)
+    with pytest.raises(ReachedReference):
+        scanner._build_symbol_context(provider, "ONE", "RTH_MID", quote_override=quote)
+    with pytest.raises(ValueError):
+        provider.intraday_stats_from_quote("OTHER", quote)
+    quote.symbol = "OTHER"
+    assert scanner._build_symbol_context(provider, "ONE", "RTH_MID", quote_override=quote) is None
+
+
+@pytest.mark.parametrize("received_id, rebuilt_request", [
+    (101, 101), (None, None), (True, True), (-1, -1), (102, 101), (102, None), (1, True),
+])
+def test_stale_request_cannot_be_replaced_by_unbound_snapshot(monkeypatch, received_id, rebuilt_request):
+    original = dict(context(), quote_request_id=101)
+    old_time = original["quote_timestamp_utc"]
+    refreshed = dict(context(age=0), quote_request_id=rebuilt_request)
+    quote = NS(symbol="ONE", request_id=received_id, timestamp_utc=refreshed["quote_timestamp_utc"],
+               timestamp_source="LAST_TRADE")
+    monkeypatch.setattr(scanner, "_build_symbol_context", lambda *a, **kw: refreshed)
+    scanner._refresh_shortlisted_quote(original, NS(refresh_quote=lambda _: quote), "RTH", {})
+    assert original["quote_timestamp_utc"] == old_time
+    assert original["quote_request_id"] == 101
+    assert original["focus_eligible"] is original["execution_eligible"] is False
+    assert scanner._stale_market_data_drop(original) == "DROP_STALE_MARKET_DATA"
+
+
+def test_native_refresh_requires_request_even_when_original_is_anonymous(monkeypatch):
+    original = context()
+    quote = NS(symbol="ONE", timestamp_utc=context(age=0)["quote_timestamp_utc"], timestamp_source="LAST_TRADE")
+    provider = NS(source_name="IBKR", refresh_quote=lambda _: quote)
+    monkeypatch.setattr(scanner, "_build_symbol_context", lambda *a, **kw: pytest.fail("anonymous refresh"))
+    scanner._refresh_shortlisted_quote(original, provider, "RTH", {})
+    assert scanner._stale_market_data_drop(original) == "DROP_STALE_MARKET_DATA"
+
+
+def test_refresh_binds_selected_adv_after_ignored_old_sentinel(monkeypatch):
+    from src.ibkr.market_data_client import average_daily_bar_volume
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
+    from src.market_data.session_pct_change import compute_phase_aware_rvol
+    from src.strategies.ross_momentum.policy.contextual_selection import assess
+
+    bars = [
+        NS(date="20261213", volume=2**127 - 1),
+        NS(date="20261214", volume=400000),
+        NS(date="20261215", volume=400000),
+    ]
+    before_bars = [(bar.date, bar.volume) for bar in bars]
+    average, days = average_daily_bar_volume(
+        bars, 2, now=datetime(2026, 12, 16, 15, tzinfo=timezone.utc))
+    assert (average, days) == (400000, 2)
+    assert [(bar.date, bar.volume) for bar in bars] == before_bars
+
+    stamp = datetime.now(timezone.utc).isoformat()
+    scope = dict(con_id=123, client_id=71, connection_epoch=3, server_version=226,
+                 calibration_id="fixture", unit="SHARES")
+    history = dict(scope, basis="IBKR_RTH_TRADES_DAILY", request_id=5,
+                   average=average, sample_count=days, end_received=True)
+    tick = dict(scope, symbol="ONE", source="IBKR_NATIVE_TICK_SIZE", request_id=102,
+                sdk_distribution=OFFICIAL_SDK_VERSION,
+                session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
+                security_type="STK", currency="USD", primary_exchange="NASDAQ",
+                tick_type=8, market_data_status="LIVE", raw_value=1500000,
+                shares=1500000, unit_source="TWS_WATCHLIST_SHARE_COMPARISON",
+                scanner_session="RTH_MID", market_timestamp_utc=stamp,
+                received_at_utc=stamp)
+    phase = compute_phase_aware_rvol(
+        session_label="RTH_MID", session_volume=1500000, avg_volume_20d=average)
+    refreshed = dict(
+        context(age=0), quote_request_id=102, quote_received_at_utc=stamp,
+        session="RTH_MID", volume=1500000, avg_volume_20d=average,
+        average_daily_volume_window_days=days, volume_evidence=tick,
+        adv20_volume_basis=history,
+        expected_phase_volume=phase.expected_phase_volume,
+        scanner_rvol=phase.rvol_phase,
+    )
+    original = dict(context(), quote_request_id=101)
+    scanner._stale_market_data_drop(original)
+    assert original["quote_time_assessments"]["MD_STALE"]["request_id"] == 101
+    quote = NS(symbol="ONE", request_id=102,
+               timestamp_utc=refreshed["quote_timestamp_utc"],
+               timestamp_source="LAST_TRADE", data_quality_flags=[])
+
+    monkeypatch.setattr(scanner, "_build_symbol_context", lambda *a, **kw: refreshed)
+    scanner._refresh_shortlisted_quote(
+        original, NS(refresh_quote=lambda _: quote), "RTH", {})
+
+    assert original["quote_request_id"] == 102
+    assert not original.get("quote_time_assessments")
+    rvol = assess(original, {})["rvol"]
+    assert (rvol["status"], rvol["reason"]) == ("PASS", "PASS")
+    assert "volume_issue" not in rvol
+
+    retired = dict(
+        original,
+        data_quality_flags=["MD_STALE"],
+        volume_evidence=dict(tick, request_id=101),
+    )
+    rvol = assess(retired, {})["rvol"]
+    assert (rvol["status"], rvol["reason"], rvol["volume_issue"]) == (
+        "STALE", "MD_STALE", "VOLUME_REQUEST_MISMATCH")
+
+
+@pytest.mark.parametrize("age", [30, 0])
+def test_refresh_cannot_substitute_rebuild_time_for_last_trade(monkeypatch, age):
+    original = dict(context(), quote_request_id=101)
+    old_time = original["quote_timestamp_utc"]
+    refreshed = dict(context(age=0), quote_request_id=102)
+    trade = context(age=age)["quote_timestamp_utc"] if age else None
+    if not age:
+        refreshed["quote_timestamp_source"] = "RECEIVED"
+    quote = NS(symbol="ONE", request_id=102, timestamp_utc=trade or refreshed["quote_timestamp_utc"],
+               timestamp_source="LAST_TRADE")
+    monkeypatch.setattr(scanner, "_build_symbol_context", lambda *a, **kw: refreshed)
+    scanner._refresh_shortlisted_quote(original, NS(refresh_quote=lambda _: quote), "PRE", {})
+    assert original["quote_timestamp_utc"] == old_time
+    assert original["quote_request_id"] == 101
+    assert scanner._stale_market_data_drop(original) == "DROP_STALE_MARKET_DATA"

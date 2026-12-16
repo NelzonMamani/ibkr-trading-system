@@ -306,7 +306,7 @@ def test_price_rejected_symbol_cannot_leak_through_selector_into_watchlist() -> 
         ("DROP_PRICE_RANGE", {"last_price": 25.0}, {}, "DROP_PRICE_RANGE"),
         ("DROP_FLOAT_UNKNOWN", {"float_shares": None}, {}, "DROP_FLOAT_UNKNOWN"),
         ("DROP_FLOAT_MAX", {"float_shares": 25_000_000}, {}, "DROP_FLOAT_MAX"),
-        ("DROP_NO_CATALYST", {"catalyst_present": False, "catalyst_status": "DATA_UNAVAILABLE"}, {}, "DROP_NO_CATALYST"),
+        ("DROP_CATALYST_UNAVAILABLE", {"catalyst_present": False, "catalyst_status": "DATA_UNAVAILABLE"}, {}, "DROP_CATALYST_UNAVAILABLE"),
         ("DROP_LOW_RVOL", {"scanner_rvol": 1.6, "rvol": 1.6, "rvol_phase": 1.6, "rvol_discovery": 1.6}, {}, "DROP_RVOL_FOCUS"),
         ("DROP_LOW_PCT_CHANGE", {"pct_change": 7.0}, {}, "DROP_PCT_CHANGE_FOCUS"),
         ("DROP_SPREAD", {"spread_pct": 0.10}, {"spread_max_pct": 0.02}, "DROP_SPREAD"),

@@ -26,7 +26,9 @@ def native(monkeypatch):
     monkeypatch.setattr(EClient, "reqMktData", lambda *args, **kwargs: None)
     monkeypatch.setattr(EClient, "reqMarketDataType", lambda *args: None)
     monkeypatch.setattr(EClient, "cancelMktData", lambda *args: None)
-    return IbkrClient("127.0.0.1", 7497, 1, 0.01, "DELAYED", True)
+    # Durable historical-data admission may perform two bounded SQLite
+    # transactions before a synthetic callback is dispatched.
+    return IbkrClient("127.0.0.1", 7497, 1, 0.1, "DELAYED", True)
 
 
 def client_for(ib):
@@ -866,7 +868,10 @@ def test_held_contract_marks_use_real_native_reads(source_bound_native_snapshot,
     monkeypatch.setattr(client, "reqPositionsMulti", positions)
     monkeypatch.setattr(client, "cancelPositionsMulti", lambda req: None)
     monkeypatch.setattr(client, "waitOnUpdate", wait)
-    client.snapshot_timeout_seconds = .02
+    # These synthetic account/position callbacks exercise ownership, not a 20 ms
+    # scheduler deadline. Only the partial-position case needs a missing end.
+    # The wrong-end quote deadline is independently set above.
+    client.snapshot_timeout_seconds = .02 if fault == "partial" else 1.0
     result = facts.manager.value_held_contracts(client, expected_account="SYNTHETIC_TEST")
     assert result.status == status
     if status == "COMPLETE":
@@ -1065,9 +1070,11 @@ def test_live_stock_volume_is_joined_to_exact_comparator_and_current_request(nat
     assert not native.ross_volume_source_current(good)
 
 
-@pytest.mark.parametrize("replace_after_preflight", [False, True])
+@pytest.mark.parametrize("replace_after_preflight,conflict", [
+    (False, None), (True, None), (False, "original"), (False, "latest"), (False, "history"),
+])
 def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_completed_adv20(
-        native, monkeypatch, tmp_path, replace_after_preflight):
+        native, monkeypatch, tmp_path, replace_after_preflight, conflict):
     from hashlib import sha256
     import json
     from src.domain.volume_evidence import ross_entry_volume_rejection, verified_volume_shares
@@ -1078,6 +1085,11 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
     monkeypatch.setattr(native, "resolve_contract", lambda symbol: SimpleNamespace(contract=selected))
     monkeypatch.setattr(native, "isConnected", lambda: True)
     monkeypatch.setattr(native, "serverVersion", lambda: 157)
+    pacing_now = [100.0]
+    monkeypatch.setattr(native, "_historical_pacing_now", lambda: pacing_now[0])
+    # This volume-calibration test advances only its synthetic monotonic pacing
+    # clock; durable wall-clock recovery is covered independently.
+    monkeypatch.setattr(native._historical_pacing_owner, "reserve", lambda **_kwargs: None)
     previous = (datetime.now().date() - timedelta(days=2)).strftime("%Y%m%d")
     volume = [1_500_000]
     def send_quote(self, req, *args):
@@ -1129,6 +1141,7 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
     live = native.get_market_snapshot(selected.symbol).volume_evidence
     assert verified_volume_shares(live) == 1_650_000
     assert live["request_id"] != original["request_id"]
+    pacing_now[0] += 15.0  # The second identical history request is pacing-eligible.
     adv20 = native.reqHistoricalData(selected, durationStr="20 D")
     assert adv20.volume_basis["unit"] == "SHARES"
     evidence = dict(live, scanner_session="OPENING_0_30", scanner_execution_eligible=True)
@@ -1141,6 +1154,23 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
     evidence["adv20_volume_basis"] = adv20.volume_basis
     assert ross_entry_volume_rejection(intent, "PAPER") is None
     assert native.ross_volume_source_current(evidence)
+    for field in ("request_id", "average", "sample_count", "con_id"):
+        basis = dict(adv20.volume_basis)
+        basis[field] = float(basis[field])
+        assert not native.ross_volume_source_current(dict(evidence, adv20_volume_basis=basis))
+    for invalid_id in ([], {}):
+        basis = dict(adv20.volume_basis, request_id=invalid_id)
+        assert not native.ross_volume_source_current(dict(evidence, adv20_volume_basis=basis))
+    assert native.ross_volume_source_current(evidence)
+    if conflict:
+        latest = native.get_market_snapshot(selected.symbol).volume_evidence
+        assert latest["request_id"] != evidence["request_id"]
+        assert native.ross_volume_source_current(evidence)
+        collided = {"original": evidence, "latest": latest, "history": adv20.volume_basis}[conflict]
+        native._observe_order_id(collided["request_id"])
+        assert native._request_id_conflicted(collided["request_id"])
+        assert not native.ross_volume_source_current(evidence)
+        return
 
     selected.conId = 456
     assert verified_volume_shares(native.get_market_snapshot(selected.symbol).volume_evidence) is None

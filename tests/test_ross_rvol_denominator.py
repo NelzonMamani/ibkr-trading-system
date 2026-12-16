@@ -1,0 +1,35 @@
+"""Authenticated historical evidence must back the exact selected denominator."""
+import pytest
+
+from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
+from src.market_data.session_pct_change import compute_phase_aware_rvol
+from src.strategies.ross_momentum.policy.contextual_selection import assess
+
+
+@pytest.mark.parametrize("average, days, reason", [
+    (400000, 20, "PASS"),
+    (4000, 20, "ROSS_RVOL_ADV20_VALUE_MISMATCH"),
+    (400000, 10, "ROSS_RVOL_ADV20_WINDOW_MISMATCH"),
+    (400000, True, "ROSS_RVOL_ADV20_WINDOW_MISMATCH"),
+    (266, 20, "BASELINE_REVIEW"),
+])
+def test_shadow_rvol_uses_selected_daily_receipt(average, days, reason):
+    stamp = "2026-12-15T16:00:00+00:00"
+    scope = dict(con_id=4321, client_id=71, connection_epoch=3, server_version=226,
+                 calibration_id="fixture", unit="SHARES")
+    history = dict(scope, basis="IBKR_RTH_TRADES_DAILY", request_id=5, average=400000,
+                   sample_count=20, end_received=True)
+    tick = dict(scope, symbol="FIX", source="IBKR_NATIVE_TICK_SIZE", request_id=8,
+                sdk_distribution=OFFICIAL_SDK_VERSION, session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
+                security_type="STK", currency="USD", primary_exchange="NASDAQ", tick_type=8,
+                market_data_status="LIVE", raw_value=1500000, shares=1500000,
+                unit_source="TWS_WATCHLIST_SHARE_COMPARISON", scanner_session="RTH_MID",
+                market_timestamp_utc=stamp, received_at_utc=stamp)
+    phase = compute_phase_aware_rvol(session_label="RTH_MID", session_volume=1500000, avg_volume_20d=average)
+    row = dict(symbol="FIX", session="RTH_MID", quote_request_id=8, con_id=4321,
+               volume_evidence=tick, adv20_volume_basis=history, quote_received_at_utc=stamp,
+               volume=1500000, avg_volume_20d=average, average_daily_volume_window_days=days,
+               expected_phase_volume=phase.expected_phase_volume, scanner_rvol=phase.rvol_phase)
+    pillar = assess(row, {})["rvol"]
+    assert pillar["reason"] == reason
+    assert pillar["status"] == ("PASS" if reason == "PASS" else "INVALID")

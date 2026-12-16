@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from decimal import Inexact, Overflow, Underflow, localcontext
 from pathlib import Path
 import sys
 from uuid import uuid4
@@ -200,3 +201,90 @@ def test_storage_report_distinguishes_missing_amounts_from_known_zero(
     assert payload["periods"]["2026-12-01"]["summary"] == known
     assert payload["periods"]["2026-12-02"]["summary"] == incomplete
     assert "net_pnl=UNKNOWN avg_pnl=UNKNOWN net_coverage=1/2" in Path(artifacts.text_path).read_text(encoding="utf-8")
+
+
+def test_ross_fee_impact_from_stored_results(tmp_path):
+    store = SQLiteStore(str(tmp_path / "fees.db"))
+    try:
+        store.initialize_schema()
+        store.insert_run({"run_id": "paper", "run_mode": "PAPER",
+                          "started_at_utc": "2026-12-15T14:30:00+00:00"})
+        rows = [(.03, .05, -.02), (.04, .04, 0), (.10, .02, .08), (-.02, .02, -.04),
+                (.01, None, .01), (.01, .05, .01)]
+        store.insert_trade_outcomes([
+            dict(trade_outcome_id=str(i), run_id="paper", strategy_name="ROSS" if i < 4 else str(i),
+                 gross_realised_pnl=gross, commission=fee, net_realised_pnl=net,
+                 closed_at="2026-12-15T14:31:00+00:00")
+            for i, (gross, fee, net) in enumerate(rows)
+        ])
+        report = generate_reports_from_storage(store, "paper", "daily", output_dir=str(tmp_path))
+    finally:
+        store.close()
+    data = json.loads(Path(report.json_path).read_text(encoding="utf-8"))
+    metrics = data["by_strategy"]["ROSS"]["after_costs"]
+    assert metrics["gross_winners_to_loss"] == metrics["gross_winners_to_flat"] == 1
+    assert metrics["win_rate"] == .25
+    assert metrics["average_winner"] == .08
+    assert metrics["average_loser"] == pytest.approx(-.03)
+    assert metrics["expectancy"] == pytest.approx(.005)
+    for key in ("4", "5"):
+        assert data["by_strategy"][key]["after_costs"] is None
+    assert data["summary"]["after_costs"] is None
+    assert data["periods"]["2026-12-15"]["summary"]["after_costs"] is None
+
+
+@pytest.mark.parametrize("gross,fee,net,available", [
+    (.03, .005, .02, True), (.03, .005, .03, True), (.03, 0, .03, True),
+    (.03, .0051, .03, False), (None, .01, .02, False), (.03, None, .02, False),
+    (.03, .01, None, False), (.03, float("nan"), .02, False),
+])
+def test_after_costs_cent_precision_and_coverage(gross, fee, net, available):
+    from performance.storage_reports import _normalize_trade_outcomes, _summarize_trades
+    rows = _normalize_trade_outcomes([dict(gross_realised_pnl=gross, commission=fee,
+                                           net_realised_pnl=net)])
+    metrics = _summarize_trades(rows)["after_costs"]
+    assert (metrics is not None) == available
+    if available:
+        assert metrics["average_loser"] is None
+        assert metrics["expectancy"] == net
+    assert _summarize_trades([])["after_costs"] is None
+
+
+@pytest.mark.parametrize("ambient_precision", [1, 2, 10, 28])
+def test_after_costs_reconciliation_ignores_ambient_decimal_precision(
+        ambient_precision):
+    from performance.storage_reports import _normalize_trade_outcomes, _summarize_trades
+
+    def metrics(net):
+        rows = _normalize_trade_outcomes([dict(
+            gross_realised_pnl=123456789.03,
+            commission=.005,
+            net_realised_pnl=net,
+        )])
+        return _summarize_trades(rows)["after_costs"]
+
+    with localcontext() as context:
+        context.prec = ambient_precision
+        assert metrics(123456789.02) is not None
+        assert metrics(123456789.04) is None
+
+
+def test_after_costs_reconciliation_ignores_ambient_range_and_traps():
+    from performance.storage_reports import _normalize_trade_outcomes, _summarize_trades
+
+    def metrics(gross, net):
+        rows = _normalize_trade_outcomes([dict(
+            gross_realised_pnl=gross,
+            commission=0,
+            net_realised_pnl=net,
+        )])
+        return _summarize_trades(rows)["after_costs"]
+
+    with localcontext() as context:
+        context.prec = 2
+        context.Emin = -9
+        context.Emax = 9
+        for signal in (Inexact, Overflow, Underflow):
+            context.traps[signal] = True
+        assert metrics(1e20, 1e20) is not None
+        assert metrics(1e-20, 1e-20) is not None

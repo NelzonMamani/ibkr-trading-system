@@ -56,7 +56,6 @@ class RossMomentumRiskOverlay:
 
         last_attempt = self._last_attempt_tick.get(symbol)
         if last_attempt is not None and current_tick - last_attempt < self.cooldown_ticks:
-            self._record_attempt(symbol, current_tick, update_last_tick=False)
             rationale = (
                 f"Ross Momentum cooldown active for {symbol}: "
                 f"last_attempt_tick={last_attempt} current_tick={current_tick} "

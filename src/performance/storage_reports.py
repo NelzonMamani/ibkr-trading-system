@@ -2,6 +2,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import (
+    Context,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    MAX_EMAX,
+    MIN_EMIN,
+    Overflow,
+    ROUND_HALF_EVEN,
+    localcontext,
+)
 import json
 import math
 import os
@@ -119,6 +130,54 @@ def _latest_snapshot(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
         return None
 
 
+def _after_costs(trades: list[dict[str, Any]], net_total: float | None) -> dict[str, Any] | None:
+    """Only compare complete stored amounts. Net already includes commission."""
+    if not trades or net_total is None:
+        return None
+    winners, losers = [], []
+    to_loss = to_flat = 0
+    for trade in trades:
+        gross, fee, net = (trade[k] for k in ("gross_realised_pnl", "commission", "net_realised_pnl"))
+        if gross is None or fee is None or net is None:
+            return None
+        # The trade outcome factory rounds USD net to cents after sub-cent fees.
+        amounts = tuple(Decimal(str(value)) for value in (gross, fee, net))
+        # Decimal operations inherit ambient process precision. Cover the full
+        # aligned coefficient span so identical stored rows reconcile the same
+        # way regardless of unrelated callers' Decimal context.
+        least_exponent = min(value.as_tuple().exponent for value in amounts)
+        greatest_adjusted = max(value.adjusted() for value in amounts)
+        reconciliation_context = Context(
+            prec=max(28, greatest_adjusted - least_exponent + 4),
+            rounding=ROUND_HALF_EVEN,
+            Emin=MIN_EMIN,
+            Emax=MAX_EMAX,
+            capitals=1,
+            clamp=0,
+            traps=[InvalidOperation, DivisionByZero, Overflow],
+        )
+        with localcontext(reconciliation_context):
+            difference = abs(amounts[0] - amounts[1] - amounts[2])
+        if difference > Decimal("0.005"):
+            return None
+        if net > 0:
+            winners.append(net)
+        elif net < 0:
+            losers.append(net)
+            if gross > 0 and fee > 0:
+                to_loss += 1
+        elif gross > 0 and fee > 0:
+            to_flat += 1
+    return {
+        "win_rate": len(winners) / len(trades),
+        "average_winner": _finite_amount(sum(winners) / len(winners)) if winners else None,
+        "average_loser": _finite_amount(sum(losers) / len(losers)) if losers else None,
+        "expectancy": net_total / len(trades),
+        "gross_winners_to_loss": to_loss,
+        "gross_winners_to_flat": to_flat,
+    }
+
+
 def _summarize_trades(trades: list[dict[str, Any]]) -> dict[str, Any]:
     total = len(trades)
     wins = sum(1 for trade in trades if trade.get("outcome") == "WIN")
@@ -143,6 +202,7 @@ def _summarize_trades(trades: list[dict[str, Any]]) -> dict[str, Any]:
         "gross_pnl": complete_total(gross_amounts),
         "total_commissions": complete_total(commissions),
         "net_pnl": net_pnl,
+        "after_costs": _after_costs(trades, net_pnl),
         "avg_pnl_per_trade": None if net_pnl is None else net_pnl / max(total, 1),
         "amount_coverage": {
             "gross": len(gross_amounts),

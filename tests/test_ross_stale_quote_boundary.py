@@ -70,7 +70,7 @@ def test_non_stale_quote_retains_pillars_and_fail_closed_catalyst(thresholds):
     assert scanner._evaluate_focus_gates(row, thresholds) is None
     row["catalyst_present"] = False
     row["catalyst_status"] = "DATA_UNAVAILABLE"
-    assert scanner._evaluate_focus_gates(row, thresholds) == "DROP_NO_CATALYST"
+    assert scanner._evaluate_focus_gates(row, thresholds) == "DROP_CATALYST_UNAVAILABLE"
 
 
 @pytest.mark.parametrize("has_context", [False, True])

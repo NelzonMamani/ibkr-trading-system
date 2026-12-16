@@ -1,0 +1,33 @@
+# P01 contextual selection experiment v1
+
+The READ_ONLY scanner prints one [ROSS][SHADOW_V1] JSON record per evaluated symbol per completed selection pass. Compare cycle, watched, focused, actual_drop and decision. The records never enter the ranking, trade, news cache, risk or order paths. Earlier universe limits still apply. A row outside the broker scan cannot be recovered here.
+
+The comparison uses $1–20, gain at least 10%, RVOL at least 5, float at most 20M and a qualifying catalyst. Operational session thresholds remain unchanged. The observed RVOL is the scanner's metric, which can be time normalized. It is not necessarily the same measure used in a trade recap. Unknown, stale, unavailable or invalid data request recovery. A missing feed never counts as a verified failure. Review the provider and float provenance separately before relying on any numeric pass.
+
+Experimental settings for this diagnostic only
+
+- A numeric miss may deviate by up to 10% of its boundary. Two misses are rejected. A single catalyst miss needs leadership and continuation. A prior issuer event is recorded separately and never upgrades current news.
+- Quarantine expected phase volumes below 1,000 shares and floats below 100,000 for review. These are conservative research assumptions, not verified errors. Suppress unverified volume units.
+- Use ranks 1–3 for leadership, spread up to 1% of bid and price above VWAP. Price exceptions need leadership and liquidity. Float also needs expanding volume. Gain needs higher lows and breakout. RVOL needs expanding and substantial absolute volume.
+- Replay requires existing same-clock PatternInputs and three completed adjacent one-minute candles with start timestamps. Use previous valid session data only, including a matching symbol and close. Supply the verified prior session and per-share costs as known at decision time. Shadow focus also requires EMA trend, higher lows, expanding buying volume and at least twice the risk after costs to supplied resistance. It is a research label only.
+- Natural scanner rows do not contain this full chart history. They report null chart and false shadow_focus. No extra IBKR subscriptions or historical requests are issued. Replay has no effect on operational Focus 5. There is no automated prior-event ingestion, simulated fill or return estimate in this comparison.
+
+Run from repository root after capturing the usual operator ZIP
+
+    python -m scripts.certification.ross_shadow_summary PATH_TO_ZIP
+
+The command reads terminal/stdout.log without extraction. LEGACY_FOCUS_ONLY counts older focus evaluations with missing RVOL evidence conservatively. Do not mix those counts with new observations. NO_ROWS or nonzero errors indicate insufficient evidence. Use the exact reviewed release for natural observations. Check existing production decisions alongside the trace. Count distinct opportunities separately from repeated scans.
+
+## Evidence review
+
+The offline ZIP summary separates per-row counts from distinct symbols and distinct (cycle, symbol) pairs. Duplicate rows remain in occurrence counts. The actual_stage counts distinguish focus, watchlist only, outside and unrecorded. None of these counts establish an entry. Malformed shadow rows increment errors and cannot make the reader silently substitute legacy focus results. Older V1 captures retain their originally recorded decisions. The new reader cannot retroactively validate provenance absent from those records.
+
+For scanner rows with volume evidence, check native share units, request identity, quote time and historical basis. Treat float metadata older than seven days or later than the quote as unsuitable for that observation. The seven-day window is a research setting. Replay excludes future or disordered one-minute history and requires a matching observation clock and symbol. These checks do not authorize any orders.
+
+## PRE evidence follow-up
+
+When phase inputs are supplied, recalculate the selected phase ratio using the existing market data function. A mismatch requests recovery. Consistency alone cannot certify share units. Keep the time-normalized diagnostic separate.
+
+A degraded feed may coexist with a confirmed issuer event. A shadow pass under partial coverage requires the scanner's confirmed status, matching symbol, qualification decision and evidence ID, explicit issuer qualification and no veto. Partial coverage alone cannot establish absence. The summary counts bounded article reasons once per row by actual stage. NOT_RECORDED means an older trace lacks that field. NO_DECISION means the current trace had no article decisions. Source attempts are log occurrences by group and HTTP result, including repeated retrievals. Do not equate these with unique articles, verified issuers or unique network calls.
+
+Replay can consume an optional completed five-minute series. Reject malformed or incomplete supplied series. Use the last three completed five-minute bars for nearby support, overhead resistance and trend. A falling sequence of highs and lows vetoes shadow Focus. A missing series provides no extra evidence. This replay never submits orders.

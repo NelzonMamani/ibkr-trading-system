@@ -111,6 +111,8 @@ class GapGoPattern(PatternBase):
         completed = [c for c in candles if
             (c.get("timestamp") if isinstance(c, dict) else c.timestamp)
             + timedelta(seconds=interval) <= clock]
+        if not has_contiguous_candle_history(completed, interval):
+            return "GAPPED_CANDLE_STRUCTURE", []
         return None, completed
 
     def evaluate(self, inputs: PatternInputs) -> PatternResult:
@@ -890,6 +892,14 @@ class HaltResumePattern(PatternBase):
                     raise ValueError("ambiguous marker or repeated halt")
             elif past or not price or not size:
                 raise ValueError("unclean trade")
+            elif any(v.adjusted() > 15 or v.as_tuple().exponent < -12 for v in (price, size)):
+                # Excluded partial-minute prints and the completion witness
+                # must satisfy the same precision limits as bucketed trades.
+                raise ValueError("unsupported trade precision")
+            elif Decimal(str(float(price))) != price:
+                # HistoricalTicksLast decodes prices as floats. Even a witness
+                # outside a candle must be representable by that callback.
+                raise ValueError("lossy historical trade price")
             elif halted is not None:
                 if resumed is None:
                     raise ValueError("trade interrupts halt marker pair")
@@ -931,9 +941,6 @@ class HaltResumePattern(PatternBase):
                     raise ValueError("missing post-resume trades")
                 prices = [row["price"] for row in bucket]
                 sizes = [row["size"] for row in bucket]
-                for values in (prices, sizes):
-                    if any(v.adjusted() > 15 or v.as_tuple().exponent < -12 for v in values):
-                        raise ValueError("unsupported trade precision")
                 values = (prices[0], max(prices), min(prices), prices[-1],
                           sum(sizes, Decimal(0)))
                 # Shared Candle uses floats. Reject lossy conversion of evidence.
@@ -945,7 +952,7 @@ class HaltResumePattern(PatternBase):
         return tuple(candles)
 
     @classmethod
-    def _offline_resume_liquidity(cls, ticks, *, quotes, quote_request, **request):
+    def _offline_resume_liquidity(cls, ticks, *, quotes, quote_request, minutes=1, **request):
         """Join synthetic paired BID_ASK updates to completed trade bars.
 
         Each result is (bar, update count, widest spread, minimum bid size,
@@ -954,7 +961,8 @@ class HaltResumePattern(PatternBase):
         """
         from decimal import Context, Decimal, localcontext
 
-        bars = cls._offline_resume_candles(ticks, **request)
+        bars = cls._offline_resume_candles(ticks, minutes=minutes, **request)
+        _, resumed, _ = cls._offline_halt_episode(ticks, **request)
         if type(quote_request) is not dict or type(quotes) is not tuple:
             raise ValueError("invalid BID_ASK capture")
         # IBKR HistoricalTicksRequest.ignoreSize suppresses size-only updates.
@@ -975,6 +983,7 @@ class HaltResumePattern(PatternBase):
             raise ValueError("incomplete or foreign BID_ASK request")
         # Both tapes share the replay observation cutoff.
         cutoff = request["observed_at"].timestamp()
+        resume = int(resumed.timestamp())
         start = int(bars[0].timestamp.timestamp())
         end = start + 10 * len(bars)
         buckets = [[] for _ in bars]
@@ -988,7 +997,7 @@ class HaltResumePattern(PatternBase):
                 ):
                     raise ValueError("unmatched BID_ASK update")
                 stamp = row.get("time")
-                if type(stamp) is not int or not max(previous, start) <= stamp <= cutoff:
+                if type(stamp) is not int or not max(previous, resume) <= stamp <= cutoff:
                     raise ValueError("invalid BID_ASK time")
                 previous = stamp
                 bid, ask, bid_size, ask_size = (
@@ -999,7 +1008,14 @@ class HaltResumePattern(PatternBase):
                         or ask <= bid or row.get("bidPastLow") is not False
                         or row.get("askPastHigh") is not False):
                     raise ValueError("ambiguous BID_ASK update")
-                if stamp < end:
+                # A spread must survive the SDK's float price representation.
+                # Sizes stay Decimal, including size-only updates.
+                if any(Decimal(str(float(v))) != v for v in (bid, ask)):
+                    raise ValueError("lossy BID_ASK price")
+                # Validate but exclude the partial reopening minute. Historical
+                # BID_ASK captures can begin at the second-precision resumption
+                # marker before the first complete clock minute starts.
+                if start <= stamp < end:
                     buckets[(stamp - start) // 10].append((ask - bid, bid_size, ask_size))
         if previous < end or not all(buckets):
             raise ValueError("incomplete post-resume quote window")
@@ -1033,10 +1049,15 @@ class HaltResumePattern(PatternBase):
         return tuple(windows)
 
     def evaluate(self, inputs: PatternInputs) -> PatternResult:
-        return self._rejected(
-            "disabled_no_halt_tape_in_pattern_inputs",
-            inputs,
-            direction=Direction.NEUTRAL,
+        return replace(
+            self._rejected(
+                "disabled_no_halt_tape_in_pattern_inputs",
+                inputs,
+                direction=Direction.NEUTRAL,
+            ),
+            setup_metadata={
+                "halt_resume_evidence": inputs.halt_resume_diagnostics.trace_summary(),
+            },
         )
 
 

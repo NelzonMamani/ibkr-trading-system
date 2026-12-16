@@ -8,7 +8,13 @@ import os
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Dict, List, Optional
 
+from src.ibkr.historical_tick_receipt import HaltResumeEvidenceReceipt
+from src.market_data.candidate_identity import CandidateIdentity
 from src.strategies.common.candles.candle_types import Candle
+from src.strategies.ross_momentum.patterns.halt_resume_evidence import (
+    HaltResumeEvidenceMeasurement,
+    measure_halt_resume_evidence,
+)
 from src.strategies.ross_momentum.policy.pattern_input_policy import (
     IndicatorProvenance,
     MissingDataBehavior,
@@ -96,6 +102,70 @@ class LiquidityContext:
 
 
 @dataclass(frozen=True)
+class HaltResumeMeasurementDiagnostics:
+    """Compact observation facts; never a HALT_RESUME entry contract."""
+
+    status: str
+    complete: bool
+    rejection_reason: str | None = None
+    window_start_at_utc: datetime | None = None
+    window_end_at_utc: datetime | None = None
+    bucket_count: int = 0
+    minute_count: int = 0
+
+    def trace_summary(self) -> dict[str, object]:
+        """Return bounded, non-authoritative facts for setup diagnostics."""
+
+        return {
+            "status": self.status,
+            "complete": self.complete,
+            "rejection_reason": self.rejection_reason,
+            "window_start_at_utc": (
+                self.window_start_at_utc.isoformat()
+                if self.window_start_at_utc is not None else None
+            ),
+            "window_end_at_utc": (
+                self.window_end_at_utc.isoformat()
+                if self.window_end_at_utc is not None else None
+            ),
+            "bucket_count": self.bucket_count,
+            "minute_count": self.minute_count,
+        }
+
+    def __post_init__(self) -> None:
+        if self.status not in {"ABSENT", "REJECTED", "MEASURED"}:
+            raise ValueError("invalid halt/resume measurement diagnostic status")
+        if (type(self.complete) is not bool
+                or type(self.bucket_count) is not int or self.bucket_count < 0
+                or type(self.minute_count) is not int or self.minute_count < 0):
+            raise ValueError("invalid halt/resume measurement diagnostics")
+        if self.status == "MEASURED":
+            if (not self.complete or self.rejection_reason is not None
+                    or not isinstance(self.window_start_at_utc, datetime)
+                    or not isinstance(self.window_end_at_utc, datetime)
+                    or self.window_start_at_utc.utcoffset() is None
+                    or self.window_end_at_utc.utcoffset() is None
+                    or self.window_end_at_utc <= self.window_start_at_utc
+                    or self.bucket_count <= 0 or self.minute_count <= 0):
+                raise ValueError("incomplete halt/resume measurement diagnostics")
+        elif (self.complete or self.window_start_at_utc is not None
+              or self.window_end_at_utc is not None or self.bucket_count
+              or self.minute_count):
+            raise ValueError("non-measured halt/resume diagnostics contain measurements")
+        if self.status == "ABSENT" and self.rejection_reason is not None:
+            raise ValueError("absent halt/resume diagnostics contain a rejection")
+        if (self.status == "REJECTED"
+                and (type(self.rejection_reason) is not str
+                     or not self.rejection_reason.strip())):
+            raise ValueError("rejected halt/resume diagnostics lack a reason")
+
+
+_ABSENT_HALT_RESUME_DIAGNOSTICS = HaltResumeMeasurementDiagnostics(
+    status="ABSENT", complete=False,
+)
+
+
+@dataclass(frozen=True)
 class PatternInputs:
     symbol: str
     timeframe: str
@@ -118,6 +188,78 @@ class PatternInputs:
     setup_quality: Dict[str, Dict[str, object]] = field(default_factory=dict)
     missing_data_actions: Dict[str, str] = field(default_factory=dict)
     observed_at_utc: Optional[datetime] = None  # Existing builder observation clock.
+    # Read-only evidence transport only. HALT_RESUME evaluation remains disabled.
+    halt_resume_receipt: HaltResumeEvidenceReceipt | None = None
+    candidate_identity: CandidateIdentity | None = None
+    # Derived only from halt_resume_receipt. Callers cannot inject measurements.
+    halt_resume_measurement: HaltResumeEvidenceMeasurement | None = field(
+        init=False, default=None, repr=False,
+    )
+    halt_resume_diagnostics: HaltResumeMeasurementDiagnostics = field(
+        init=False, default=_ABSENT_HALT_RESUME_DIAGNOSTICS,
+    )
+
+    def __post_init__(self) -> None:
+        if (self.candidate_identity is not None
+                and type(self.candidate_identity) is not CandidateIdentity):
+            raise ValueError("invalid candidate identity")
+        if (self.candidate_identity is not None and str(self.symbol).strip().upper()
+                not in self.candidate_identity.aliases):
+            raise ValueError("candidate identity conflicts with pattern symbol")
+        if (self.halt_resume_receipt is not None
+                and type(self.halt_resume_receipt) is not HaltResumeEvidenceReceipt):
+            raise ValueError("invalid halt/resume evidence receipt")
+        if (self.halt_resume_receipt is not None
+                and (type(self.candidate_identity) is not CandidateIdentity
+                     or self.candidate_identity != self.halt_resume_receipt.contract_identity)):
+            raise ValueError("halt/resume receipt identity is not qualified")
+        if self.halt_resume_receipt is not None:
+            _require_receipt_clock(self.halt_resume_receipt, self.observed_at_utc)
+        measurement, diagnostics = _derive_halt_resume_measurement(
+            self.halt_resume_receipt,
+        )
+        object.__setattr__(self, "halt_resume_measurement", measurement)
+        object.__setattr__(self, "halt_resume_diagnostics", diagnostics)
+
+
+def _require_receipt_clock(receipt: HaltResumeEvidenceReceipt, clock: datetime | None) -> None:
+    if not isinstance(clock, datetime) or clock.utcoffset() is None:
+        raise ValueError("halt/resume receipt exceeds builder observation time or lacks an aware clock")
+    observed = clock.astimezone(timezone.utc)
+    if receipt.end_at_utc > observed or receipt.completed_at_utc > observed:
+        raise ValueError("halt/resume receipt exceeds builder observation time")
+
+
+def _derive_halt_resume_measurement(
+    receipt: HaltResumeEvidenceReceipt | None,
+) -> tuple[HaltResumeEvidenceMeasurement | None, HaltResumeMeasurementDiagnostics]:
+    if receipt is None:
+        return None, _ABSENT_HALT_RESUME_DIAGNOSTICS
+    try:
+        measurement = measure_halt_resume_evidence(receipt)
+    except ValueError as exc:
+        # A valid transport receipt may not yet contain a complete measurable
+        # halt episode. Retain the receipt but expose the rejection explicitly;
+        # no detector consumes this fact and HALT_RESUME remains disabled.
+        return None, HaltResumeMeasurementDiagnostics(
+            status="REJECTED", complete=False, rejection_reason=str(exc),
+        )
+    if (measurement.contract_identity != receipt.contract_identity
+            or measurement.client_id != receipt.trades.client_id
+            or measurement.connection_epoch != receipt.trades.connection_epoch
+            or measurement.trades_request_id != receipt.trades.request_id
+            or measurement.bid_ask_request_id != receipt.bid_ask.request_id
+            or measurement.cutoff_at_utc != receipt.end_at_utc
+            or measurement.completed_at_utc != receipt.completed_at_utc):
+        raise ValueError("halt/resume measurement is not bound to its receipt")
+    return measurement, HaltResumeMeasurementDiagnostics(
+        status="MEASURED",
+        complete=True,
+        window_start_at_utc=measurement.window_start_at_utc,
+        window_end_at_utc=measurement.window_end_at_utc,
+        bucket_count=len(measurement.buckets),
+        minute_count=len(measurement.minutes),
+    )
 
 
 def build_authoritative_pattern_inputs(
@@ -132,9 +274,25 @@ def build_authoritative_pattern_inputs(
     policy: PatternInputPolicy | None = None,
     session_phase: str | None = None,
     now: datetime | None = None,
+    halt_resume_receipt: HaltResumeEvidenceReceipt | None = None,
+    candidate_identity: CandidateIdentity | None = None,
 ) -> PatternInputs:
+    if candidate_identity is not None and type(candidate_identity) is not CandidateIdentity:
+        raise ValueError("invalid candidate identity")
+    if (candidate_identity is not None and str(symbol).strip().upper()
+            not in candidate_identity.aliases):
+        raise ValueError("candidate identity conflicts with pattern symbol")
+    if (halt_resume_receipt is not None
+            and type(halt_resume_receipt) is not HaltResumeEvidenceReceipt):
+        raise ValueError("invalid halt/resume evidence receipt")
+    if (halt_resume_receipt is not None
+            and (type(candidate_identity) is not CandidateIdentity
+                 or candidate_identity != halt_resume_receipt.contract_identity)):
+        raise ValueError("halt/resume receipt identity is not qualified")
     policy = policy or PatternInputPolicy.from_policy_v2()
     plan = policy.plan_for_session(session_label)
+    if halt_resume_receipt is not None:
+        _require_receipt_clock(halt_resume_receipt, now)
     now_utc = _coerce_utc(now) if now is not None else None
     normalized_candles = {
         _canonical_timeframe(name): _normalize_candle_timestamps(
@@ -227,6 +385,8 @@ def build_authoritative_pattern_inputs(
         setup_quality=setup_quality,
         missing_data_actions=missing_data_actions,
         observed_at_utc=now_utc,
+        halt_resume_receipt=halt_resume_receipt,
+        candidate_identity=candidate_identity,
     )
 
 

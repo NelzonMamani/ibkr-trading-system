@@ -486,7 +486,15 @@ class IbkrScannerProvider(ScannerDataProvider):
         return bars
 
     def get_intraday_stats(self, symbol: str) -> IntradayStats:
-        snapshot = self.get_quote(symbol)
+        return self._intraday_stats(symbol, self.get_quote(symbol))
+
+    def intraday_stats_from_quote(self, symbol: str, quote: QuoteData) -> IntradayStats:
+        """Use the scanner's selected snapshot, including an explicit refresh."""
+        if getattr(quote, "symbol", None) != symbol:
+            raise ValueError("Intraday volume requires the selected symbol")
+        return self._intraday_stats(symbol, quote)
+
+    def _intraday_stats(self, symbol: str, snapshot: QuoteData) -> IntradayStats:
         evidence = getattr(snapshot, "volume_evidence", None)
         shares = verified_volume_shares(evidence)
         volume = shares

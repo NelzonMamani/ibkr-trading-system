@@ -557,6 +557,12 @@ def assess_issuer_event(symbol, item, candidates=(), *, request=None, _retention
                           "q1", "q2", "q3", "q4", "multi", "million", "billion", "dollar", "supply", "distribution", "manufacturing", "commercial", "government", "definitive", "licensing", "strategic", "collaboration", "purchase", "sales", "service", "services", "long", "term"}
         direct_technology_launch = (clause_kind in {"TECH_CATALYST", "EV_CATALYST", "CRYPTO_CATALYST", "DEFENSE_CATALYST"}
                                     and re.match(r"^[\s:,'’()-]*(?:launches?|expands?)\b", remainder, re.I))
+        # A launch of research coverage or a review describes commentary.
+        # Its subject's product keywords do not establish an issuer launch.
+        if direct_technology_launch and re.search(
+            r"\b(?:review|coverage|analysis|investigation)\s+(?:of|into)\b", prefix, re.I
+        ):
+            continue
         if not direct_technology_launch and any(token not in allowed_prefix and not token.isdigit() for token in re.findall(r"[a-z0-9]+", prefix.lower())):
             continue
         if re.search(r'\b(?:and|with|vs)\b|&', prefix, re.I):

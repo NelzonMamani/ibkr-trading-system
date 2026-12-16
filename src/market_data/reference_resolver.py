@@ -501,6 +501,7 @@ class CanonicalReferenceResolver:
         ibkr_change_pct: Optional[float],
         persisted_pct_change: Optional[float],
         intraday_history_end_received: Optional[bool] = None,
+        reuse_intraday_lookback: bool = False,
         intraday_average_daily_volume_window_days: Optional[int] = None,
     ) -> CanonicalReferenceResult:
         if (type(intraday_average_daily_volume_window_days) is not int
@@ -591,7 +592,10 @@ class CanonicalReferenceResolver:
             "history_attempts": [],
         }
         bars = (HistoricalDataResult(history_failure) if history_conflict else
-                self._request_historical_daily_bars(provider, history_identity, session_label=session_label, trace=history_trace) if qualified_ok else [])
+                self._request_historical_daily_bars(
+                    provider, history_identity, session_label=session_label, trace=history_trace,
+                    reuse_intraday_lookback=reuse_intraday_lookback,
+                ) if qualified_ok else [])
         prev_close, reference_trading_date, reference_is_previous_completed_session = self._last_completed_close(
             bars,
             current_trading_date=trading_date,
@@ -771,17 +775,20 @@ class CanonicalReferenceResolver:
             return float(current_last_price)
         return None
 
-    def _request_historical_daily_bars(self, provider: Any, identity: CandidateIdentity, *, session_label: str, trace: dict[str, Any] | None = None) -> list[HistoricalDailyBar]:
+    def _request_historical_daily_bars(self, provider: Any, identity: CandidateIdentity, *, session_label: str, trace: dict[str, Any] | None = None, reuse_intraday_lookback: bool = False) -> list[HistoricalDailyBar]:
         get_bars = getattr(provider, "get_daily_bars", None)
         if callable(get_bars) and _has_concrete_method(provider, "get_daily_bars"):
             print(
                 f"[REFERENCE][HISTORICAL_REQUEST] identity_key={identity.key} source=provider_daily_bars "
                 f"{self._history_contract_fields(identity)}"
             )
-            primary_kwargs = {"lookback_days": 25}
+            # Match the READ_ONLY scanner's ADV20 request. The history owner
+            # still enforces exact contract, parameters, epoch and attempt scope.
+            days = 20 if reuse_intraday_lookback else 25
+            primary_kwargs = {"lookback_days": days}
             print(
                 f"[REFERENCE][HISTORICAL_REQUEST_PARAMS] identity_key={identity.key} attempt=primary "
-                f"useRTH=True endDateTime='' durationStr=25 D"
+                f"useRTH=True endDateTime='' durationStr={days} D"
             )
             raw = get_bars(identity, **primary_kwargs)
             bars = self._normalize_bars(historical_result(raw) if getattr(provider, "source_name", "") == "IBKR" else raw)
@@ -789,7 +796,7 @@ class CanonicalReferenceResolver:
                 trace.setdefault("history_attempts", []).append(
                     {
                         "attempt": "primary",
-                        "params": {"useRTH": True, "endDateTime": "", "durationStr": "25 D"},
+                        "params": {"useRTH": True, "endDateTime": "", "durationStr": f"{days} D"},
                         "raw_bar_count": len(bars),
                         "outcome": bars.status if isinstance(bars, HistoricalDataResult) else "NON_BROKER_PROVIDER",
                         "end_received": bars.end_received if isinstance(bars, HistoricalDataResult) else None,
@@ -807,7 +814,7 @@ class CanonicalReferenceResolver:
                     f"retry_useRTH=False endDateTime='{explicit_end}'"
                 )
                 try:
-                    raw = get_bars(identity, lookback_days=25, use_rth=False, end_datetime=explicit_end)
+                    raw = get_bars(identity, lookback_days=days, use_rth=False, end_datetime=explicit_end)
                     bars = self._normalize_bars(historical_result(raw) if getattr(provider, "source_name", "") == "IBKR" else raw)
                 except TypeError:
                     print(
@@ -819,7 +826,7 @@ class CanonicalReferenceResolver:
                     trace.setdefault("history_attempts", []).append(
                         {
                             "attempt": "retry_useRTH_false",
-                            "params": {"useRTH": False, "endDateTime": explicit_end, "durationStr": "25 D"},
+                            "params": {"useRTH": False, "endDateTime": explicit_end, "durationStr": f"{days} D"},
                             "raw_bar_count": len(bars),
                         }
                     )

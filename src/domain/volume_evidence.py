@@ -23,9 +23,11 @@ def native_stock_volume_rejection(evidence, *, client_id=None, connection_epoch=
     if not isinstance(evidence, Mapping):
         return "ROSS_VOLUME_EVIDENCE_MISSING"
     if (evidence.get("source") != "IBKR_NATIVE_TICK_SIZE"
+            or not isinstance(evidence.get("sdk_distribution"), str)
             or evidence.get("sdk_distribution") not in SUPPORTED_DIAGNOSTIC_SDKS
             or evidence.get("session_basis") != "IBKR_CURRENT_TRADING_DAY_CUMULATIVE"
             or evidence.get("security_type") != "STK" or evidence.get("currency") != "USD"
+            or not isinstance(evidence.get("primary_exchange"), str)
             or evidence.get("primary_exchange") not in US_PRIMARY_EXCHANGES):
         return "ROSS_VOLUME_SOURCE_UNSUPPORTED"
     if (evidence.get("market_data_status") != "LIVE" or evidence.get("tick_type") != 8
@@ -81,6 +83,18 @@ def ross_adv20_volume_rejection(evidence, basis):
                    or basis[field] != evidence[field]
                    for field in ("con_id", "client_id", "connection_epoch", "server_version"))):
         return "ROSS_RVOL_ADV20_BASIS_MISMATCH"
+    return None
+
+
+def ross_selected_adv20_rejection(evidence, basis, *, average, window):
+    """Bind the selected scanner denominator to its own historical receipt."""
+    reason = ross_adv20_volume_rejection(evidence, basis)
+    if reason:
+        return reason
+    if type(average) not in (int, float) or basis["average"] != average:
+        return "ROSS_RVOL_ADV20_VALUE_MISMATCH"
+    if type(window) is not int or window != basis["sample_count"]:
+        return "ROSS_RVOL_ADV20_WINDOW_MISMATCH"
     return None
 
 

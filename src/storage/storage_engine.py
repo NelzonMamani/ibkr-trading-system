@@ -484,6 +484,21 @@ class StorageEngine:
             symbol=symbol,
         )
 
+    def fetch_trade_lifecycle_events_for_trade(
+        self,
+        *,
+        reference_run_id: str,
+        lifecycle_trade_id: str,
+    ) -> list[dict[str, Any]]:
+        """Read an exact trade's same-mode immutable journal across runs."""
+        if not self.enabled or self.backend != "sqlite" or not self._store:
+            raise RuntimeError("LIFECYCLE_RECOVERY_HISTORY_STORAGE_UNAVAILABLE")
+        return self._store.fetch_trade_lifecycle_events_for_trade(
+            current_run_id=self.run_id,
+            reference_run_id=reference_run_id,
+            lifecycle_trade_id=lifecycle_trade_id,
+        )
+
     def fetch_committed_lifecycle_accounting(self, *, run_mode: str) -> dict[str, list[dict[str, Any]]]:
         """Inspection-only accounting history; never an order recovery API."""
         if run_mode not in {"PAPER", "LIVE"}:

@@ -34,12 +34,12 @@ def reassessment(lifecycle, monkeypatch):
     calls = []
     def refresh(symbol):
         calls.append(symbol)
-        return NS(symbol=symbol, timestamp_utc=life.clock.now(timezone.utc).isoformat(), timestamp_source='LAST_TRADE')
+        return NS(symbol=symbol, request_id=1000 + len(calls), timestamp_utc=life.clock.now(timezone.utc).isoformat(), timestamp_source='LAST_TRADE')
     provider = NS(source_name='IBKR', market_data_client=client, refresh_quote=refresh)
     monkeypatch.setattr(ross, '_PERSISTENT_PROVIDER', provider)
     monkeypatch.setattr(ross, 'resolve_session_diagnostics', lambda *a, **kw: NS(resolved_session=session))
     def rebuild(provider, symbol, session, **kw):
-        return dict(deepcopy(row), quote_timestamp_utc=kw['quote_override'].timestamp_utc)
+        return dict(deepcopy(row), quote_request_id=kw['quote_override'].request_id, quote_timestamp_utc=kw['quote_override'].timestamp_utc)
     monkeypatch.setattr(ross, '_build_symbol_context', rebuild)
     reads = []
     def read(candidates, request, policy):
@@ -193,6 +193,7 @@ def test_reassessment_reuses_identity_but_not_prior_attempt_history(reassessment
     sample.timestamp_utc = c.life.clock.now(timezone.utc).isoformat()
     def quote(*args):
         calls['quote'] += 1
+        sample.request_id = 2000 + calls['quote']
         return sample
     def history(*args, **kwargs):
         calls['history'] += 1
@@ -218,7 +219,7 @@ def test_reassessment_reuses_identity_but_not_prior_attempt_history(reassessment
     # attempt-local and must not survive into a later cached reconsideration.
     def rebuild(provider, symbol, session, **kwargs):
         provider.get_intraday_stats(symbol)
-        return dict(deepcopy(c.row), quote_timestamp_utc=kwargs['quote_override'].timestamp_utc)
+        return dict(deepcopy(c.row), quote_request_id=kwargs['quote_override'].request_id, quote_timestamp_utc=kwargs['quote_override'].timestamp_utc)
     monkeypatch.setattr(ross, '_build_symbol_context', rebuild)
     for _ in range(2):
         assert [r.symbol for r in c.run(market_data_client=md)] == ['JPM']
@@ -254,11 +255,11 @@ def test_multiple_positive_rows_slow_tail_keeps_leader_inside_outer_deadline(rea
         ticks[0] += bounded_timeout(1. if symbol == 'JPM' else 30.)
         c.life.clock.current = origin + timedelta(seconds=ticks[0])
         checkpoint()
-        return NS(symbol=symbol, timestamp_utc=c.life.clock.current.isoformat(), timestamp_source='LAST_TRADE')
+        return NS(symbol=symbol, request_id=3000 + len(calls), timestamp_utc=c.life.clock.current.isoformat(), timestamp_source='LAST_TRADE')
     c.provider.refresh_quote = refresh
     def rebuild(provider, symbol, session, **kwargs):
         source = next(row for row in bundle['contexts'] if row['symbol'] == symbol)
-        return dict(deepcopy(source), quote_timestamp_utc=kwargs['quote_override'].timestamp_utc)
+        return dict(deepcopy(source), quote_request_id=kwargs['quote_override'].request_id, quote_timestamp_utc=kwargs['quote_override'].timestamp_utc)
     monkeypatch.setattr(ross, '_build_symbol_context', rebuild)
     rows = c.run(('JPM', 'TAIL'), deadline_s=10.)
     assert [r.symbol for r in rows] == ['JPM']

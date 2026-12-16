@@ -374,3 +374,53 @@ def test_earnings_schedule_is_not_an_earnings_result(title):
 def test_direct_earnings_assertion_remains_eligible(title):
     decision = assess_issuer_event('JPM', item(title))
     assert decision['qualified'] and decision['catalyst_type'] == 'EARNINGS'
+
+
+def test_same_second_cache_cannot_reuse_mutated_catalyst_or_issuer_outcomes():
+    outcome = {"attempted": True, "status": "provider_error"}
+    batch = NewsBatchResult(candidates=(CANDIDATE,), request=ross._ross_news_request(),
+        diagnostics=RetrievalDiagnostics(provider_available=False, diagnostics={
+            "issuer_query": {"per_issuer": {"JPM": [outcome]}}
+        }))
+    for _ in range(3):
+        row = ross._ross_news_contexts_from_news_intelligence_result(batch)["JPM"]
+        assert not row["ross_catalyst_valid"]
+        assert not row["issuer_query_requests_completed"]
+        assert row["issuer_query_outcomes"][0]["status"] == "provider_error"
+        row["ross_catalyst_valid"] = True
+        row["issuer_query_outcomes"][0]["status"] = "available"
+        assert outcome["status"] == "provider_error"
+
+
+def test_same_second_presentation_limit_changes_visible_metrics_without_losing_veto():
+    request = ross._ross_news_request()
+    evidence = (item("JPM reports earnings beat", 60),
+                item("JPM announces registered direct offering", 120))
+    for limit in (2, 1, 2):
+        batch = NewsBatchResult(candidates=(CANDIDATE,), evidence_by_symbol={"JPM": evidence},
+            request=replace(request, metadata={**request.metadata, "presentation_limit": limit}),
+            diagnostics=RetrievalDiagnostics(provider_available=True))
+        row = ross._ross_news_contexts_from_news_intelligence_result(batch)["JPM"]
+        assert row["news_count"] == limit
+        assert row["dilution_flag"] and not row["ross_catalyst_valid"]
+
+
+def test_batch_diagnostics_are_snapshotted_once_and_changed_coverage_is_not_reused(monkeypatch):
+    diagnostics = RetrievalDiagnostics(provider_available=True, diagnostics={
+        "operational_acquisition_by_symbol": {"JPM": {"source_coverage_complete": False}}})
+    batch = NewsBatchResult(candidates=(CANDIDATE, NewsCandidate("ABC")), request=ross._ross_news_request(),
+                            diagnostics=diagnostics)
+    calls = []
+    original = ross.asdict
+
+    def counted(value):
+        if value is diagnostics:
+            calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(ross, "asdict", counted)
+    assert not ross._ross_news_contexts_from_news_intelligence_result(batch)["JPM"]["source_coverage_complete"]
+    assert len(calls) == 1
+    diagnostics.diagnostics["operational_acquisition_by_symbol"]["JPM"]["source_coverage_complete"] = True
+    assert ross._ross_news_contexts_from_news_intelligence_result(batch)["JPM"]["source_coverage_complete"]
+    assert len(calls) == 2

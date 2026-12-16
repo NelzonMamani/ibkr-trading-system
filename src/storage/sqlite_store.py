@@ -2025,6 +2025,73 @@ class SQLiteStore:
         cursor = self.connection.execute(query, params)
         return [dict(row) for row in cursor.fetchall()]
 
+    def fetch_trade_lifecycle_events_for_trade(
+        self,
+        *,
+        current_run_id: str,
+        reference_run_id: str,
+        lifecycle_trade_id: str,
+    ) -> list[dict[str, Any]]:
+        """Read one trade's coherent journal across same-mode process runs."""
+        if (type(current_run_id) is not str or not current_run_id
+                or current_run_id != current_run_id.strip()
+                or type(reference_run_id) is not str or not reference_run_id
+                or reference_run_id != reference_run_id.strip()
+                or type(lifecycle_trade_id) is not str or not lifecycle_trade_id
+                or lifecycle_trade_id != lifecycle_trade_id.strip()):
+            raise ValueError("LIFECYCLE_RECOVERY_HISTORY_SCOPE_INVALID")
+        owns_transaction = not self.connection.in_transaction
+        if owns_transaction:
+            self.connection.execute("BEGIN")
+        try:
+            run_rows = self.connection.execute(
+                """SELECT run_id, run_mode, effective_run_mode FROM runs
+                   WHERE run_id IN (?, ?)""",
+                (current_run_id, reference_run_id),
+            ).fetchall()
+            runs = {run["run_id"]: run for run in run_rows}
+            current = runs.get(current_run_id)
+            reference = runs.get(reference_run_id)
+            if current is None or reference is None:
+                raise RuntimeError("LIFECYCLE_RECOVERY_RUN_SCOPE_UNKNOWN")
+            current_mode = current["run_mode"]
+            current_effective_mode = current["effective_run_mode"]
+            reference_mode = reference["run_mode"]
+            reference_effective_mode = reference["effective_run_mode"]
+            if (current_mode not in {"PAPER", "LIVE"}
+                    or current_effective_mode != current_mode
+                    or reference_mode not in {"PAPER", "LIVE"}
+                    or reference_effective_mode != reference_mode):
+                raise RuntimeError("LIFECYCLE_RECOVERY_RUN_SCOPE_INVALID")
+            if (current_mode != reference_mode
+                    or current_effective_mode != reference_effective_mode):
+                raise RuntimeError("LIFECYCLE_RECOVERY_CURRENT_RUN_SCOPE_CONFLICT")
+            cursor = self.connection.execute(
+                """
+                SELECT events.*, event_runs.run_mode AS event_run_mode,
+                       event_runs.effective_run_mode AS event_effective_run_mode,
+                       (event_runs.run_id IS NOT NULL) AS event_run_metadata_present
+                FROM trade_lifecycle_events AS events
+                LEFT JOIN runs AS event_runs ON event_runs.run_id = events.run_id
+                WHERE events.lifecycle_trade_id = ?
+                ORDER BY events.timestamp ASC, events.created_at ASC,
+                         events.run_id ASC, events.event_id ASC
+                """,
+                (lifecycle_trade_id,),
+            )
+            rows = [dict(row) for row in cursor.fetchall()]
+            if any(
+                row["event_run_metadata_present"] != 1
+                or row["event_run_mode"] != reference_mode
+                or row["event_effective_run_mode"] != reference_effective_mode
+                for row in rows
+            ):
+                raise RuntimeError("LIFECYCLE_RECOVERY_EVENT_RUN_SCOPE_CONFLICT")
+            return rows
+        finally:
+            if owns_transaction:
+                self.connection.rollback()
+
     def fetch_committed_lifecycle_accounting(self, *, run_mode: str) -> dict[str, list[dict[str, Any]]]:
         """Read one coherent accounting snapshot without adopting runtime state."""
         if run_mode not in {"PAPER", "LIVE"}:

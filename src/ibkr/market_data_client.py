@@ -237,10 +237,13 @@ def average_daily_bar_volume(bars, window, *, now=None):
     except (TypeError, ValueError, AttributeError, OverflowError):
         return None, None
     raw = [getattr(bar, "volume", None) for _, bar in sorted(prior, key=lambda row: row[0])]
+    # Availability and value authority belong to the selected dates only. An
+    # older missing observation must not replace or reject a valid last-N sample.
+    selected_raw = raw[-window:]
+    if any(value is None for value in selected_raw):
+        return None, None
     volumes = []
-    for value in raw:
-        if value is None:
-            continue
+    for value in selected_raw:
         if type(value) is int:
             volumes.append(value)
         elif (isinstance(value, Decimal) and value.is_finite()
@@ -250,12 +253,12 @@ def average_daily_bar_volume(bars, window, *, now=None):
             volumes.append(int(value))
         else:
             return None, None
-    if any(value < 0 for value in volumes):
+    # A finite SDK unset-size sentinel can look valid after division.
+    # Check each whole count before summing, retaining exact large integers.
+    from src.domain.volume_evidence import _valid_raw_volume
+    if not volumes or any(not _valid_raw_volume(value) for value in volumes):
         return None, None
-    if not volumes:
-        return None, None
-    sample = volumes[-min(window, len(volumes)):]
-    return sum(sample) // len(sample), len(sample)
+    return sum(volumes) // len(volumes), len(volumes)
 
 
 def exact_raw_volume(value):

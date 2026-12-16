@@ -349,9 +349,10 @@ def test_insync_overlapping_owners_restore_hooks_without_touching_foreign_reques
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('outcome',['empty','bars','timeout'])
+@pytest.mark.parametrize('outcome',['empty','bars','timeout','primary'])
 @pytest.mark.parametrize('quote_close',[9.,None])
-def test_actual_scanner_cycle_projects_reference_without_second_history_attempt(chain,monkeypatch,tmp_path,outcome,quote_close):
+@pytest.mark.parametrize('session',['PRE','RTH_MID'])
+def test_actual_scanner_cycle_projects_reference_without_second_history_attempt(chain,monkeypatch,tmp_path,outcome,quote_close,session):
     from dataclasses import replace
     import json
     from src.scanner import scanner_runner as ross
@@ -378,17 +379,18 @@ def test_actual_scanner_cycle_projects_reference_without_second_history_attempt(
     monkeypatch.setattr(ross,'_resolve_float_cache_path',lambda:cache)
     def send(self,req,con,end,duration,size,what,rth,*args):
         requests.append((con.conId,end,duration,size,what,rth))
-        if outcome=='bars' and not rth:c.historicalData(req,NS(date='20261027',close=9.,volume=100_000))
+        if (outcome=='bars' and not rth) or outcome=='primary':
+            c.historicalData(req,NS(date='20261027',close=9.,volume=100_000))
         if outcome!='timeout':c.historicalDataEnd(req,'','')
     monkeypatch.setattr(EClient,'reqHistoricalData',send)
     policy=replace(RossMomentumPolicy().stock_selection,top_gainers_n=1,max_symbols_per_cycle=1,watchlist_limit_k=1,focus_limit_m=1)
     try:
         result=ross.run_scanner_cycle(mode='READONLY',policy=policy,provider=p,disconnect_provider=False,
             scanner_request=scanner_request_from_policy(policy,strategy_name='ross_momentum'),
-            forced_session_label='RTH_MID',forced_session_source='SYNTHETIC_OFFLINE_HISTORY_CONTROL')
+            forced_session_label=session,forced_session_source='SYNTHETIC_OFFLINE_HISTORY_CONTROL')
         assert result is not None
-        assert len(requests)==len(set(requests))==(2 if outcome=='timeout' else 4),requests
-        assert {'20 D','25 D'}=={row[2] for row in requests}
+        assert len(requests)==len(set(requests))==(1 if outcome in {'timeout','primary'} else 2),requests
+        assert {'20 D'}=={row[2] for row in requests}
     finally:
         ross.reset_scanner_runtime_state(clear_persistent_provider=True);set_config_overrides(None)
 

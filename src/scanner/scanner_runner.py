@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from src.domain.quote_freshness import quote_time_rejection, quote_evidence
 from src.domain.volume_evidence import (
-    READ_ONLY_VOLUME_DIAGNOSTIC, native_stock_volume_rejection, ross_adv20_volume_rejection, verified_volume_shares,
+    READ_ONLY_VOLUME_DIAGNOSTIC, native_stock_volume_rejection, ross_selected_adv20_rejection, verified_volume_shares,
 )
 
 from src.core.acquisition import history_enrichment, acquisition_cycle, checkpoint, acquisition_deadline, cycle_cache
@@ -1098,7 +1098,7 @@ def _float_focus_failure_diagnostics(
     catalyst_failure_symbols = _dedupe_sorted_symbols(
         symbol
         for symbol, reason in focus_drop_by_symbol.items()
-        if reason == "DROP_NO_CATALYST" and symbol in usable_market_data_symbols
+        if reason in _CATALYST_FOCUS_DROPS and symbol in usable_market_data_symbols
     )
     if focus_symbols:
         focus_empty_explanation = "FOCUS_M_POPULATED"
@@ -1272,6 +1272,11 @@ def _resolve_reference_snapshot(
             rth_close_price=rth_close_price,
             ibkr_change_pct=ibkr_change_pct,
             persisted_pct_change=persisted_pct_change,
+            reuse_intraday_lookback=(
+                get_run_mode() == RunMode.READ_ONLY
+                and getattr(provider, "source_name", "") == "IBKR"
+                and type(intraday_history_end_received) is bool
+            ),
             intraday_history_end_received=intraday_history_end_received,
             intraday_average_daily_volume_window_days=intraday_average_daily_volume_window_days,
         )
@@ -1790,6 +1795,7 @@ def _populate_pct_change(
         for key in ("avg_volume_20d", "average_daily_volume_window_days", "rvol",
                     "relative_volume", "rvol_discovery", "rvol_phase", "persisted_rvol",
                     "scanner_rvol", "time_normalized_rvol", "rvol_baseline",
+                    "scanner_rvol_source", "expected_volume_source",
                     "expected_phase_volume", "phase_volume_ratio"):
             context[key] = None
         context.update(historical_outcome=failure, historical_end_received=False,
@@ -2254,6 +2260,9 @@ def _float_gate_check_ok(
     return _safe_float(float_shares, thresholds.max_float + 1.0) <= thresholds.max_float
 
 
+_CATALYST_FOCUS_DROPS = ("DROP_NO_CATALYST", "DROP_CATALYST_UNAVAILABLE", "DROP_CATALYST_UNKNOWN")
+
+
 def _has_focus_catalyst(context: Dict[str, Any]) -> bool:
     return bool(
         context.get("catalyst_present")
@@ -2320,9 +2329,10 @@ def _evaluate_focus_gates(
         if not context.get("volume_rejection") and (
                 volume_evidence.get("calibration_id") or os.environ.get("ROSS_PAPER_RELEASE_ENABLED") == "1"):
             basis = context.get("adv20_volume_basis")
-            context["volume_rejection"] = ross_adv20_volume_rejection(volume_evidence, basis)
-            if not context["volume_rejection"] and basis["average"] != context.get("avg_volume_20d"):
-                context["volume_rejection"] = "ROSS_RVOL_ADV20_VALUE_MISMATCH"
+            context["volume_rejection"] = ross_selected_adv20_rejection(
+                volume_evidence, basis, average=context.get("avg_volume_20d"),
+                window=context.get("average_daily_volume_window_days"),
+            )
         _apply_degraded_contract(context)
     spread_pct = _safe_float(context.get("spread_pct"), None)
     bid = _safe_float(context.get("bid"), None)
@@ -2376,7 +2386,12 @@ def _evaluate_focus_gates(
         context.setdefault("eligibility_reason_codes", []).append(
             f"CATALYST_{str(context.get('catalyst_status') or 'UNKNOWN').upper()}"
         )
-        return "DROP_NO_CATALYST"
+        status = context.get("catalyst_status")
+        if status == CatalystStatus.DATA_UNAVAILABLE:
+            return "DROP_CATALYST_UNAVAILABLE"
+        if status == CatalystStatus.ABSENT:
+            return "DROP_NO_CATALYST"
+        return "DROP_CATALYST_UNKNOWN"
     rvol_metric_used, focus_rvol_value = _resolve_rvol_for_focus_gate(context)
     rvol_phase = _safe_float(context.get("rvol_phase"), None)
     rvol_discovery = _safe_float(context.get("rvol_discovery"), None)
@@ -3510,6 +3525,14 @@ def _ross_operational_acquisition_scope(symbol, summary, result):
 def _ross_news_contexts_from_news_intelligence_result(
     result: NewsBatchResult,
 ) -> Dict[str, Dict[str, Any]]:
+    # Same-second requests can have different presentation limits, retention
+    # contracts or publication bounds. Snapshot the complete request once per batch.
+    # Retrieval diagnostics cover every symbol and can be much larger than
+    # the individual evidence rows. Avoid hashing that same payload N times.
+    batch_key = hashlib.sha256(json.dumps({
+        "request": asdict(result.request) if result.request is not None else None,
+        "diagnostics": asdict(result.diagnostics) if result.diagnostics is not None else None,
+    }, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     news_by_symbol: Dict[str, Dict[str, Any]] = {}
     for symbol in result.symbols:
         normalized = str(symbol or "").strip().upper()
@@ -3518,16 +3541,16 @@ def _ross_news_contexts_from_news_intelligence_result(
         evidence = result.evidence_for_symbol(normalized)
         summary = result.summary_for_symbol(normalized)
         candidate = next((row for row in result.candidates if row.normalized_symbol == normalized), None)
-        signature = _evidence_signature(evidence, summary, candidate=candidate, diagnostics=result.diagnostics)
+        signature = _evidence_signature(evidence, summary, candidate=candidate)
         cached = _NEWS_CACHE.get(normalized)
         now_ts = time.time()
         # Integer-second metric reuse must not retain authority across the exact
         # publication/future or inclusive six-hour qualification boundary.
         time_states = tuple(issuer_event_time_state(item, now_ts=now_ts, request=result.request) for item in evidence)
-        signature = (*signature, int(now_ts), time_states, result.request.metadata.get("qualification_profile") if result.request else None,
+        signature = (*signature, int(now_ts), time_states, batch_key,
                      repr(_ross_operational_acquisition_scope(normalized, summary, result)))
         if cached and cached.get("signature") == signature:
-            context = cached["context"]
+            context = deepcopy(cached["context"])
             news_by_symbol[normalized] = context
             print(f"[NEWS] symbol={normalized} catalyst_tag={context.get('catalyst_type') or 'NONE'} news_changed=False")
             continue
@@ -3561,8 +3584,10 @@ def _ross_news_contexts_from_news_intelligence_result(
             context["issuer_query_outcomes"] = outcomes
             context["issuer_query_requests_completed"] = bool(outcomes) and all(
                 row.get("attempted") and row.get("status") == "available" and not row.get("processing_truncated") for row in outcomes)
-        news_by_symbol[normalized] = context
-        _NEWS_CACHE[normalized] = {"signature": signature, "context": context}
+        # Neither issuer diagnostics nor cached qualification may be changed by
+        # consumers enriching their own rows. Isolate fresh and cached deliveries.
+        _NEWS_CACHE[normalized] = {"signature": signature, "context": deepcopy(context)}
+        news_by_symbol[normalized] = deepcopy(context)
         if context.get("news_present"):
             print(
                 f"[NEWS] symbol={normalized} catalyst_tag={(context.get('catalyst_type') or 'generic news').upper()} "
@@ -4423,6 +4448,22 @@ def _supplied_issuer_context(scan_detail):
     }
 
 
+def _rvol_baseline_trace(symbol, context):
+    """Report the selected model separately from elapsed-session telemetry."""
+    return (
+        "[RVOL][BASELINE] "
+        f"symbol={symbol} avg_volume_20d={context.get('avg_volume_20d')} "
+        f"expected_phase_volume={context.get('expected_phase_volume')} "
+        f"source={context.get('scanner_rvol_source') or 'UNKNOWN'} "
+        f"found={context.get('avg_volume_20d') is not None} "
+        f"expected_source={context.get('expected_volume_source') or 'UNKNOWN'} "
+        f"scanner_rvol={context.get('scanner_rvol')} "
+        f"telemetry_method={context.get('rvol_method') or 'UNKNOWN'} "
+        f"telemetry_rvol={context.get('time_normalized_rvol')} "
+        f"telemetry_baseline={context.get('rvol_baseline') or 'UNKNOWN'}"
+    )
+
+
 @history_enrichment
 def _build_symbol_context(
     provider: ScannerDataProvider,
@@ -4525,7 +4566,14 @@ def _build_symbol_context(
         )
     intraday = None
     try:
-        intraday = provider.get_intraday_stats(symbol)
+        # Avoid a second quote lookup (and possibly a second request) when
+        # constructing volume metrics for the already selected snapshot.
+        if callable(getattr(type(provider), "intraday_stats_from_quote", None)):
+            if getattr(quote, "symbol", None) != symbol:
+                return None
+            intraday = provider.intraday_stats_from_quote(symbol, quote)
+        else:
+            intraday = provider.get_intraday_stats(symbol)
     except Exception:
         intraday = None
 
@@ -4793,6 +4841,8 @@ def _build_symbol_context(
         "relative_volume": metrics_context.time_normalized_rvol,
         "rvol_baseline": metrics_context.rvol_baseline,
         "rvol_method": metrics_context.rvol_method,
+        "scanner_rvol_source": metrics_context.rvol_source,
+        "expected_volume_source": metrics_context.expected_volume_source,
         "float_shares": float_shares,
         "float_source": float_source,
         "float_asof": float_asof,
@@ -4945,7 +4995,8 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
             if str(getattr(quote, "symbol", "")).upper() != symbol.upper():
                 raise ValueError("refresh symbol mismatch")
             stage = "REFRESH_TIMESTAMP_PARSE"
-            stamp = datetime.fromisoformat(quote.timestamp_utc.replace("Z", "+00:00"))
+            trade_stamp = quote.timestamp_utc
+            stamp = datetime.fromisoformat(trade_stamp.replace("Z", "+00:00"))
             stage = "REFRESH_TIMESTAMP_AUTHORITY"
             if stamp.tzinfo is None or getattr(quote, "timestamp_source", "UNKNOWN") != "LAST_TRADE":
                 raise ValueError("refresh lacks broker market timestamp")
@@ -4956,6 +5007,13 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
             stage = "REFRESH_FUTURE_TIMESTAMP"
             if quote_time_rejection(quote.timestamp_utc, quote.timestamp_source, now=datetime.now(timezone.utc)) == "MD_TIMESTAMP_FUTURE":
                 raise ValueError("refresh has future broker timestamp")
+            # A fresh timestamp cannot rehabilitate a retired request. Legacy
+            # sources without request IDs may remain anonymous on both sides.
+            stage = "REFRESH_REQUEST"
+            request_id = getattr(quote, "request_id", None)
+            if before_request is not None or request_id is not None or getattr(provider, "source_name", None) == "IBKR":
+                if type(request_id) is not int or request_id < 0 or request_id == before_request:
+                    raise ValueError("refresh request missing, invalid or reused")
             stage = "REFRESH_REBUILD"
             rebuilt = _build_symbol_context(
                 provider, symbol, session_label, float_cache=float_cache,
@@ -4964,18 +5022,28 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
             stage = "REFRESH_IDENTITY"
             if rebuilt is None or _context_identity(rebuilt).key != _context_identity(context).key:
                 raise ValueError("refresh identity mismatch or unavailable")
+            stage = "REFRESH_REBUILT_REQUEST"
+            rebuilt_id = rebuilt.get("quote_request_id")
+            if type(rebuilt_id) is not type(request_id) or rebuilt_id != request_id:
+                raise ValueError("refresh request changed during rebuild")
+            stage = "REFRESH_REBUILT_TIMESTAMP"
+            if (rebuilt.get("quote_timestamp_utc") != trade_stamp
+                    or rebuilt.get("quote_timestamp_source") != "LAST_TRADE"):
+                raise ValueError("refresh trade time changed during rebuild")
             checkpoint()
         # Replace the old quote-derived contract, including stale eligibility.
         # Do not retain supplemental prices with unknown timestamp authority.
         context.pop("snapshot_supplemented_fields", None)
+        # An old request's first rejection cannot describe its replacement.
+        context.pop("quote_time_assessments", None)
         context.update(rebuilt)
-        _stale_market_data_drop(context)
+        time_drop = _stale_market_data_drop(context)
         print(f"[SCANNER][SHORTLIST_REFRESH] symbol={symbol} status=completed "
               f"previous_request_id={before_request} request_id={context.get('quote_request_id')} "
               f"previous_market_timestamp={before_stamp} market_timestamp={context.get('quote_timestamp_utc')} "
               f"received_at={context.get('quote_received_at_utc')} "
               f"assessed_at={datetime.now(timezone.utc).isoformat()} "
-              f"flags={context.get('data_quality_flags')}")
+              f"time_drop={time_drop or 'NONE'} flags={context.get('data_quality_flags')}")
     except Exception as exc:
         print(f"[SCANNER][SHORTLIST_REFRESH] symbol={symbol} status=failed error={type(exc).__name__} "
               f"stage={stage} request_id={getattr(quote, 'request_id', None)} "
@@ -6433,16 +6501,11 @@ def run_scanner_cycle(
                     f"symbol={symbol} source=prep reference={context.get('reference_label')} "
                     f"value={context.get('pct_change')}"
                 )
-            rvol_baseline = context.get("rvol_baseline") or "UNKNOWN"
-            rvol_method = context.get("rvol_method") or "UNKNOWN"
             print(
                 "[RVOL][REQUEST] "
                 f"symbol={symbol} conId={identity.con_id} session={normalize_session_label(session_label)} source=intraday_stats"
             )
-            print(
-                "[RVOL][BASELINE] "
-                f"symbol={symbol} avg_volume_20d={context.get('avg_volume_20d')} expected_phase_volume={context.get('expected_phase_volume')} source={rvol_method} found={context.get('avg_volume_20d') is not None}"
-            )
+            print(_rvol_baseline_trace(symbol, context))
             print(
                 "[RVOL][MERGE] "
                 f"symbol={symbol} merge_target_found=True rvol_discovery={context.get('rvol_discovery')} rvol_phase={context.get('rvol_phase')}"
@@ -7190,6 +7253,13 @@ def run_scanner_cycle(
             catalyst_decision=catalyst_decision, session_label=session_label,
             symbol_contexts=symbol_contexts, focus_limit=focus_limit,
         )
+        if (run_mode == RunMode.READ_ONLY and resolved_policy.policy_name == "ROSS_MOMENTUM"
+                and resolved_policy.ranking_intent == request.ranking_intent == "ROSS_MOMENTUM_STOCK_SELECTION"):
+            from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
+            emit_snapshot(evaluated_contexts, watchlist_contexts, focus_contexts, news_by_symbol,
+                          mode=run_mode.value, policy=request.policy_name, cycle=_SCAN_CYCLE_COUNT,
+                          drop_ledger=drop_ledger,
+                          strategy=str(request.strategy_name).strip().lower(), mock=explicit_mock)
         focus_summary = _focus_summary_counts(watchlist_contexts, focus_contexts)
         print(
             "[ROSS][FOCUS][SUMMARY] "
@@ -7208,7 +7278,7 @@ def run_scanner_cycle(
                 f"blocked_by_focus_rvol={focus_drop_reasons.get('DROP_RVOL_FOCUS', 0)} "
                 f"blocked_by_spread={focus_drop_reasons.get('DROP_SPREAD', 0) + focus_drop_reasons.get('DROP_MISSING_SPREAD', 0)} "
                 f"blocked_by_float={focus_drop_reasons.get('DROP_FLOAT_MAX', 0) + focus_drop_reasons.get('DROP_FLOAT_MISSING', 0)} "
-                f"blocked_by_news={focus_drop_reasons.get('DROP_NO_CATALYST', 0)} "
+                f"blocked_by_news={sum(focus_drop_reasons[key] for key in _CATALYST_FOCUS_DROPS)} "
                 f"blocked_by_data_quality={focus_drop_reasons.get('DROP_MISSING_BID_ASK', 0) + focus_drop_reasons.get('DROP_MISSING_PRICE', 0) + focus_drop_reasons.get('DROP_MISSING_RVOL', 0) + focus_drop_reasons.get('DROP_STALE_MARKET_DATA', 0)}"
             )
 
