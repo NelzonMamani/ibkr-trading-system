@@ -295,3 +295,16 @@ def test_adv20_rejects_mistyped_native_scope_and_unset_average(change):
     expected = ("ROSS_RVOL_ADV20_VALUE_UNAVAILABLE" if "average" in change
                 else "ROSS_RVOL_ADV20_BASIS_MISMATCH")
     assert ross_adv20_volume_rejection(scope, {**basis, **change}) == expected
+
+
+@pytest.mark.parametrize("window", [2, 20])
+def test_missing_prior_volume_cannot_shift_or_shrink_selected_window(window):
+    source = [NS(date="20261123", volume=200), NS(date="20261119", volume=8000),
+              NS(date="20261120", volume=None)]
+    assert md.average_daily_bar_volume(source, window, now=NOW) == (None, None)
+
+
+def test_missing_volume_outside_selected_dates_does_not_replace_a_zero_day():
+    source = [NS(date="20261119", volume=None), NS(date="20261120", volume=0),
+              NS(date="20261123", volume=200), NS(date="20261124", volume=None)]
+    assert md.average_daily_bar_volume(source, 2, now=NOW) == (100, 2)
