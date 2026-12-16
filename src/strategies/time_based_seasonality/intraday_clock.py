@@ -127,7 +127,8 @@ def clock_setup(kind, con_id, sessions, marks, *, as_of, slot=0, min_samples=3, 
             return None
     prices = {}
     for mark in marks:
-        if (not isinstance(mark, ClockPrice) or mark.con_id != con_id
+        if (not isinstance(mark, ClockPrice)
+                or type(mark.con_id) is not int or mark.con_id != con_id
                 or not _aware(mark.at) or not _aware(mark.known_at)
                 or mark.at > mark.known_at or mark.known_at > as_of
                 or type(mark.price) not in (int,float) or not isfinite(mark.price) or mark.price <= 0

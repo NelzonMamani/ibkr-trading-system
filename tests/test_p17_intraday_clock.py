@@ -81,3 +81,22 @@ def test_holiday_holding_requires_causal_closure_receipts_and_declines_unschedul
     for bad in [receipts[:-1], receipts[:-1]+[replace(receipts[-1],reason="UNSCHEDULED")],
                 receipts[:-1]+[replace(receipts[-1],known_at=ss[-1].open)]]:
         assert clock_setup("HOLIDAY_OVERNIGHT",44,ss,marks(prices),closures=bad,**args) is None
+
+
+@pytest.mark.parametrize(
+    ("contract_id", "alias"),
+    [(44, 44.0), (1, True)],
+)
+def test_open_half_hour_requires_integer_price_mark_contract(contract_id, alias):
+    starts = [s.open for s in days]
+    prices = {t: 100 for t in starts[:-1]} | {t + HALF: 101 for t in starts[:-1]}
+    valid = tuple(replace(mark, con_id=contract_id) for mark in marks(prices))
+    args = ("OPEN_HALF_HOUR", contract_id, days)
+
+    result = clock_setup(*args, valid, as_of=starts[-1])
+    assert result.samples == 4
+    assert result.forecast_return == pytest.approx(.01)
+    foreign = (replace(valid[0], con_id=contract_id + 1), *valid[1:])
+    assert clock_setup(*args, foreign, as_of=starts[-1]) is None
+    malformed = (replace(valid[0], con_id=alias), *valid[1:])
+    assert clock_setup(*args, malformed, as_of=starts[-1]) is None
