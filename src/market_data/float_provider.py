@@ -3,12 +3,14 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Optional
 
@@ -245,20 +247,23 @@ class FloatProvider:
             if not table:
                 return None, "TABLE_NOT_FOUND"
 
-            cells = table.find_all("td")
-
-            for i, cell in enumerate(cells):
-
-                if cell.text.strip() == "Float":
-
-                    float_text = cells[i + 1].text.strip().replace(",", "")
-
-                    parsed = self._parse_shares_value(float_text)
-
-                    if parsed:
-                        return parsed, "OK"
-
+            # Match the two labels accepted by the IBKR scanner. Never
+            # borrow a value from the next row or from a nested table.
+            found = None
+            for cell in table.find_all("td"):
+                if cell.find_parent("table") is not table:
+                    continue
+                label = " ".join(cell.get_text(" ", strip=True).split())
+                if label not in {"Float", "Shs Float"}:
+                    continue
+                sibling = cell.find_next_sibling()
+                if found is not None or not sibling or sibling.name != "td" or sibling.find("table"):
                     return None, "PARSE_ERROR"
+                found = self._parse_shares_value(sibling.get_text(" ", strip=True))
+                if found is None:
+                    return None, "PARSE_ERROR"
+            if found is not None:
+                return found, "OK"
 
         except Exception:
 
@@ -438,21 +443,15 @@ class FloatProvider:
     @staticmethod
     def _parse_shares_value(value: object) -> Optional[int]:
 
-        if value is None:
+        text = str(value).strip().upper()
+        if len(text) > 28:
             return None
-
-        text = str(value).strip().upper().replace(",", "")
-
-        if text.endswith("B"):
-            return int(float(text[:-1]) * 1_000_000_000)
-
-        if text.endswith("M"):
-            return int(float(text[:-1]) * 1_000_000)
-
-        if text.endswith("K"):
-            return int(float(text[:-1]) * 1_000)
-
-        try:
-            return int(float(text))
-        except Exception:
+        match = re.fullmatch(r"([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)([.][0-9]+)?([KMB]?)", text)
+        if not match:
             return None
+        whole, fraction, suffix = match.groups()
+        amount = Decimal(whole.replace(",", "") + (fraction or ""))
+        shares = amount * {"": 1, "K": 1000, "M": 1000000, "B": 1000000000}[suffix]
+        if shares <= 0 or shares > 2**63 - 1 or shares != shares.to_integral_value():
+            return None
+        return int(shares)

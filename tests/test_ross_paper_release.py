@@ -1488,6 +1488,9 @@ def test_inventory_capture_reports_failed_staging_cleanup(tmp_path, monkeypatch,
     ("request", "quantity", True), ("request", "stop_loss_price", 9.5),
     ("request", "relationship_context", {"action": "ADD"}),
     ("contract", "conId", 456), ("contract", "symbol", "OTHER"),
+    ("contract", "currency", "EUR"), ("contract", "exchange", "OTHER"),
+    ("order", "parentId", 12), ("order", "outsideRth", True), ("order", "tif", "GTC"),
+    ("order", "transmit", False), ("order", "whatIf", True),
 ])
 def test_prepared_paper_entry_rechecks_terms_at_dispatch(
         engine, clean_account_observer, target, field, value):

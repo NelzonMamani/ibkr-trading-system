@@ -4292,7 +4292,10 @@ class IbkrClient(EWrapper, EClient):
 
     def _has_volume_witness(self, evidence):
         witness = getattr(self, "_volume_unit_witnesses", {}).get(evidence["con_id"])
-        if not witness or getattr(self, "_volume_calibration_invalidated", False):
+        # A pinned calibration supersedes component-only witnesses for this
+        # connection, even if its environment settings are later removed.
+        if (not witness or getattr(self, "_volume_calibration_invalidated", False)
+                or getattr(self, "_volume_calibration_binding", None) is not None):
             return False
         binding, request_id = witness
         return (binding == self._volume_witness_scope(evidence, datetime.now(timezone.utc))

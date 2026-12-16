@@ -26,6 +26,8 @@ def test_real_prior_levels_and_completed_only():
     assert max(chart.levels.resistance_levels) == 2.8
     result = replay(ROW, {}, chart, as_of=NOW, round_trip_cost=.01)
     assert result["chart"]["resistance"] == 2.8
+    assert result["chart"]["round_trip_cost"] == .01
+    assert result["chart"]["ask"] == ROW["ask"]
     assert result["chart"]["room_after_costs"]
 
 

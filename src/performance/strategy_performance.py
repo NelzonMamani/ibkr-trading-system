@@ -70,7 +70,8 @@ class StrategyPerformanceTracker:
             fee = float(commission)
             if net is None:
                 gross_value = round(float(gross), 2)
-                net_value = gross_value - fee
+                # Match TradeExitEngine and TradeOutcomeFactory before classifying.
+                net_value = round(gross_value - fee, 2)
             else:
                 net_value = round(float(net), 2)
                 gross_value = float(gross) if gross is not None else net_value + fee

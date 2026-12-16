@@ -473,12 +473,14 @@ class TradeManagementEngine:
                     continue
                 observed[identity] = int(remaining)
             broker = positions.get(plan.symbol)
-            quantity = float(read(broker, "quantity", 0)) if broker is not None else 0
+            # Coercion can turn a bool or a fractional Decimal into an exact match.
+            quantity = read(broker, "quantity") if broker is not None else 0
             con_id = read(broker, "con_id") if broker is not None else None
             same_security = broker is None or (type(con_id) is int and con_id > 0 and plan.security_id == f"conId:{con_id}")
             position = self._positions.get(plan.symbol)
             local_qty = position.quantity if position and position.relationship_id == plan.relationship_id else 0
-            if complete and not unknown and same_security and quantity == local_qty:
+            if (complete is True and not unknown and same_security
+                    and _valid_share_count(quantity, local_qty) and quantity == local_qty):
                 for order_id, order in plan.orders.items():
                     uncertain_at = order.get("submission_uncertain_at")
                     if uncertain_at and not order["terminal"] and order_id not in observed and orders_as_of is not None:
@@ -496,7 +498,11 @@ class TradeManagementEngine:
         local_qty = position.quantity if position and position.relationship_id == relationship_id else 0
         expected_pending = {key: max(0, order["requested"] - order["filled"])
                             for key, order in plan.orders.items() if not order["terminal"] and order.get("close_role") != "PROTECTION"}
-        plan.reconciled = bool(complete and not plan.pending_stop_resize and not plan.pending_stop_cancel
+        plan.reconciled = bool(complete is True and not plan.pending_stop_resize and not plan.pending_stop_cancel
+                               and _valid_share_count(confirmed_quantity, local_qty)
+                               and isinstance(pending_orders, dict)
+                               and all(key in expected_pending and _valid_share_count(value, expected_pending[key])
+                                       for key, value in pending_orders.items())
                                and confirmed_quantity == local_qty and expected_pending == pending_orders)
         plan.freeze()
         self._save_relationship_state()

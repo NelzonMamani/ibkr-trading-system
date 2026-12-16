@@ -225,3 +225,20 @@ def test_discovery_misses_cool_down_per_symbol_without_caching_a_float(tmp_path,
     now[0] += 1
     assert worker.enqueue("FIX")
     assert worker.shutdown()
+
+
+@pytest.mark.parametrize("cells,expected", [
+    ("<td>Shs Float</td><td>1,234.5K</td>", (1234500, "OK")),
+    ("<td>Shs&nbsp;Float</td><td><b>1.001M</b></td>", (1001000, "OK")),
+    ("<td>Short Float</td><td>5M</td>", (None, "FIELD_NOT_FOUND")),
+    ("<td>Shs Outstand</td><td>5M</td>", (None, "FIELD_NOT_FOUND")),
+    ("<td>Float</td></tr><tr><td>100</td>", (None, "PARSE_ERROR")),
+    ("<td>Float</td><td>1,2M</td>", (None, "PARSE_ERROR")),
+    ("<td>Shs Float</td><td>-1M</td>", (None, "PARSE_ERROR")),
+    ("<td>Float</td><td>2M</td><td>Shs Float</td><td>3M</td>", (None, "PARSE_ERROR")),
+])
+def test_finviz_discovery_accepts_only_unambiguous_float_cells(monkeypatch, cells, expected):
+    import requests
+    page = f'<table class="snapshot-table2"><tr>{cells}</tr></table>'.encode()
+    monkeypatch.setattr(requests, "get", lambda *a, **k: SimpleNamespace(status_code=200, content=page))
+    assert FloatProvider.__new__(FloatProvider).provider_finviz("FIX") == expected

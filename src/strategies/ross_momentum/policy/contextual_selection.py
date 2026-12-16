@@ -31,6 +31,15 @@ def number(value):
         return None
 
 
+def _timestamp(value):
+    from datetime import datetime
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+    except (ValueError, OverflowError):
+        return None
+    return stamp if isinstance(stamp, datetime) and stamp.tzinfo is not None else None
+
+
 def assess(row, news):
     """Evaluate every pillar independently, retaining the observed value on a quality veto."""
     from datetime import datetime, timedelta
@@ -38,14 +47,7 @@ def assess(row, news):
         native_stock_volume_rejection, ross_selected_adv20_rejection, verified_volume_shares,
     )
 
-    def timestamp(value):
-        try:
-            stamp = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
-        except (ValueError, OverflowError):
-            return None
-        return stamp if isinstance(stamp, datetime) and stamp.tzinfo is not None else None
-
-    received = timestamp(row.get("quote_received_at_utc"))
+    received = _timestamp(row.get("quote_received_at_utc"))
     pillars = {}
     flags = set(row.get("data_quality_flags") or ())
 
@@ -153,7 +155,7 @@ def assess(row, news):
 
     if shares is not None and ("float_source" in row or "float_asof" in row):
         source = row.get("float_source")
-        asof = timestamp(row.get("float_asof"))
+        asof = _timestamp(row.get("float_asof"))
         if not isinstance(source, str) or source.strip().upper() in ("", "UNKNOWN", "NONE", "N/A"):
             pillars["float"].update(status="UNKNOWN", reason="FLOAT_SOURCE_MISSING")
         elif not asof or not received:
@@ -490,6 +492,7 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
                         for bar in inputs.timeframe_candles["1m"][-elapsed:])):
             row = dict(row, vwap=indicators.vwap)
             vwap_source = source
+    quote_time = utc(_timestamp(row.get("quote_received_at_utc")))
     result = compare(row, news, dict(
         vwap=number(row.get("vwap")), vwap_source=vwap_source,
         prior_event=event, continuation=continuation, higher_lows=a.low < b.low < last.low,
@@ -498,6 +501,8 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
         trend=bool(fast and slow and price > fast > slow > 0 and trend_5m != "DOWN"),
         trend_5m=trend_5m, support=support, room_after_costs=room,
         costs_available=cost is not None and cost >= 0, observed_at_utc=as_of.isoformat(),
+        round_trip_cost=cost, ask=number(row.get("ask")),
+        quote_received_at_utc=quote_time.isoformat() if quote_time else None,
         resistance=resistance, ema9=fast, ema20=slow, ema50=number(indicators.ema50),
         ema200=number(indicators.ema200), macd_histogram=number(indicators.macd_histogram)))
 

@@ -10,7 +10,7 @@ from src.strategies.ross_momentum.policy.contextual_selection import replay_watc
 
 
 def sample():
-    row = dict(ROW, pct_change=15, scanner_rvol=15, volume=1500000,
+    row = dict(ROW, quote_received_at_utc=NOW, pct_change=15, scanner_rvol=15, volume=1500000,
                expected_phase_volume=100000, float_shares=1500000, universe_rank=1)
     bars = list(BARS)
     for i in range(-6, -1):
@@ -127,7 +127,7 @@ def test_summary_distinguishes_modeled_candidates_and_refuses_false_authority():
     assert report()["errors"] == 1
 
 
-def _execution_review(change=None, *, provenance="READ_ONLY_WATCH_COMPLETED", con_id=789):
+def _execution_review(change=None, *, provenance="READ_ONLY_WATCH_COMPLETED", con_id=789, entry_patch=None):
     from datetime import timedelta
     from src.scanner.ross_watch_history import WatchTenSeconds
 
@@ -139,7 +139,11 @@ def _execution_review(change=None, *, provenance="READ_ONLY_WATCH_COMPLETED", co
         change(bars)
     chart = replace(chart, timeframe_candles={**chart.timeframe_candles, "10s": tuple(bars)},
                     timeframe_provenance={**chart.timeframe_provenance, "10s": provenance})
+    if entry_patch is not None:
+        result["chart"].update(entry_patch)
     report = review_watch_patterns(dict(result, con_id=con_id), chart)
+    if entry_patch is not None:
+        return {item["setup_id"]: item["entry_review"] for item in report["trigger_candidates"]}
     assert report["execution_allowed"] is False
     return {item["setup_id"]: item["trigger_review"] for item in report["trigger_candidates"]}
 
@@ -180,3 +184,29 @@ def test_range_runtime_output_unchanged_unless_observational(capsys):
     assert "[TRIGGER][RANGE_BREAK]" in capsys.readouterr().out
     _emit("RANGE_BREAK", dict(payload, execution_stream={"observation_only": True}))
     assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("patch,reason", [
+    ({}, "COST_ADJUSTED_ROOM"),
+    ({"ask": 2.55}, "INSUFFICIENT_ROOM"),
+    ({"resistance": 2.52}, "INSUFFICIENT_ROOM"),
+    ({"ask": 2.18}, "INVALID_ENTRY_GEOMETRY"),
+    ({"ask": 2.81}, "INVALID_ENTRY_GEOMETRY"),
+    ({"round_trip_cost": .10}, "INSUFFICIENT_ROOM"),
+    ({"round_trip_cost": None}, "MISSING_PRICE_OR_COST"),
+    ({"ask": True}, "MISSING_PRICE_OR_COST"),
+    ({"quote_received_at_utc": None}, "MISSING_PRICE_OR_COST"),
+    ({"quote_received_at_utc": NOW.replace(second=9).isoformat()}, "MISSING_PRICE_OR_COST"),
+    ({"quote_received_at_utc": NOW.replace(second=13).isoformat()}, "MISSING_PRICE_OR_COST"),
+])
+def test_shadow_entry_rechecks_room_at_breakout(patch, reason):
+    entries = _execution_review(entry_patch=patch)
+    status = "SHADOW_ELIGIBLE" if reason == "COST_ADJUSTED_ROOM" else "BLOCKED"
+    assert entries and all(item == dict(status=status, reason=reason, execution_allowed=False)
+                           for item in entries.values())
+
+
+def test_shadow_entry_requires_confirmed_trigger():
+    rows = sample()[0]["pattern_review"]["trigger_candidates"]
+    assert rows and all(c["entry_review"] == dict(status="BLOCKED", reason="TRIGGER_UNCONFIRMED",
+                                                  execution_allowed=False) for c in rows)

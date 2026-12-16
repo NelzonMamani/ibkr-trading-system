@@ -107,3 +107,18 @@ Each selected contract needs its own matching evidence.
 
 Run `python -m scripts.certification.ross_shadow_summary --include-symbols PATH_TO_ZIP`
 for local symbol diagnostics. Omit the flag for aggregate output.
+
+## Entry review after trigger confirmation
+
+Each trigger candidate now carries an entry_review. A confirmed ten-second
+trigger needs a quote received between the last bar's close and the
+observation time. The review uses the higher of the ask and the closing
+price, requires the ask to hold the breakout level, and checks that the
+distance to resistance after round-trip costs covers at least twice the
+distance to the setup stop including costs. SHADOW_ELIGIBLE retains
+execution_allowed=false. It cannot change Focus, issue an order or satisfy
+PAPER release. OFFLINE_MODEL results remain separate from supplied costs.
+
+With --include-symbols, inspect entry_reasons_by_cost_basis alongside
+actual_focus_drops and missing_pillars. NOT_RECORDED means an older
+candidate lacks an entry review. It does not imply a failed trade.

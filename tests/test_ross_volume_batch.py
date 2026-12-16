@@ -154,3 +154,38 @@ def test_batch_size_limit_matches_read_only_loader(tmp_path):
     paths = list(directory.iterdir())
     with pytest.raises(RuntimeError, match="BATCH_TOO_LARGE"):
         load_volume_calibration_batch(paths + [tmp_path / "missing"], now=NOW)
+
+
+def test_removing_batch_settings_cannot_restore_an_earlier_component_witness(tmp_path, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+    from src.config import runtime_config
+    from src.adapters.brokers.ibkr import ibkr_client
+    from src.ibkr.volume_calibration import batch_digest
+
+    monkeypatch.setattr(ibkr_client, "datetime", SimpleNamespace(now=lambda tz: NOW))
+    monkeypatch.setattr(runtime_config, "get_run_mode", lambda: runtime_config.RunMode.READ_ONLY)
+    client = object.__new__(ibkr_client.IbkrClient)
+    client._stop_event = Event()
+    client.readonly_enabled = True
+    client.isConnected = lambda: True
+    client.client_id = 5
+    client._position_connection_epoch = 1
+    client.serverVersion = lambda: 221
+    client._quote_trace = SimpleNamespace(sdk_distribution=OFFICIAL_SDK_VERSION)
+    client._request_id_conflicted = lambda rid: False
+    sample = dict(con_id=102, symbol="ABC", primary_exchange="NASDAQ", request_id=9,
+                  client_id=5, connection_epoch=1, server_version=221,
+                  sdk_distribution=OFFICIAL_SDK_VERSION)
+    client._volume_unit_witnesses = {102: (client._volume_witness_scope(sample, NOW), 8)}
+    assert client._has_volume_witness(sample)
+
+    root = tmp_path / "batch"
+    receipts = prepare_volume_calibration_batch([pair(tmp_path, 101)], root, now=NOW)
+    monkeypatch.setenv("ROSS_READ_ONLY_VOLUME_DIRECTORY", str(root))
+    monkeypatch.setenv("ROSS_READ_ONLY_VOLUME_SHA256", batch_digest(receipts))
+    assert client._contract_volume_calibration(101) == receipts[101]
+    monkeypatch.delenv("ROSS_READ_ONLY_VOLUME_DIRECTORY")
+    monkeypatch.delenv("ROSS_READ_ONLY_VOLUME_SHA256")
+    assert client._contract_volume_calibration(102) is None
+    assert not client._has_volume_witness(sample)

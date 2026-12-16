@@ -186,6 +186,8 @@ def test_paper_fixture_entry_stop_restart_fill_and_duplicate_reconciliation():
     for remaining in (True, 1.5, "invalid", float("nan")):
         assert not snapshot({}, [{**pending, "metadata": {"remaining": remaining}}])
     assert not snapshot({}, [pending, pending])
+    assert not manager.reconcile_relationship("r", confirmed_quantity=0, pending_orders={"entry": True}, complete=True)
+    assert not manager.reconcile_relationship("r", confirmed_quantity=0, pending_orders={"entry": 1}, complete="false")
     assert snapshot({}, [pending])
     report("entry", "ENTRY", 10.)
     assert manager.snapshot_positions()["FIXTURE"].stop_loss_price == 9.
@@ -197,6 +199,10 @@ def test_paper_fixture_entry_stop_restart_fill_and_duplicate_reconciliation():
     plan.orders[child] = protection
     position = {"FIXTURE": {"quantity": 1, "con_id": 123}}
     orders = [{"symbol": "FIXTURE", "order_type": "STP", "order_id": "72"}]
+    for malformed in (True, "1", Decimal("1.000000000000000001"), None, Decimal("sNaN")):
+        assert not snapshot({"FIXTURE": {"quantity": malformed, "con_id": 123}}, orders)
+        assert not manager.reconcile_relationship("r", confirmed_quantity=malformed,
+                                                  pending_orders={}, complete=True)
     assert snapshot(position, orders)
     manager = restart()
     stop = SimpleNamespace(quantity=1, trigger_price=9., broker_order_id="72")

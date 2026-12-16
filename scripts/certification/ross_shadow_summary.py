@@ -109,6 +109,17 @@ def _validate_pattern_review(data):
                     or trigger.get("timeframe") != "10s"
                     or trigger.get("status") not in ("MISSING_EVIDENCE", "CONFIRMED", "NOT_CONFIRMED", "BLOCKED")):
                 raise ValueError("invalid observational trigger review")
+        if "entry_review" in candidate:
+            entry = candidate["entry_review"]
+            confirmed = candidate.get("trigger_review", {}).get("status") == "CONFIRMED"
+            if (not isinstance(entry, dict) or "trigger_review" not in candidate
+                    or entry.get("execution_allowed") is not False
+                    or entry.get("status") not in ("SHADOW_ELIGIBLE", "BLOCKED")
+                    or entry.get("reason") not in ("TRIGGER_UNCONFIRMED", "MISSING_PRICE_OR_COST",
+                        "INVALID_ENTRY_GEOMETRY", "INSUFFICIENT_ROOM", "COST_ADJUSTED_ROOM")
+                    or (entry["status"] == "SHADOW_ELIGIBLE") != (entry["reason"] == "COST_ADJUSTED_ROOM")
+                    or confirmed == (entry["reason"] == "TRIGGER_UNCONFIRMED")):
+                raise ValueError("invalid observational entry review")
         seen.add(candidate["setup_id"])
 
 
@@ -224,6 +235,8 @@ def _watch_evidence(output, symbol, data, unit_reason):
     if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", symbol):
         return
     record = output.setdefault(symbol, dict(
+        shadow_decisions=Counter(), failed_pillars=Counter(), unmet_chart_checks=Counter(),
+        entry_reasons_by_cost_basis={"SUPPLIED": Counter(), "OFFLINE_MODEL": Counter()},
         watch_rows=0, actual_focus_drops=Counter(), missing_pillars=Counter(),
         unverified_volume_units=Counter(), chart_replay=Counter(), evidence_needed=Counter(),
         pattern_review=Counter(), trigger_reviews_by_cost_basis={"SUPPLIED": Counter(), "OFFLINE_MODEL": Counter()},
@@ -237,6 +250,12 @@ def _watch_evidence(output, symbol, data, unit_reason):
         drop = "OTHER_OR_UNRECORDED"
     record["actual_focus_drops"][drop] += 1
     record["missing_pillars"].update(data["missing"])
+    record["shadow_decisions"][data["decision"]] += 1
+    record["failed_pillars"].update(data["failed"])
+    if data.get("replay_status") == "EVALUATED":
+        record["unmet_chart_checks"].update(
+            key for key in ("trend", "higher_lows", "breakout", "volume_expansion", "room_after_costs")
+            if data["chart"][key] is False)
     gaps = record["evidence_needed"]
     rvol = data["pillars"]["rvol"]
     if rvol.get("volume_issue", rvol.get("reason")) == "UNVERIFIED_UNITS":
@@ -244,6 +263,8 @@ def _watch_evidence(output, symbol, data, unit_reason):
         gaps["VERIFY_SAME_CONTRACT_VOLUME_UNITS"] += 1
     elif "rvol" in data["missing"]:
         gaps["CHECK_RVOL_SOURCE_AND_BASELINE"] += 1
+    if rvol.get("baseline_review") is True or rvol.get("reason") == "BASELINE_REVIEW":
+        gaps["REVIEW_SMALL_RVOL_BASELINE"] += 1
     if "float" in data["missing"]:
         gaps["CHECK_FLOAT_SOURCE_AND_TIME"] += 1
     if "catalyst" in data["missing"]:
@@ -257,6 +278,8 @@ def _watch_evidence(output, symbol, data, unit_reason):
     if review.get("status") == "EVALUATED":
         counts = record["trigger_reviews_by_cost_basis"][review["cost_basis"]]
         for item in review["trigger_candidates"]:
+            entries = record["entry_reasons_by_cost_basis"][review["cost_basis"]]
+            entries[item.get("entry_review", {}).get("reason", "NOT_RECORDED")] += 1
             counts[item.get("trigger_review", {}).get("status", "NOT_RECORDED")] += 1
         if any(item.get("trigger_review", {}).get("status") == "MISSING_EVIDENCE"
                for item in review["trigger_candidates"]):

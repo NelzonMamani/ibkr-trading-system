@@ -270,6 +270,7 @@ def test_per_symbol_trigger_reviews_separate_costs_and_count_missing_once_per_ro
 
     model = _modeled()
     for candidate in model["pattern_review"]["trigger_candidates"]:
+        candidate.pop("entry_review", None)
         candidate["trigger_review"] = dict(timeframe="10s", execution_allowed=False, status="MISSING_EVIDENCE")
     supplied = deepcopy(model)
     supplied["pattern_review"]["cost_basis"] = "SUPPLIED"
@@ -315,3 +316,36 @@ def test_local_cli_opt_in_outputs_only_json_without_configuration(tmp_path):
     assert "watch_only_evidence_by_symbol" not in json.loads(public)
     local = subprocess.check_output([*command, "--include-symbols"], text=True)
     assert json.loads(local)["watch_only_evidence_by_symbol"]["TEST"]["watch_rows"] == 1
+
+
+def test_watch_rows_keep_failed_gain_and_small_baseline_apart_from_missing_data():
+    data = json.loads(trace(symbol="TEST")[len(PREFIX):])
+    data["pillars"]["rvol"]["baseline_review"] = True
+    row = PREFIX + json.dumps(data)
+    local = summarize([row], include_symbols=True)["watch_only_evidence_by_symbol"]["TEST"]
+    assert local["failed_pillars"] == {"gain": 1}
+    assert local["shadow_decisions"] == {data["decision"]: 1}
+    assert local["evidence_needed"]["REVIEW_SMALL_RVOL_BASELINE"] == 1
+    assert not local["unmet_chart_checks"]
+    assert "TEST" not in json.dumps(summarize([row]))
+
+
+def test_shadow_entry_report_is_local_cost_specific_and_never_grants_authority():
+    from test_ross_watch_patterns import _modeled
+
+    model = _modeled()
+    candidate = model["pattern_review"]["trigger_candidates"][0]
+    candidate["trigger_review"] = dict(timeframe="10s", execution_allowed=False, status="CONFIRMED")
+    entry = candidate["entry_review"] = dict(status="SHADOW_ELIGIBLE", execution_allowed=False,
+                                            reason="COST_ADJUSTED_ROOM")
+    row = PREFIX + json.dumps(model)
+    result = summarize([row], include_symbols=True)
+    counts = result["watch_only_evidence_by_symbol"][model["symbol"]]["entry_reasons_by_cost_basis"]
+    assert counts["OFFLINE_MODEL"]["COST_ADJUSTED_ROOM"] == 1
+    assert not counts["SUPPLIED"]
+    assert "COST_ADJUSTED_ROOM" not in json.dumps(summarize([row]))
+    entry["execution_allowed"] = True
+    assert summarize([PREFIX + json.dumps(model)])["errors"] == 1
+    entry["execution_allowed"] = False
+    candidate["trigger_review"]["status"] = "NOT_CONFIRMED"
+    assert summarize([PREFIX + json.dumps(model)])["errors"] == 1

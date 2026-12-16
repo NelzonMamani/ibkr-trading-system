@@ -57,8 +57,10 @@ def review_watch_patterns(result, inputs):
         if not valid:
             report["rejected"][key] = reason
             continue
+        trigger = _review_trigger(pattern, chart, result.get("con_id"))
         report["trigger_candidates"].append(dict(
-            trigger_review=_review_trigger(pattern, chart, result.get("con_id")),
+            trigger_review=trigger,
+            entry_review=_review_entry(pattern, chart, result["chart"], trigger),
             setup_id=key, trigger_type=pattern.trigger_type, trigger_level=pattern.trigger_level,
             stop_level=pattern.stop_level, invalidation_level=pattern.invalidation_level,
         ))
@@ -124,3 +126,34 @@ def _review_trigger(pattern, chart, con_id):
                   "execution_stream_insufficient", "execution_volume_confirmation_missing"}:
         return outcome("MISSING_EVIDENCE", reason)
     return outcome("NOT_CONFIRMED" if receipt["trigger_state"] == "ARMED" else "BLOCKED", reason)
+
+
+def _review_entry(pattern, chart, evidence, trigger):
+    """Repeat the two-to-one watch test at the later breakout price and setup stop."""
+    def blocked(reason):
+        return dict(status="BLOCKED", reason=reason, execution_allowed=False)
+
+    if trigger["status"] != "CONFIRMED":
+        return blocked("TRIGGER_UNCONFIRMED")
+    try:
+        received = datetime.fromisoformat(evidence.get("quote_received_at_utc"))
+        completed = chart.timeframe_candles["10s"][-1].timestamp + timedelta(seconds=10)
+        if not completed <= received <= chart.observed_at_utc:
+            return blocked("MISSING_PRICE_OR_COST")
+    except (ValueError, TypeError, OverflowError):
+        return blocked("MISSING_PRICE_OR_COST")
+    ask = evidence.get("ask")
+    cost = evidence.get("round_trip_cost")
+    resistance = evidence.get("resistance")
+    close = chart.timeframe_candles["10s"][-1].close
+    stop = pattern.stop_level
+    if (any(type(v) not in (int, float) or not 0 < v < 1e9
+            for v in (ask, close, stop, pattern.trigger_level, resistance))
+            or type(cost) not in (float, int) or not 0 <= cost < 1e9):
+        return blocked("MISSING_PRICE_OR_COST")
+    entry = max(ask, close)
+    if not stop < pattern.trigger_level <= entry < resistance or ask < pattern.trigger_level:
+        return blocked("INVALID_ENTRY_GEOMETRY")
+    if resistance - entry - cost < 2 * (entry - stop + cost):
+        return blocked("INSUFFICIENT_ROOM")
+    return dict(status="SHADOW_ELIGIBLE", reason="COST_ADJUSTED_ROOM", execution_allowed=False)

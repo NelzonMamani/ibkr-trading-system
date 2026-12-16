@@ -370,7 +370,11 @@ class PaperRelease:
                 or not protected or request.take_profit_price is not None):
             raise RuntimeError("PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE")
         terms = (stop, limit, getattr(contract, "conId", None), getattr(contract, "symbol", None),
-                 getattr(order, "orderType", None), getattr(order, "lmtPrice", None))
+                 getattr(contract, "currency", None), getattr(contract, "exchange", None),
+                 getattr(order, "orderType", None), getattr(order, "lmtPrice", None),
+                 getattr(order, "parentId", None), getattr(order, "outsideRth", None),
+                 getattr(order, "tif", None), getattr(order, "transmit", None),
+                 getattr(order, "whatIf", None))
         return tuple((type(value), value) for value in terms)
 
     def authorize(self, request, client, contract, order, now, engine):
