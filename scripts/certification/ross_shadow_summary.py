@@ -1,11 +1,15 @@
 """Offline counts from an operator ZIP. Reads only terminal/stdout.log."""
 import argparse
+from contextlib import nullcontext, redirect_stdout
 from collections import Counter
 import json
 import re
 from zipfile import ZipFile
 
-from src.strategies.ross_momentum.policy.contextual_selection import compare, PillarStatus, EVENT_REASONS
+# Keep CLI output machine-readable and exclude the runtime configuration dump.
+# Library importers own their stdout and may already have active worker threads.
+with redirect_stdout(None) if __name__ == "__main__" else nullcontext():
+    from src.strategies.ross_momentum.policy.contextual_selection import compare, PillarStatus, EVENT_REASONS
 
 
 PILLARS = ("price", "gain", "rvol", "float", "catalyst")
@@ -99,6 +103,12 @@ def _validate_pattern_review(data):
                 or any(type(candidate.get(k)) not in (int, float) or not 0 < candidate[k] < 1e9
                        for k in ("trigger_level", "stop_level", "invalidation_level"))):
             raise ValueError("invalid trigger candidate")
+        if "trigger_review" in candidate:
+            trigger = candidate["trigger_review"]
+            if (not isinstance(trigger, dict) or trigger.get("execution_allowed") is not False
+                    or trigger.get("timeframe") != "10s"
+                    or trigger.get("status") not in ("MISSING_EVIDENCE", "CONFIRMED", "NOT_CONFIRMED", "BLOCKED")):
+                raise ValueError("invalid observational trigger review")
         seen.add(candidate["setup_id"])
 
 
@@ -209,8 +219,53 @@ class _Scans:
             self.markers[f"{stage}_markers_{reason}"] += 1
 
 
-def summarize(lines):
+def _watch_evidence(output, symbol, data, unit_reason):
+    """Count watch observations only. A replay trigger is never an operational intent."""
+    if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", symbol):
+        return
+    record = output.setdefault(symbol, dict(
+        watch_rows=0, actual_focus_drops=Counter(), missing_pillars=Counter(),
+        unverified_volume_units=Counter(), chart_replay=Counter(), evidence_needed=Counter(),
+        pattern_review=Counter(), trigger_reviews_by_cost_basis={"SUPPLIED": Counter(), "OFFLINE_MODEL": Counter()},
+    ))
+    record["watch_rows"] += 1
+    drop = data.get("actual_drop")
+    if drop not in ("DROP_NO_CATALYST", "DROP_CATALYST_UNAVAILABLE", "DROP_CATALYST_UNKNOWN",
+                    "DROP_PCT_CHANGE_FOCUS", "DROP_MISSING_RVOL", "DROP_RVOL_FOCUS",
+                    "DROP_FLOAT_UNKNOWN", "DROP_FLOAT_MAX", "DROP_SPREAD",
+                    "DROP_MISSING_SPREAD", "DROP_STALE_MARKET_DATA"):
+        drop = "OTHER_OR_UNRECORDED"
+    record["actual_focus_drops"][drop] += 1
+    record["missing_pillars"].update(data["missing"])
+    gaps = record["evidence_needed"]
+    rvol = data["pillars"]["rvol"]
+    if rvol.get("volume_issue", rvol.get("reason")) == "UNVERIFIED_UNITS":
+        record["unverified_volume_units"][unit_reason or "NOT_RECORDED"] += 1
+        gaps["VERIFY_SAME_CONTRACT_VOLUME_UNITS"] += 1
+    elif "rvol" in data["missing"]:
+        gaps["CHECK_RVOL_SOURCE_AND_BASELINE"] += 1
+    if "float" in data["missing"]:
+        gaps["CHECK_FLOAT_SOURCE_AND_TIME"] += 1
+    if "catalyst" in data["missing"]:
+        gaps["CHECK_ISSUER_COVERAGE"] += 1
+    status = data.get("replay_status", "NOT_RECORDED")
+    record["chart_replay"][status] += 1
+    if status != "EVALUATED":
+        gaps["CHECK_COMPLETED_1M_INPUTS"] += 1
+    review = data.get("pattern_review", {})
+    record["pattern_review"][review.get("status", "NOT_RECORDED")] += 1
+    if review.get("status") == "EVALUATED":
+        counts = record["trigger_reviews_by_cost_basis"][review["cost_basis"]]
+        for item in review["trigger_candidates"]:
+            counts[item.get("trigger_review", {}).get("status", "NOT_RECORDED")] += 1
+        if any(item.get("trigger_review", {}).get("status") == "MISSING_EVIDENCE"
+               for item in review["trigger_candidates"]):
+            gaps["CHECK_10S_TRIGGER_EVIDENCE"] += 1
+
+
+def summarize(lines, *, include_symbols=False):
     scans = _Scans()
+    by_symbol = {}
     live, legacy, issues, failures = Counter(), Counter(), Counter(), Counter()
     stages = {k: Counter() for k in ("OUTSIDE", "WATCH_ONLY", "FOCUS", "UNRECORDED")}
     evidence = {k: Counter() for k in PILLARS}
@@ -265,6 +320,10 @@ def summarize(lines):
                 reason = result["pillars"]["rvol"].get("unit_unverified_reason")
                 if isinstance(reason, str) and re.fullmatch(r"ROSS_VOLUME_[A-Z0-9_]{1,68}", reason):
                     unit_reasons[reason] += 1
+                else:
+                    reason = None
+                if include_symbols:
+                    _watch_evidence(by_symbol, symbol, result, reason)
             # Older stale rows lost their underlying volume reason. Don't infer it.
             rvol = result["pillars"]["rvol"]
             reason = rvol.get("volume_issue", rvol.get("reason"))
@@ -291,7 +350,7 @@ def summarize(lines):
             row = dict(last_price=fields.get("price"), pct_change=fields.get("pct_change"),
                        float_shares=fields.get("float"), catalyst_status=fields.get("catalyst_status"))
             legacy[compare(row, fields)["decision"]] += 1
-    return dict(source="SHADOW_V1" if shadow_seen else "LEGACY_FOCUS_ONLY" if legacy else "NO_ROWS",
+    summary = dict(source="SHADOW_V1" if shadow_seen else "LEGACY_FOCUS_ONLY" if legacy else "NO_ROWS",
                 decisions=dict(live if shadow_seen else legacy), missing=dict(issues), errors=errors,
                 failed=dict(failures), distinct_symbols=len(symbols), distinct_cycles=len(cycles),
                 distinct_cycle_symbols=len(seen), duplicate_cycle_rows=duplicates,
@@ -306,11 +365,18 @@ def summarize(lines):
                 source_attempts={group: {code: count for (g, code), count in attempts.items() if g == group}
                                  for group in sorted({g for g, _ in attempts})},
                 legacy_focus_rows=sum(legacy.values()))
+    if include_symbols:
+        summary["watch_only_evidence_by_symbol"] = by_symbol
+    return summary
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive")
-    with ZipFile(parser.parse_args().archive) as archive:
+    parser.add_argument("--include-symbols", action="store_true",
+                        help="Include local per-ticker watch diagnostics. Default output omits symbols.")
+    args = parser.parse_args()
+    with ZipFile(args.archive) as archive:
         with archive.open("terminal/stdout.log") as stream:
-            print(json.dumps(summarize(line.decode("utf-8", "replace") for line in stream)))
+            print(json.dumps(summarize((line.decode("utf-8", "replace") for line in stream),
+                                       include_symbols=args.include_symbols)))

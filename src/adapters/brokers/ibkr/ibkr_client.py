@@ -4073,6 +4073,50 @@ class IbkrClient(EWrapper, EClient):
             getattr(self, "_request_type_by_req_id", {}).pop(reqId, None)
 
     # --- Market data snapshot ---
+    def _contract_volume_calibration(self, con_id):
+        """Use a separate pinned bundle exclusively in genuine READ_ONLY sessions."""
+        root = os.environ.get("ROSS_READ_ONLY_VOLUME_DIRECTORY")
+        digest = os.environ.get("ROSS_READ_ONLY_VOLUME_SHA256")
+        if not root and not digest:
+            return self._paper_volume_calibration()
+        from src.config.runtime_config import RunMode, get_run_mode
+        from src.ibkr.volume_calibration import read_only_batch
+        if (not root or not digest or type(con_id) is not int or con_id <= 0
+                or self.readonly_enabled is not True or get_run_mode() is not RunMode.READ_ONLY
+                or os.environ.get("ROSS_PAPER_RELEASE_ENABLED") == "1"
+                or os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH")
+                or os.environ.get("ROSS_TWS_VOLUME_CALIBRATION_SHA256")
+                or getattr(self, "_volume_calibration_invalidated", False)
+                or self._stop_event.is_set() or not self.isConnected()):
+            return None
+        now = datetime.now(timezone.utc)
+        scope = (self.client_id, self._position_connection_epoch, self.serverVersion(),
+                 self._quote_trace.sdk_distribution, root, digest, now.astimezone(ZoneInfo("America/New_York")).date())
+        previous = getattr(self, "_volume_calibration_binding", None)
+        if previous is None:
+            try:
+                receipts = read_only_batch(root, digest, now=now)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                self._volume_calibration_invalidated = True
+                return None
+            self._read_only_volume_receipts = receipts
+            self._volume_calibration_binding = scope
+        elif previous != scope:
+            self._volume_calibration_invalidated = True
+            return None
+        selected = self._read_only_volume_receipts.get(con_id)
+        if (selected is None or selected["server_version"] != scope[2]
+                or selected["sdk_distribution"] != scope[3]):
+            return None
+        try:
+            current = load_paper_volume_calibration(Path(root) / f"{con_id}.json", now=now)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            current = None
+        if current != selected:
+            self._volume_calibration_invalidated = True
+            return None
+        return selected
+
     def _paper_volume_calibration(self):
         path = os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH")
         if not path or getattr(self, "_volume_calibration_invalidated", False):
@@ -4120,7 +4164,7 @@ class IbkrClient(EWrapper, EClient):
                      "completed_at_utc": state.get("completed_at_utc"), "end_received": True,
                      "unit": "UNKNOWN", "calibration_id": None,
                      "average": historical_average, "sample_count": sample_count}
-            calibration = self._paper_volume_calibration()
+            calibration = self._contract_volume_calibration(identity.con_id)
             if (calibration is not None and calibration["con_id"] == identity.con_id
                     and identity.symbol == calibration["symbol"] and identity.sec_type == "STK"
                     and identity.currency == "USD" and identity.primary_exchange == calibration["primary_exchange"]):
@@ -4177,7 +4221,7 @@ class IbkrClient(EWrapper, EClient):
                 if rejection:
                     evidence["unit_unverified_reason"] = rejection
                 else:
-                    calibration = self._paper_volume_calibration()
+                    calibration = self._contract_volume_calibration(evidence["con_id"])
                     if (calibration is not None and calibration["con_id"] == evidence["con_id"]
                             and calibration["symbol"] == evidence["symbol"]
                             and calibration["primary_exchange"] == evidence["primary_exchange"]):
@@ -4185,6 +4229,8 @@ class IbkrClient(EWrapper, EClient):
                                         shares=evidence["raw_value"], calibration_id=calibration["calibration_id"])
                     elif (os.environ.get("ROSS_PAPER_RELEASE_ENABLED") != "1"
                             and not os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH")
+                            and not os.environ.get("ROSS_READ_ONLY_VOLUME_DIRECTORY")
+                            and not os.environ.get("ROSS_READ_ONLY_VOLUME_SHA256")
                             and self._has_volume_witness(evidence)):
                         evidence.update(unit=VERIFIED_SHARE_UNIT, unit_source=SHARE_UNIT_SOURCE,
                                         shares=evidence["raw_value"])
@@ -4192,6 +4238,8 @@ class IbkrClient(EWrapper, EClient):
                         evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_CONTRACT_MISMATCH"
                     elif getattr(self, "_volume_calibration_invalidated", False):
                         evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_INVALIDATED"
+                    elif os.environ.get("ROSS_READ_ONLY_VOLUME_DIRECTORY") or os.environ.get("ROSS_READ_ONLY_VOLUME_SHA256"):
+                        evidence["unit_unverified_reason"] = "ROSS_VOLUME_BATCH_UNAVAILABLE_FOR_CONTRACT"
                     elif os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH"):
                         evidence["unit_unverified_reason"] = "ROSS_VOLUME_COMPARATOR_REJECTED"
                     else:
@@ -4215,7 +4263,7 @@ class IbkrClient(EWrapper, EClient):
                     or self._request_id_conflicted(evidence["request_id"])):
                 return False
             if evidence.get("calibration_id") or os.environ.get("ROSS_PAPER_RELEASE_ENABLED") == "1":
-                calibration = self._paper_volume_calibration()
+                calibration = self._contract_volume_calibration(evidence["con_id"])
                 basis = evidence.get("adv20_volume_basis")
                 if (calibration is None or calibration["calibration_id"] != evidence.get("calibration_id")
                         or ross_adv20_volume_rejection(evidence, basis)
@@ -4223,6 +4271,8 @@ class IbkrClient(EWrapper, EClient):
                         or getattr(self, "_calibrated_history_requests", {}).get(basis.get("request_id")) != basis):
                     return False
             elif (os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH")
+                  or os.environ.get("ROSS_READ_ONLY_VOLUME_DIRECTORY")
+                  or os.environ.get("ROSS_READ_ONLY_VOLUME_SHA256")
                   or not self._has_volume_witness(evidence)):
                 return False
             retained = getattr(self, "_native_volume_evidence", {})

@@ -57,3 +57,20 @@ def test_high_momentum_override_emits_override_log(capsys) -> None:
 
     assert "[ROSS][TRIGGER_OVERRIDE] reason=HIGH_MOMENTUM_BREAK" in captured
     assert decision.decision_type == DecisionType.EMIT_INTENT
+
+
+def test_fast_trigger_rejects_nonpositive_or_malformed_levels():
+    from dataclasses import replace
+    from src.strategies.ross_momentum.strategy import _first_valid_fast_trigger
+    inputs = _inputs(price=10.4, rvol=6., pct_change=15.)
+    for invalid in (False, True, 0, -1, float("nan"), float("-inf"), 10 ** 400):
+        market = replace(inputs.market_context,
+                         key_levels={key: invalid for key in inputs.market_context.key_levels})
+        assert _first_valid_fast_trigger("FAST", replace(inputs, market_context=market)) is None
+
+
+def test_bad_gain_cannot_create_high_momentum_override():
+    from src.strategies.ross_momentum.strategy import _first_valid_fast_trigger
+    for invalid in (float("inf"), 10 ** 400):
+        setup = _first_valid_fast_trigger("FAST", _inputs(price=10.4, rvol=6., pct_change=invalid))
+        assert setup is not None and "OVERRIDE" not in setup.setup_quality_tags

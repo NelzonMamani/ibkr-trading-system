@@ -287,7 +287,7 @@ def event_reasons(news):
 
 
 def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cycle=None, drop_ledger=None,
-                  inputs_by_symbol=None, as_of=None, costs=None, priors=None):
+                  inputs_by_symbol=None, as_of=None, costs=None, priors=None, refine=None):
     if mode != "READ_ONLY" or policy != "ROSS_MOMENTUM" or strategy != "ross_momentum" or mock:
         return
     try:
@@ -297,6 +297,28 @@ def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cyc
             watch, focus, news, inputs_by_symbol if inputs_by_symbol is not None else {},
             as_of=as_of, costs=costs, priors=priors, cycle=cycle,
         )}
+        if refine is not None and not focused:
+            from dataclasses import replace
+            for symbol, review in reviews.items():
+                if not review.get("pattern_review", {}).get("trigger_candidates"):
+                    continue
+                try:
+                    row = watched[symbol]
+                    bars, status = refine(row)
+                    review["refinement_status"] = status
+                    if status == "COMPLETE_BARS" and bars:
+                        chart = inputs_by_symbol[symbol]
+                        refined = replace(chart, execution_refinement_timeframe="10s",
+                            timeframe_candles={**chart.timeframe_candles, "10s": bars},
+                            timeframe_provenance={**chart.timeframe_provenance, "10s": "READ_ONLY_WATCH_COMPLETED"})
+                        updated = _watch_result(row, news, {symbol: refined}, as_of, costs, priors, cycle)
+                        if updated.get("pattern_review", {}).get("status") == "EVALUATED":
+                            review["pattern_review"] = updated["pattern_review"]
+                        else:
+                            review["refinement_status"] = "REASSESSMENT_UNAVAILABLE"
+                except Exception as exc:
+                    review["refinement_status"] = "ERROR_" + type(exc).__name__
+                break  # Only the single owner of this cycle's one-minute request can refine.
         for original in rows:
             try:
                 symbol = original.get("symbol")
@@ -503,6 +525,8 @@ def _watch_result(row, news, inputs_by_symbol, as_of, costs, priors, cycle):
     status = "MISSING_INPUTS" if inputs is None else "INVALID_INPUTS"
     if result["chart"] is not None:
         status = "EVALUATED"
+    if type(row.get("con_id")) is int and row["con_id"] > 0:
+        result["con_id"] = row["con_id"]
     result.update(replay_status=status, watched=True, focused=False, cycle=cycle,
                   event_reasons=event_reasons(evidence))
     if status == "EVALUATED" and inputs.timeframe_provenance.get("1m") == "READ_ONLY_WATCH_COMPLETED":

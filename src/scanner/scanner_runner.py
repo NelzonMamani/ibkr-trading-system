@@ -5818,13 +5818,14 @@ def _trace_ross_watch(rows, watch, focus, news, *, run_mode, policy, strategy, m
         return
     from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
 
+    refine = None
     if inputs is None and watch and not focus and market_data_client is not None:
         # Freeze the decision minute before history acquisition. A long scan
         # can span several minutes, so its start is not the decision clock.
         as_of = _utc_now()
         inputs = {}
         try:
-            from src.scanner.ross_watch_history import acquire_watch_history
+            from src.scanner.ross_watch_history import acquire_watch_history, acquire_watch_ten_seconds
             from src.strategies.ross_momentum.patterns.watch_chart import build_watch_chart
 
             history, status = acquire_watch_history(
@@ -5840,12 +5841,18 @@ def _trace_ross_watch(rows, watch, focus, news, *, run_mode, policy, strategy, m
                     else:
                         status = "INVALID_OR_INCOMPLETE_BARS"
             print(f"[ROSS][WATCH_HISTORY] cycle={cycle} status={status} charts={len(inputs)}")
+
+            def refine(row):
+                return acquire_watch_ten_seconds(
+                    row, focus=focus, market_data_client=market_data_client, provider=provider,
+                    run_mode=run_mode, deadline_s=deadline_s, as_of=as_of,
+                )
         except Exception as exc:
             # AcquisitionCancelled inherits BaseException and still propagates.
             print(f"[ROSS][WATCH_HISTORY] cycle={cycle} status=ERROR type={type(exc).__name__}")
     emit_snapshot(rows, watch, focus, news, mode=run_mode.value, policy=policy,
                   cycle=cycle, drop_ledger=drop_ledger, inputs_by_symbol=inputs,
-                  as_of=as_of, costs=costs, priors=priors, strategy=strategy, mock=mock)
+                  as_of=as_of, costs=costs, priors=priors, strategy=strategy, mock=mock, refine=refine)
 
 
 @acquisition_cycle

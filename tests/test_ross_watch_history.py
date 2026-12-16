@@ -214,3 +214,146 @@ def test_late_session_expands_one_request_only(scope):
     assert not acquire(as_of=NOW+timedelta(hours=2))[0]
     assert len(calls) == 1
     assert calls[0][1]["durationStr"] == "10260 S"
+
+
+def test_half_day_close_veto_before_dispatch(scope, monkeypatch):
+    from src.market_data import session_pct_change
+    original = session_pct_change.get_config
+    monkeypatch.setattr(session_pct_change, "get_config",
+                        lambda key: {NOW.date()} if key == "MARKET_HALF_DAYS" else original(key))
+    acquire, calls, _, _ = scope
+    assert acquire(as_of=NOW.replace(hour=18, minute=0, second=0)) == ({}, "SESSION_CLOSED")
+    assert not calls
+
+
+@pytest.mark.parametrize("stamp", ["20261216 15:20:00", 1797434400.01, True, 1797434401])
+def test_bad_native_time_rejected_before_projection(scope, stamp):
+    acquire, _, native, _ = scope
+    original = native.reqHistoricalData
+
+    def send(*args, **kwargs):
+        from dataclasses import replace
+        result = original(*args, **kwargs)
+        result.bars[-1].date = stamp
+        return replace(result, raw_source_bars=historical_bar_facts(result.bars))
+
+    native.reqHistoricalData = send
+    assert acquire() == ({}, "INVALID_BARS")
+
+
+def _refine(native, **kw):
+    from src.scanner.ross_watch_history import acquire_watch_ten_seconds
+    client = native.test_client
+    options = dict(row=ROW, focus=[], market_data_client=client, run_mode=RunMode.READ_ONLY,
+                   provider=SimpleNamespace(source_name="IBKR", market_data_client=client),
+                   deadline_s=None, as_of=NOW)
+    return acquire_watch_ten_seconds(**{**options, **kw})
+
+
+@pytest.mark.parametrize("defect", [None, "partial", "forming", "bad_price", "reused_id", "duplicate"])
+def test_ten_second_binding_and_budget(scope, defect):
+    from src.scanner.ross_watch_history import WatchTenSeconds
+    acquire, calls, native, _ = scope
+    assert _refine(native) == ((), "NO_MINUTE_CAPTURE")
+    assert acquire()[0]
+    old = native.reqHistoricalData
+
+    def send(target, **kw):
+        from dataclasses import replace
+        receipt = old(target, **kw)
+        spec = historical_request_spec(end_date_time="20261216-15:21:30", duration_str="300 S",
+            bar_size_setting="10 secs", what_to_show="TRADES", use_rth=0, format_date=2,
+            keep_up_to_date=False, chart_options=[])
+        bars = tuple(SimpleNamespace(date=str(int(NOW.timestamp())-9-n*10),
+                     open=1., high=2., low=.99, close=1.5, volume=400) for n in range(30, 0, -1))
+        if defect == "partial":
+            bars = bars[1:]
+        if defect == "forming":
+            bars[-1].date = str(int(NOW.timestamp())-9)
+        if defect == "duplicate":
+            bars[-1].date = bars[-2].date
+        if defect == "bad_price":
+            bars[-1].close = 3
+        return replace(receipt, bars=bars, request_id=5 if defect == "reused_id" else 6,
+                       source_bar_count=len(bars), request_spec=spec, raw_source_bars=historical_bar_facts(bars))
+
+    native.reqHistoricalData = send
+    result, status = _refine(native)
+    assert len(calls) == 2 and calls[1][2] <= calls[0][2]
+    assert calls[1][1]["barSizeSetting"] == "10 secs"
+    assert calls[1][1]["endDateTime"] == "20261216-15:21:30"
+    if defect:
+        assert not result and status != "COMPLETE_BARS"
+    else:
+        assert status == "COMPLETE_BARS" and len(result) == 30
+        assert all(type(b) is WatchTenSeconds and b.symbol == "TEST" and b.con_id == 789 for b in result)
+        assert result[-1].timestamp == NOW.replace(second=20)
+    assert _refine(native) == ((), "NO_MINUTE_CAPTURE")
+    assert acquire() == ({}, "COOLDOWN")
+
+
+@pytest.mark.parametrize("kw", [
+    {"focus": [ROW]}, {"run_mode": RunMode.LIVE}, {"run_mode": RunMode.PAPER},
+    {"as_of": NOW + timedelta(seconds=1)}, {"row": dict(ROW, con_id=790)}, {"deadline_s": 0},
+])
+def test_ten_second_scope_veto(scope, kw):
+    acquire, calls, native, _ = scope
+    assert acquire()[0]
+    assert not _refine(native, **kw)[0] and len(calls) == 1
+
+
+def test_bound_minute_and_ten_second_receipts_reach_summary_without_focus(scope, monkeypatch, capsys):
+    """Only the native response is synthetic. Use both actual acquisition adapters."""
+    from dataclasses import replace
+    import json
+    from scripts.certification.ross_shadow_summary import summarize
+    from src.scanner import scanner_runner
+    from test_ross_watch_patterns import sample
+
+    _, calls, native, _ = scope
+    _, structure = sample()
+    raw_send = native.reqHistoricalData
+
+    def send(contract, **kw):
+        base = raw_send(contract, **kw)
+        if kw["barSizeSetting"] == "1 min":
+            for bar in base.bars:
+                bar.high, bar.low, bar.open, bar.close = 2.8, 1.99, 2., 2.
+            for bar, candle in zip(base.bars[-20:], structure.candles):
+                for key in ("open", "high", "low", "close", "volume"):
+                    setattr(bar, key, getattr(candle, key))
+            for bar in base.bars:
+                bar.wap = bar.close
+            return replace(base, raw_source_bars=historical_bar_facts(base.bars),
+                           raw_source_waps=tuple(b.wap for b in base.bars))
+        bars = tuple(SimpleNamespace(date=str(int(NOW.timestamp())-9-n*10),
+                     open=2.28, high=2.31, low=2.27, close=2.30, volume=50) for n in range(30, 0, -1))
+        spec = historical_request_spec(end_date_time="20261216-15:21:30", duration_str="300 S",
+            bar_size_setting="10 secs", what_to_show="TRADES", use_rth=0, format_date=2,
+            keep_up_to_date=False, chart_options=[])
+        return replace(base, bars=bars, request_id=6, source_bar_count=30, request_spec=spec,
+                       raw_source_bars=historical_bar_facts(bars))
+
+    native.reqHistoricalData = send
+    client = native.test_client
+    row = dict(ROW, session="MORNING", last_price=2.28, bid=2.27, ask=2.28, universe_rank=1,
+               pct_change=15, float_shares=1500000, volume=1500000, scanner_rvol=15,
+               expected_phase_volume=100000, catalyst_status="DATA_UNAVAILABLE",
+               focus_drop_reason="DROP_CATALYST_UNAVAILABLE", data_quality_flags=["NEWS_DELAYED"])
+    monkeypatch.setattr(scanner_runner, "_utc_now", lambda: NOW)
+    focus = []
+    scanner_runner._trace_ross_watch(
+        [row], [row], focus, {"TEST": {"acquisition_health": "degraded"}},
+        run_mode=RunMode.READ_ONLY, policy="ROSS_MOMENTUM", strategy="ross_momentum",
+        mock=False, cycle=1, drop_ledger={}, market_data_client=client,
+        provider=SimpleNamespace(source_name="IBKR", market_data_client=client),
+        deadline_s=None, as_of=None, inputs=None, costs=None, priors=None)
+    lines = capsys.readouterr().out.splitlines()
+    result, = [json.loads(x.partition(" ")[2]) for x in lines if x.startswith("[ROSS][SHADOW_V1] ")]
+    assert result["chart"]["vwap_source"] == "IBKR_TRADES_1M_WAP_RTH"
+    assert [kw["barSizeSetting"] for _, kw, _ in calls] == ["1 min", "10 secs"], result
+    assert result["refinement_status"] == "COMPLETE_BARS"
+    assert not focus and not result["focused"] and not result["pattern_review"]["execution_allowed"]
+    summary = summarize(lines, include_symbols=True)
+    assert summary["errors"] == 0
+    assert summary["watch_only_evidence_by_symbol"]["TEST"]["trigger_reviews_by_cost_basis"]["OFFLINE_MODEL"]["CONFIRMED"] >= 1

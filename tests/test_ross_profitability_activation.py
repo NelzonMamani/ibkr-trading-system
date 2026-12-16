@@ -151,3 +151,39 @@ def test_case_e_trigger_fires_and_risk_layer_can_block(capsys) -> None:
         "BLOCKED_AT_CONFIRMATION" in out
         or "BLOCKED_AT_PATTERN" in out
     )
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("spread", None, "SPREAD_INVALID"),
+    ("spread", "unknown", "SPREAD_INVALID"),
+    ("spread", False, "SPREAD_INVALID"),
+    ("spread", -0.01, "SPREAD_INVALID"),
+    ("spread", float("-inf"), "SPREAD_INVALID"),
+    ("spread", float("nan"), "SPREAD_INVALID"),
+    ("price", float("inf"), "PRICE_INVALID"),
+    ("price", 10 ** 400, "PRICE_INVALID"),
+    ("rvol", float("inf"), "RVOL_INVALID"),
+    ("volume", -1, "VOLUME_INVALID"),
+    ("volume", float("nan"), "VOLUME_INVALID"),
+    ("volume", True, "VOLUME_INVALID"),
+])
+def test_fast_override_cannot_bypass_invalid_market_evidence(field, value, reason, capsys):
+    from dataclasses import replace
+
+    inputs = _inputs("ROSSX", "RTH_OPEN")
+    inputs = replace(inputs, market_context=replace(inputs.market_context, **{field: value}),
+                     news_context={"pct_change": 15, "session_phase": "RTH_OPEN"})
+    strategy = RossMomentumStrategy()
+    strategy._evaluator.evaluate = lambda *_: _summary("FIRST_PULLBACK")
+    decision = strategy.evaluate("ROSSX", inputs)
+    assert not decision.intents
+    assert decision.decision_type != DecisionType.EMIT_INTENT
+    assert reason in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("spread", [0.0, 0.06])
+def test_valid_spread_at_confirmation_boundaries_remains_eligible(spread):
+    strategy = RossMomentumStrategy()
+    strategy._evaluator.evaluate = lambda *_: _summary("FIRST_PULLBACK")
+    decision = strategy.evaluate("ROSSX", _inputs(spread=spread))
+    assert decision.decision_type == DecisionType.EMIT_INTENT

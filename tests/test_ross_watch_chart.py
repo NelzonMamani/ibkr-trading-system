@@ -56,3 +56,8 @@ def test_full_session_volume_weighting_precedes_indicator_truncation(hour, sessi
     assert build_watch_chart(dict(row, con_id=790), bars, as_of=end).indicators.vwap is None
     bars[1] = replace(bars[1], wap=5.)
     assert build_watch_chart(row, bars, as_of=end).indicators.vwap is None
+
+
+@pytest.mark.parametrize("session", ["PRE", "UNKNOWN", "OVN", "CLOSED", "AH"])
+def test_stale_session_cannot_label_morning_history(session):
+    assert build_watch_chart(dict(ROW, session=session), BARS, as_of=NOW) is None

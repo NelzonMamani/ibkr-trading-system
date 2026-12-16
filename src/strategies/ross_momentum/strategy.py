@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from math import isfinite
 from typing import Any, Iterable, List
 
 from src.config.config_resolver import get_config
@@ -122,14 +123,24 @@ def _as_float(value: object) -> float | None:
         return None
 
 
+def _market_number(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = _as_float(value)
+    except OverflowError:
+        return None
+    return number if number is not None and isfinite(number) else None
+
+
 def _first_valid_fast_trigger(symbol: str, inputs: StrategyInput) -> PatternResult | None:
     """Prioritize first valid momentum break (PMH/HOD/first pullback high)."""
 
-    price = _as_float(getattr(inputs.market_context, "price", None))
-    rvol = _as_float(getattr(inputs.market_context, "rvol", None))
-    pct_change = _as_float((inputs.news_context or {}).get("pct_change"))
+    price = _market_number(getattr(inputs.market_context, "price", None))
+    rvol = _market_number(getattr(inputs.market_context, "rvol", None))
+    pct_change = _market_number((inputs.news_context or {}).get("pct_change"))
     if pct_change is None:
-        pct_change = _as_float((inputs.news_context or {}).get("gap_pct"))
+        pct_change = _market_number((inputs.news_context or {}).get("gap_pct"))
 
     levels = getattr(inputs.market_context, "key_levels", {}) or {}
     pattern_levels = {}
@@ -137,16 +148,18 @@ def _first_valid_fast_trigger(symbol: str, inputs: StrategyInput) -> PatternResu
         first_levels = getattr(inputs.pattern_inputs[0], "levels", None)
         if first_levels is not None:
             pattern_levels = {
-                "PREMARKET_HIGH": _as_float(getattr(first_levels, "premarket_high", None)),
-                "HOD": _as_float(getattr(first_levels, "hod", None)),
-                "PULLBACK_HIGH": _as_float((getattr(first_levels, "key_levels", {}) or {}).get("PULLBACK_HIGH")),
+                "PREMARKET_HIGH": _market_number(getattr(first_levels, "premarket_high", None)),
+                "HOD": _market_number(getattr(first_levels, "hod", None)),
+                "PULLBACK_HIGH": _market_number((getattr(first_levels, "key_levels", {}) or {}).get("PULLBACK_HIGH")),
             }
 
-    canonical_levels = {
-        "HOD": _as_float(levels.get("HOD")) or pattern_levels.get("HOD"),
-        "PREMARKET_HIGH": _as_float(levels.get("PREMARKET_HIGH")) or pattern_levels.get("PREMARKET_HIGH"),
-        "PULLBACK_HIGH": _as_float(levels.get("PULLBACK_HIGH")) or pattern_levels.get("PULLBACK_HIGH"),
-    }
+    canonical_levels = {}
+    for key in ("HOD", "PREMARKET_HIGH", "PULLBACK_HIGH"):
+        # A supplied bad level must not turn into a breakout against zero,
+        # NaN or a different fallback level.
+        raw = levels.get(key)
+        level = pattern_levels.get(key) if raw is None else _market_number(raw)
+        canonical_levels[key] = level if level is not None and level > 0 else None
     trigger_specs = (
         ("HOD", "HOD_BREAK_FAST", "XL_HOD_BREAK_FAST"),
         ("PREMARKET_HIGH", "PMH_BREAK_FAST", "XL_PREMARKET_HIGH_BREAK_FAST"),
@@ -275,32 +288,39 @@ def _evaluate_confirmation_stage(
 ) -> dict[str, Any]:
     print(f"[ROSS][CONFIRM][START] symbol={symbol} pattern={setup.pattern_name}")
     session = (session_label or "").upper()
-    spread = _as_float(getattr(inputs.market_context, "spread", None)) or 0.0
-    rvol = _as_float(getattr(inputs.market_context, "rvol", None)) or 0.0
-    volume = _as_float(getattr(inputs.market_context, "volume", None)) or 0.0
-    price = _as_float(getattr(inputs.market_context, "price", None)) or 0.0
+    spread = _market_number(getattr(inputs.market_context, "spread", None))
+    rvol = _market_number(getattr(inputs.market_context, "rvol", None))
+    volume = _market_number(getattr(inputs.market_context, "volume", None))
+    price = _market_number(getattr(inputs.market_context, "price", None))
     confirmations_passed: list[str] = []
     confirmations_failed: list[str] = []
     warnings: list[str] = []
     min_rvol = 1.2 if session in {"PRE", "RTH_OPEN"} else 1.8
-    max_spread = 0.06 if price < 20.0 else 0.12
-    if rvol >= min_rvol:
+    if price is None or price <= 0:
+        confirmations_failed.append("PRICE_INVALID")
+    if rvol is None or rvol < 0:
+        confirmations_failed.append("RVOL_INVALID")
+    elif rvol >= min_rvol:
         confirmations_passed.append("VOLUME_CONTEXT_OK")
     else:
         confirmations_failed.append("VOLUME_CONTEXT_TOO_WEAK")
-    if volume >= 50_000 or session in {"PRE", "RTH_OPEN"}:
+    if volume is None or volume < 0:
+        confirmations_failed.append("VOLUME_INVALID")
+    elif volume >= 50_000 or session in {"PRE", "RTH_OPEN"}:
         confirmations_passed.append("ABSOLUTE_VOLUME_OK")
     else:
         confirmations_failed.append("ABSOLUTE_VOLUME_TOO_LOW")
-    if spread <= max_spread:
+    if spread is None or spread < 0:
+        confirmations_failed.append("SPREAD_INVALID")
+    elif price is not None and price > 0 and spread <= (0.06 if price < 20.0 else 0.12):
         confirmations_passed.append("SPREAD_OK")
-    else:
+    elif price is not None and price > 0:
         confirmations_failed.append("SPREAD_TOO_WIDE")
     if setup.confidence >= (0.55 if session in {"PRE", "RTH_OPEN"} else 0.65):
         confirmations_passed.append("STRUCTURE_CONFIRMED")
     else:
         confirmations_failed.append("STRUCTURE_NOT_CONFIRMED")
-    if session in {"PRE", "RTH_OPEN"} and rvol < 2.0:
+    if session in {"PRE", "RTH_OPEN"} and rvol is not None and 0 <= rvol < 2.0:
         warnings.append("EARLY_SESSION_VOLUME_STILL_BUILDING")
     block_trade = bool(confirmations_failed)
     print(

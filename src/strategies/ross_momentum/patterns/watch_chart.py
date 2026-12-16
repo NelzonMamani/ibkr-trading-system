@@ -13,15 +13,14 @@ def _positive(value):
     return type(value) in (float, int) and 0 < value < 2**63 and isfinite(value)
 
 
-def _session_vwap(row, completed, end, label):
-    from src.scanner.ross_watch_history import WatchMinute, session_window
+def _session_vwap(row, completed, session, count):
+    from src.scanner.ross_watch_history import WatchMinute
 
-    session, count = session_window(end)
     if (not count or len(completed) < count or type(row.get("con_id")) is not int
-            or row["con_id"] <= 0 or _session_context_for(label) != _session_context_for(session)):
+            or row["con_id"] <= 0):
         return None, {}
     window = completed[-count:]
-    if any(type(bar) is not WatchMinute or bar.symbol != row["symbol"] or bar.con_id != row["con_id"]
+    if any(type(bar) is not WatchMinute or bar.symbol != row["symbol"] or type(bar.con_id) is not int or bar.con_id != row["con_id"]
            or not _positive(bar.wap) or not bar.low <= bar.wap <= bar.high for bar in window):
         return None, {}
     # All bars are contiguous by construction. A rolling chart cannot replace the session.
@@ -59,8 +58,16 @@ def build_watch_chart(row, bars, *, as_of) -> PatternInputs | None:
         completed.append(bar)
     if len(completed) < 20 or completed[-1].timestamp != end - timedelta(minutes=1):
         return None
+    from src.scanner.ross_watch_history import session_window
+    coarse, count = session_window(end)
     session = row.get("session") or resolve_market_session_label(clock)
-    vwap, provenance = _session_vwap(row, completed, end, session)
+    # The generic pattern helper defaults unknown labels to PRE. Never use
+    # that fallback to authenticate a session or accept a stale session row.
+    if (not coarse or not isinstance(session, str)
+            or (coarse == "PRE" and session.upper().strip() not in ("PRE", "PREMARKET"))
+            or _session_context_for(session) != _session_context_for(coarse)):
+        return None
+    vwap, provenance = _session_vwap(row, completed, coarse, count)
     completed = completed[-50:]
     closes = [bar.close for bar in completed]
     bid, ask = row.get("bid"), row.get("ask")

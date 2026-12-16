@@ -1,4 +1,5 @@
 """Offline cross-boundary regression for a reserved Ross one-share final exit."""
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -89,3 +90,126 @@ def test_restart_with_persisted_amendment_blocks_final_exit_replay(amendment):
     assert recovered_plan.final_exit_reason == "TIME_STOP"
     assert set(recovered_plan.orders) == set(plan.orders)
     assert recovered_plan.orders[child]["unit_amendment"] == amendment
+
+
+@pytest.mark.parametrize("quantity", [True, False, None, "1", 0.5, 1.5, float("inf"), float("nan")])
+def test_bad_protective_fill_cannot_close_or_release_stop_after_restart(quantity):
+    from src.core.orchestrator import CoreOrchestrator
+
+    manager, store, plan, _, child, protection = protected_one_share()
+    result = SimpleNamespace(
+        client_order_id=child, relationship_context=protection["request"]["relationship_context"],
+        status="FILLED", filled_quantity=quantity, average_fill_price=2.5,
+    )
+    CoreOrchestrator._apply_execution_results_to_trade_management(
+        SimpleNamespace(trade_management_engine=manager), [result])
+    assert plan.paused and not plan.reconciled
+    assert manager.snapshot_positions()["FIXTURE"].quantity == 1
+    restored = TradeManagementEngine(persistence_adapter=store)
+    restored.restore_relationship_state()
+    recovered = restored._relationship_plans["r"]
+    assert recovered.paused and not recovered.reconciled
+    assert recovered.orders[child]["filled"] == 0
+    assert not recovered.orders[child]["terminal"]
+    assert restored.snapshot_positions()["FIXTURE"].quantity == 1
+
+
+@pytest.mark.parametrize("quantity", [1, 1.0, Decimal("1.0")])
+def test_whole_share_protective_fill_still_closes(quantity):
+    manager, _, plan, _, child, protection = protected_one_share()
+    manager.on_relationship_order_update(
+        relationship_id=plan.relationship_id, order_id=child,
+        cumulative_quantity=quantity, average_price=2.5, terminal=True, status="FILLED")
+    assert protection["filled"] == 1 and protection["terminal"]
+    assert "FIXTURE" not in manager.snapshot_positions()
+
+
+@pytest.mark.parametrize("price", [
+    None, True, False, 0, -1, "2.50", float("inf"), float("nan"),
+    Decimal("sNaN"), Decimal("1e-500"), 10 ** 400,
+])
+def test_bad_protective_average_never_uses_entry_price_as_exit_fill(price):
+    from src.core.orchestrator import CoreOrchestrator
+
+    manager, store, plan, _, child, protection = protected_one_share()
+    result = SimpleNamespace(
+        client_order_id=child, relationship_context=protection["request"]["relationship_context"],
+        status="FILLED", filled_quantity=1, average_fill_price=price, entry_price=11.0,
+    )
+    CoreOrchestrator._apply_execution_results_to_trade_management(
+        SimpleNamespace(trade_management_engine=manager), [result])
+    assert plan.paused and not plan.reconciled
+    assert manager.snapshot_positions()["FIXTURE"].quantity == 1
+    restored = TradeManagementEngine(persistence_adapter=store)
+    restored.restore_relationship_state()
+    recovered = restored._relationship_plans["r"]
+    assert recovered.paused and not recovered.reconciled
+    assert recovered.orders[child]["filled"] == 0
+    assert not recovered.orders[child]["terminal"]
+    assert restored.snapshot_positions()["FIXTURE"].quantity == 1
+
+
+def test_paper_fixture_entry_stop_restart_fill_and_duplicate_reconciliation():
+    from datetime import datetime, timezone
+    from src.core.orchestrator import CoreOrchestrator
+    from test_ross_bullflag_micro_management import MemoryStorage
+
+    store = MemoryStorage()
+    manager = TradeManagementEngine(persistence_adapter=store)
+    assert manager.register_relationship_order(
+        relationship_id="r", symbol="FIXTURE", security_id="conId:123",
+        parent_id="p", child_id="c1", order_id="entry", quantity=1, stop=9.0)
+
+    def report(order_id, action, price):
+        CoreOrchestrator._apply_execution_results_to_trade_management(
+            SimpleNamespace(trade_management_engine=manager), [SimpleNamespace(
+                client_order_id=order_id, status="FILLED", filled_quantity=1,
+                average_fill_price=price, relationship_context={
+                    "relationship_id": "r", "action": action,
+                    "protective_stop_fill": action == "EXIT",
+                })])
+
+    def snapshot(positions, orders):
+        manager.reconcile_broker_snapshot(
+            positions=positions, open_orders=orders, complete=True,
+            as_of=datetime(2026, 12, 16, 15, 30, tzinfo=timezone.utc))
+        return manager._relationship_plans["r"].reconciled
+
+    def restart():
+        restored = TradeManagementEngine(persistence_adapter=store)
+        restored.restore_relationship_state()
+        assert not restored._relationship_plans["r"].reconciled
+        return restored
+
+    pending = {"symbol": "FIXTURE", "order_id": "entry", "order_type": "MKT",
+               "metadata": {"remaining": 1}}
+    for remaining in (True, 1.5, "invalid", float("nan")):
+        assert not snapshot({}, [{**pending, "metadata": {"remaining": remaining}}])
+    assert not snapshot({}, [pending, pending])
+    assert snapshot({}, [pending])
+    report("entry", "ENTRY", 10.)
+    assert manager.snapshot_positions()["FIXTURE"].stop_loss_price == 9.
+    plan = manager._relationship_plans["r"]
+    # Deterministic broker acknowledgment using the established PAPER fixture.
+    _, _, fixture, _, child, protection = protected_one_share()
+    plan.protection_trade_id = fixture.protection_trade_id
+    plan.protection_broker_order_id = protection["broker_order_id"]
+    plan.orders[child] = protection
+    position = {"FIXTURE": {"quantity": 1, "con_id": 123}}
+    orders = [{"symbol": "FIXTURE", "order_type": "STP", "order_id": "72"}]
+    assert snapshot(position, orders)
+    manager = restart()
+    stop = SimpleNamespace(quantity=1, trigger_price=9., broker_order_id="72")
+    trade = SimpleNamespace(symbol="FIXTURE", trade_id=plan.protection_trade_id,
+                            stop=stop, filled_qty=1, target=None)
+    manager.bind_recovered_protection(SimpleNamespace(_trades={trade.trade_id: trade}))
+    assert trade.preserve_selected_protection and snapshot(position, orders)
+    report(child, "EXIT", 9.)
+    assert not snapshot(position, orders)
+    assert snapshot({}, [])
+    manager = restart()
+    assert snapshot({}, [])
+    report(child, "EXIT", 9.)
+    assert manager.snapshot_positions() == {}
+    assert manager._relationship_plans["r"].orders[child]["filled"] == 1
+    assert snapshot({}, [])

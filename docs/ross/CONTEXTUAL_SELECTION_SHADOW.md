@@ -88,9 +88,22 @@ FX and market movement. It cannot establish actual costs or profitability.
 
 Qualified watch charts can reach the existing flat-top, consolidation,
 ascending triangle and range breakout detectors. A detected setup needs a
-valid entry contract to appear as a trigger candidate. This records neither
-a fired trigger nor an intent. The ZIP summary keeps OFFLINE_MODEL separate
+valid entry contract to appear as a trigger candidate. READ_ONLY can then request completed
+ten-second bars within the remaining history budget to evaluate the trigger.
+Confirmation is observational only. It cannot grant Focus or create an intent. The ZIP summary keeps OFFLINE_MODEL separate
 from SUPPLIED counts and rejects pattern reports claiming execution authority.
 An unresolved RVOL pillar still blocks these candidates. Calibrate each stock
 independently. A contract-specific intraday comparison cannot authorize a
 different stock or substitute for paired historical and current volume proof.
+
+## Preparing independent volume evidence
+
+Run `python -m scripts.certification.quote_transport_diagnostic prepare-volume-batch NEW_PRIVATE_DIR PROBE1 COMPARISON1 [PROBE2 COMPARISON2 ...]`
+with one to fifty pairs of same-day receipts. Keep receipts private. Set
+`ROSS_READ_ONLY_VOLUME_DIRECTORY` to that directory and
+`ROSS_READ_ONLY_VOLUME_SHA256` to the returned digest for READ_ONLY only.
+Do not combine this with single-stock comparator settings or PAPER release.
+Each selected contract needs its own matching evidence.
+
+Run `python -m scripts.certification.ross_shadow_summary --include-symbols PATH_TO_ZIP`
+for local symbol diagnostics. Omit the flag for aggregate output.

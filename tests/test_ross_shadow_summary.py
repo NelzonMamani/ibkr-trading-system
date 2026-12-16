@@ -243,3 +243,75 @@ def test_watch_summary_rejects_malformed_evidence_and_keeps_good_peer(line):
     assert result["watch_only_replay_status"] == {"EVALUATED": 1}
     assert result["watch_only_technical_review_occurrences"] == 1
     assert "PRIVATE" not in json.dumps(result)
+
+
+def test_symbol_report_is_opt_in_and_does_not_infer_calibration_or_trigger():
+    data = json.loads(trace(symbol="TEST", actual_drop="DROP_CATALYST_UNAVAILABLE")[len(PREFIX):])
+    data["pillars"]["rvol"].update(status="INVALID", reason="UNVERIFIED_UNITS")
+    data["missing"].append("rvol")
+    row = PREFIX + json.dumps(data)
+    assert "watch_only_evidence_by_symbol" not in summarize([row])
+    results = summarize([row, row, trace(symbol="OTHER", focused=True), trace(symbol="bad line")],
+                        include_symbols=True)
+    by_symbol = results["watch_only_evidence_by_symbol"]
+    assert set(by_symbol) == {"TEST"}
+    report = by_symbol["TEST"]
+    assert report["watch_rows"] == 2 and results["duplicate_cycle_rows"] == 1
+    assert report["unverified_volume_units"] == {"NOT_RECORDED": 2}
+    assert report["actual_focus_drops"] == {"DROP_CATALYST_UNAVAILABLE": 2}
+    assert report["evidence_needed"] == {"VERIFY_SAME_CONTRACT_VOLUME_UNITS": 2,
+                                          "CHECK_ISSUER_COVERAGE": 2, "CHECK_COMPLETED_1M_INPUTS": 2}
+    assert report["chart_replay"] == report["pattern_review"] == {"NOT_RECORDED": 2}
+    assert report["trigger_reviews_by_cost_basis"] == {"SUPPLIED": {}, "OFFLINE_MODEL": {}}
+
+
+def test_per_symbol_trigger_reviews_separate_costs_and_count_missing_once_per_row():
+    from test_ross_watch_patterns import _modeled
+
+    model = _modeled()
+    for candidate in model["pattern_review"]["trigger_candidates"]:
+        candidate["trigger_review"] = dict(timeframe="10s", execution_allowed=False, status="MISSING_EVIDENCE")
+    supplied = deepcopy(model)
+    supplied["pattern_review"]["cost_basis"] = "SUPPLIED"
+    supplied["chart"]["room_after_costs"] = True
+    supplied["technical_review"] = True
+    supplied.pop("modeled_review")
+    supplied.pop("cost_scenarios")
+    for candidate in supplied["pattern_review"]["trigger_candidates"]:
+        candidate["trigger_review"]["status"] = "CONFIRMED"
+    lines = [PREFIX + json.dumps(row) for row in (model, supplied)]
+    result = summarize(lines, include_symbols=True)
+    assert result["errors"] == 0
+    report = result["watch_only_evidence_by_symbol"][model["symbol"]]
+    n = len(model["pattern_review"]["trigger_candidates"])
+    assert report["trigger_reviews_by_cost_basis"] == {
+        "OFFLINE_MODEL": {"MISSING_EVIDENCE": n}, "SUPPLIED": {"CONFIRMED": n}}
+    assert report["evidence_needed"]["CHECK_10S_TRIGGER_EVIDENCE"] == 1
+    assert "CHECK_COMPLETED_1M_INPUTS" not in report["evidence_needed"]
+    assert not result["actual_stage"]["FOCUS"]
+
+
+@pytest.mark.parametrize("change", [{"execution_allowed": True}, {"timeframe": "1m"}, {"status": "FALSE_PASS"}])
+def test_trigger_claim_with_unexpected_authority_or_frame_is_rejected(change):
+    from test_ross_watch_patterns import _modeled
+
+    row = _modeled()
+    row["pattern_review"]["trigger_candidates"][0]["trigger_review"] = {
+        "timeframe": "10s", "execution_allowed": False, "status": "BLOCKED", **change}
+    result = summarize([PREFIX + json.dumps(row)], include_symbols=True)
+    assert result["errors"] == 1 and not result["watch_only_evidence_by_symbol"]
+
+
+def test_local_cli_opt_in_outputs_only_json_without_configuration(tmp_path):
+    import subprocess
+    import sys
+    from zipfile import ZipFile
+
+    archive = tmp_path / "capture.zip"
+    with ZipFile(archive, "w") as out:
+        out.writestr("terminal/stdout.log", trace(symbol="TEST"))
+    command = [sys.executable, "-m", "scripts.certification.ross_shadow_summary", str(archive)]
+    public = subprocess.check_output(command, text=True)
+    assert "watch_only_evidence_by_symbol" not in json.loads(public)
+    local = subprocess.check_output([*command, "--include-symbols"], text=True)
+    assert json.loads(local)["watch_only_evidence_by_symbol"]["TEST"]["watch_rows"] == 1

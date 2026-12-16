@@ -125,3 +125,58 @@ def test_summary_distinguishes_modeled_candidates_and_refuses_false_authority():
     result["pattern_review"]["execution_allowed"] = False
     result["cost_scenarios"].pop("FIXED")
     assert report()["errors"] == 1
+
+
+def _execution_review(change=None, *, provenance="READ_ONLY_WATCH_COMPLETED", con_id=789):
+    from datetime import timedelta
+    from src.scanner.ross_watch_history import WatchTenSeconds
+
+    result, chart = sample()
+    end = NOW.replace(second=10)
+    bars = [WatchTenSeconds(2.28, 2.31, 2.27, 2.30, 50, end - timedelta(seconds=i * 10),
+                            symbol="TEST", con_id=789) for i in range(30, 0, -1)]
+    if change:
+        change(bars)
+    chart = replace(chart, timeframe_candles={**chart.timeframe_candles, "10s": tuple(bars)},
+                    timeframe_provenance={**chart.timeframe_provenance, "10s": provenance})
+    report = review_watch_patterns(dict(result, con_id=con_id), chart)
+    assert report["execution_allowed"] is False
+    return {item["setup_id"]: item["trigger_review"] for item in report["trigger_candidates"]}
+
+
+def test_missing_refinement_is_not_a_trigger():
+    rows = sample()[0]["pattern_review"]["trigger_candidates"]
+    assert rows and all(c["trigger_review"]["status"] == "MISSING_EVIDENCE" for c in rows)
+
+
+def test_typed_completed_execution_witnesses_are_observational_only():
+    receipts = _execution_review()
+    assert receipts["P_FLAT_TOP_BREAKOUT"]["status"] == "CONFIRMED"
+    assert receipts["P_CONSOLIDATION_BREAK"]["reason"] == "consolidation_breakout_confirmed"
+    assert all(r["execution_allowed"] is False and r["timeframe"] == "10s" for r in receipts.values())
+
+
+@pytest.mark.parametrize("kwargs,status", [
+    ({"provenance": "MISSING"}, "BLOCKED"),
+    ({"con_id": 123}, "BLOCKED"),
+    ({"con_id": True}, "BLOCKED"),
+    ({"change": lambda b: b.pop()}, "MISSING_EVIDENCE"),
+    ({"change": lambda b: b.__setitem__(0, replace(b[0], symbol="OTHER"))}, "BLOCKED"),
+    ({"change": lambda b: b.__setitem__(0, replace(b[0], con_id=456))}, "BLOCKED"),
+    ({"change": lambda b: b.__setitem__(-1, replace(b[-1], timestamp=NOW.replace(second=10)))}, "BLOCKED"),
+    ({"change": lambda b: b.__setitem__(-1, replace(b[-1], low=2.1))}, "BLOCKED"),
+    ({"change": lambda b: b.__setitem__(-1, replace(b[-1], low=2.19, close=2.19))}, "NOT_CONFIRMED"),
+])
+def test_unconfirmed_execution_cannot_count_as_trigger(kwargs, status):
+    receipts = _execution_review(**kwargs)
+    assert receipts and all(r["status"] == status for r in receipts.values())
+
+
+def test_range_runtime_output_unchanged_unless_observational(capsys):
+    from src.strategies.common.triggers.trigger_pullback_variants import _emit
+
+    payload = dict(trigger_state="BLOCKED", trigger_reason="test")
+    _emit("RANGE_BREAK", payload)
+    assert "[TRIGGER][RANGE_BREAK]" in capsys.readouterr().out
+    _emit("RANGE_BREAK", dict(payload, execution_stream={"observation_only": True}))
+    assert not capsys.readouterr().out
