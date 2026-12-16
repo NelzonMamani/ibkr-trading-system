@@ -237,6 +237,10 @@ def average_daily_bar_volume(bars, window, *, now=None):
     except (TypeError, ValueError, AttributeError, OverflowError):
         return None, None
     raw = [getattr(bar, "volume", None) for _, bar in sorted(prior, key=lambda row: row[0])]
+    # Choose the dates before considering availability. A missing selected
+    # observation must not import an older session or shrink a short series.
+    if any(value is None for value in raw[-window:]):
+        return None, None
     volumes = []
     for value in raw:
         if value is None:

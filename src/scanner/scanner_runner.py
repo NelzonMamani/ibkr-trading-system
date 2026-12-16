@@ -3511,6 +3511,14 @@ def _ross_operational_acquisition_scope(symbol, summary, result):
 def _ross_news_contexts_from_news_intelligence_result(
     result: NewsBatchResult,
 ) -> Dict[str, Dict[str, Any]]:
+    # Same-second requests can have different presentation limits, retention
+    # contracts or publication bounds. Snapshot the complete request once per batch.
+    # Retrieval diagnostics cover every symbol and can be much larger than
+    # the individual evidence rows. Avoid hashing that same payload N times.
+    batch_key = hashlib.sha256(json.dumps({
+        "request": asdict(result.request) if result.request is not None else None,
+        "diagnostics": asdict(result.diagnostics) if result.diagnostics is not None else None,
+    }, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     news_by_symbol: Dict[str, Dict[str, Any]] = {}
     for symbol in result.symbols:
         normalized = str(symbol or "").strip().upper()
@@ -3519,16 +3527,16 @@ def _ross_news_contexts_from_news_intelligence_result(
         evidence = result.evidence_for_symbol(normalized)
         summary = result.summary_for_symbol(normalized)
         candidate = next((row for row in result.candidates if row.normalized_symbol == normalized), None)
-        signature = _evidence_signature(evidence, summary, candidate=candidate, diagnostics=result.diagnostics)
+        signature = _evidence_signature(evidence, summary, candidate=candidate)
         cached = _NEWS_CACHE.get(normalized)
         now_ts = time.time()
         # Integer-second metric reuse must not retain authority across the exact
         # publication/future or inclusive six-hour qualification boundary.
         time_states = tuple(issuer_event_time_state(item, now_ts=now_ts, request=result.request) for item in evidence)
-        signature = (*signature, int(now_ts), time_states, result.request.metadata.get("qualification_profile") if result.request else None,
+        signature = (*signature, int(now_ts), time_states, batch_key,
                      repr(_ross_operational_acquisition_scope(normalized, summary, result)))
         if cached and cached.get("signature") == signature:
-            context = cached["context"]
+            context = deepcopy(cached["context"])
             news_by_symbol[normalized] = context
             print(f"[NEWS] symbol={normalized} catalyst_tag={context.get('catalyst_type') or 'NONE'} news_changed=False")
             continue
@@ -3562,8 +3570,10 @@ def _ross_news_contexts_from_news_intelligence_result(
             context["issuer_query_outcomes"] = outcomes
             context["issuer_query_requests_completed"] = bool(outcomes) and all(
                 row.get("attempted") and row.get("status") == "available" and not row.get("processing_truncated") for row in outcomes)
-        news_by_symbol[normalized] = context
-        _NEWS_CACHE[normalized] = {"signature": signature, "context": context}
+        # Neither issuer diagnostics nor cached qualification may be changed by
+        # consumers enriching their own rows. Isolate fresh and cached deliveries.
+        _NEWS_CACHE[normalized] = {"signature": signature, "context": deepcopy(context)}
+        news_by_symbol[normalized] = deepcopy(context)
         if context.get("news_present"):
             print(
                 f"[NEWS] symbol={normalized} catalyst_tag={(context.get('catalyst_type') or 'generic news').upper()} "
@@ -4542,7 +4552,14 @@ def _build_symbol_context(
         )
     intraday = None
     try:
-        intraday = provider.get_intraday_stats(symbol)
+        # Avoid a second quote lookup (and possibly a second request) when
+        # constructing volume metrics for the already selected snapshot.
+        if callable(getattr(type(provider), "intraday_stats_from_quote", None)):
+            if getattr(quote, "symbol", None) != symbol:
+                return None
+            intraday = provider.intraday_stats_from_quote(symbol, quote)
+        else:
+            intraday = provider.get_intraday_stats(symbol)
     except Exception:
         intraday = None
 
@@ -4987,6 +5004,8 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
         # Replace the old quote-derived contract, including stale eligibility.
         # Do not retain supplemental prices with unknown timestamp authority.
         context.pop("snapshot_supplemented_fields", None)
+        # An old request's first rejection cannot describe its replacement.
+        context.pop("quote_time_assessments", None)
         context.update(rebuilt)
         _stale_market_data_drop(context)
         print(f"[SCANNER][SHORTLIST_REFRESH] symbol={symbol} status=completed "

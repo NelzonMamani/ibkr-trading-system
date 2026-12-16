@@ -146,7 +146,9 @@ def test_cache_reuses_context_without_crossing_publication_boundary(lifecycle):
     result=life.service.get_news((CANDIDATE,),life.request,life.policy)
     initial=context(result)
     life.clock.current+=timedelta(seconds=.1)
-    assert context(result) is initial
+    cached = context(result)
+    assert cached == initial
+    assert cached is not initial
 
 
 @pytest.mark.parametrize('compatible', [False,True], ids=['legacy-fact-cache','current-ross-acquisition-profile'])

@@ -208,3 +208,36 @@ def test_expired_scanner_budget_starts_no_shortlist_requests(monkeypatch):
     result = scanner._refresh_provisional_shortlist([row], NS(refresh_quote=lambda _: pytest.fail('expired budget request')),
         'RTH', {}, 1, None, ledger, runtime_bound_reached=lambda stage: True)
     assert result == [] and ledger == {'ONE':'DROP_STALE_MARKET_DATA'}
+
+
+def test_new_request_does_not_inherit_old_quote_assessment(monkeypatch):
+    original = dict(context(), quote_request_id=101)
+    scanner._stale_market_data_drop(original)
+    assert original["quote_time_assessments"]["MD_STALE"]["request_id"] == 101
+    refreshed = dict(context(age=0), quote_request_id=102)
+    quote = NS(symbol="ONE", timestamp_utc=refreshed["quote_timestamp_utc"], timestamp_source="LAST_TRADE")
+    monkeypatch.setattr(scanner, "_build_symbol_context", lambda *a, **kw: refreshed)
+    scanner._refresh_shortlisted_quote(original, NS(refresh_quote=lambda _: quote), "RTH", {})
+    assert original["quote_request_id"] == 102
+    assert not original.get("quote_time_assessments")
+
+
+def test_refresh_does_not_reacquire_or_mix_snapshot_volume(monkeypatch):
+    from src.scanner.providers.ibkr_provider import IbkrScannerProvider
+    provider = object.__new__(IbkrScannerProvider)
+    provider.last_scan_details = {}
+    provider.get_quote = lambda _: pytest.fail("duplicate quote lookup")
+    provider._average_daily_volume = lambda _: (None, None)
+    quote = NS(symbol="ONE", last=3, bid=2.99, ask=3.01, volume=125000, data_quality_flags=[])
+    class ReachedReference(Exception):
+        pass
+    def reference(**kwargs):
+        assert kwargs["current_volume"] == 125000
+        raise ReachedReference
+    monkeypatch.setattr(scanner, "_resolve_reference_snapshot", reference)
+    with pytest.raises(ReachedReference):
+        scanner._build_symbol_context(provider, "ONE", "RTH_MID", quote_override=quote)
+    with pytest.raises(ValueError):
+        provider.intraday_stats_from_quote("OTHER", quote)
+    quote.symbol = "OTHER"
+    assert scanner._build_symbol_context(provider, "ONE", "RTH_MID", quote_override=quote) is None
