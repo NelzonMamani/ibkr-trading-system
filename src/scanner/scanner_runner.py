@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from src.domain.quote_freshness import quote_time_rejection, quote_evidence
 from src.domain.volume_evidence import (
-    READ_ONLY_VOLUME_DIAGNOSTIC, native_stock_volume_rejection, ross_selected_adv20_rejection, verified_volume_shares,
+    READ_ONLY_VOLUME_DIAGNOSTIC, _valid_raw_volume, native_stock_volume_rejection, ross_selected_adv20_rejection, verified_volume_shares,
 )
 
 from src.core.acquisition import history_enrichment, acquisition_cycle, checkpoint, acquisition_deadline, cycle_cache
@@ -10,6 +10,7 @@ from src.core.acquisition import history_enrichment, acquisition_cycle, checkpoi
 import argparse
 from copy import deepcopy
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, time as dtime, timedelta, timezone
 import hashlib
@@ -4585,11 +4586,11 @@ def _build_symbol_context(
         if volume is None:
             data_quality_flags.append("VOLUME_UNIT_UNVERIFIED")
             if get_run_mode() == RunMode.READ_ONLY:
-                raw_units = _safe_float(volume_evidence.get("raw_value"), None)
-                if raw_units is not None and isfinite(raw_units) and raw_units >= 0:
+                raw_units = volume_evidence.get("raw_value") if isinstance(volume_evidence, Mapping) else None
+                if _valid_raw_volume(raw_units):
                     # Retain the preexisting diagnostic ranking/progression as
                     # an uncalibrated metric. No execution eligibility follows.
-                    volume = raw_units
+                    volume = float(raw_units)
                     data_quality_flags.append(READ_ONLY_VOLUME_DIAGNOSTIC)
     else:
         quote_volume = _safe_float(getattr(quote, "volume", None), None)
@@ -5822,6 +5823,9 @@ def run_scanner_cycle(
     runtime_deadline_s: float | None = None,
     runtime_news_reserve_s: float | None = None,
     news_maintenance=None,
+    ross_replay_inputs=None,
+    ross_replay_costs=None,
+    ross_replay_priors=None,
 ) -> Dict[str, Any]:
     global _SCAN_CYCLE_COUNT, _WATCHLIST_HASH, _LAST_SESSION_LABEL, _LAST_PRINT_CYCLE, _PERSISTENT_PROVIDER, _PERSISTENT_PROVIDER_SOURCE, _LAST_BROKER_SCAN_TS, _LAST_SCANNER_PAYLOAD
     _SCAN_CYCLE_COUNT += 1
@@ -7258,7 +7262,8 @@ def run_scanner_cycle(
             from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
             emit_snapshot(evaluated_contexts, watchlist_contexts, focus_contexts, news_by_symbol,
                           mode=run_mode.value, policy=request.policy_name, cycle=_SCAN_CYCLE_COUNT,
-                          drop_ledger=drop_ledger,
+                          drop_ledger=drop_ledger, inputs_by_symbol=ross_replay_inputs,
+                          as_of=utc_now, costs=ross_replay_costs, priors=ross_replay_priors,
                           strategy=str(request.strategy_name).strip().lower(), mock=explicit_mock)
         focus_summary = _focus_summary_counts(watchlist_contexts, focus_contexts)
         print(

@@ -16,6 +16,7 @@ from src.core.acquisition import acquisition_scope, AcquisitionCancelled, checkp
 from src.news.batch_rss_adapter import BatchRssNewsIntelligenceProvider
 from src.news.evidence_store import CanonicalNewsEvidenceStore
 from src.news.feed_pool import SharedFeedPool
+from src.news.issuer_rss_queries import query_exchange
 from src.news.news_intelligence_contract import NewsBatchResult, RetrievalDiagnostics
 from src.news.news_intelligence_service import CanonicalNewsIntelligenceService
 from src.news.rss_lifecycle import RssFetchLifecycle
@@ -47,6 +48,10 @@ def effective_policy(policy):
 def request_key(candidate, request, policy):
     # Market attention and queue priority are not issuer/query identity.
     issuer = identity(candidate)
+    if policy.metadata.get("ross_issuer_query"):
+        # A corrected listing changes the query but does not permit concurrent
+        # work for the same issuer (the running guard still uses identity).
+        issuer += (query_exchange(candidate),)
     profile = _stable({'request':asdict(request),'policy':asdict(effective_policy(policy))})
     return hashlib.sha256(json.dumps([issuer,profile],sort_keys=True,default=str).encode()).hexdigest()
 

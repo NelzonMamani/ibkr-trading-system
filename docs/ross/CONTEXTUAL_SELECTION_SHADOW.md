@@ -42,3 +42,17 @@ higher lows, buying volume expansion and room after costs. A falling five-minute
 trend vetoes the label when that frame is present. The comparison retains
 RECOVER_DATA and shadow_focus=false. A second missing pillar, including
 unverified RVOL, prevents review. No signal is sent to operational selection.
+
+## Joining a rejected watchlist to a chart
+
+The READ_ONLY scanner trace records replay_status for watched symbols outside
+Focus. MISSING_INPUTS is expected in an ordinary scan without charts.
+For a controlled replay supply ross_replay_inputs, ross_replay_costs and
+optionally ross_replay_priors as maps keyed by symbol. The scan clock must
+match the observed clock in each PatternInputs. For offline inputs call
+replay_watchlist(watch, focus, news, inputs_by_symbol, as_of=clock, costs=costs).
+INVALID_INPUTS and ERROR do not establish that a setup failed. EVALUATED
+means a chart was assessed, regardless of its outcome. NEWS_DELAYED alone
+can accompany a chart for unresolved news when both sources record that
+flag. Other chart quality failures still block assessment. No new historical
+requests are made. A replay result never enters the official Focus list.
