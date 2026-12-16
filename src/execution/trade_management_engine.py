@@ -14,6 +14,13 @@ from src.core.trailing_stop_authority import TrailingStopAuthority, TrailingStop
 from src.strategies.ross_momentum.exit_intelligence import ExitDecision, RossExitIntelligence
 
 
+def _valid_share_count(qty, requested: int) -> bool:
+    whole = (type(qty) is int
+             or (type(qty) is float and qty.is_integer())
+             or (type(qty) is Decimal and qty.is_finite() and qty == qty.to_integral_value()))
+    return whole and 0 <= qty <= requested
+
+
 @dataclass
 class PositionState:
     symbol: str
@@ -460,7 +467,8 @@ class TradeManagementEngine:
                 metadata = read(order, "metadata", {}) or {}
                 identity = str(metadata.get("client_order_id") or metadata.get("order_ref") or read(order, "order_id", ""))
                 remaining = metadata.get("remaining_quantity", metadata.get("remaining"))
-                if identity not in plan.orders or remaining is None:
+                if (identity not in plan.orders or identity in observed
+                        or not _valid_share_count(remaining, plan.orders[identity]["requested"])):
                     unknown = True
                     continue
                 observed[identity] = int(remaining)
@@ -502,10 +510,7 @@ class TradeManagementEngine:
         # A partial or malformed callback must never truncate to a whole-share
         # fill or release a working stop as an apparent zero-fill terminal.
         qty = cumulative_quantity
-        whole = (type(qty) is int
-                or (type(qty) is float and qty.is_integer())
-                or (type(qty) is Decimal and qty.is_finite() and qty == qty.to_integral_value()))
-        if not whole or not 0 <= qty <= order["requested"]:
+        if not _valid_share_count(qty, order["requested"]):
             plan.paused = True
             plan.reconciled = False
             self._save_relationship_state()
