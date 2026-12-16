@@ -25,3 +25,21 @@ def test_same_month_rank():
 def test_invalid_receipts(bad):
     with pytest.raises(ValueError):
         ranks(bad)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("con_id", True), ("con_id", 1.0), ("benchmark_id", 99.0), ("month", 12.0)],
+)
+def test_monthly_receipt_fields_require_literal_integers(field, value):
+    bad = [replace(ROWS[0], **{field: value}), *ROWS[1:]]
+    with pytest.raises(ValueError, match="invalid annual-lag monthly receipt"):
+        ranks(bad)
+
+
+def test_unhashable_member_uses_declared_universe_refusal():
+    with pytest.raises(ValueError, match="invalid declared stock universe"):
+        monthly_seasonal_ranks(
+            ROWS, (1, [2]), benchmark_id=99, target_year=2026, target_month=12,
+            as_of=T, membership_known_at=T, years=2,
+        )
