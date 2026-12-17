@@ -86,8 +86,12 @@ def detect(method, bars):
     bars = bars[-40:]
     for b in bars:
         prices = (b.open, b.high, b.low, b.close)
-        if (any(type(p) not in (int, float) or not isfinite(p) or p <= 0 for p in prices)
-                or b.low > min(b.open, b.close) or b.high < max(b.open, b.close)):
+        try:
+            if any(type(p) not in (int, float) or not isfinite(p) or p <= 0 for p in prices):
+                return False
+        except OverflowError:
+            return False
+        if b.low > min(b.open, b.close) or b.high < max(b.open, b.close):
             return False
     prior, current = bars[:-1], bars[-1]
     if method == "HIGHER_HIGH_HIGHER_LOW":
