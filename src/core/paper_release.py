@@ -158,7 +158,7 @@ def _paper_entry_terms(request, contract, order, expected_account):
             and target is None
             and type(security_type) is str and security_type == "STK"
             and type(con_id) is int and 0 < con_id < 2**31 - 1
-            and type(symbol) is str and bool(symbol.strip())
+            and type(symbol) is str and bool(symbol.strip()) and symbol == symbol.strip()
             and type(action) is str and action == "BUY"
             and type(account) is str and account == expected_account
             and type(order_type) is str and order_type == "LMT"

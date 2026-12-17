@@ -1536,6 +1536,7 @@ def _valid_prepared_entry():
     ("contract", "symbol", True),
     ("contract", "symbol", ""),
     ("contract", "symbol", "   "),
+    ("contract", "symbol", " CLEAN "),
     ("order", "action", "SELL"),
     ("order", "account", "DU101"),
     ("order", "orderType", "MKT"),
@@ -1670,4 +1671,14 @@ def test_transient_symbol_cannot_bypass_external_inventory_occupancy(engine, ext
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_ENTRY_CONTRACT_OCCUPIED"):
         gate.authorize(request, client, contract, order, datetime.now(timezone.utc), engine)
     assert contract.symbol_reads == 2
+    assert not gate.attempted
+
+
+def test_padded_symbol_cannot_bypass_external_inventory_occupancy(engine, external_release):
+    gate, client, _, _ = external_release
+    request, _, order = _valid_prepared_entry()
+    contract = SimpleNamespace(secType="STK", conId=99, symbol=" ONE ")
+
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE"):
+        gate.authorize(request, client, contract, order, datetime.now(timezone.utc), engine)
     assert not gate.attempted
