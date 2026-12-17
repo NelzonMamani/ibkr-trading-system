@@ -1,6 +1,9 @@
 import json
 from dataclasses import replace
 
+import pytest
+
+from src.config.runtime_config import RunMode
 from src.strategy.strategy_runner import StrategyRunner
 from test_news_shock_replay import (
     _process, expansion_evidence, local_rectangle_expansion, measured_local_coil,
@@ -26,6 +29,40 @@ def test_p12_reports_a_reason_per_typed_candidate_without_rejecting_a_later_vali
     assert rows[2]["decision_id"] == intent.decision_id
     assert rows[2]["family"] == intent.setup_family_id
     assert all(row["event_id"] == replay.news.evidence_id for row in rows)
+
+
+@pytest.mark.parametrize("revised_first", [False, True])
+def test_p12_rejects_conflicting_targets_for_the_same_story_and_setup(news_rectangle, capsys, revised_first):
+    replay, quote, now = news_rectangle
+    revised = replace(replay, target_r=replay.target_r + 1)
+    variants = [revised, replay] if revised_first else [replay, revised]
+
+    identity = replace(replay.news_identity, symbol="PEER", con_id=replay.candidate.con_id + 1)
+    peer = replace(
+        replay,
+        candidate=replace(replay.candidate, symbol=identity.symbol, con_id=identity.con_id),
+        history=replace(replay.history, contract_identity=identity, dispatched_contract_identity=identity),
+        news=replace(replay.news, symbol=identity.symbol),
+        news_identity=identity,
+    )
+    runner = StrategyRunner()
+    proposals = runner.process(
+        strategy_key="event_news_shock_continuation", watchlist=[*variants, peer],
+        snapshots={replay.symbol: quote, peer.symbol: replace(quote, symbol=peer.symbol, con_id=identity.con_id)},
+        session_label="RTH", session_phase="RTH_OPEN", timestamp_utc=now.isoformat(), mode=RunMode.SIM,
+    )
+    assert [intent.symbol for intent in proposals] == [peer.symbol]
+
+    prefix = "[P12][REPLAY_DECISION] "
+    rows = [json.loads(line[len(prefix):]) for line in capsys.readouterr().out.splitlines() if line.startswith(prefix)]
+    assert [row["reason"] for row in rows] == [
+        "CONFLICTING_REPLAY_PROPOSALS", "CONFLICTING_REPLAY_PROPOSALS", "SETUP_CONFIRMED",
+    ]
+    assert [row["decision"] for row in rows] == ["REJECTED", "REJECTED", "PROPOSED"]
+
+    intent, = _process(runner, replay, quote, now)
+    assert intent.take_profit_price == pytest.approx(quote.ask + replay.target_r * (quote.ask - 10.10))
+    assert _process(runner, replay, quote, now) == []
 
 
 def test_qualifying_families_share_one_entry_per_contract_and_session(news_rectangle):
