@@ -18,7 +18,8 @@ from test_ross_pr3_watchlist_focus_proof import _ControlledProvider
 _IBKR_UNSET_DECIMAL = 2**127 - 1
 _VALID_SYMBOLS = [f"VAL{index:02d}" for index in range(15)]
 _INVALID_RAW_VALUES = {
-    "BADBOOL": True,
+    "BADTRUE": True,
+    "BADFALSE": False,
     "BADNEG": -1,
     "BADNAN": nan,
     "BADPINF": inf,
@@ -84,6 +85,7 @@ def _policy():
     "raw_value",
     [
         True,
+        False,
         -1,
         nan,
         inf,
