@@ -105,7 +105,10 @@ Publication time alone cannot establish when the scanner assessed the news.
 Require explicit `evidence_class` and `mode` on both screen and mark.
 The allowed pairs are SYNTHETIC/SIM, NATURAL_READ_ONLY/READ_ONLY,
 SUPERVISED_PAPER/PAPER and LIVE/LIVE. These labels describe the supplied
-dataset and never authorize trading. Verify provenance at ingestion.
+dataset and never authorize trading. Verify provenance at ingestion. For a non-synthetic screen, the chart's
+`PatternInputs.candidate_identity` must carry the same contract ID as the
+scanner row. Synthetic fixtures may omit the chart identity, but any
+explicit chart identity must match.
 A live feed alone does not establish a live trade. Require a matching
 source and quote_received_at_utc from zero through two seconds after the
 exact five-minute timestamp, using the screen tolerance. Stale, timed-out
