@@ -4234,7 +4234,6 @@ class IbkrClient(EWrapper, EClient):
             "shares": None,
         }
         if not retain_for_calibration:
-            evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_NOT_ATTEMPTED"
             return evidence
         with self._lock:
             scope = (self.client_id, self._position_connection_epoch, self.serverVersion())

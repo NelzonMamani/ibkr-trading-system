@@ -15,7 +15,7 @@ from test_post_pr1090_market_data_authority import contract, native
     ("other", "CALIBRATION_CONTRACT_MISMATCH"),
     ("source", "DATA_NOT_LIVE"),
     ("scope", "SCOPE_MISMATCH"),
-    ("skip", "CALIBRATION_NOT_ATTEMPTED"),
+    ("skip", None),
     ("match", None),
 ])
 def test_native_calibration_diagnosis(native, monkeypatch, case, reason):
@@ -42,7 +42,11 @@ def test_native_calibration_diagnosis(native, monkeypatch, case, reason):
     monkeypatch.setattr(native, "_paper_volume_calibration",
                         lambda: calibration if case in ("match", "other") else None)
     evidence = native.snapshot_volume_evidence(ticker, retain_for_calibration=case != "skip")
-    if reason:
+    if case == "skip":
+        assert "unit_unverified_reason" not in evidence
+        assert verified_volume_shares(evidence) is None
+        assert "calibration_id" not in evidence
+    elif reason:
         assert evidence["unit_unverified_reason"] == "ROSS_VOLUME_" + reason
         assert verified_volume_shares(evidence) is None
         assert "calibration_id" not in evidence
