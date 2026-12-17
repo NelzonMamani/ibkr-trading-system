@@ -171,6 +171,13 @@ def sleeve_weights(method, observations, *, eligible, as_of, risk_budget=1.0, sl
         if loss <= 0:
             return _invalid(strict,"unmeasurable tail loss")
         risk_budget *= min(1.,tail_loss_target/loss)
+    return _constrain(weights, names, series, risk_budget, sleeve_cap, pause_drawdown,
+                      resume_drawdown, exposures, issuer_cap, as_of, strict)
+
+
+def _constrain(weights, names, series, risk_budget, sleeve_cap, pause_drawdown,
+               resume_drawdown, exposures, issuer_cap, as_of, strict):
+    """Apply identical concentration and pause rules to model and shadow targets."""
     target = {name:min(sleeve_cap, risk_budget*w) for name,w in zip(names,weights)
               if min(sleeve_cap,risk_budget*w)>0}
     if pause_drawdown is not None:

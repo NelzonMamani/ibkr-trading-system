@@ -58,3 +58,18 @@ def test_native_signal_rejection_controls(fault):
     decision = decide_intent(context, policy)
     assert decision.signal_intent == SignalIntent.NO_TRADE
     if fault != "weak": assert decision.allow_state == AllowState.DISALLOW
+
+
+def test_confirmation_window_needs_a_full_first_score_and_never_delays_exit():
+    context = signal_context()
+    context["bars_1m"] = context["bars_1m"][-16:]
+    context["bars_5m"] = context["bars_5m"][-3:]
+    policy = activated_policy()
+    decision = decide_intent(context, policy)
+    assert decision.allow_state == AllowState.DISALLOW
+    assert decision.metadata["context_rejection"] == "ENTRY_SCORE_WARMUP_INCOMPLETE"
+    single = replace(policy, signal=replace(policy.signal, confirmation_minutes=1))
+    assert decide_intent(context, single).signal_intent == SignalIntent.ENTER_LONG
+    for bar in context["bars_1m"]:
+        bar["volume"] = 1000.
+    assert decide_intent(context, policy, in_position=True).signal_intent == SignalIntent.EXIT_ONLY

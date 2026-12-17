@@ -12,6 +12,7 @@ from src.config.runtime_config import RunMode
 from src.core.engines.level_engine import LevelEngine
 from src.core.engines.trigger_engine import TriggerEngine
 from src.models.data_models import PatternResult, TradeIntent
+from src.scanner.result_models import CandidateMetrics
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
 from src.strategies.common.candles.candle_types import Candle
@@ -109,31 +110,95 @@ class OpeningDriveStrategy(BaseStrategy):
             self._replay_ranges.clear()
             self._replay_entries.clear()
         intents = []
-        for replay in candidates:
-            intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
-            if intent is not None:
-                self._replay_entries.add(replay.candidate.con_id)
-                intents.append(intent)
+        for contract, variants, position, focus in self._replay_focus(candidates, snapshots, assessed_at):
+            if contract in self._replay_entries:
+                continue
+            winner = None
+            winning_decision = None
+            for replay, snapshot, evidence, opening in variants:
+                # Preserve the range established before a proposal. Later
+                # templates can test their own evidence without freezing it.
+                if winner is None and opening:
+                    self._replay_ranges.setdefault(contract, opening)
+                intent = self._replay_entry(replay, snapshot, assessed_at, window, evidence, opening)
+                if intent is None:
+                    continue
+                decision = intent.decision_id, intent.setup_family_id, intent.trigger_id, intent.pattern_name
+                if winner is None:
+                    winner, winning_decision = intent, decision
+                elif decision == winning_decision and (
+                        intent != winner or intent.entry_price != winner.entry_price):
+                    winner = None
+                    break
+            if winner is not None:
+                self._replay_entries.add(contract)
+                winner.setup_metadata.update(watchlist_position=position, focus_position=focus)
+                intents.append(winner)
         return intents
 
-    def _replay_entry(self, replay, snapshot, assessed_at, window):
-        evidence = validate_replay_evidence(
-            replay, snapshot, assessed_at=assessed_at,
-            spread_max_pct=POLICY_V2.liquidity_sanity_model.spread_max_pct,
-        )
-        if evidence is None:
-            return None
+    def _replay_focus(self, candidates, snapshots, assessed_at):
+        """Apply P05 K/M in supplied scanner order before testing any setup.
+
+        Multiple replay templates may describe one contract. They share its
+        position in both lists. A failed trigger never frees a focus slot.
+        """
+        plan = POLICY_V2.selection_plan
+        watchlist = {}
+        vetoed = set()
+        for replay in candidates:
+            row = replay.candidate
+            if (not isinstance(row, CandidateMetrics) or not replay.symbol
+                    or type(row.con_id) is not int or row.con_id <= 0):
+                continue
+            if row.con_id not in watchlist:
+                if len(watchlist) >= plan.watchlist_limit_k:
+                    continue
+                watchlist[row.con_id] = []
+            watchlist[row.con_id].append(replay)
+            # Legacy fixtures do not carry scanner eligibility. Explicit
+            # denials cannot be bypassed by a second template for the contract.
+            if any(flag is not None and flag is not True for flag in (
+                    row.watchlist_eligible, row.focus_eligible, row.execution_eligible)):
+                vetoed.add(row.con_id)
+
+        focus = 0
+        for position, (contract, variants) in enumerate(watchlist.items(), 1):
+            if focus >= plan.focus_limit_m:
+                break
+            if contract in vetoed or len({variant.symbol for variant in variants}) != 1:
+                continue
+            qualified = []
+            for replay in variants:
+                snapshot = snapshots.get(replay.symbol)
+                evidence = validate_replay_evidence(
+                    replay, snapshot, assessed_at=assessed_at,
+                    spread_max_pct=POLICY_V2.liquidity_sanity_model.spread_max_pct,
+                )
+                if evidence is None:
+                    continue
+                opening = [] if isinstance(replay, OpeningDriveFirstPullbackReplayCandidate) else (
+                    completed_opening_range_candles(replay.history, evidence.history_completed_at)
+                )
+                qualified.append((replay, snapshot, evidence, opening))
+            if not qualified:
+                continue
+            if contract not in self._replay_ranges:
+                # Conflicting completed records cannot establish the initial stop.
+                openings = [opening for _, _, _, opening in qualified if opening]
+                if openings and any(opening != openings[0] for opening in openings[1:]):
+                    continue
+            focus += 1
+            yield contract, qualified, position, focus
+
+    def _replay_entry(self, replay, snapshot, assessed_at, window, evidence, opening):
         row, history = replay.candidate, replay.history
         con_id = row.con_id
-        if con_id in self._replay_entries:
-            return None
         if isinstance(replay, OpeningDriveFirstPullbackReplayCandidate):
             return self._first_opening_pullback(replay, snapshot, assessed_at, window, evidence)
 
-        opening = completed_opening_range_candles(history, evidence.history_completed_at)
         if not opening:
             return None
-        frozen = self._replay_ranges.setdefault(con_id, opening)
+        frozen = self._replay_ranges.get(con_id, opening)
         if opening != frozen:
             return None
         retest = isinstance(replay, OpeningDriveRetestReplayCandidate)

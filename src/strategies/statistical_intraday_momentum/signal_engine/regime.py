@@ -8,7 +8,7 @@ from typing import Mapping
 from src.strategy_portfolio.contracts import AllowState
 from src.strategy_portfolio.reason_codes import ReasonCode
 
-from .features import build_feature_vector
+from .features import FeatureVector, build_feature_vector
 from ..strategy_policy import ActivationSpec, RegimeSpec
 
 
@@ -20,6 +20,7 @@ class RegimeState:
     liquidity_ok: bool
     time_window_ok: bool
     spread_ok: bool
+    features: FeatureVector
 
     @property
     def is_tradeable(self) -> bool:
@@ -72,6 +73,7 @@ def evaluate_regime(
         liquidity_ok=liquidity_ok,
         time_window_ok=time_window_ok,
         spread_ok=spread_ok,
+        features=features,
     )
 
     if state.is_tradeable:
