@@ -612,7 +612,18 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
     This is a screening experiment only. Never promotes Focus or emits intents.
     """
     from src.market_data.market_metrics_context import matched_clock_rvol
-    from src.market_data.session_pct_change import resolve_market_session_label
+    from fractions import Fraction
+    from src.market_data.session_pct_change import _pct_change, resolve_market_session_label
+
+    # Display rounding can move a sub-threshold gain into any study group.
+    # Compare decimal quote prices exactly, including the inclusive boundary.
+    last = number(row.get("last_price"))
+    previous = number(row.get("prev_close"))
+    if last is None or previous is None or previous <= 0 or last <= 0:
+        return None
+    gain = 100 * (Fraction(str(last)) / Fraction(str(previous)) - 1)
+    if gain < Fraction(str(BASE.gap_min_pct)) or number(row.get("pct_change")) != _pct_change(last, previous):
+        return None
 
     result = replay(row, news, inputs, as_of=as_of, round_trip_cost=round_trip_cost)
     chart = result["chart"]
@@ -636,7 +647,7 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
                 "trend", "higher_lows", "breakout", "volume_expansion", "room_after_costs"))
             or result["decision"] == "BLOCKED"):
         return None
-    ask, last = number(row.get("ask")), number(row.get("last_price"))
+    ask = number(row.get("ask"))
     support = inputs.timeframe_candles["1m"][-2].low
     if (not ask or not number(row.get("bid")) <= last <= ask or ask <= support
             or chart["resistance"] - ask - cost < 2 * (ask - support + cost)):
