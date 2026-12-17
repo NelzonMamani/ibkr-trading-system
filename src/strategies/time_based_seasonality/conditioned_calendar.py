@@ -17,6 +17,13 @@ class YearReturnReceipt:
     known_at: datetime
 
 
+def _valid_adjusted_price(value):
+    try:
+        return type(value) in (float, int) and isfinite(value) and value > 0
+    except OverflowError:
+        return False
+
+
 def january_prior_losers(session: date, schedule: CalendarSchedule, *, as_of: datetime,
                         universe: frozenset[int], membership_known_at: datetime,
                         receipts, tail_fraction=.2):
@@ -44,8 +51,7 @@ def january_prior_losers(session: date, schedule: CalendarSchedule, *, as_of: da
                     for t in (row.start_close,row.end_close,row.known_at))
                 or (row.start_close, row.end_close) != (first.start_close, first.end_close)
                 or not membership_known_at <= row.end_close <= row.known_at <= as_of
-                or not all(type(v) in (float,int) and isfinite(v) and v > 0
-                           for v in (row.adjusted_start,row.adjusted_end))):
+                or not all(_valid_adjusted_price(value) for value in (row.adjusted_start, row.adjusted_end))):
             raise ValueError("invalid synchronized return receipt")
     dates = [t.astimezone(ny).date() for t in (first.start_close,first.end_close)]
     if not all(d.year == session.year-offset and calendar_matches(
