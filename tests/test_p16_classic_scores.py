@@ -1,5 +1,10 @@
+from dataclasses import replace
+
 import pytest
+
 from src.strategies.cross_sectional_relative_strength_rotation.classic_scores import classic_scores
+from src.strategies.cross_sectional_relative_strength_rotation.rotation_demo import demo_snapshots
+from test_p16_rotation_replay import run
 
 
 def panel():
@@ -46,3 +51,24 @@ def test_incomplete_or_poisoned_cohort_fails_closed():
     assert classic_scores("RETURN_21",{1:[10]*23,2:[20]*22}) is None
     assert classic_scores("RETURN_21",{1:[10]*21,2:[20]*21}) is None
     assert classic_scores("MULTI_HORIZON_6_12",{1:[10]*253,2:[30]*253}) == {1:0,2:0}
+
+
+def test_rotation_replay_refuses_a_close_outside_float_range():
+    frame, _ = demo_snapshots()
+    prices = dict(frame.prices)
+    prices[101] = (10**400, *prices[101][1:])
+
+    with pytest.raises(ValueError, match="unqualified cross-sectional scores"):
+        run([replace(frame, prices=prices)])
+
+    step, = run([frame])
+    assert step.ranking == (101, 102)
+    assert step.rebalance.book.holdings == ((101, 36),)
+
+
+def test_classic_scores_refuse_a_risk_free_return_outside_float_range():
+    prices = panel()
+    risk_free_returns = [0] * 252
+    assert classic_scores("EXCESS_SHARPE_63", prices, risk_free_returns=risk_free_returns) is not None
+    risk_free_returns[-1] = 10**400
+    assert classic_scores("EXCESS_SHARPE_63", prices, risk_free_returns=risk_free_returns) is None
