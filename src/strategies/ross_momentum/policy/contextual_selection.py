@@ -499,8 +499,14 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
     from src.market_data.session_pct_change import _pct_change, previous_valid_trading_day, resolve_market_session_label
 
     now = _timestamp(as_of)
-    if (not now or row.get("reference_is_previous_completed_session") is not True
-            or row.get("reference_trading_date") != previous_valid_trading_day(now).isoformat()):
+    if not now or row.get("reference_is_previous_completed_session") is not True:
+        return None
+    prior_day = previous_valid_trading_day(now).isoformat()
+    if row.get("reference_trading_date") not in (prior_day, prior_day.replace("-", "")):
+        return None
+    basis = row.get("adv20_volume_basis")
+    completed = _timestamp(basis.get("completed_at_utc")) if isinstance(basis, dict) else None
+    if completed is None or completed > now:
         return None
 
     # Display rounding can move a sub-threshold gain into any study group.
@@ -539,9 +545,8 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
     if (not ask or not number(row.get("bid")) <= last <= ask or ask <= support
             or chart["resistance"] - ask - cost < 2 * (ask - support + cost)):
         return None
-    basis = row.get("adv20_volume_basis")
-    dates = basis.get("selected_dates") if isinstance(basis, dict) else None
-    if not isinstance(dates, tuple) or len(dates) != 20 or dates[-1] != row["reference_trading_date"]:
+    dates = basis.get("selected_dates")
+    if not isinstance(dates, tuple) or len(dates) != 20 or dates[-1] != prior_day:
         return None
     if result["technical_review"]:
         group = "UNKNOWN_CATALYST"

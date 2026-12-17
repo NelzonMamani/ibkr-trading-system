@@ -264,9 +264,10 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
         tick["scanner_session"] = "PRE"
         return tick, basis
 
-    def check(volume=2000000, baseline=360000, cost=.01, **changes):
+    def check(volume=2000000, baseline=360000, cost=.01, completed=NOW, **changes):
         phase = compute_phase_aware_rvol(session_label="PRE", session_volume=volume, avg_volume_20d=400000)
         tick, basis = receipts(NOW.date(), volume)
+        basis["completed_at_utc"] = completed
         basis["selected_dates"] = tuple(d.isoformat() for d in reversed(dates))
         row = dict(ROW, reference_trading_date=dates[0].isoformat(), reference_is_previous_completed_session=True,
                    pct_change=98.26, session="PRE", volume=volume, volume_evidence=tick,
@@ -292,6 +293,13 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
     for stale in (None, "2026-12-11" if holiday else "2026-12-10", "2026-12-12", "2026-12-13", "2026-12-14"):
         assert check(reference_trading_date=stale) is None
     assert check(reference_is_previous_completed_session=False) is None
+    for seconds in (1, 300):
+        assert check(completed=NOW + timedelta(seconds=seconds)) is None
+    assert check(completed=None) is None
+    assert check(completed=NOW.replace(tzinfo=None)) is None
+    assert check(completed=NOW - timedelta(seconds=1))["group"] == "STRICT"
+    assert check(reference_trading_date=dates[0].strftime("%Y%m%d"))["group"] == "STRICT"
+    assert check(reference_trading_date=dates[1].strftime("%Y%m%d")) is None
     strict = check()
     assert strict["group"] == "STRICT" and not strict["execution_allowed"]
     assert check(1800000)["group"] == "MATCHED_CLOCK"

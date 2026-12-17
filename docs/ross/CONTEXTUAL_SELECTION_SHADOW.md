@@ -66,8 +66,9 @@ exceptions remain outside this study.
 
 ### Previous close required for the study
 
-Supply reference_trading_date as an ISO date and set
+Supply reference_trading_date as YYYY-MM-DD or YYYYMMDD and set
 reference_is_previous_completed_session only for a verified prior close.
+ADV20 must have completed by the decision time.
 The study checks the previous New York trading day against the configured
 holiday list and the last selected ADV20 session. An incomplete holiday
 calendar can invalidate the comparison. Verify the calendar before use.
