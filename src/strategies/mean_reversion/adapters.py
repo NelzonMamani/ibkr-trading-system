@@ -34,7 +34,7 @@ from src.strategies.strategy_contracts import (
     DecisionType,
     TimeInForcePolicy,
 )
-from src.utils.time_utils import to_ny_time
+from src.utils.time_utils import market_session_phase, to_ny_time
 
 
 def _safe_float(value: Optional[float]) -> Optional[float]:
@@ -147,6 +147,17 @@ def build_scanner_facts(
                     snapshot.snapshot_complete, snapshot_end=snapshot.snapshot_completed_at_utc,
                     reason=snapshot.completion_reason, broker_errors=snapshot.broker_errors)):
             errors.append("UNVERIFIED_SNAPSHOT_COMPLETION")
+        availability = snapshot.field_availability
+        missing_fields = snapshot.missing_fields_observed_at_utc
+        if (
+            not isinstance(availability, Mapping)
+            or not isinstance(missing_fields, Mapping)
+            or any(
+                availability.get(field, True) is not True or field in missing_fields
+                for field in ("bid", "ask", "last")
+            )
+        ):
+            errors.append("UNVERIFIED_SNAPSHOT_QUOTE_AVAILABILITY")
         market_types = (snapshot.market_data_type, snapshot.returned_market_data_type)
         confirmation = snapshot.market_data_type_confirmed
         # Older replay fixtures may omit feed metadata. A broker receipt that
@@ -196,18 +207,30 @@ def build_scanner_facts(
         _safe_float(getattr(candidate, "rvol", None)),
         _safe_float(getattr(candidate, "relative_volume", None)),
     )
-    raw_session = session_label if session_label is not None else getattr(candidate, "session_label", None)
-    raw_session = raw_session if isinstance(raw_session, str) else ""
-    normalized_session = normalize_session_label(raw_session or "")
+    scanner_session = getattr(candidate, "session_label", None)
+    scanner_phase = getattr(candidate, "session_phase", None)
     # Label aliases constrain the actual time owner; they cannot enroll an
     # override, weekend, holiday or a different actual phase.
     override = bool(get_config("SESSION_PHASE_OVERRIDE")) or any(
         os.getenv(key, "").strip() for key in ("FORCE_SESSION", "SESSION_OVERRIDE", "MARKET_SESSION_OVERRIDE")
     )
     actual = resolve_market_session_context(assessed) if assessed is not None else None
-    coarse_rth = str(raw_session or "").upper() in {"RTH", "REG", "REGULAR"}
-    is_rth = bool(not override and actual is not None and actual.coarse == "RTH" and
-                  (coarse_rth or normalized_session == actual.phase))
+    # Dispatch supplies context for missing scanner metadata. It must not
+    # relabel a row retained from a different session or phase.
+    labels = [value for value in (session_label, scanner_session, scanner_phase)
+              if value is not None]
+    is_rth = False
+    if not override and actual is not None and actual.coarse == "RTH":
+        # The scanner clock uses finer opening and morning phases than RTH.
+        # Its label is valid only while that same phase is current.
+        current_phases = {actual.phase, normalize_session_label(market_session_phase(assessed))}
+        is_rth = (session_label is not None or scanner_session is not None) and all(
+            isinstance(value, str) and (
+                value.upper() in {"RTH", "REG", "REGULAR"}
+                or normalize_session_label(value) in current_phases
+            )
+            for value in labels
+        )
     minutes_since_open = _minutes_since_open(timestamp_utc) if is_rth else None
     last_value = last or 0.0
     dist_from_vwap = (last_value - vwap) if vwap is not None and last is not None else None

@@ -17,6 +17,7 @@ from src.strategies.mean_reversion.mean_reversion_strategy_policy import (
     MeanReversionStrategyPolicy, MeanReversionPolicyConfig, MarketRegimeFacts,
 )
 from src.strategy.strategy_runner import StrategyRunner
+from src.utils.time_utils import market_session_phase
 from src.strategies.mean_reversion.tests.test_verify_patch_determinism import _candidate
 
 NOW = datetime(2026, 11, 13, 16, 30, tzinfo=timezone.utc)
@@ -669,8 +670,15 @@ def test_p03_runner_skips_a_malformed_symbol_before_snapshot_lookup(monkeypatch,
     ({"request_started_at_utc": NOW - timedelta(seconds=2),
       "request_completed_at_utc": NOW, "field_received_at_utc": {"ask": NOW},
       "completion_reason": "required_fields"}, True),
+    ({"field_availability": {"bid": True, "ask": False, "last": True}}, False),
+    ({"field_availability": {"last": 1}}, False),
+    ({"field_availability": ["bid", "ask", "last"]}, False),
+    ({"missing_fields_observed_at_utc": {"bid": NOW.isoformat()}}, False),
+    ({"missing_fields_observed_at_utc": None}, False),
+    ({"field_availability": {"bid": True, "ask": True, "last": True, "volume": False},
+      "missing_fields_observed_at_utc": {"volume": NOW.isoformat()}}, True),
 ])
-def test_p03_runner_checks_snapshot_acquisition_clock(changes, admitted, monkeypatch):
+def test_p03_runner_checks_snapshot_receipt(changes, admitted, monkeypatch):
     monkeypatch.setattr(
         "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
     )
@@ -716,3 +724,71 @@ def test_invalid_supplied_mean_cannot_be_hidden_by_fallback(name, bad):
     assert decision(facts(candidate(**{name: None}))).allowed
     refused = decision(facts(candidate(**{name: bad})))
     assert not refused.allowed and refused.intent is None
+
+
+@pytest.mark.parametrize("field", ["session_label", "session_phase"])
+@pytest.mark.parametrize("conflict", ["PRE", "AFTER", "RTH_OPEN", "POWER_HOUR", True, ""])
+def test_selected_p03_dispatch_cannot_relabel_a_conflicting_scanner_row(
+        field, conflict, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    rows = [candidate(symbol="BAD", **{field: conflict}),
+            candidate(symbol="MATCH", session_label="REG", session_phase="MIDDAY"),
+            candidate(symbol="ABSENT", session_label=None, session_phase=None)]
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=rows, snapshots={},
+        session_label="RTH", timestamp_utc=NOW.isoformat(), mode=RunMode.SIM,
+        session_phase="RTH_MID",
+    )
+    assert [intent.symbol for intent in intents] == ["MATCH", "ABSENT"]
+    assert "symbol=BAD decision=SKIP reason=SESSION_OR_TIME_UNKNOWN_OR_DISALLOWED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("scope", ["scanner", "dispatch"])
+@pytest.mark.parametrize(("day", "clock", "phase", "rejection"), [
+    ("13", "14:29:59.999999", "OPENING_0_30", "SESSION_OR_TIME_UNKNOWN_OR_DISALLOWED"),
+    ("13", "14:30:00", "OPENING_0_30", "TOO_EARLY_AFTER_OPEN"),
+    ("13", "14:35:00", "OPENING_0_30", None),
+    ("13", "15:00:00", "MORNING", None),
+    ("13", "15:30:00", "MORNING", None),
+    ("13", "15:30:00", "OPENING_0_30", "SESSION_OR_TIME_UNKNOWN_OR_DISALLOWED"),
+    ("13", "17:00:00", "MORNING", "SESSION_OR_TIME_UNKNOWN_OR_DISALLOWED"),
+    ("13", "20:30:59.999999", "POWER_HOUR", None),
+    ("13", "20:31:00", "POWER_HOUR", "TOO_LATE_IN_SESSION"),
+    ("13", "21:00:00", "POWER_HOUR", "SESSION_OR_TIME_UNKNOWN_OR_DISALLOWED"),
+    ("27", "17:59:59.999999", "MIDDAY", None),
+    ("27", "18:00:00", "MIDDAY", "SESSION_OR_TIME_UNKNOWN_OR_DISALLOWED"),
+])
+def test_selected_p03_native_session_labels_follow_reviewed_clock(
+        day, clock, phase, rejection, scope, monkeypatch, capsys):
+    now = datetime.fromisoformat(f"2026-11-{day}T{clock}+00:00")
+    monkeypatch.setattr(
+        "src.strategies.mean_reversion.strategy.build_market_regime_facts", lambda _: calm(),
+    )
+    set_config_overrides({
+        "SELECTED_STRATEGY": "mean_reversion", "RUN_MODE": "SIM",
+        "MEAN_REVERSION_STRATEGY_ENABLED": True, "ROSS_MOMENTUM_STRATEGY_ENABLED": False,
+        "SCANNER_DATA_SOURCE": "IBKR", "SESSION_PHASE_OVERRIDE": "",
+        "MARKET_HOLIDAYS": set(), "MARKET_HALF_DAYS": {now.date()} if day == "27" else set(),
+        "LIVE_EXECUTION_PROBE_MODE": False,
+    })
+    row = candidate(session_label="RTH", session_phase=phase if scope == "scanner" else None,
+                    quote_evidence=quote_evidence(now, "LAST_TRADE"))
+    intents = StrategyRunner().process(
+        strategy_key="mean_reversion", watchlist=[row], snapshots={},
+        session_label="RTH" if scope == "scanner" else phase,
+        timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase=market_session_phase(now),
+    )
+
+    if rejection is None:
+        assert [intent.symbol for intent in intents] == [row.symbol]
+    else:
+        assert intents == []
+        assert f"symbol={row.symbol} decision=SKIP reason={rejection}" in capsys.readouterr().out
