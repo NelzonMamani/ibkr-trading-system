@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from fractions import Fraction
 import re
 
@@ -61,8 +61,18 @@ def observe_deep_value(candidate: DeepValueReplayCandidate, *, assessed_at: date
     released = aware_time(candidate.filing_released_at)
     reviewed = aware_time(candidate.review_completed_at)
     observed = aware_time(candidate.price_observed_at)
-    if (released is None or reviewed is None or observed is None
-            or not released <= reviewed <= assessed_at or not released <= observed <= assessed_at):
+    if released is None or reviewed is None or observed is None:
+        return rejected("EVIDENCE_UNAVAILABLE_AT_DECISION")
+    # Comparing local times with the same tzinfo can ignore their UTC offsets
+    # during the repeated hour when daylight saving time ends.
+    try:
+        release_utc, review_utc, price_utc, decision_utc = (
+            stamp.astimezone(timezone.utc)
+            for stamp in (released, reviewed, observed, assessed_at)
+        )
+    except (OverflowError, ValueError):
+        return rejected("EVIDENCE_UNAVAILABLE_AT_DECISION")
+    if not (release_utc <= review_utc <= decision_utc and release_utc <= price_utc <= decision_utc):
         return rejected("EVIDENCE_UNAVAILABLE_AT_DECISION")
     if candidate.balance_sheet_resilient is not True or candidate.catalyst_path_confirmed is not True:
         return rejected("BALANCE_SHEET_OR_CATALYST_UNVERIFIED")
