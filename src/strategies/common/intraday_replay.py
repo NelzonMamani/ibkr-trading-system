@@ -1,5 +1,6 @@
 """Shared end-confirmed evidence and long exits for offline intraday replays."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from math import isfinite
@@ -198,6 +199,17 @@ def validate_replay_evidence(
             or not all(positive_number(value) for value in (snapshot.last, snapshot.bid, snapshot.ask))
             or snapshot.ask <= snapshot.bid
             or (snapshot.ask - snapshot.bid) / snapshot.last * 100 > spread_max_pct):
+        return None
+    availability = snapshot.field_availability
+    missing_fields = snapshot.missing_fields_observed_at_utc
+    if (
+        not isinstance(availability, Mapping)
+        or not isinstance(missing_fields, Mapping)
+        or any(
+            availability.get(field, True) is not True or field in missing_fields
+            for field in ("bid", "ask", "last")
+        )
+    ):
         return None
     trade_at = aware_time(snapshot.market_timestamp_utc)
     if trade_at is None or evidence_rejection(snapshot_quote_evidence(snapshot), now=assessed_at) is not None:
