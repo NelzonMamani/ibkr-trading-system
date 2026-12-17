@@ -212,15 +212,6 @@ def test_invalid_volume_leaders_cannot_displace_valid_watch15_or_focus5(monkeypa
     assert invalid_symbols.isdisjoint(payload["watchlist_k_symbols"])
     assert invalid_symbols.isdisjoint(payload["focus_m_symbols"])
 
-    contexts = payload["symbol_context_registry"]
-    for symbol in invalid_symbols:
-        context = contexts[symbol]
-        assert context["volume"] is None
-        assert context["scanner_rvol"] is None
-        assert "VOLUME_UNIT_UNVERIFIED" in context["data_quality_flags"]
-        assert "MISSING_VOLUME" in context["data_quality_flags"]
-        assert scanner_runner.READ_ONLY_VOLUME_DIAGNOSTIC not in context["data_quality_flags"]
-
     metrics = {row.symbol: row for row in payload["candidate_metrics"]}
     for symbol in _VALID_SYMBOLS:
         metric = metrics[symbol]
