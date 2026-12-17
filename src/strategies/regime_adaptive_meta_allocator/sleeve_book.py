@@ -35,7 +35,12 @@ class Transfer:
 
 
 def _number(value):
-    return type(value) in (float, int) and isfinite(value)
+    if type(value) not in (float, int):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _clock(value):
