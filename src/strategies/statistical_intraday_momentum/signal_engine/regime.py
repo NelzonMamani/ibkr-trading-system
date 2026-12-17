@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Mapping
 
 from src.strategy_portfolio.contracts import AllowState
@@ -35,6 +36,20 @@ def _minute_bucket(minutes_since_open: int) -> str:
     return "late"
 
 
+def finite_signal_features(bars_1m, bars_5m, time_bucket: str) -> FeatureVector | None:
+    try:
+        features = build_feature_vector(bars_1m, bars_5m, time_bucket)
+    except (ArithmeticError, TypeError, ValueError, AttributeError):
+        # statistics.pstdev can raise AttributeError for an infinite return.
+        return None
+    if not all(isfinite(value) for value in (
+        features.return_1m, features.return_5m, features.return_15m,
+        features.volatility, features.volume_accel, features.persistence,
+    )):
+        return None
+    return features
+
+
 def evaluate_regime(
     context: Mapping[str, object],
     activation: ActivationSpec,
@@ -61,11 +76,13 @@ def evaluate_regime(
         spread_ok = float(context["spread_pct"]) * 10_000 <= regime.max_spread_bps
 
     time_bucket = _minute_bucket(minutes_since_open)
-    features = build_feature_vector(
+    features = finite_signal_features(
         context["bars_1m"],
         context["bars_5m"],
         time_bucket,
     )
+    if features is None:
+        return AllowState.DISALLOW, [ReasonCode.DATA_QUALITY_FAIL.value], None
     volatility_ok = regime.vol_floor <= features.volatility <= regime.vol_ceiling
 
     state = RegimeState(

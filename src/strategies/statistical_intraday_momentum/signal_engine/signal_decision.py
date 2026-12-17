@@ -7,8 +7,7 @@ from typing import Mapping
 from src.strategy_portfolio.contracts import AllowState, DecisionIntent, SignalIntent
 from src.strategy_portfolio.reason_codes import ReasonCode
 
-from .features import build_feature_vector
-from .regime import _minute_bucket, evaluate_regime
+from .regime import _minute_bucket, evaluate_regime, finite_signal_features
 from .scoring import compute_score
 from ..strategy_policy import StatisticalIntradayMomentumPolicy
 
@@ -120,7 +119,13 @@ def decide_intent(
         # that was still forming at this prefix's decision time.
         prefix = minutes[:-lag]
         five = context["bars_5m"][:len(prefix) // 5]
-        earlier = build_feature_vector(prefix, five, _minute_bucket(minutes_since_open - lag))
+        earlier = finite_signal_features(prefix, five, _minute_bucket(minutes_since_open - lag))
+        if earlier is None:
+            return DecisionIntent(
+                allow_state=AllowState.DISALLOW,
+                signal_intent=SignalIntent.NO_TRADE,
+                reasons=[ReasonCode.DATA_QUALITY_FAIL.value],
+            )
         scores.append(compute_score(earlier, policy.signal))
     scores.append(score_state)
     confirmed = all(state.is_entry() for state in scores)
