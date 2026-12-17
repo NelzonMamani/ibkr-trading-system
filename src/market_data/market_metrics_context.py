@@ -8,6 +8,7 @@ from src.market_data.session_pct_change import (
     compute_session_aligned_pct_change,
     compute_session_relative_volume_with_provenance,
     normalize_session_label,
+    resolve_market_session_label,
 )
 
 
@@ -164,6 +165,7 @@ def matched_clock_rvol(current, history, *, prior_dates):
     """Offline comparison of authenticated cumulative share snapshots.
 
     Caller supplies the ordered exchange sessions from its approved calendar.
+    Each snapshot must match the configured phase at its market timestamp.
     No interpolation, phase multiplier, or substitution of a different minute.
     """
     from datetime import date, datetime
@@ -189,7 +191,8 @@ def matched_clock_rvol(current, history, *, prior_dates):
         local = stamp.astimezone(ZoneInfo("America/New_York"))
         scope = (item.get("symbol"), item.get("con_id"), item.get("primary_exchange"),
                  item.get("scanner_session"), local.hour, local.minute)
-        if not scope[0] or scope[3] not in PHASE_SESSIONS or local.weekday() >= 5:
+        if (not scope[0] or scope[3] not in PHASE_SESSIONS
+                or resolve_market_session_label(stamp) != scope[3]):
             return None
         return local.date(), scope, shares
 
