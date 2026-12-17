@@ -1,11 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import sqlite3
 
 import pytest
 from test_p19_compounder_watchlist import compounder
 from src.config.runtime_config import RunMode
+from src.domain.market_snapshot import MarketSnapshot
+from src.models.data_models import TradeIntent
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.regime_adaptive_meta_allocator.child_budget import ChildBudget
 from src.strategies.regime_adaptive_meta_allocator.sleeve_book import SleeveBook, SleeveMark, persist_rebalance
@@ -194,3 +196,26 @@ def test_cross_sleeve_handoff_cannot_backdate_freed_capacity(tmp_path):
     # An existing decision must not appear funded before its first reservation.
     assert all_cash.admit("statistical_intraday_momentum", different, replace(quote, con_id=74), now) is None
     assert all_cash.admit("statistical_intraday_momentum", different, replace(next_quote, con_id=74), later)
+
+
+
+@pytest.mark.parametrize(
+    ("shares", "ask"), [(10**400, 20.), (2**63, 1e-20)],
+    ids=["reserve-overflow", "sqlite-integer-overflow"],
+)
+def test_child_budget_refuses_unrepresentable_shares_without_writing(tmp_path, shares, ask):
+    now = datetime(2026, 12, 16, 15, tzinfo=timezone.utc)
+    stamp = now - timedelta(seconds=1)
+    path = tmp_path / "fund.db"
+    persist_rebalance(path, "allocation", SleeveBook(1000), {"P19": .2},
+                      [SleeveMark("P19", 0, 0, stamp, "P19")], as_of=stamp)
+    quote = MarketSnapshot("FIX", ask, ask, ask, now, market_timestamp_utc=now,
+                           snapshot_complete=True, ask_size=100, con_id=7)
+    intent = TradeIntent("FIX", "LONG", "LongHorizonQualityCompounderStrategy", 1., "fixture",
+                         decision_id="synthetic-1", synthetic=True,
+                         setup_metadata={"con_id": 7, "decision_at": now.isoformat()})
+    strategy = "long_horizon_quality_compounder"
+    before = path.read_bytes()
+    assert ChildBudget(str(path), "P19", shares).admit(strategy, intent, quote, now) is None
+    assert path.read_bytes() == before
+    assert ChildBudget(str(path), "P19", 8).admit(strategy, intent, quote, now) is not None
