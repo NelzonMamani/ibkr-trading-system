@@ -2076,18 +2076,19 @@ try:
     owned_position_reads = set()
     capital_owner_read = [False]
     pending_shutdown_history = []
-    prepared_limit_order = [None]
     if facts.get('paper_test_reprice_after_prepare'):
-        from src.adapters.brokers.ibkr.ibkr_order_translator import IbkrOrderTranslator
-        actual_translate = IbkrOrderTranslator.translate
+        from src.core.paper_release import PaperRelease
+        actual_release_authorize = PaperRelease.authorize
 
-        def retain_translated_limit(translator, internal):
-            contract, order = actual_translate(translator, internal)
-            if order.orderType == 'LMT':
-                prepared_limit_order[0] = order
-            return contract, order
+        def reprice_after_release_prepare(release, request, observed_client, contract, order, now, engine):
+            consume = actual_release_authorize(
+                release, request, observed_client, contract, order, now, engine)
+            # Exercise the later native commit check, not the release fingerprint
+            # recheck that deliberately owns mutations during account reads.
+            order.lmtPrice += 0.01
+            return consume
 
-        IbkrOrderTranslator.translate = retain_translated_limit
+        PaperRelease.authorize = reprice_after_release_prepare
 
     def send_message(message):
         fields = str(message).split('\0')
@@ -2110,9 +2111,6 @@ try:
                     client.execDetails(request_id, contract, execution)
                 client.execDetailsEnd(request_id)
                 return
-            if opcode == str(OUT.REQ_OPEN_ORDERS) and prepared_limit_order[0] is not None:
-                prepared_limit_order[0].lmtPrice += 0.01
-                prepared_limit_order[0] = None
             # Only this supplied security's real read encoders reach a memory
             # transport. The actual Native callbacks retain request ownership.
             if (capital_owner_read[0] and opcode in {str(OUT.REQ_ACCOUNT_UPDATES_MULTI),
