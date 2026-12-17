@@ -568,6 +568,7 @@ class CanonicalReferenceResolver:
                         else:
                             self.cache.put(cache_keys, payload)
                     if _to_float(payload.get("reference_price")) is not None:
+                        payload["cached_origin"] = payload.get("reference_source")
                         payload["reference_source"] = "PERSISTENT_CACHE_PREV_CLOSE"
                     persistent_payload = payload
                     persistent_lookup_key = key
@@ -1074,7 +1075,14 @@ class CanonicalReferenceResolver:
             execution_usable_reference = False
         # Cached historical values must satisfy the same session contract
         # as fresh bars, including entries written by earlier versions.
+        # A same-day IBKR close tick has no historical bar date of its own.
+        cached_snapshot = (reference_source == "PERSISTENT_CACHE_PREV_CLOSE"
+                           and payload.get("cached_origin") == "IBKR_PREV_CLOSE"
+                           and payload.get("cache_trading_date") == get_us_eastern_now().date().isoformat()
+                           and reference_semantics == "PREVIOUS_COMPLETED_RTH_CLOSE"
+                           and payload.get("reference_is_previous_completed_session") is True)
         invalid_history = (reference_source in {"HISTORICAL_LAST_RTH_CLOSE", "PERSISTENT_CACHE_PREV_CLOSE"}
+                and not cached_snapshot
                 and normalize_session_label(session_label) in {"PRE", "RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE"}
                 and (payload.get("reference_is_previous_completed_session") is not True
                      or reference_semantics != "PREVIOUS_COMPLETED_RTH_CLOSE"

@@ -63,3 +63,46 @@ class CommissionModel:
         with localcontext(Context(prec=28)):
             cap = price_usd * quantity * Decimal("0.01")
             return min(cap, max(minimum, rate * quantity))
+
+
+def one_share_cost_scenarios(*, bid, ask) -> dict:
+    """Offline USD per-share sensitivity for one long MOMENTUM round trip.
+
+    Assume the same quote on both legs, cross the spread once in total and
+    apply the existing slippage model including its cent rounding. Estimate
+    each order's base commission at its modeled fill. No observed costs,
+    plan selection, third-party fees, FX, market movement or trade authority.
+    Missing or unusable quotes yield no scenarios, never a zero-cost estimate.
+    """
+    from src.execution.slippage_model import SlippageModel
+
+    def price(value):
+        if type(value) not in (int, float, Decimal):
+            return None
+        amount = Decimal(str(value)) if type(value) is float else Decimal(value)
+        if (not amount.is_finite() or amount <= 0 or amount.adjusted() > 8
+                or amount.as_tuple().exponent < -8):
+            return None
+        return amount
+
+    with localcontext(Context(prec=28)):
+        bid_usd, ask_usd = price(bid), price(ask)
+        if bid_usd is None or ask_usd is None or bid_usd > ask_usd:
+            return {}
+        entry = price(SlippageModel.apply_slippage(float(ask_usd), "LONG", "MOMENTUM", 1))
+        exit_fill = price(SlippageModel.apply_slippage(float(bid_usd), "LONG", "MOMENTUM", -1))
+        if entry is None or exit_fill is None or entry < ask_usd or exit_fill > bid_usd:
+            return {}
+        spread = ask_usd - bid_usd
+        slippage = (entry - ask_usd) + (bid_usd - exit_fill)
+        scenarios = {}
+        for plan in ("FIXED", "TIERED_FIRST"):
+            commission = sum(CommissionModel.estimate_us_stock_base_commission(
+                plan=plan, quantity=1, price_usd=fill) for fill in (entry, exit_fill))
+            scenarios[plan] = {
+                "source": "OFFLINE_MODEL", "quantity": 1, "currency": "USD",
+                "spread": float(spread), "slippage": float(slippage),
+                "base_commission": float(commission),
+                "round_trip_cost": float(spread + slippage + commission),
+            }
+        return scenarios

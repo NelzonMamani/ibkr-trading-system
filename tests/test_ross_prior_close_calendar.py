@@ -47,3 +47,34 @@ def test_ross_dated_close_qualification(monkeypatch, tmp_path, session, holiday,
             assert result.reference_price == expected / 10
         else:
             assert result.reference_degraded
+
+
+def test_snapshot_close_retains_independent_provenance_after_cache_read(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 17, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+    monkeypatch.setattr(refs, "get_us_eastern_now", lambda: now)
+    identity = CandidateIdentity(symbol="FIXTURE", con_id=123)
+
+    class SnapshotProvider:
+        source_name = "IBKR"
+        close = 2.10
+
+        def get_quote(self, symbol):
+            return SimpleNamespace(close=self.close)
+
+    provider = SnapshotProvider()
+
+    def resolve():
+        resolver = refs.CanonicalReferenceResolver(refs.PersistentReferenceCache(tmp_path / "cache.json"))
+        return resolver.resolve(
+            identity=identity, provider=provider, session_label="RTH_OPEN",
+            current_volume=5000, intraday_avg_volume_20d=None, current_last_price=2.8,
+            rth_open_price=None, rth_close_price=None, ibkr_change_pct=None, persisted_pct_change=None)
+
+    first = resolve()
+    assert first.reference_source == "IBKR_PREV_CLOSE"
+    assert first.reference_trading_date == "2026-12-17"
+    provider.close = None
+    cached = resolve()
+    assert cached.reference_source == "PERSISTENT_CACHE_PREV_CLOSE"
+    assert cached.reference_price == first.reference_price
+    assert cached.qualification_usable_reference and cached.execution_usable_reference
