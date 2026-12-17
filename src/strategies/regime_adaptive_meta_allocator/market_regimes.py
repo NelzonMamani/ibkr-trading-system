@@ -156,7 +156,11 @@ def _vol_regime(method, panel, days, as_of):
     for row in panel.vol_quotes:
         if not isinstance(row,VolIndexClose) or not _aware(row.at) or not _aware(row.known_at):
             return None
-        if row.known_at > as_of or row.at != close or row.symbol not in required:
+        if row.known_at > as_of or row.at != close:
+            continue
+        if type(row.symbol) is not str:
+            return None
+        if row.symbol not in required:
             continue
         if (row.at > row.known_at or row.underlying != 'SPX' or row.symbol in values
                 or not _source(row.source) or not _positive(row.points)):
