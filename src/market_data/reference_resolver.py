@@ -12,7 +12,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from src.runtime.async_runtime_bootstrap import safe_import_ib_insync
-from src.ibkr.market_data_client import HistoricalDataResult, HistoricalVolumeResult, historical_result, average_daily_bar_volume
+from src.ibkr.market_data_client import (
+    HistoricalDataResult,
+    HistoricalVolumeResult,
+    average_daily_bar_volume,
+    historical_result,
+)
 from src.core.acquisition import history_enrichment, history_attempt_cache
 
 from src.market_data.candidate_identity import CandidateIdentity, bridge_identity_keys
@@ -784,7 +789,10 @@ class CanonicalReferenceResolver:
             )
             # Match the READ_ONLY scanner's ADV20 request. The history owner
             # still enforces exact contract, parameters, epoch and attempt scope.
-            days = 20 if reuse_intraday_lookback else 25
+            provider_lookback = getattr(provider, "adv20_lookback_days", 20)
+            if type(provider_lookback) is not int or provider_lookback not in (20, 35):
+                provider_lookback = 20
+            days = provider_lookback if reuse_intraday_lookback else 25
             primary_kwargs = {"lookback_days": days}
             print(
                 f"[REFERENCE][HISTORICAL_REQUEST_PARAMS] identity_key={identity.key} attempt=primary "

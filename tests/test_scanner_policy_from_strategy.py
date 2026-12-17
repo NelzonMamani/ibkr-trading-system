@@ -22,7 +22,8 @@ def _to_scanner_policy(stock_policy) -> StockSelectionPolicy:
 
 def test_scanner_policy_limits_applied_in_teaching_mode():
     # Keep OVN behavior explicit for environments that support configurable OVN tradeability.
-    # Current fixtures still allow OVN prep focus candidates; execution remains blocked downstream.
+    # The generic MOCK provider has no contract-bound 35 D / 20-session receipt,
+    # so Ross may build Watch K but must fail closed before Focus.
     import os
     prior_ovn = os.environ.get("ENABLE_OVN_TRADING")
     os.environ["ENABLE_OVN_TRADING"] = "true"
@@ -47,7 +48,11 @@ def test_scanner_policy_limits_applied_in_teaching_mode():
 
     ovn_enabled = os.environ.get("ENABLE_OVN_TRADING", "").lower() == "true"
     try:
-        payload = run_scanner_cycle(mode="READONLY", policy=scanner_policy)
+        payload = run_scanner_cycle(
+            mode="READONLY",
+            policy=scanner_policy,
+            forced_session_label="OVN",
+        )
     finally:
         if prior_ovn is None:
             os.environ.pop("ENABLE_OVN_TRADING", None)
@@ -63,10 +68,8 @@ def test_scanner_policy_limits_applied_in_teaching_mode():
     candidate = watchlist[0] if watchlist else None
     session = getattr(candidate, "session_label", None) if candidate is not None else None
 
-    if session == "OVN" and not ovn_enabled:
-        assert focus == []
-    else:
-        assert len(focus) >= min(1, len(watchlist))
+    assert session == "OVN" and ovn_enabled
+    assert focus == []
 
 
 def test_scanner_keeps_top_k_and_drops_only_below_watchlist_rank():

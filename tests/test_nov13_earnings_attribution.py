@@ -104,7 +104,9 @@ def test_captured_canonical_evidence_reaches_actual_core_focus(reassessment, cas
         NEWS_ENABLED=True, NEWS_CACHE_FILE=str(c.life.store.cache_path), ROSS_ISSUER_QUERY_ENABLED=True))
     _, policy = core._build_scanner_policy_for_strategy('ross_momentum', 'RTH_OPEN')
     bundle['policy'] = policy
-    bundle['thresholds'] = ross._gate_thresholds(policy, ross._resolve_runtime_thresholds(policy, 'RTH_OPEN'))
+    bundle['thresholds'] = ross._gate_thresholds(
+        policy, ross._resolve_runtime_thresholds(policy, 'RTH_OPEN'),
+        native_adv20_authority=True)
     core.connection_manager._client = object()  # No transport; controlled ownership.
     c.provider.market_data_client = core.connection_manager.optional_client
     scanner_stub = core_module.run_scanner_cycle

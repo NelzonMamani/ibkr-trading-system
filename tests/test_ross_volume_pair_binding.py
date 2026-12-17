@@ -1,5 +1,5 @@
 """Offline cross-receipt regressions at the Ross PAPER volume boundary."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -26,11 +26,24 @@ def test_one_changed_fact_cannot_join_current_shares_to_daily_history(monkeypatc
     stamp = datetime.now(timezone.utc).isoformat()
     common = dict(con_id=4321, client_id=71, connection_epoch=3, server_version=226,
                   calibration_id="fixture", unit="SHARES")
+    completed = datetime.fromisoformat(stamp)
+    identity = dict(symbol="FIX", con_id=4321, sec_type="STK", exchange="SMART",
+                    primary_exchange="NASDAQ", trading_class="NMS", currency="USD",
+                    local_symbol="FIX")
     history = dict(common, basis="IBKR_RTH_TRADES_DAILY", request_id=5, average=400000,
-                   sample_count=20, end_received=True)
+                   total_shares=8_000_000,
+                   sample_count=20, end_received=True, contract_identity=identity,
+                   sdk_distribution=OFFICIAL_SDK_VERSION, request_duration="35 D",
+                   request_end="", request_bar_size="1 day", request_what_to_show="TRADES",
+                   request_use_rth=1, request_format_date=1, request_keep_up_to_date=False,
+                   request_chart_options_empty=True, completed_at_utc=stamp,
+                   selected_dates=tuple(
+                       (completed.date() - timedelta(days=28 - index)).isoformat()
+                       for index in range(20)))
     tick = dict(common, symbol="FIX", source="IBKR_NATIVE_TICK_SIZE", request_id=8,
                 sdk_distribution=OFFICIAL_SDK_VERSION, session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
-                security_type="STK", currency="USD", primary_exchange="NASDAQ", tick_type=8,
+                security_type="STK", exchange="SMART", currency="USD", primary_exchange="NASDAQ",
+                trading_class="NMS", local_symbol="FIX", tick_type=8,
                 market_data_status="LIVE", raw_value=1500000, shares=1500000,
                 unit_source="TWS_WATCHLIST_SHARE_COMPARISON", scanner_session="PRE",
                 market_timestamp_utc=stamp, received_at_utc=stamp, scanner_execution_eligible=True,

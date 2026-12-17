@@ -1201,6 +1201,7 @@ class CoreOrchestrator:
     def _build_strategy_context(
         self,
         *,
+        strategy_key: str,
         now: datetime,
         ny_time: datetime,
         uk_time: datetime,
@@ -1239,19 +1240,20 @@ class CoreOrchestrator:
                 data_quality_flags.append("PREP_SNAPSHOT_MODE")
             elif prep_snapshot.data_quality_flags:
                 data_quality_flags.extend(prep_snapshot.data_quality_flags)
+            authoritative_rvol = self._candidate_rvol_for_strategy(row, strategy_key)
             md = SymbolMarketData(
                 last=last_price,
                 bid=bid,
                 ask=ask,
                 spread=spread,
                 day_volume=day_volume,
-                rel_volume=getattr(row, "rvol", None),
+                rel_volume=authoritative_rvol,
             )
             float_shares = getattr(row, "float_shares", None)
             if prep_snapshot and prep_snapshot.float_shares is not None:
                 float_shares = prep_snapshot.float_shares
             ind = SymbolIndicators(
-                rvol=getattr(row, "rvol", None),
+                rvol=authoritative_rvol,
                 float_shares=float_shares,
                 ema50=prep_snapshot.levels.ema50 if prep_snapshot else None,
                 ema200=prep_snapshot.levels.ema200 if prep_snapshot else None,
@@ -1386,6 +1388,24 @@ class CoreOrchestrator:
         if isinstance(candidate, dict):
             return str(candidate.get("symbol") or "").strip().upper()
         return str(getattr(candidate, "symbol", "") or "").strip().upper()
+
+    @staticmethod
+    def _candidate_rvol_for_strategy(candidate: object, strategy_key: str):
+        """Keep strict Ross daily RVOL authoritative after Focus selection."""
+        if isinstance(candidate, dict):
+            strict = candidate.get("rvol_20d")
+            strict_reason = candidate.get("rvol_20d_reason")
+            fallback = candidate.get("rvol")
+        else:
+            strict = getattr(candidate, "rvol_20d", None)
+            strict_reason = getattr(candidate, "rvol_20d_reason", None)
+            fallback = getattr(candidate, "rvol", None)
+        if str(strategy_key or "").strip().lower() == "ross_momentum":
+            if strict is not None:
+                return strict
+            if strict_reason is not None:
+                return None
+        return fallback
 
     @classmethod
     def _rows_for_symbols(cls, rows: list[object], symbols: list[str]) -> list[object]:
@@ -4326,7 +4346,10 @@ class CoreOrchestrator:
         final_focus_set = {s.upper() for s in final_evaluation_symbols}
         watchlist_set = {s.upper() for s in watchlist_symbols}
         rvol_by_symbol = {
-            str(getattr(candidate, "symbol", "")).upper(): getattr(candidate, "rvol", None)
+            str(getattr(candidate, "symbol", "")).upper(): self._candidate_rvol_for_strategy(
+                candidate,
+                strategy_key,
+            )
             for candidate in selected_observations
             if str(getattr(candidate, "symbol", "")).strip()
         }
@@ -5743,6 +5766,7 @@ class CoreOrchestrator:
             timestamp_utc=timestamp_utc,
         )
         strategy_context = self._build_strategy_context(
+            strategy_key=strategy_key,
             now=cycle_started_at,
             ny_time=ny_time,
             uk_time=uk_time,
@@ -5765,7 +5789,7 @@ class CoreOrchestrator:
                     "symbol": candidate.symbol,
                     "gap_pct": candidate.gap_pct,
                     "pct_change": candidate.pct_change,
-                    "rvol": candidate.rvol,
+                    "rvol": self._candidate_rvol_for_strategy(candidate, strategy_key),
                     "dollar_volume": candidate.dollar_volume,
                     "rank_score": candidate.rank_score,
                 }

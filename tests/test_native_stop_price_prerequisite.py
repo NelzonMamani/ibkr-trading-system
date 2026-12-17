@@ -1662,6 +1662,18 @@ def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candida
         received_at_utc=snapshot['received_at_utc'],
         market_data_type_received_at_utc=snapshot['market_data_type_received_at_utc'],
         snapshot_complete=snapshot['snapshot_complete'],request_id=snapshot['request_id'])
+    # This READ_ONLY fixture supplies raw external facts rather than the native
+    # scanner wrapper used by the PAPER lifecycle below. Supply the independent
+    # completed-session denominator receipt explicitly so the production Ross
+    # Focus gate never falls back to the legacy numeric ADV field.
+    from ross_rvol_test_support import strict_rvol_receipts
+    volume_evidence, adv20_basis = strict_rvol_receipts(
+        symbol='JPM', con_id=row['con_id'], shares=row['volume'], average=adv,
+        request_id=snapshot['request_id'], observed_at=h.life.clock.current,
+        primary_exchange=row['primary_exchange'], trading_class=row['trading_class'],
+        local_symbol=row['local_symbol'], client_id=999, connection_epoch=0,
+    )
+    row.update(volume_evidence=volume_evidence, adv20_volume_basis=adv20_basis)
     metadata = scanner_runner._news_symbol_metadata_for_contexts([dict(symbol='JPM',**identity)])
     candidates = scanner_runner._news_candidates_for_symbols(['JPM'],metadata)
     # Regenerate the receipt with the actual service and raw provider; do not
@@ -1728,6 +1740,14 @@ def test_pristine_fresh_process_first_cycle_reaches_actual_readonly_risk(
     assessed = report['risk_evaluations'][0]
     decision, intent = assessed['decision'], assessed['intent']
     artifact = report['decision_artifacts'][0]
+    volume_evidence = intent['volume_evidence']
+    adv20_basis = volume_evidence['adv20_volume_basis']
+    assert volume_evidence['request_id'] == facts['candidate_observations']['JPM']['request_id']
+    assert adv20_basis['request_id'] != volume_evidence['request_id']
+    assert adv20_basis['request_duration'] == '35 D' and adv20_basis['sample_count'] == 20
+    assert adv20_basis['contract_identity'] == dict(
+        symbol='JPM', con_id=123, sec_type='STK', exchange='SMART',
+        primary_exchange='NASDAQ', trading_class='NMS', currency='USD', local_symbol='JPM')
     assert decision['reason_code'] == 'LIVE_READ_ONLY_BLOCK' and decision['allowed'] is False, summary
     assert decision['timestamp'] == intent['timestamp_utc'] == artifact['created_at'] == facts['now']
     assert decision['evaluated_limits']['session'] == 'RTH'
@@ -2987,6 +3007,8 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
             IBKR_ORDER_TRANSLATION_ENABLED=True,IBKR_API_WRITE_ALLOWED=True,IBKR_KILL_SWITCH=False)
         facts['paper_memory_plan']=dict(account='SYNTHETIC_TEST',client_id=999,epoch=0,symbol='JPM',
             con_id=123,currency='USD',exchange='SMART',entry_price=10.3,stop_price=10.2897,fill_price=10.53)
+        facts['observe_pristine_native_scanner'] = True
+        supply_paper_release_volume_comparison(facts)
     account = facts["account"]
     stamp=datetime.fromisoformat(facts['now'])
     contract=dict(symbol='JPM',conId=123,exchange='SMART',currency='USD',secType='STK')
@@ -3115,7 +3137,11 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
         assert state['capital_scope'] is None and not state['capital_writer_present']
         assert state['capital_reserved']==0 and state['capital_used']==10.53
         assert not state['capital_reservations'] and not state['allocation_reservations']
-    history=[row for row in report['native_read_requests'] if row['request_type']=='HISTORICAL_DATA']
+    history=[
+        row
+        for row in report['native_read_requests']
+        if row['request_type']=='HISTORICAL_DATA' and row.get('timeframe')=='10s'
+    ]
     evaluations=report['selected_failure_evaluations']
     assert len(history)==len(evaluations)==3 and not report['native_history_pending_ids']
     original_bars=facts['source_timeframe_bars']['10s']
@@ -3237,7 +3263,28 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
         source = facts['candidate_observations']['JPM']
         facts['paper_cycle_steps'][0]['market_quote'].update(
             last_price=source['last_price'], bid=source['bid'], ask=source['ask'])
+    # PAPER execution revalidates that the exact scanner receipt is still the
+    # current in-process native source. Drive every shared PAPER tape through
+    # the memory-only native scanner plus its 20 D calibration and independent
+    # 35 D / 20-session denominator; a hand-carried synthetic receipt cannot
+    # satisfy that lifecycle check.
+    facts['observe_pristine_native_scanner'] = True
+    supply_paper_release_volume_comparison(facts)
     return facts
+
+
+def supply_paper_rvol20d_history(facts):
+    """Supply the strict synthetic denominator independently of calibration."""
+    prior_sessions = (
+        '20260922', '20260923', '20260924', '20260925', '20260928',
+        '20260929', '20260930', '20261001', '20261002', '20261005',
+        '20261006', '20261007', '20261008', '20261009', '20261012',
+        '20261013', '20261014', '20261015', '20261016', '20261019',
+    )
+    facts['paper_rvol20d_wire_bars'] = [
+        dict(date=day, open=9.4, high=9.6, low=9.3, close=9.4, volume=80_000)
+        for day in prior_sessions
+    ]
 
 
 def supply_paper_release_volume_comparison(facts):
@@ -3249,6 +3296,10 @@ def supply_paper_release_volume_comparison(facts):
     facts['paper_adv20_wire_bars'] = [
         dict(date='20261019', open=9.4, high=9.6, low=9.3, close=9.4, volume=80_000),
     ]
+    # The legacy calibration witness deliberately remains a one-day/20 D
+    # comparison. Ross Focus authority is a separate, completed 35 D request
+    # whose selected denominator must contain exactly 20 prior RTH sessions.
+    supply_paper_rvol20d_history(facts)
 
 
 def _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch, *, cash="10000", fee="0.50",

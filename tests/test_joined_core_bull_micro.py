@@ -23,7 +23,7 @@ from src.strategies.ross_momentum.patterns import pattern_trace
 from src.strategies.ross_momentum.patterns.pattern_trace import RossPatternFailureTraceCollector
 from src.setup_engine.setup_families.micro_pullback import MicroPullbackPattern
 from test_news_catalyst_lifecycle_audit import lifecycle, CANDIDATE
-from test_watchlist_between_scan_reassessment import reassessment
+from test_watchlist_between_scan_reassessment import reassessment, _refreshed_strict_rvol_context
 from test_pr1082_rth_watchlist_continuity import _install_runtime_harness, _row, _payload, _cadence, _reset_config
 from test_pr1082_trigger_to_intent_terminal_semantics import _candles, _snapshot
 from test_ross_supported_catalyst_critical_path import _saved_shape_verdict
@@ -71,8 +71,10 @@ def joined(reassessment, monkeypatch, tmp_path, *, news_fault="none", peer=False
     if peer: rows["PEER"]={**c.row,"symbol":"PEER","company_name":"Peer Systems Inc","con_id":456}
     if market_fault=="focus_rvol":
         rows["JPM"].update(rvol=2.,rvol_phase=2.,rvol_discovery=2.)
+        rows["JPM"]["avg_volume_20d"]=1_000_000
+        rows["JPM"]["adv20_volume_basis"].update(average=1_000_000,total_shares=20_000_000)
     def rebuild(provider,symbol,session,**kwargs):
-        return dict(deepcopy(rows[symbol]),quote_request_id=kwargs["quote_override"].request_id, quote_timestamp_utc=kwargs["quote_override"].timestamp_utc)
+        return _refreshed_strict_rvol_context(rows[symbol],kwargs["quote_override"])
     monkeypatch.setattr(ross,"_build_symbol_context",rebuild)  # Synthetic broker facts, never news/Focus flags.
     bundle=c.payload["ross_watchlist_reassessment"]
     bundle.update(date=life.clock.current.date().isoformat(),session=session,contexts=list(rows.values()))
@@ -91,7 +93,8 @@ def joined(reassessment, monkeypatch, tmp_path, *, news_fault="none", peer=False
                      SCANNER_DATA_SOURCE="IBKR",LIVE_EXECUTION_PROBE_MODE=False)
     config_resolver.set_config_overrides(overrides)
     _,policy=core._build_scanner_policy_for_strategy("ross_momentum",session)
-    bundle.update(policy=policy,thresholds=ross._gate_thresholds(policy,ross._resolve_runtime_thresholds(policy,session)))
+    bundle.update(policy=policy,thresholds=ross._gate_thresholds(
+        policy,ross._resolve_runtime_thresholds(policy,session),native_adv20_authority=True))
     core.connection_manager._client=object()  # Synthetic already-initialized boundary, no connection/query.
     c.provider.market_data_client=core.connection_manager.optional_client
     original_scan=core_module.run_scanner_cycle
@@ -390,10 +393,23 @@ def test_qualified_news_is_not_structure_or_identity_permission(reassessment,mon
     h.life.clock.current+=timedelta(seconds=11)
     assert h.core.run_once()
     out=capsys.readouterr().out
+    if market_fault=="missing_identity":
+        # The same contract identity now owns both cumulative volume and its
+        # ADV20 denominator. Missing identity therefore stops at Focus before
+        # relationship composition; qualified news grants no exception.
+        assert _cadence(h.core).focus.symbols==[]
+        assert ross._ross_news_contexts_from_news_intelligence_result(h.reads[-1])["JPM"]["ross_catalyst_valid"]
+        assert ("JPM","DROP_MISSING_RVOL") in h.focus_rejections
+        assert "reason=ROSS_VOLUME_SCOPE_MISMATCH" in out
+        assert "[PIPELINE][STRATEGY_OUTPUT] count=0" in out
+        assert [i for batch in h.batches for i in batch]==[]
+        assert h.manager._parents=={} and h.manager._relationship_plans=={}
+        assert h.core.execution_engine.capital_authority.active_reservations=={}
+        return
     assert _cadence(h.core).focus.symbols==["JPM"]
     assert ross._ross_news_contexts_from_news_intelligence_result(h.reads[-1])["JPM"]["ross_catalyst_valid"]
     assert [i for batch in h.batches for i in batch]==[]
-    reason={"missing_identity":"relationship_security_unavailable","stale_child":"pr4_input_block",
+    reason={"stale_child":"pr4_input_block",
             "forming_child":"parent_armed_no_eligible_child","future_child":"parent_armed_no_eligible_child",
             "delayed_forming_child":"parent_armed_no_eligible_child",
             "gapped_parent":"relationship_parent_unavailable"}[market_fault]

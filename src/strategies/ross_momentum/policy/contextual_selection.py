@@ -72,20 +72,22 @@ def assess(row, news):
            "REFERENCE" if bad_ref else None)
     expected = number(row.get("expected_phase_volume"))
     issue = None
-    if any(str(f).startswith(("VOLUME_UNIT_UNVERIFIED", "VOLUME_UNVERIFIED")) for f in flags):
-        issue = "UNVERIFIED_UNITS"
-    elif row.get("rvol_failure_reason") or row.get("degraded_rvol_gate_bypass"):
-        issue = "RVOL_SOURCE"
-    elif expected is None or expected < MIN_EXPECTED:
-        issue = "BASELINE_REVIEW"
-    elif (number(row.get("volume")) or 0) <= 0:
-        issue = "VOLUME_MISSING"
-    elif row.get("rvol_qualification_usable") is False or row.get("adv20_resolved") is False:
-        issue = "BASELINE_UNRESOLVED"
-    elif "volume_evidence" in row:
+    daily_rvol = None
+    native_receipt = "volume_evidence" in row
+    if native_receipt:
         # Bind to this quote's acquisition clock, including in offline replay.
-        evidence = row["volume_evidence"]
-        if verified_volume_shares(evidence) != number(row.get("volume")):
+        evidence = row.get("volume_evidence")
+        shares = verified_volume_shares(evidence)
+        volume = number(row.get("volume"))
+        average = number(row.get("avg_volume_20d"))
+        if average and average > 0 and volume is not None and volume >= 0:
+            # Retain the observed daily ratio on an ownership failure so the
+            # diagnostic remains useful.  The receipt failure still makes the
+            # pillar INVALID and phase RVOL cannot rescue it.
+            daily_rvol = volume / average
+        if any(str(f).startswith(("VOLUME_UNIT_UNVERIFIED", "VOLUME_UNVERIFIED")) for f in flags):
+            issue = "UNVERIFIED_UNITS"
+        elif shares is None or shares != volume:
             issue = "UNVERIFIED_UNITS"
         elif not received or not row.get("symbol") or type(row.get("con_id")) is not int:
             issue = "VOLUME_SCOPE_MISSING"
@@ -99,24 +101,54 @@ def assess(row, news):
                 evidence, basis, average=row.get("avg_volume_20d"),
                 window=row.get("average_daily_volume_window_days"),
             )
-    if issue is None and ("avg_volume_20d" in row or "rvol_phase" in row
-                          or row.get("scanner_rvol_source") == "PHASE_MODEL"):
+        if issue is None:
+            total_shares = basis.get("total_shares")
+            sample_count = basis.get("sample_count")
+            if (type(total_shares) is not int or total_shares <= 0
+                    or type(sample_count) is not int or sample_count != 20):
+                daily_rvol = None
+                issue = "DAILY_RVOL_INPUT_MISSING"
+            else:
+                # Match the Focus gate's exact denominator. ``average`` is an
+                # integer compatibility projection and may floor a remainder.
+                daily_rvol = (float(shares) * float(sample_count)) / float(total_shares)
+        if issue is None:
+            published = number(row.get("rvol_20d"))
+            if "rvol_20d" in row and published != daily_rvol:
+                issue = "DAILY_RVOL_MISMATCH"
+    else:
+        if any(str(f).startswith(("VOLUME_UNIT_UNVERIFIED", "VOLUME_UNVERIFIED")) for f in flags):
+            issue = "UNVERIFIED_UNITS"
+        elif row.get("rvol_failure_reason") or row.get("degraded_rvol_gate_bypass"):
+            issue = "RVOL_SOURCE"
+        elif expected is None or expected < MIN_EXPECTED:
+            issue = "BASELINE_REVIEW"
+        elif (number(row.get("volume")) or 0) <= 0:
+            issue = "VOLUME_MISSING"
+        elif row.get("rvol_qualification_usable") is False or row.get("adv20_resolved") is False:
+            issue = "BASELINE_UNRESOLVED"
+    phase_diagnostic = None
+    if ("avg_volume_20d" in row or "rvol_phase" in row
+            or row.get("scanner_rvol_source") == "PHASE_MODEL"):
         # Reuse the scanner calculation. The published denominator is rounded
-        # for display and cannot be used to reconstruct the selected ratio.
+        # for display and cannot replace the strict daily authority.
         from src.market_data.session_pct_change import compute_phase_aware_rvol
         average = number(row.get("avg_volume_20d"))
         session = row.get("session")
         if not average or average <= 0 or not isinstance(session, str) or not session.strip():
-            issue = "PHASE_INPUT_MISSING"
+            phase_diagnostic = "PHASE_INPUT_MISSING"
         else:
             phase = compute_phase_aware_rvol(session_label=session, session_volume=number(row["volume"]),
                                              avg_volume_20d=average)
             if expected != phase.expected_phase_volume:
-                issue = "PHASE_BASELINE_MISMATCH"
+                phase_diagnostic = "PHASE_BASELINE_MISMATCH"
             elif (number(row.get("scanner_rvol")) != phase.rvol_phase or
                   ("rvol_phase" in row and number(row["rvol_phase"]) != phase.rvol_phase)):
-                issue = "PHASE_RVOL_MISMATCH"
-    record("rvol", row.get("scanner_rvol"), lambda v: v >= STRICT_RVOL, issue, 0)
+                phase_diagnostic = "PHASE_RVOL_MISMATCH"
+    record("rvol", daily_rvol if native_receipt else row.get("scanner_rvol"),
+           lambda v: v >= STRICT_RVOL, issue, 0)
+    if phase_diagnostic:
+        pillars["rvol"]["phase_diagnostic"] = phase_diagnostic
     evidence = row.get("volume_evidence")
     diagnostic = evidence.get("unit_unverified_reason") if isinstance(evidence, dict) else None
     if (issue == "UNVERIFIED_UNITS"

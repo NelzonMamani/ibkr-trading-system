@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 # Allow one polling/scheduling margin on this explicit route only.
 _COMPLETED_SNAPSHOT_TIMEOUT_SECONDS = 12.0
 _DATETIME_TYPE = datetime
+ADV20_LOOKBACK_DAYS = 35
 
 
 @dataclass(frozen=True)
@@ -187,20 +188,16 @@ def historical_binding_result(result, contract, expected_spec):
     return result
 
 
-def average_daily_bar_volume(bars, window, *, now=None):
-    """Average only uniquely dated prior NY days; leave source bars untouched.
-
-    historicalDataEnd completes a request, including any developing daily bar.
-    A future, malformed or repeated date makes that daily series ambiguous.
-    """
+def _selected_prior_daily_rows(bars, window, *, now=None):
+    """Return the latest observed prior NY sessions without inventing a count."""
     if type(window) is not int or window < 1:
-        return None, None
+        return None
     try:
         observed = now if now is not None else datetime.now(timezone.utc)
         if isinstance(observed, str):
             observed = datetime.fromisoformat(observed)
         if not isinstance(observed, _DATETIME_TYPE) or observed.utcoffset() is None:
-            return None, None
+            return None
         cutoff = observed.astimezone(ZoneInfo("America/New_York")).date()
         if isinstance(bars, HistoricalDataResult):
             completed = bars.completed_at_utc
@@ -209,12 +206,15 @@ def average_daily_bar_volume(bars, window, *, now=None):
                     completed = datetime.fromisoformat(completed)
                 if (not isinstance(completed, _DATETIME_TYPE) or completed.utcoffset() is None
                         or completed > observed):
-                    return None, None
+                    return None
                 # Reviewing an old result tomorrow cannot complete the daily
                 # bar that was still developing when the source returned it.
-                cutoff = min(cutoff, completed.astimezone(ZoneInfo("America/New_York")).date())
+                cutoff = min(
+                    cutoff,
+                    completed.astimezone(ZoneInfo("America/New_York")).date(),
+                )
             elif bars.request_spec is not None or bars.raw_source_bars is not None:
-                return None, None
+                return None
         prior, seen = [], set()
         for bar in bars:
             value = getattr(bar, "date", None)
@@ -222,24 +222,52 @@ def average_daily_bar_volume(bars, window, *, now=None):
                 value = getattr(bar, "trading_date", None)
             if type(value) is date:
                 day = value
-            elif type(value) is str and (len(value) == 8 and value.isascii() and value.isdigit()
+            elif type(value) is str and (
+                    len(value) == 8 and value.isascii() and value.isdigit()
                     or len(value) == 10 and value[4] == "-" and value[7] == "-"):
                 day = date.fromisoformat(value)
                 if value not in (day.isoformat(), day.strftime("%Y%m%d")):
-                    return None, None
+                    return None
             else:
-                return None, None
+                return None
             if day in seen or day > cutoff:
-                return None, None
+                return None
             seen.add(day)
             if day < cutoff:
                 prior.append((day, bar))
     except (TypeError, ValueError, AttributeError, OverflowError):
+        return None
+    return tuple(sorted(prior, key=lambda row: row[0])[-window:])
+
+
+def selected_prior_daily_dates(bars, window, *, now=None):
+    """Expose the exact dates selected for a completed ADV denominator receipt."""
+    selected = _selected_prior_daily_rows(bars, window, now=now)
+    if not selected:
+        return None
+    return tuple(day.isoformat() for day, _bar in selected)
+
+
+def average_daily_bar_volume(bars, window, *, now=None):
+    """Average only uniquely dated prior NY days; leave source bars untouched.
+
+    historicalDataEnd completes a request, including any developing daily bar.
+    A future, malformed or repeated date makes that daily series ambiguous.
+    """
+    total, count = selected_prior_daily_volume_total(bars, window, now=now)
+    if total is None:
         return None, None
-    raw = [getattr(bar, "volume", None) for _, bar in sorted(prior, key=lambda row: row[0])]
+    return total // count, count
+
+
+def selected_prior_daily_volume_total(bars, window, *, now=None):
+    """Return the exact share sum and count for the selected prior sessions."""
+    selected = _selected_prior_daily_rows(bars, window, now=now)
+    if not selected:
+        return None, None
     # Availability and value authority belong to the selected dates only. An
     # older missing observation must not replace or reject a valid last-N sample.
-    selected_raw = raw[-window:]
+    selected_raw = [getattr(bar, "volume", None) for _day, bar in selected]
     if any(value is None for value in selected_raw):
         return None, None
     volumes = []
@@ -258,7 +286,7 @@ def average_daily_bar_volume(bars, window, *, now=None):
     from src.domain.volume_evidence import _valid_raw_volume
     if not volumes or any(not _valid_raw_volume(value) for value in volumes):
         return None, None
-    return sum(volumes) // len(volumes), len(volumes)
+    return sum(volumes), len(volumes)
 
 
 def exact_raw_volume(value):
@@ -1553,8 +1581,22 @@ class MarketDataClient:
             whatToShow="TRADES", useRTH=use_rth, formatDate=1)
         return replace(bars, bars=tuple(bars.bars[-request.requested_bars:]))
 
-    def average_daily_volume_from_history(self, contract_or_symbol, *, window: int = 20, use_rth: bool = True) -> tuple[Optional[int], Optional[int]]:
-        bars = self.daily_bars_from_history(contract_or_symbol, lookback_days=max(window, 3), use_rth=use_rth)
+    def average_daily_volume_from_history(
+        self,
+        contract_or_symbol,
+        *,
+        window: int = 20,
+        use_rth: bool = True,
+        lookback_days: int | None = None,
+    ) -> tuple[Optional[int], Optional[int]]:
+        requested_lookback = max(window, 3) if lookback_days is None else lookback_days
+        if type(requested_lookback) is not int or requested_lookback < max(window, 3):
+            raise ValueError("lookback_days must cover the requested volume window")
+        bars = self.daily_bars_from_history(
+            contract_or_symbol,
+            lookback_days=requested_lookback,
+            use_rth=use_rth,
+        )
         average, sample_count = average_daily_bar_volume(bars, window)
         return HistoricalVolumeResult(average, sample_count, bars)
 

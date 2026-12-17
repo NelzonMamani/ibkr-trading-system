@@ -1810,7 +1810,8 @@ try:
         'volume_velocity_15m', 'quote_timestamp_utc', 'quote_timestamp_source',
         'requested_market_data_type', 'returned_market_data_type',
         'market_data_type_confirmed', 'received_at_utc',
-        'market_data_type_received_at_utc', 'request_id', 'snapshot_complete'))
+        'market_data_type_received_at_utc', 'request_id', 'snapshot_complete',
+        'volume_evidence', 'adv20_volume_basis'))
     def candidate_inventory(rows):
         return {str(symbol).upper(): {key: copy.deepcopy(value)
             for key, value in row.items() if key in raw_fields}
@@ -1861,8 +1862,12 @@ try:
             external_call('provider', 'get_quote', symbol=symbol)
             row = candidates[symbol]
             volume_fields = {}
-            if facts.get('observe_pristine_paper_cycle') and not availability_phase[0]:
+            if (facts.get('observe_pristine_paper_cycle')
+                    and facts.get('paper_rvol20d_wire_bars')
+                    and not availability_phase[0]):
                 volume_fields['volume_evidence'] = client.get_market_snapshot(symbol).volume_evidence
+            elif isinstance(row.get('volume_evidence'), dict):
+                volume_fields['volume_evidence'] = copy.deepcopy(row['volume_evidence'])
             return QuoteData(symbol=symbol, bid=row.get('bid'), ask=row.get('ask'),
                 last=row.get('last_price'), vwap=None, open=row.get('open'),
                 high=row.get('high'), low=row.get('low'),
@@ -1882,6 +1887,12 @@ try:
         def get_intraday_stats(self, symbol):
             external_call('provider', 'get_intraday_stats', symbol=symbol)
             row = candidates[symbol]
+            adv20_basis = copy.deepcopy(row.get('adv20_volume_basis'))
+            if (isinstance(adv20_basis, dict)
+                    and isinstance(adv20_basis.get('selected_dates'), list)):
+                # JSON is the fixture process boundary; the real history owner
+                # publishes an immutable ordered tuple after selecting sessions.
+                adv20_basis['selected_dates'] = tuple(adv20_basis['selected_dates'])
             return IntradayStats(
                 current_intraday_volume=row.get('current_intraday_volume', row.get('volume')),
                 current_volume_source_label='SUPPLIED_SYNTHETIC_OBSERVATION',
@@ -1892,7 +1903,8 @@ try:
                 volume_velocity_15m=row.get('volume_velocity_15m'),
                 volume_data_quality_flag=None,
                 historical_outcome=row.get('historical_outcome'),
-                historical_end_received=row.get('historical_end_received'))
+                historical_end_received=row.get('historical_end_received'),
+                adv20_volume_basis=adv20_basis)
 
         def get_float(self, symbol):
             external_call('provider', 'get_float', symbol=symbol)
@@ -1942,7 +1954,11 @@ try:
             scanner_facts.get_top_gainers = native_discovery
             scanner_facts.get_quote = native_provider.get_quote
             scanner_facts.refresh_quote = native_provider.refresh_quote
-            if facts.get('paper_volume_comparison'):
+            if facts.get('paper_rvol20d_wire_bars'):
+                # Preserve the real provider's Ross-only horizon capability
+                # through this fixture wrapper. The separate 20 D calibration
+                # request must not become the Focus ADV20 denominator.
+                scanner_facts.set_adv20_lookback_days = native_provider.set_adv20_lookback_days
                 scanner_facts.get_intraday_stats = native_provider.get_intraday_stats
         return scanner_facts
     scanner_runner.build_provider = external_provider_factory
@@ -2273,8 +2289,10 @@ try:
             if opcode==str(OUT.CANCEL_MKT_DATA) and int(fields[2]) in owned_quote_reads:
                 report['native_read_requests'].append(dict(opcode=opcode,request_type='OWNED_MARKET_DATA_CANCEL',request_id=int(fields[2])))
                 return  # Read subscription cleanup, never an order cancellation.
-            if (facts.get('paper_volume_comparison') and opcode == str(OUT.REQ_HISTORICAL_DATA)
-                    and len(fields) == 24 and fields[16:23] == ['1 day', '20 D', '1', 'TRADES', '1', '0', '']):
+            if (facts.get('paper_rvol20d_wire_bars') and opcode == str(OUT.REQ_HISTORICAL_DATA)
+                    and len(fields) == 24 and fields[16] == '1 day'
+                    and fields[17] in {'20 D', '35 D'}
+                    and fields[18:23] == ['1', 'TRADES', '1', '0', '']):
                 from ibapi.common import BarData
                 request_id = int(fields[1])
                 plan = facts['paper_memory_plan']
@@ -2287,7 +2305,11 @@ try:
                         or client._request_id_conflicted(request_id)):
                     raise ForbiddenExternalIO('UNSUPPLIED_SYNTHETIC_ADV20_SCOPE')
                 owned_history_reads.add(request_id)
-                for supplied in facts['paper_adv20_wire_bars']:
+                supplied_bars = (facts['paper_rvol20d_wire_bars'] if fields[17] == '35 D'
+                    else facts.get('paper_adv20_wire_bars'))
+                if supplied_bars is None:
+                    raise ForbiddenExternalIO('UNSUPPLIED_SYNTHETIC_ADV20_DURATION')
+                for supplied in supplied_bars:
                     bar = BarData()
                     for key, value in supplied.items():
                         setattr(bar, key, value)
@@ -2295,7 +2317,7 @@ try:
                 client.historicalDataEnd(request_id, '', '')
                 report['native_read_requests'].append(dict(opcode=opcode, request_id=request_id,
                     symbol=plan['symbol'], request_type='HISTORICAL_DATA', timeframe='1 day',
-                    con_id=plan['con_id'], source_count=len(facts['paper_adv20_wire_bars'])))
+                    duration=fields[17], con_id=plan['con_id'], source_count=len(supplied_bars)))
                 return
             if facts.get('observe_pristine_paper_cycle') and opcode==str(OUT.REQ_HISTORICAL_DATA):
                 from src.adapters.data.historical_bar_timeframes import resolve_intraday_timeframe_request

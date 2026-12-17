@@ -1,8 +1,10 @@
 """Native cumulative stock volume and the Ross PAPER entry volume gate."""
 
 from collections.abc import Mapping
+from datetime import date, datetime, timedelta, timezone
 from math import isfinite
 import os
+from zoneinfo import ZoneInfo
 
 from src.domain.quote_freshness import quote_time_rejection
 from src.ibkr.sdk_profile import SUPPORTED_DIAGNOSTIC_SDKS
@@ -68,27 +70,109 @@ def verified_volume_shares(evidence):
     return None
 
 
-def ross_adv20_volume_rejection(evidence, basis):
+def ross_adv20_volume_rejection(evidence, basis, *, now=None):
+    """Validate the exact selected 35-day receipt behind Ross ADV20 authority."""
     if not isinstance(evidence, Mapping) or not evidence.get("calibration_id"):
         return "ROSS_VOLUME_CALIBRATION_UNAVAILABLE"
     if not isinstance(basis, Mapping) or basis.get("unit") != VERIFIED_SHARE_UNIT:
         return "ROSS_RVOL_ADV20_UNIT_UNVERIFIED"
-    if (type(basis.get("average")) is not int or not _valid_raw_volume(basis["average"]) or not basis["average"]
-            or type(basis.get("sample_count")) is not int or not 1 <= basis["sample_count"] <= 20):
+    if (type(basis.get("average")) is not int
+            or not _valid_raw_volume(basis["average"])
+            or not basis["average"]
+            or type(basis.get("total_shares")) is not int
+            or not _valid_raw_volume(basis["total_shares"])
+            or not basis["total_shares"]
+            or type(basis.get("sample_count")) is not int
+            or basis["sample_count"] != 20
+            or basis["average"] != basis["total_shares"] // basis["sample_count"]):
         return "ROSS_RVOL_ADV20_VALUE_UNAVAILABLE"
-    if (basis.get("basis") != "IBKR_RTH_TRADES_DAILY" or basis.get("end_received") is not True
-            or type(basis.get("request_id")) is not int or basis["request_id"] < 0
-            or basis.get("calibration_id") != evidence["calibration_id"]
-            or any(type(basis.get(field)) is not int or type(evidence.get(field)) is not int
-                   or basis[field] != evidence[field]
-                   for field in ("con_id", "client_id", "connection_epoch", "server_version"))):
+    selected_dates = basis.get("selected_dates")
+    try:
+        selected_days = tuple(date.fromisoformat(value) for value in selected_dates)
+        completed = basis.get("completed_at_utc")
+        if isinstance(completed, str):
+            completed = datetime.fromisoformat(completed.replace("Z", "+00:00"))
+        current_received = evidence.get("received_at_utc")
+        if isinstance(current_received, str):
+            current_received = datetime.fromisoformat(current_received.replace("Z", "+00:00"))
+    except (TypeError, ValueError, OverflowError):
+        return "ROSS_RVOL_ADV20_DATES_MISMATCH"
+    completed_ny_date = (
+        completed.astimezone(ZoneInfo("America/New_York")).date()
+        if isinstance(completed, datetime) and completed.utcoffset() is not None else None
+    )
+    current_ny_date = (
+        current_received.astimezone(ZoneInfo("America/New_York")).date()
+        if isinstance(current_received, datetime) and current_received.utcoffset() is not None else None
+    )
+    assessed_at = now or datetime.now(timezone.utc)
+    if (not isinstance(assessed_at, datetime) or assessed_at.utcoffset() is None
+            or type(selected_dates) is not tuple
+            or len(selected_days) != 20
+            or len(set(selected_days)) != 20
+            or selected_days != tuple(sorted(selected_days))
+            or completed_ny_date is None
+            or completed > assessed_at
+            or current_ny_date != completed_ny_date
+            or any(day >= completed_ny_date or day < completed_ny_date - timedelta(days=35)
+                   for day in selected_days)):
+        return "ROSS_RVOL_ADV20_DATES_MISMATCH"
+    identity = basis.get("contract_identity")
+    identity_fields = (
+        "symbol", "sec_type", "exchange", "currency", "primary_exchange",
+        "trading_class", "local_symbol",
+    )
+    if (not isinstance(identity, Mapping)
+            or any(not isinstance(evidence.get(field), str) or not evidence[field].strip()
+                   for field in ("symbol", "security_type", "exchange", "currency",
+                                 "primary_exchange", "trading_class", "local_symbol"))
+            or any(not isinstance(identity.get(field), str) or not identity[field].strip()
+                   for field in identity_fields)
+            or type(identity.get("con_id")) is not int or identity["con_id"] <= 0
+            or identity.get("symbol") != evidence.get("symbol")
+            or identity.get("con_id") != evidence.get("con_id")
+            or identity.get("sec_type") != evidence.get("security_type")
+            or identity.get("exchange") != evidence.get("exchange")
+            or identity.get("currency") != evidence.get("currency")
+            or identity.get("primary_exchange") != evidence.get("primary_exchange")
+            or identity.get("trading_class") != evidence.get("trading_class")
+            or identity.get("local_symbol") != evidence.get("local_symbol")):
+        return "ROSS_RVOL_ADV20_IDENTITY_MISMATCH"
+    if (
+        basis.get("basis") != "IBKR_RTH_TRADES_DAILY"
+        or basis.get("end_received") is not True
+        or type(basis.get("request_id")) is not int
+        or basis["request_id"] < 0
+        or basis["request_id"] == evidence.get("request_id")
+        or basis.get("request_duration") != "35 D"
+        or basis.get("request_end") != ""
+        or basis.get("request_bar_size") != "1 day"
+        or basis.get("request_what_to_show") != "TRADES"
+        or basis.get("request_use_rth") != 1
+        or basis.get("request_format_date") != 1
+        or basis.get("request_keep_up_to_date") is not False
+        or basis.get("request_chart_options_empty") is not True
+        or basis.get("sdk_distribution") != evidence.get("sdk_distribution")
+        or basis.get("calibration_id") != evidence["calibration_id"]
+        or any(
+            type(basis.get(field)) is not int
+            or type(evidence.get(field)) is not int
+            or basis[field] != evidence[field]
+            for field in (
+                "con_id",
+                "client_id",
+                "connection_epoch",
+                "server_version",
+            )
+        )
+    ):
         return "ROSS_RVOL_ADV20_BASIS_MISMATCH"
     return None
 
 
-def ross_selected_adv20_rejection(evidence, basis, *, average, window):
+def ross_selected_adv20_rejection(evidence, basis, *, average, window, now=None):
     """Bind the selected scanner denominator to its own historical receipt."""
-    reason = ross_adv20_volume_rejection(evidence, basis)
+    reason = ross_adv20_volume_rejection(evidence, basis, now=now)
     if reason:
         return reason
     if type(average) not in (int, float) or basis["average"] != average:

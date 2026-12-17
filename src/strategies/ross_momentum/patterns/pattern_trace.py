@@ -481,6 +481,19 @@ def _selected_market_volume(row: Any, snapshot: MarketSnapshot | None, mode=None
     )), False
 
 
+def _ross_runtime_rvol(row: Any, fallback: float | None) -> float | None:
+    """Carry strict Focus RVOL into Ross setup and trigger evaluation."""
+    strict = _safe_float(_get_value(row, "rvol_20d"))
+    if strict is not None:
+        return strict
+    # An explicit failed strict assessment cannot be rescued by phase or
+    # discovery RVOL. Rows without a strict assessment include manual Focus
+    # and legacy diagnostic fixtures, which retain their existing fallback.
+    if _get_value(row, "rvol_20d_reason") is not None:
+        return None
+    return fallback
+
+
 def build_input_snapshot_summary(*, row: Any, snapshot: MarketSnapshot | None, inputs: PatternInputs | None, session_label: str | None, quality_flags: list[str] | None = None, mode=None) -> PatternInputSnapshotSummary:
     input_flags = list(getattr(inputs, "data_quality_flags", []) if inputs else [])
     bid = _safe_float(getattr(snapshot, "bid", None))
@@ -496,13 +509,17 @@ def build_input_snapshot_summary(*, row: Any, snapshot: MarketSnapshot | None, i
     if inputs:
         levels_present = [name for name in ("premarket_high", "premarket_low", "hod", "lod", "prior_close") if getattr(inputs.levels, name, None) is not None]
         indicators_present = [name.upper() for name in ("ema9", "ema20", "vwap") if getattr(inputs.indicators, name, None) is not None]
+    summary_rvol = _ross_runtime_rvol(
+        row,
+        _safe_float(_get_value(row, "rvol") or _get_value(row, "relative_volume")),
+    )
     missing_fields = []
     for name, value in {
         "last_price": last if last is not None else row_last,
         "bid": bid,
         "ask": ask,
         "volume": volume,
-        "rvol": _coalesce(getattr(inputs.liquidity_context, "rvol", None) if inputs else None, _get_value(row, "rvol")),
+        "rvol": _coalesce(getattr(inputs.liquidity_context, "rvol", None) if inputs else None, summary_rvol),
         "float_millions": _coalesce(getattr(inputs.liquidity_context, "float_millions", None) if inputs else None, _get_value(row, "float_millions")),
     }.items():
         if value is None:
@@ -526,7 +543,7 @@ def build_input_snapshot_summary(*, row: Any, snapshot: MarketSnapshot | None, i
             _safe_float(_get_value(row, "gap_pct")),
             _safe_float(_get_value(row, "gap_percent")),
         ),
-        rvol=_coalesce(_safe_float(getattr(inputs.liquidity_context, "rvol", None) if inputs else None), _safe_float(_get_value(row, "rvol") or _get_value(row, "relative_volume"))),
+        rvol=_coalesce(_safe_float(getattr(inputs.liquidity_context, "rvol", None) if inputs else None), summary_rvol),
         float_millions=_coalesce(_safe_float(getattr(inputs.liquidity_context, "float_millions", None) if inputs else None), _safe_float(_get_value(row, "float_millions"))),
         has_levels=bool(levels_present),
         levels_present=levels_present,
@@ -726,12 +743,15 @@ def build_runtime_pattern_inputs(
         persisted_rvol=_safe_float(_get_value(row, "persisted_rvol")),
         symbol=symbol,
     )
-    rvol = _coalesce(
-        _safe_float(_get_value(row, "rvol")),
-        _safe_float(_get_value(row, "relative_volume")),
-        _safe_float(_get_value(row, "rvol_discovery")),
-        rvol_payload.value,
-        _rolling_rvol(total_volume=market_volume, candles=candles),
+    rvol = _ross_runtime_rvol(
+        row,
+        _coalesce(
+            _safe_float(_get_value(row, "rvol")),
+            _safe_float(_get_value(row, "relative_volume")),
+            _safe_float(_get_value(row, "rvol_discovery")),
+            rvol_payload.value,
+            _rolling_rvol(total_volume=market_volume, candles=candles),
+        ),
     )
     if rvol is not None:
         rvol_class = "WEAK" if rvol < 0.5 else "VALID"

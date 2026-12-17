@@ -1,6 +1,7 @@
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.ross_momentum.strategy import RossMomentumStrategy
 from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
+from src.strategies.ross_momentum.patterns.pattern_trace import _ross_runtime_rvol
 from src.strategies.strategy_contracts import DecisionType, MarketContext, ScannerContext, SessionContext, StrategyInput
 
 
@@ -57,3 +58,30 @@ def test_high_momentum_override_emits_override_log(capsys) -> None:
 
     assert "[ROSS][TRIGGER_OVERRIDE] reason=HIGH_MOMENTUM_BREAK" in captured
     assert decision.decision_type == DecisionType.EMIT_INTENT
+
+
+def test_strict_focus_rvol_reaches_fast_trigger_instead_of_phase_fallback() -> None:
+    authoritative = _ross_runtime_rvol(
+        {"rvol_20d": 2.4, "rvol": 0.4, "rvol_phase": 0.4},
+        0.4,
+    )
+
+    decision = RossMomentumStrategy().evaluate(
+        "FAST",
+        _inputs(price=10.33, rvol=authoritative, pct_change=7.0),
+    )
+
+    assert authoritative == 2.4
+    assert decision.decision_type == DecisionType.EMIT_INTENT
+    assert decision.intents
+
+
+def test_failed_strict_focus_rvol_cannot_be_rescued_by_phase_fallback() -> None:
+    assert _ross_runtime_rvol(
+        {
+            "rvol_20d": None,
+            "rvol_20d_reason": "ROSS_RVOL_ADV20_BASIS_MISMATCH",
+            "rvol": 8.0,
+        },
+        8.0,
+    ) is None

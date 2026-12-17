@@ -35,6 +35,8 @@ class _DiagnosticVolumeProvider(_ControlledProvider):
     def get_quote(self, symbol: str):
         quote = super().get_quote(symbol)
         row = self._rows[symbol.upper()]
+        if row.get("authoritative_volume"):
+            return quote
         return replace(
             quote,
             volume_evidence=row.get("volume_evidence", {
@@ -53,7 +55,8 @@ def _reset_runtime() -> None:
     set_config_overrides({})
 
 
-def _row(symbol: str, raw_value: Any, *, invalid_peer: bool = False) -> dict[str, Any]:
+def _row(symbol: str, raw_value: Any, *, invalid_peer: bool = False,
+         authoritative_volume: bool = False) -> dict[str, Any]:
     return {
         "symbol": symbol,
         # Malformed peers otherwise have the strongest price/float opportunity.
@@ -61,8 +64,9 @@ def _row(symbol: str, raw_value: Any, *, invalid_peer: bool = False) -> dict[str
         "prev_close": 5.0,
         "bid": 8.99 if invalid_peer else 6.99,
         "ask": 9.01 if invalid_peer else 7.01,
-        "volume": 9_000_000,
+        "volume": int(raw_value) if authoritative_volume else 9_000_000,
         "raw_value": raw_value,
+        "authoritative_volume": authoritative_volume,
         "avg_volume": 100_000,
         "float_shares": 1_000_000 if invalid_peer else 8_000_000,
     }
@@ -174,7 +178,7 @@ def test_invalid_volume_leaders_cannot_displace_valid_watch15_or_focus5(monkeypa
         for symbol, raw in _INVALID_RAW_VALUES.items()
     ]
     valid_rows = [
-        _row(symbol, 2_000_000 - index * 50_000)
+        _row(symbol, 2_000_000 - index * 50_000, authoritative_volume=True)
         for index, symbol in enumerate(_VALID_SYMBOLS)
     ]
     rows = invalid_rows + valid_rows
@@ -215,7 +219,7 @@ def test_invalid_volume_leaders_cannot_displace_valid_watch15_or_focus5(monkeypa
     metrics = {row.symbol: row for row in payload["candidate_metrics"]}
     for symbol in _VALID_SYMBOLS:
         metric = metrics[symbol]
-        assert scanner_runner.READ_ONLY_VOLUME_DIAGNOSTIC in metric.data_quality_flags
-        assert metric.execution_eligible is False
+        assert scanner_runner.READ_ONLY_VOLUME_DIAGNOSTIC not in metric.data_quality_flags
+        assert metric.rvol_status == "RESOLVED"
 
     assert not any(key in payload for key in ("intents", "risk_approvals", "orders"))

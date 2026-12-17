@@ -22,6 +22,7 @@ from src.strategies.ross_momentum.strategy_policy import (
     RossMomentumPolicy,
     select_watchlist,
 )
+from ross_rvol_test_support import strict_rvol_receipts
 
 
 _FLOAT_CACHE_ASOF = "2026-06-30T12:00:00+00:00"
@@ -74,6 +75,13 @@ class _ControlledRuntimeProvider:
         ask = row.get("ask", round(last + 0.01, 2))
         volume = float(row.get("volume", 1_000_000))
         pct_change = round(((last - prev_close) / prev_close) * 100.0, 2)
+        identity = self.last_scan_details["symbol_details"][symbol.upper()]
+        volume_evidence, _basis = strict_rvol_receipts(
+            symbol=symbol, con_id=identity["conId"], shares=int(volume),
+            average=int(row.get("avg_volume", 200_000)), request_id=identity["conId"] + 10_000,
+            observed_at=current_broker_time(), primary_exchange=identity["primaryExchange"],
+            trading_class=identity["tradingClass"], local_symbol=identity["localSymbol"],
+        )
         return QuoteData(timestamp_source='LAST_TRADE',
             symbol=symbol,
             bid=None if bid is None else float(bid),
@@ -87,7 +95,9 @@ class _ControlledRuntimeProvider:
             change_percent=pct_change,
             volume=volume,
             timestamp_utc=current_broker_time().isoformat(),
+            request_id=volume_evidence["request_id"],
             data_quality_flags=(),
+            volume_evidence=volume_evidence,
         )
 
     def get_prev_close(self, symbol: str) -> float:
@@ -98,7 +108,16 @@ class _ControlledRuntimeProvider:
         volume = int(row.get("volume", 1_000_000))
         avg_volume = int(row.get("avg_volume", 200_000))
         rvol = round(volume / avg_volume, 2) if avg_volume else None
+        identity = self.last_scan_details["symbol_details"][symbol.upper()]
+        _evidence, adv20_basis = strict_rvol_receipts(
+            symbol=symbol, con_id=identity["conId"], shares=volume,
+            average=avg_volume, request_id=identity["conId"] + 10_000,
+            observed_at=current_broker_time(), primary_exchange=identity["primaryExchange"],
+            trading_class=identity["tradingClass"], local_symbol=identity["localSymbol"],
+        )
         return IntradayStats(
+            historical_outcome="COMPLETE_BARS",
+            historical_end_received=True,
             current_intraday_volume=volume,
             current_volume_source_label="TEST",
             average_daily_volume_20d=avg_volume,
@@ -108,6 +127,7 @@ class _ControlledRuntimeProvider:
             volume_velocity_5m=None,
             volume_velocity_15m=None,
             volume_data_quality_flag="TEST",
+            adv20_volume_basis=adv20_basis,
         )
 
     def get_float(self, symbol: str) -> int | None:

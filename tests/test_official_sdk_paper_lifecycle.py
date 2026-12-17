@@ -275,9 +275,12 @@ def _ordinary_facts(reassessment, monkeypatch, tmp_path, *, release=True, candid
         FORCE_RISK_APPROVAL_FOR_TRADE_READY=False,
         MARKET_SESSION_COVERAGE=json.dumps(receipt("2026-10-19", "2026-10-20")))
     facts["observe_pristine_native_scanner"] = True
+    # Both execution profiles require the same calibrated native quote and
+    # strict 35 D denominator. `release` only controls the independent account
+    # release gates below.
+    supply_paper_release_volume_comparison(facts)
     monkeypatch.setenv("ROSS_PAPER_RELEASE_ENABLED", "1" if release else "0")
     if release:
-        supply_paper_release_volume_comparison(facts)
         monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", facts["account"])
         monkeypatch.setenv("ROSS_PAPER_EXCLUSIVE_START_ATTESTED", "1")
         _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch)

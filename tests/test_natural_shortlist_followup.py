@@ -1,5 +1,5 @@
 """Offline probes for demonstrated natural-pass blockers; no transport."""
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 
 import pytest
@@ -277,35 +277,44 @@ def test_refresh_binds_selected_adv_after_ignored_old_sentinel(monkeypatch):
     from src.market_data.session_pct_change import compute_phase_aware_rvol
     from src.strategies.ross_momentum.policy.contextual_selection import assess
 
-    bars = [
-        NS(date="20261213", volume=2**127 - 1),
-        NS(date="20261214", volume=400000),
-        NS(date="20261215", volume=400000),
+    selected_days = [date(2026, 11, 27) + timedelta(days=index) for index in range(20)]
+    bars = [NS(date="20261126", volume=2**127 - 1)] + [
+        NS(date=day.strftime("%Y%m%d"), volume=400000) for day in selected_days
     ]
     before_bars = [(bar.date, bar.volume) for bar in bars]
     average, days = average_daily_bar_volume(
-        bars, 2, now=datetime(2026, 12, 16, 15, tzinfo=timezone.utc))
-    assert (average, days) == (400000, 2)
+        bars, 20, now=datetime(2026, 12, 17, 15, tzinfo=timezone.utc))
+    assert (average, days) == (400000, 20)
     assert [(bar.date, bar.volume) for bar in bars] == before_bars
 
     stamp = datetime.now(timezone.utc).isoformat()
     scope = dict(con_id=123, client_id=71, connection_epoch=3, server_version=226,
                  calibration_id="fixture", unit="SHARES")
     history = dict(scope, basis="IBKR_RTH_TRADES_DAILY", request_id=5,
-                   average=average, sample_count=days, end_received=True)
+                   average=average, total_shares=average * days,
+                   sample_count=days, end_received=True,
+                   contract_identity=dict(symbol="ONE", con_id=123, sec_type="STK",
+                       exchange="SMART", primary_exchange="NASDAQ", trading_class="NMS",
+                       currency="USD", local_symbol="ONE"),
+                   sdk_distribution=OFFICIAL_SDK_VERSION, request_duration="35 D",
+                   request_end="", request_bar_size="1 day", request_what_to_show="TRADES",
+                   request_use_rth=1, request_format_date=1, request_keep_up_to_date=False,
+                   request_chart_options_empty=True, completed_at_utc=stamp,
+                   selected_dates=tuple(day.isoformat() for day in selected_days))
     tick = dict(scope, symbol="ONE", source="IBKR_NATIVE_TICK_SIZE", request_id=102,
                 sdk_distribution=OFFICIAL_SDK_VERSION,
                 session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
-                security_type="STK", currency="USD", primary_exchange="NASDAQ",
-                tick_type=8, market_data_status="LIVE", raw_value=1500000,
-                shares=1500000, unit_source="TWS_WATCHLIST_SHARE_COMPARISON",
+                security_type="STK", exchange="SMART", currency="USD", primary_exchange="NASDAQ",
+                trading_class="NMS", local_symbol="ONE",
+                tick_type=8, market_data_status="LIVE", raw_value=2000000,
+                shares=2000000, unit_source="TWS_WATCHLIST_SHARE_COMPARISON",
                 scanner_session="RTH_MID", market_timestamp_utc=stamp,
                 received_at_utc=stamp)
     phase = compute_phase_aware_rvol(
-        session_label="RTH_MID", session_volume=1500000, avg_volume_20d=average)
+        session_label="RTH_MID", session_volume=2000000, avg_volume_20d=average)
     refreshed = dict(
         context(age=0), quote_request_id=102, quote_received_at_utc=stamp,
-        session="RTH_MID", volume=1500000, avg_volume_20d=average,
+        session="RTH_MID", volume=2000000, avg_volume_20d=average,
         average_daily_volume_window_days=days, volume_evidence=tick,
         adv20_volume_basis=history,
         expected_phase_volume=phase.expected_phase_volume,

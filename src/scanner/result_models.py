@@ -82,6 +82,8 @@ class CandidateMetrics:
     news_source_mode: Optional[str]
     news_asof: Optional[str]
     data_quality_ok: bool
+    rvol_20d: Optional[float] = None
+    rvol_20d_reason: Optional[str] = None
     catalyst_evidence: Optional[dict[str, object]] = None
     catalyst_qualification_reason: Optional[str] = None
     catalyst_valid_until_utc: Optional[str] = None

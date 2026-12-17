@@ -19,6 +19,7 @@ from src.scanner.providers.base import IntradayStats, QuoteData
 from src.scanner.scanner_contract import scanner_request_from_policy
 from src.strategies.ross_momentum.strategy_policy import RossMomentumPolicy
 from test_news_catalyst_lifecycle_audit import lifecycle, CANDIDATE
+from ross_rvol_test_support import strict_rvol_receipts
 
 
 class _RuntimeProvider:
@@ -46,6 +47,20 @@ class _RuntimeProvider:
                 for idx, symbol in enumerate(self._symbols, start=1)
             },
         }
+        self.adv20_lookback_days = 20
+
+    def set_adv20_lookback_days(self, lookback_days: int) -> None:
+        self.adv20_lookback_days = lookback_days
+
+    def _volume_receipts(self, symbol: str):
+        row = self._rows[symbol.upper()]
+        identity = self.last_scan_details["symbol_details"][symbol.upper()]
+        return strict_rvol_receipts(
+            symbol=symbol, con_id=identity["conId"], shares=int(row.get("volume", 1_600_000)),
+            average=int(row.get("avg_volume", 200_000)), request_id=identity["conId"] + 10_000,
+            observed_at=current_broker_time(), primary_exchange=identity["primaryExchange"],
+            trading_class=identity["tradingClass"], local_symbol=identity["localSymbol"],
+        )
 
     def connect(self) -> None:
         return None
@@ -61,6 +76,7 @@ class _RuntimeProvider:
         last = float(row.get("last", 7.0))
         prev_close = float(row.get("prev_close", 5.0))
         pct_change = round(((last - prev_close) / prev_close) * 100.0, 2)
+        volume_evidence, _basis = self._volume_receipts(symbol)
         return QuoteData(timestamp_source='LAST_TRADE',
             symbol=symbol,
             bid=float(row.get("bid", 6.99)),
@@ -74,7 +90,9 @@ class _RuntimeProvider:
             change_percent=pct_change,
             volume=float(row.get("volume", 1_600_000)),
             timestamp_utc=current_broker_time().isoformat(),
+            request_id=volume_evidence["request_id"],
             data_quality_flags=tuple(row.get("data_quality_flags", ()) or ()),
+            volume_evidence=volume_evidence,
         )
 
     def get_prev_close(self, symbol: str) -> float:
@@ -85,6 +103,7 @@ class _RuntimeProvider:
         volume = int(row.get("volume", 1_600_000))
         avg_volume = int(row.get("avg_volume", 200_000))
         rvol = round(volume / avg_volume, 2) if avg_volume else None
+        _evidence, adv20_basis = self._volume_receipts(symbol)
         return IntradayStats(historical_outcome="COMPLETE_BARS", historical_end_received=True,
             current_intraday_volume=volume,
             current_volume_source_label="PR1051_TEST",
@@ -95,6 +114,7 @@ class _RuntimeProvider:
             volume_velocity_5m=None,
             volume_velocity_15m=None,
             volume_data_quality_flag="PR1051_TEST",
+            adv20_volume_basis=adv20_basis,
         )
 
     def get_float(self, symbol: str) -> int | None:

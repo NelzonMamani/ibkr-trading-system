@@ -10,16 +10,25 @@ ROW = dict(symbol="FIX", session="PRE", avg_volume_20d=200000, volume=60000,
 NEWS = dict(acquisition_health="healthy")
 
 
-@pytest.mark.parametrize("patch", [
-    dict(scanner_rvol=50), dict(volume=6000), dict(rvol_phase=60),
-    dict(expected_phase_volume=20000, scanner_rvol=3, rvol_phase=3),
-    dict(session="RTH_OPEN"), dict(avg_volume_20d=True), dict(avg_volume_20d=0),
-    dict(avg_volume_20d=None), dict(session=None),
+@pytest.mark.parametrize("patch,status,reason,diagnostic,decision", [
+    (dict(scanner_rvol=50), "PASS", "PASS", "PHASE_RVOL_MISMATCH", "STRICT_WATCH"),
+    (dict(volume=6000), "PASS", "PASS", "PHASE_RVOL_MISMATCH", "STRICT_WATCH"),
+    (dict(rvol_phase=60), "PASS", "PASS", "PHASE_RVOL_MISMATCH", "STRICT_WATCH"),
+    (dict(expected_phase_volume=20000, scanner_rvol=3, rvol_phase=3),
+     "FAIL", "FAIL", "PHASE_BASELINE_MISMATCH", "REJECT"),
+    (dict(session="RTH_OPEN"), "PASS", "PASS", "PHASE_BASELINE_MISMATCH", "STRICT_WATCH"),
+    (dict(avg_volume_20d=True), "PASS", "PASS", "PHASE_INPUT_MISSING", "STRICT_WATCH"),
+    (dict(avg_volume_20d=0), "PASS", "PASS", "PHASE_INPUT_MISSING", "STRICT_WATCH"),
+    (dict(avg_volume_20d=None), "PASS", "PASS", "PHASE_INPUT_MISSING", "STRICT_WATCH"),
+    (dict(session=None), "PASS", "PASS", "PHASE_INPUT_MISSING", "STRICT_WATCH"),
 ])
-def test_unbound_phase_measurement_requires_recovery(patch):
+def test_phase_measurement_is_diagnostic_not_daily_rvol_authority(
+        patch, status, reason, diagnostic, decision):
     result = compare(dict(ROW, **patch), NEWS)
-    assert result["pillars"]["rvol"]["status"] == "INVALID"
-    assert result["decision"] == "RECOVER_DATA"
+    assert result["pillars"]["rvol"]["status"] == status
+    assert result["pillars"]["rvol"]["reason"] == reason
+    assert result["pillars"]["rvol"]["phase_diagnostic"] == diagnostic
+    assert result["decision"] == decision
 
 
 def test_elapsed_session_telemetry_does_not_override_phase():
