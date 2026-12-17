@@ -488,6 +488,18 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
     return result
 
 
+def _research_source(record):
+    """Dataset provenance is independent of the quote feed status."""
+    if not isinstance(record, dict):
+        return None
+    label = record.get("evidence_class")
+    modes = {"SYNTHETIC": "SIM", "NATURAL_READ_ONLY": "READ_ONLY",
+             "SUPERVISED_PAPER": "PAPER", "LIVE": "LIVE"}
+    if isinstance(label, str) and label in modes and record.get("mode") == modes[label]:
+        return label
+    return None
+
+
 def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), prior_dates=()):
     """Freeze a one-miss chart observation before reading any forward marks.
 
@@ -500,7 +512,8 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
     from src.market_data.session_pct_change import _pct_change, previous_valid_trading_day, resolve_market_session_label
 
     now = _timestamp(as_of)
-    if not now or row.get("reference_is_previous_completed_session") is not True:
+    source = _research_source(row)
+    if not source or not now or row.get("reference_is_previous_completed_session") is not True:
         return None
     prior_day = previous_valid_trading_day(now).isoformat()
     if row.get("reference_trading_date") not in (prior_day, prior_day.replace("-", "")):
@@ -572,16 +585,22 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
         group = "FLOAT_TURNOVER"
     else:
         return None
-    return dict(group=group, session=row["session"], symbol=row["symbol"], con_id=row["con_id"], at=now,
+    return dict(evidence_class=source, mode=row["mode"], group=group, session=row["session"], symbol=row["symbol"], con_id=row["con_id"], at=now,
                 ask=ask, cost=cost, execution_allowed=False)
 
 
 def five_minute_mark(observation, quote):
     """Net per-share screen return in dollars. Missing marks are never zero P&L."""
     from datetime import timedelta
+    source = _research_source(observation)
+    if not source or _research_source(quote) != source:
+        return None
+    received = _timestamp(quote.get("quote_received_at_utc"))
     stamp = _timestamp(quote.get("quote_timestamp_utc"))
     bid, ask = number(quote.get("bid")), number(quote.get("ask"))
-    if (not observation or not stamp or stamp != observation["at"] + timedelta(minutes=5)
+    if (not stamp or not received or not timedelta(0) <= received - stamp <= timedelta(seconds=2)
+            or quote.get("snapshot_timeout") or quote.get("price_status") == "STALE"
+            or stamp != observation["at"] + timedelta(minutes=5)
             or type(quote.get("con_id")) is not int or quote["con_id"] != observation["con_id"]
             or quote.get("symbol") != observation["symbol"] or quote.get("data_quality_flags")
             or quote.get("market_data_status") != "LIVE" or quote.get("halted") is not False
@@ -592,6 +611,22 @@ def five_minute_mark(observation, quote):
 
 
 def summarize_research_marks(pairs):
+    """Partition before deduplication so different datasets cannot displace each other."""
+    partitions = {}
+    rejected = 0
+    for observation, quote in pairs:
+        if observation is None:
+            continue
+        source = _research_source(observation)
+        if not source:
+            rejected += 1
+            continue
+        partitions.setdefault(source, []).append((observation, quote))
+    return dict(by_evidence={key: _summarize_source(items) for key, items in partitions.items()},
+                rejected_provenance=rejected, execution_allowed=False)
+
+
+def _summarize_source(pairs):
     """First qualifying screen per NY date, phase and contract, before outcomes."""
     from math import fsum
     from zoneinfo import ZoneInfo
@@ -599,8 +634,6 @@ def summarize_research_marks(pairs):
     ny = ZoneInfo("America/New_York")
     first = {}
     for observation, quote in pairs:
-        if observation is None:
-            continue
         at = observation["at"]
         key = (at.astimezone(ny).date(), observation["session"], observation["con_id"])
         previous = first.get(key)
@@ -624,4 +657,4 @@ def summarize_research_marks(pairs):
                                  positive=sum(v > 0 for v in marks), negative=sum(v < 0 for v in marks),
                                  flat=sum(v == 0 for v in marks),
                                  mean_net_usd_per_share=fsum(marks)/len(marks) if marks else None)
-    return dict(by_session=groups, conflicting_first_screens=conflicts, execution_allowed=False)
+    return dict(mode=pairs[0][0]["mode"], by_session=groups, conflicting_first_screens=conflicts, execution_allowed=False)

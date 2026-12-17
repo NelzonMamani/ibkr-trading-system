@@ -269,7 +269,7 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
         tick, basis = receipts(NOW.date(), volume)
         basis["completed_at_utc"] = completed
         basis["selected_dates"] = tuple(d.isoformat() for d in reversed(receipt_dates))
-        row = dict(ROW, reference_trading_date=dates[0].isoformat(), reference_is_previous_completed_session=True,
+        row = dict(ROW, evidence_class="SYNTHETIC", mode="SIM", reference_trading_date=dates[0].isoformat(), reference_is_previous_completed_session=True,
                    pct_change=98.26, session="PRE", volume=volume, volume_evidence=tick,
                    float_source="fixture", float_asof=NOW, con_id=13, quote_request_id=5,
                    quote_timestamp_utc=NOW, quote_received_at_utc=NOW, avg_volume_20d=400000,
@@ -319,26 +319,48 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
     assert check(catalyst_status="ABSENT") is None
     assert check(cost=.20) is None and check(halted=True) is None
     assert check(quote_timestamp_utc=NOW-timedelta(seconds=3)) is None
-    quote = dict(con_id=13, symbol="TEST", quote_timestamp_utc=NOW+timedelta(minutes=5),
+    quote = dict(con_id=13, symbol="TEST", evidence_class="SYNTHETIC", mode="SIM",
+                 quote_received_at_utc=NOW+timedelta(minutes=5), quote_timestamp_utc=NOW+timedelta(minutes=5),
                  market_data_status="LIVE", bid=2.35, ask=2.36, halted=False)
     assert five_minute_mark(strict, quote) == pytest.approx(.06)
+    target = quote["quote_timestamp_utc"]
+    for bad in (None, "invalid", target.replace(tzinfo=None), target-timedelta(microseconds=1),
+                target+timedelta(seconds=2, microseconds=1)):
+        assert five_minute_mark(strict, dict(quote, quote_received_at_utc=bad)) is None
+    assert five_minute_mark(strict, dict(quote, quote_received_at_utc=target+timedelta(seconds=2))) == pytest.approx(.06)
+    assert five_minute_mark(strict, dict(quote, snapshot_timeout=True)) is None
+    assert five_minute_mark(strict, dict(quote, price_status="STALE")) is None
+    assert check(evidence_class=None) is None and check(mode="LIVE") is None
     assert five_minute_mark(strict, dict(quote, bid=2.29)) == 0
     assert five_minute_mark(strict, dict(quote, bid=2.20)) == pytest.approx(-.09)
     for patch in (dict(con_id=14), dict(quote_timestamp_utc=NOW), dict(halted=True), dict(bid=3)):
         assert five_minute_mark(strict, dict(quote, **patch)) is None
 
     from src.strategies.ross_momentum.policy.contextual_selection import summarize_research_marks
+    mixed = [(strict, quote)]
+    for label, mode in (("NATURAL_READ_ONLY", "READ_ONLY"), ("SUPERVISED_PAPER", "PAPER"), ("LIVE", "LIVE")):
+        screen = check(evidence_class=label, mode=mode)
+        assert screen["mode"] == mode and screen["execution_allowed"] is False
+        mark = dict(quote, evidence_class=label, mode=mode, bid=2.20)
+        assert five_minute_mark(strict, mark) is None
+        mixed.append((screen, mark))
+    separated = summarize_research_marks(mixed)["by_evidence"]
+    assert len(separated) == 4
+    for screen, _ in mixed:
+        result = separated[screen["evidence_class"]]["by_session"]["PRE"]["STRICT"]
+        assert result["screens"] == result["measured"] == 1
+        assert result["positive"] == int(screen is strict)
     later = dict(strict, at=NOW + timedelta(seconds=1))
-    later_quote = dict(quote, quote_timestamp_utc=later["at"] + timedelta(minutes=5))
+    later_quote = dict(quote, quote_received_at_utc=target+timedelta(seconds=1), quote_timestamp_utc=later["at"] + timedelta(minutes=5))
     other = dict(strict, con_id=14)
     batch = [(later, later_quote), (strict, None), (other, dict(quote, con_id=14))]
     for items in (batch, reversed(batch)):
         report = summarize_research_marks(items)
-        control = report["by_session"]["PRE"]["STRICT"]
+        control = report["by_evidence"]["SYNTHETIC"]["by_session"]["PRE"]["STRICT"]
         assert (control["screens"], control["measured"], control["missing"]) == (2, 1, 1)
         assert control["mean_net_usd_per_share"] == pytest.approx(.06)
-    assert summarize_research_marks([(strict, None), (strict, quote)])["conflicting_first_screens"] == 1
-    assert summarize_research_marks([(strict, None)])["by_session"]["PRE"]["STRICT"]["mean_net_usd_per_share"] is None
+    assert summarize_research_marks([(strict, None), (strict, quote)])["by_evidence"]["SYNTHETIC"]["conflicting_first_screens"] == 1
+    assert summarize_research_marks([(strict, None)])["by_evidence"]["SYNTHETIC"]["by_session"]["PRE"]["STRICT"]["mean_net_usd_per_share"] is None
 
 
 @pytest.mark.parametrize("market_ms,delay_ms,accepted", [

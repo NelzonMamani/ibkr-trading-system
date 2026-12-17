@@ -96,6 +96,16 @@ as a simulated fill, strategy P&L or evidence of stop execution. Require
 separate trade lifecycle replay before considering operational changes.
 
 
+Require explicit `evidence_class` and `mode` on both screen and mark.
+The allowed pairs are SYNTHETIC/SIM, NATURAL_READ_ONLY/READ_ONLY,
+SUPERVISED_PAPER/PAPER and LIVE/LIVE. These labels describe the supplied
+dataset and never authorize trading. Verify provenance at ingestion.
+A live feed alone does not establish a live trade. Require a matching
+source and quote_received_at_utc from zero through two seconds after the
+exact five-minute timestamp, using the screen tolerance. Stale, timed-out
+or unmatched quotes count as missing. Partition by_evidence before choosing
+first screens. Count invalid input screen labels in rejected_provenance.
+
 Use `summarize_research_marks` with pairs of frozen observations and their
 five-minute quotes, retaining a missing quote as None. Keep the earliest
 screen per New York date, session phase and contract even when a later
