@@ -331,7 +331,7 @@ def test_joined_abcd_real_news_focus_artifact_and_risk(reassessment,monkeypatch,
     assert built==h.raw_snapshots and built[0]['decision_id'] is None
     assert received==dict(built[0],decision_id=artifact.decision_id)==vars(intent)
     assert intent.decision_id==artifact.decision_id==decision.decision_id
-    assert intent.setup_family_id=='ABCD' and not intent.relationship_context
+    assert intent.setup_family_id=='ABCD' and intent.relationship_context is None
     source,results=h.registry_batches[-1]
     index=intent.setup_metadata['canonical_result_index'];selected=results[index]
     assert selected.setup_id=='P_ABCD' and selected.detected and index>0

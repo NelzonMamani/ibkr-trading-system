@@ -1821,7 +1821,9 @@ class RossMomentumStrategyV1(BaseStrategy):
                     "scanner_session": read_selection("session_phase") or read_selection("session_label"),
                     "scanner_execution_eligible": read_selection("execution_eligible") is True,
                 }
-            intent.relationship_context = dict((getattr(selected_contract, "setup_metadata", {}) or {}).get("relationship") or {})
+            relationship_context = dict(
+                (getattr(selected_contract, "setup_metadata", {}) or {}).get("relationship") or {})
+            intent.relationship_context = relationship_context or None
             if intent.relationship_context:
                 intent.relationship_context["warning"] = bool(
                     {str(flag).upper() for flag in getattr(selected_contract, "risk_flags", [])}
