@@ -14,7 +14,9 @@ from src.risk.risk_engine import RiskEngine
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.common.intraday_replay import covered_regular_session_window
-from src.strategies.power_hour.strategy import PowerHourRangeExpansionReplayCandidate, PowerHourReplayCandidate
+from src.strategies.power_hour.strategy import (
+    PowerHourDiscoveryCandidate, PowerHourRangeExpansionReplayCandidate, PowerHourReplayCandidate,
+)
 from test_next_session_catalyst import receipt
 from test_opening_drive_strategy_modes import configure_measured_replay, measured_opening
 
@@ -147,6 +149,26 @@ def test_power_hour_rejects_unqualified_evidence(measured_opening, monkeypatch, 
         history = replace(history, end_received=False)
     entry = replace(entry, history=replace(history, bars=tuple(bars)))
     assert not _run(StrategyRunner(), entry, quote, now)
+
+
+@pytest.mark.parametrize("replay_type", [PowerHourReplayCandidate, PowerHourDiscoveryCandidate])
+@pytest.mark.parametrize("fault", ["missing_candidate", "unhashable_contract"])
+def test_power_hour_bad_replay_row_preserves_valid_peer(measured_opening, monkeypatch, replay_type, fault):
+    entry, quote, now, _ = _replay(measured_opening, monkeypatch)
+    invalid_row = None if fault == "missing_candidate" else replace(entry.candidate, con_id=[])
+    if replay_type is PowerHourDiscoveryCandidate:
+        invalid = replay_type(invalid_row, entry.history, entry.target_r, entry.maximum_hold, baseline_bars=5)
+    else:
+        invalid = replay_type(invalid_row, entry.history, entry.target_r, entry.maximum_hold)
+
+    runner = StrategyRunner()
+    intent, = runner.process(
+        strategy_key="power_hour", watchlist=[invalid, entry], snapshots={entry.symbol: quote},
+        session_label="RTH", timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_MID",
+    )
+    assert intent.synthetic and intent.trigger_id == "XL_HOD_BREAK"
+    assert intent.setup_metadata["con_id"] == entry.candidate.con_id
+    assert _run(runner, entry, quote, now) == []
 
 
 @pytest.mark.parametrize("mode", [RunMode.PAPER, RunMode.READ_ONLY, RunMode.LIVE])

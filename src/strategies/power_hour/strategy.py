@@ -16,6 +16,7 @@ from src.market_data.session_pct_change import (
     CoveredOpeningWindow, normalize_session_label,
 )
 from src.models.data_models import PatternResult, TradeIntent
+from src.scanner.result_models import CandidateMetrics
 from src.setup_engine.setup_families.pullbacks import RangeBreakoutPattern
 from src.strategy.base_strategy import BaseStrategy
 from src.strategy.exit_signal import ExitSignal
@@ -145,7 +146,11 @@ class PowerHourStrategy(BaseStrategy):
             self._replay_entries.clear()
         by_contract = {}
         for replay in candidates:
-            if replay.candidate.con_id in self._replay_entries:
+            row = replay.candidate
+            if not isinstance(row, CandidateMetrics):
+                continue
+            con_id = row.con_id
+            if type(con_id) is not int or con_id in self._replay_entries:
                 continue
             snapshot = snapshots.get(replay.symbol)
             if isinstance(replay, (PowerHourResearchCandidate, PowerHourDiscoveryCandidate)):
@@ -155,7 +160,7 @@ class PowerHourStrategy(BaseStrategy):
             else:
                 intent = self._replay_entry(replay, snapshot, assessed_at, window, entry_expires_at)
             if intent is not None:
-                by_contract.setdefault(replay.candidate.con_id, []).append(intent)
+                by_contract.setdefault(con_id, []).append(intent)
         intents = []
         for contract, choices in by_contract.items():
             first = choices[0]
