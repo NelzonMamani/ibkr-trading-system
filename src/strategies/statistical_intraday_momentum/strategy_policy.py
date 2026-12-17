@@ -216,6 +216,17 @@ def decide_trade_intent(
                     snapshot.snapshot_complete, snapshot_end=snapshot.snapshot_completed_at_utc,
                     reason=snapshot.completion_reason, broker_errors=snapshot.broker_errors)):
             return None, ["UNVERIFIED_SNAPSHOT_COMPLETION"]
+        availability = snapshot.field_availability
+        missing_fields = snapshot.missing_fields_observed_at_utc
+        if (
+            not isinstance(availability, Mapping)
+            or not isinstance(missing_fields, Mapping)
+            or any(
+                availability.get(field, True) is not True or field in missing_fields
+                for field in ("bid", "ask", "last")
+            )
+        ):
+            return None, ["UNVERIFIED_SNAPSHOT_QUOTE_AVAILABILITY"]
         omitted_feed = (
             snapshot.market_data_type == "UNKNOWN"
             and snapshot.returned_market_data_type == "UNKNOWN"
