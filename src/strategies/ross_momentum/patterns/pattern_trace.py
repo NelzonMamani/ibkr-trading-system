@@ -10,6 +10,7 @@ from typing import Any, Iterable, Optional
 
 from src.utils.time_utils import to_ny_time
 from src.ibkr.market_data_client import HistoricalDataResult
+from src.ibkr.historical_tick_receipt import HaltResumeEvidenceReceipt
 from src.market_data.candidate_identity import CandidateIdentity
 from src.market_data.reference_resolver import PersistentReferenceCache
 from src.adapters.data import historical_data_provider
@@ -538,7 +539,40 @@ def build_input_snapshot_summary(*, row: Any, snapshot: MarketSnapshot | None, i
     )
 
 
-def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnapshot | None, session_label: str | None, session_phase: str | None, mode=None) -> tuple[PatternInputs | None, list[str]]:
+def build_runtime_pattern_inputs(
+    *,
+    symbol: str,
+    row: Any,
+    snapshot: MarketSnapshot | None,
+    session_label: str | None,
+    session_phase: str | None,
+    mode=None,
+    halt_resume_receipt: HaltResumeEvidenceReceipt | None = None,
+    halt_resume_candidate_identity: CandidateIdentity | None = None,
+) -> tuple[PatternInputs | None, list[str]]:
+    """Build runtime inputs with an optional already-acquired HALT receipt.
+
+    This seam transports typed evidence only. It never acquires market data,
+    infers identity from the receipt, or grants HALT_RESUME trading authority.
+    """
+    if (halt_resume_receipt is None) != (halt_resume_candidate_identity is None):
+        raise ValueError(
+            "halt/resume runtime evidence requires receipt and selected identity"
+        )
+    if (halt_resume_receipt is not None
+            and type(halt_resume_receipt) is not HaltResumeEvidenceReceipt):
+        raise ValueError("invalid halt/resume evidence receipt")
+    if (halt_resume_candidate_identity is not None
+            and type(halt_resume_candidate_identity) is not CandidateIdentity):
+        raise ValueError("invalid halt/resume candidate identity")
+    if (halt_resume_receipt is not None
+            and halt_resume_candidate_identity != halt_resume_receipt.contract_identity):
+        raise ValueError("halt/resume receipt identity is not qualified")
+    if (halt_resume_candidate_identity is not None
+            and str(symbol).strip().upper()
+            not in halt_resume_candidate_identity.aliases):
+        raise ValueError("candidate identity conflicts with pattern symbol")
+
     quality_flags: list[str] = list(_get_value(row, "data_quality_flags") or [])
     last = _safe_float(getattr(snapshot, "last", None))
     bid = _safe_float(getattr(snapshot, "bid", None))
@@ -817,6 +851,8 @@ def build_runtime_pattern_inputs(*, symbol: str, row: Any, snapshot: MarketSnaps
             "rvol_method": rvol_payload.method,
         },
         now=observed_at_utc,
+        halt_resume_receipt=halt_resume_receipt,
+        candidate_identity=halt_resume_candidate_identity,
     )
     combined_flags = sorted(set(inputs.data_quality_flags) | set(quality_flags))
     inputs = replace(inputs, data_quality_flags=combined_flags)
