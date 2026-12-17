@@ -327,22 +327,41 @@ def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cyc
     if mode != "READ_ONLY" or policy != "ROSS_MOMENTUM" or strategy != "ross_momentum" or mock:
         return
     try:
-        watched = {r["symbol"]: r for r in watch}
-        focused = {r["symbol"] for r in focus}
+        # A symbol-only ledger cannot disambiguate contracts. Preserve legacy
+        # symbol-only traces only when all three stages omit contract identity.
+        rows, watch, focus = list(rows), list(watch), list(focus)
+        identities = {}
+        def key(item):
+            if not isinstance(item.get("symbol"), str):
+                return None
+            cid = item.get("con_id")
+            if cid is not None and (type(cid) is not int or cid <= 0):
+                return None
+            return item.get("symbol"), cid
+
+        for item in rows + watch + focus:
+            if isinstance(item, dict) and isinstance(item.get("symbol"), str):
+                identities.setdefault(item["symbol"], set()).add(key(item))
+        watched = {key(r): r for r in watch if isinstance(r, dict) and key(r)}
+        focused = {key(r) for r in focus if isinstance(r, dict) and key(r)}
         for original in rows:
             try:
                 symbol = original.get("symbol")
                 if not symbol:
                     continue
-                row = watched.get(symbol, original)
-                # Rejections before Focus are recorded separately by the scanner.
-                # Only enrich a private copy. A watched symbol may have been promoted
-                # after an earlier rejection, so its current Focus result takes priority.
-                if symbol not in watched and drop_ledger and drop_ledger.get(symbol):
+                identity = key(original)
+                ambiguous = len(identities[symbol]) > 1 or identity is None
+                bound = identity is not None and (identity[1] is not None or not ambiguous)
+                in_watch = bound and identity in watched
+                row = watched[identity] if in_watch else original
+                if not ambiguous and not in_watch and drop_ledger and drop_ledger.get(symbol):
                     row = dict(row, drop_reason=drop_ledger[symbol])
-                result = compare(row, news.get(symbol, {}))
-                result.update(cycle=cycle, watched=symbol in watched, focused=symbol in focused,
-                              event_reasons=event_reasons(news.get(symbol, {})))
+                evidence = {} if ambiguous else news.get(symbol, {})
+                result = compare(row, evidence)
+                result.update(cycle=cycle, watched=in_watch, focused=in_watch and identity in focused,
+                              con_id=identity[1] if identity else None,
+                              symbol_evidence_ambiguous=ambiguous,
+                              event_reasons=event_reasons(evidence))
                 print("[ROSS][SHADOW_V1] " + json.dumps(result, separators=(",", ":"), allow_nan=False))
             except Exception as exc:
                 # A malformed diagnostic row cannot suppress the rest of the scan.

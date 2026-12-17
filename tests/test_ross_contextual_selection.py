@@ -62,6 +62,27 @@ def test_pre_and_veto():
                         last_price=1), NEWS)["decision"] == "STRICT_WATCH"
 
 
+def test_trace_never_promotes_a_different_contract(capsys):
+    rows = [dict(ROW, con_id=13, last_price=2.15), dict(ROW, con_id=14, last_price=2.30)]
+    for watch in (rows, list(reversed(rows))):
+        emit_snapshot(rows, watch, [rows[1]], {"TEST": NEWS}, mode="READ_ONLY",
+                      policy="ROSS_MOMENTUM", strategy="ross_momentum", mock=False)
+        traces = [json.loads(line.split(" ", 1)[1]) for line in capsys.readouterr().out.splitlines()]
+        assert [x["focused"] for x in traces] == [False, True]
+        assert [x["con_id"] for x in traces] == [13, 14]
+        assert [x["pillars"]["price"]["value"] for x in traces] == [2.15, 2.30]
+        assert all(x["pillars"]["catalyst"]["status"] == "UNKNOWN" for x in traces)
+
+
+@pytest.mark.parametrize("bad", [True, "13", 0, -1, None])
+def test_trace_rejects_unbound_focus(bad, capsys):
+    row = dict(ROW, con_id=13)
+    emit_snapshot([row], [row], [dict(row, con_id=bad)], {"TEST": NEWS}, mode="READ_ONLY",
+                  policy="ROSS_MOMENTUM", strategy="ross_momentum", mock=False)
+    result = json.loads(capsys.readouterr().out.split(" ", 1)[1])
+    assert result["watched"] and not result["focused"]
+
+
 def test_replay_guards():
     row = dict(ROW, catalyst_status="ABSENT")
     for prior in (None, dict(PRIOR, symbol="OTHER"), dict(PRIOR, date=date(2026, 12, 10))):
