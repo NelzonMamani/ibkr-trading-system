@@ -313,8 +313,19 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
     assert strict["group"] == "STRICT" and not strict["execution_allowed"]
     matching_chart = replace(snapshot(), candidate_identity=CandidateIdentity("TEST", con_id=13))
     other_contract = replace(snapshot(), candidate_identity=CandidateIdentity("TEST", con_id=14))
+    other_symbol = replace(
+        snapshot(), symbol="OTHER",
+        candidate_identity=CandidateIdentity("OTHER", con_id=13),
+    )
     assert check(inputs=matching_chart)["group"] == "STRICT"
     assert check(inputs=other_contract) is None
+    assert check(inputs=other_symbol) is None
+    for invalid_con_id in (None, True, 0, -1, "13"):
+        invalid_chart = replace(
+            snapshot(), candidate_identity=CandidateIdentity("TEST", con_id=invalid_con_id),
+        )
+        assert check(inputs=invalid_chart) is None
+        assert check(inputs=matching_chart, con_id=invalid_con_id) is None
     natural = dict(evidence_class="NATURAL_READ_ONLY", mode="READ_ONLY", news_asof=NOW)
     assert check(inputs=matching_chart, **natural)["group"] == "STRICT"
     assert check(inputs=other_contract, **natural) is None
