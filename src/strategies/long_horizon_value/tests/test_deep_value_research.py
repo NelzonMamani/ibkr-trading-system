@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -82,6 +83,35 @@ def test_deep_value_rejects_incoherent_evidence(packet, changes, reason):
     assert report["reason"] == reason
     assert result["trade_intents"] == []
 
+
+@pytest.mark.parametrize(("release", "review", "price", "eligible"), [
+    ((15, 1), (45, 0), (50, 1), False),
+    ((15, 1), (45, 1), (50, 0), False),
+    ((45, 0), (15, 1), (20, 1), True),
+    ((15, 1), (45, 1), (50, 1), True),
+], ids=["review-before-filing", "price-before-filing", "valid-across-clock-change", "valid-after-clock-change"])
+def test_deep_value_orders_repeated_local_times_by_absolute_time(packet, release, review, price, eligible):
+    eastern = ZoneInfo("America/New_York")
+    released, reviewed, observed = (
+        datetime(2026, 11, 1, 1, minute, tzinfo=eastern, fold=fold)
+        for minute, fold in (release, review, price)
+    )
+    candidate = replace(
+        packet, filing_released_at=released, review_completed_at=reviewed, price_observed_at=observed,
+    )
+
+    result = preview(candidate, timestamp_utc="2026-11-01T07:00:00+00:00")
+
+    report = next(row for row in result["reports"] if row["status"].startswith("SIM_DEEP_VALUE_"))
+    if eligible:
+        assert report["status"] == "SIM_DEEP_VALUE_OBSERVED"
+        assert report["filing_released_at"] == released.isoformat()
+        assert report["review_completed_at"] == reviewed.isoformat()
+        assert report["price_observed_at"] == observed.isoformat()
+    else:
+        assert report["status"] == "SIM_DEEP_VALUE_REJECTED"
+        assert report["reason"] == "EVIDENCE_UNAVAILABLE_AT_DECISION"
+    assert result["trade_intents"] == []
 
 def test_deep_value_cohort_counts_one_copy_of_identical_issuer_evidence(packet):
     result = preview(packet, watchlist=[packet, replace(packet)])
