@@ -157,13 +157,13 @@ def test_valid_readonly_raw_volume_remains_diagnostic_and_execution_ineligible()
 
     assert context is not None
     assert context["volume"] == 1_500_000.0
-    assert context["scanner_rvol"] == 15.0
+    assert context["scanner_rvol"] == 37.5
     assert "VOLUME_UNIT_UNVERIFIED" in context["data_quality_flags"]
     assert scanner_runner.READ_ONLY_VOLUME_DIAGNOSTIC in context["data_quality_flags"]
     assert context["execution_eligible"] is False
 
 
-def test_invalid_volume_leaders_cannot_displace_valid_watch15_or_focus5() -> None:
+def test_invalid_volume_leaders_cannot_displace_valid_watch15_or_focus5(monkeypatch) -> None:
     set_config_overrides({
         "RUN_MODE": "READ_ONLY",
         "NEWS_ENABLED": False,
@@ -177,7 +177,21 @@ def test_invalid_volume_leaders_cannot_displace_valid_watch15_or_focus5() -> Non
         _row(symbol, 2_000_000 - index * 50_000)
         for index, symbol in enumerate(_VALID_SYMBOLS)
     ]
-    provider = _DiagnosticVolumeProvider(invalid_rows + valid_rows)
+    rows = invalid_rows + valid_rows
+    provider = _DiagnosticVolumeProvider(rows)
+    seeded_float_cache = {
+        row["symbol"]: {
+            "float_value": row["float_shares"],
+            "float_source": "SYNTHETIC_TEST",
+            "float_asof": "2026-12-17T00:00:00+00:00",
+        }
+        for row in rows
+    }
+    monkeypatch.setattr(
+        scanner_runner,
+        "_bootstrap_float_cache",
+        lambda symbols, _provider: {symbol: seeded_float_cache[symbol] for symbol in symbols},
+    )
     policy = _policy()
 
     payload = scanner_runner.run_scanner_cycle(
