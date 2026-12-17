@@ -1,9 +1,11 @@
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, date, timedelta, timezone
 import json
 
 import pytest
 
+from src.market_data.candidate_identity import CandidateIdentity
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
 from src.strategies.ross_momentum.policy.contextual_selection import compare, emit_snapshot, replay
@@ -264,7 +266,7 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
         tick["scanner_session"] = "PRE"
         return tick, basis
 
-    def check(volume=2000000, baseline=360000, cost=.01, completed=NOW, receipt_dates=dates, news=NEWS, **changes):
+    def check(volume=2000000, baseline=360000, cost=.01, completed=NOW, receipt_dates=dates, news=NEWS, inputs=None, **changes):
         phase = compute_phase_aware_rvol(session_label="PRE", session_volume=volume, avg_volume_20d=400000)
         tick, basis = receipts(NOW.date(), volume)
         basis["completed_at_utc"] = completed
@@ -277,7 +279,7 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
                    expected_phase_volume=phase.expected_phase_volume,
                    adv20_volume_basis=basis)
         row.update(changes)
-        return research_cohort(row, news, snapshot(), as_of=NOW, round_trip_cost=cost,
+        return research_cohort(row, news, inputs or snapshot(), as_of=NOW, round_trip_cost=cost,
                                history=[receipts(d, baseline)[0] for d in receipt_dates], prior_dates=receipt_dates)
 
     # The scanner rounds both sides of the cutoff to the same display value.
@@ -309,6 +311,25 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
             assert check(catalyst_status=status, news_asof=valid)["group"] == group
     strict = check()
     assert strict["group"] == "STRICT" and not strict["execution_allowed"]
+    matching_chart = replace(snapshot(), candidate_identity=CandidateIdentity("TEST", con_id=13))
+    other_contract = replace(snapshot(), candidate_identity=CandidateIdentity("TEST", con_id=14))
+    other_symbol = replace(
+        snapshot(), symbol="OTHER",
+        candidate_identity=CandidateIdentity("OTHER", con_id=13),
+    )
+    assert check(inputs=matching_chart)["group"] == "STRICT"
+    assert check(inputs=other_contract) is None
+    assert check(inputs=other_symbol) is None
+    for invalid_con_id in (None, True, 0, -1, "13"):
+        invalid_chart = replace(
+            snapshot(), candidate_identity=CandidateIdentity("TEST", con_id=invalid_con_id),
+        )
+        assert check(inputs=invalid_chart) is None
+        assert check(inputs=matching_chart, con_id=invalid_con_id) is None
+    natural = dict(evidence_class="NATURAL_READ_ONLY", mode="READ_ONLY", news_asof=NOW)
+    assert check(inputs=matching_chart, **natural)["group"] == "STRICT"
+    assert check(inputs=other_contract, **natural) is None
+    assert check(**natural) is None
     # Both histories agree, but a genuine interior session is missing.
     for substitute in (date(2026, 11, 26), date(2026, 11, 28), date(2026, 11, 10)):
         wrong = sorted(dates[:5] + dates[6:] + [substitute], reverse=True)
@@ -347,7 +368,7 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
     mixed = [(strict, quote)]
     for label, mode in (("NATURAL_READ_ONLY", "READ_ONLY"), ("SUPERVISED_PAPER", "PAPER"), ("LIVE", "LIVE")):
         assert check(evidence_class=label, mode=mode) is None
-        screen = check(evidence_class=label, mode=mode, news_asof=NOW)
+        screen = check(evidence_class=label, mode=mode, news_asof=NOW, inputs=matching_chart)
         assert screen["mode"] == mode and screen["execution_allowed"] is False
         mark = dict(quote, evidence_class=label, mode=mode, bid=2.20)
         assert five_minute_mark(strict, mark) is None

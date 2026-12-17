@@ -563,6 +563,20 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
                 "trend", "higher_lows", "breakout", "volume_expansion", "room_after_costs"))
             or result["decision"] == "BLOCKED"):
         return None
+    # A matching ticker and decision clock do not establish chart contract identity.
+    row_con_id = row.get("con_id")
+    row_symbol = row.get("symbol")
+    if (type(row_con_id) is not int or row_con_id <= 0
+            or not isinstance(row_symbol, str) or not row_symbol.strip()):
+        return None
+    chart_identity = inputs.candidate_identity
+    if chart_identity is None:
+        if source != "SYNTHETIC":
+            return None
+    elif (type(chart_identity.con_id) is not int or chart_identity.con_id <= 0
+          or chart_identity.con_id != row_con_id
+          or row_symbol.strip().upper() not in chart_identity.aliases):
+        return None
     ask = number(row.get("ask"))
     support = inputs.timeframe_candles["1m"][-2].low
     if (not ask or not number(row.get("bid")) <= last <= ask or ask <= support
