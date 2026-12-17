@@ -55,6 +55,42 @@ def _process(runner, replay, quote, now, *, mode=RunMode.SIM, watchlist=None):
     )
 
 
+@pytest.mark.parametrize("variant", ["revised_first", "revised_last", "agreeing"])
+def test_p18_weekly_proposals_resolve_before_reserving_contracts(weekly_breakout, variant):
+    replay, quote, now = weekly_breakout
+    bars = replay.history.bars
+    revised_bars = (*bars[:-2], replace(bars[-2], low=10.09), bars[-1])
+    revised = replace(replay, history=replace(replay.history, bars=revised_bars))
+    variants = {
+        "revised_first": [revised, replay],
+        "revised_last": [replay, revised],
+        "agreeing": [replay, replay],
+    }[variant]
+
+    identity = replace(replay.history.contract_identity, symbol="PEER", con_id=replay.candidate.con_id + 1)
+    peer = replace(
+        replay,
+        candidate=replace(replay.candidate, symbol=identity.symbol, con_id=identity.con_id),
+        history=replace(replay.history, contract_identity=identity, dispatched_contract_identity=identity),
+        weekly_history=replace(
+            replay.weekly_history, contract_identity=identity, dispatched_contract_identity=identity,
+        ),
+    )
+    runner = StrategyRunner()
+    intents = runner.process(
+        strategy_key=STRATEGY_KEY, watchlist=[*variants, peer],
+        snapshots={replay.symbol: quote, peer.symbol: replace(quote, symbol=peer.symbol, con_id=identity.con_id)},
+        mode=RunMode.SIM, session_label="RTH", session_phase="RTH_OPEN", timestamp_utc=now.isoformat(),
+    )
+    if variant == "agreeing":
+        assert [intent.symbol for intent in intents] == [replay.symbol, peer.symbol]
+    else:
+        assert [intent.symbol for intent in intents] == [peer.symbol]
+        intent, = _process(runner, replay, quote, now)
+        assert intent.stop_loss_price == 10.10
+    assert _process(runner, replay, quote, now) == []
+
+
 @pytest.mark.parametrize("fault", ["foreign_contract", "partial", "unadjusted", "late_completion", "current_week",
                                    "wick_only", "already_above", "previous_break_then_reclaim", "weak_volume", "quote_below"])
 def test_p18_rejects_bad_weekly_context_or_minute_confirmation(weekly_breakout, fault):
