@@ -66,3 +66,51 @@ def test_foreign_annual_filings_require_consolidated_usd_and_observed_amendment(
     assert not read([replace(last,consolidated=False)])
     assert not read([replace(last,currency='CAD')])
     assert not read([replace(last,form='6-K')])
+
+
+@pytest.mark.parametrize(("method", "denominator"), [
+    ("OPERATING_PROFIT_TO_BOOK", "book_equity"),
+    ("GROSS_PROFITABILITY", "total_assets"),
+])
+def test_finite_filing_facts_must_produce_a_finite_ratio(method, denominator):
+    history = statements()
+    assert detect(method, validated_years(history, issuer_cik=42, as_of=ASOF))
+    latest = history[-1]
+    facts = {**dict(latest.facts), denominator: 5e-324}
+    history[-1] = replace(latest, facts=tuple(facts.items()))
+
+    years = validated_years(history, issuer_cik=42, as_of=ASOF)
+
+    assert years[-1][denominator] == 5e-324
+    assert not detect(method, years)
+
+
+def test_nonfinite_revenue_is_refused_by_statement_and_profitability_screens():
+    history = statements()
+    latest = history[-1]
+    facts = {**dict(latest.facts), "revenue": float("nan")}
+    years = validated_years(history, issuer_cik=42, as_of=ASOF)
+
+    assert not validated_years(
+        [*history[:-1], replace(latest, facts=tuple(facts.items()))], issuer_cik=42, as_of=ASOF,
+    )
+    assert not detect("OPERATING_PROFIT_TO_BOOK", (*years[:-1], facts))
+
+
+@pytest.mark.parametrize(("method", "denominator"), [
+    ("PERSISTENT_ROE", "common_equity"),
+    ("PERSISTENT_ROA", "total_assets"),
+    ("LOW_ACCRUALS", "total_assets"),
+])
+def test_average_balance_screens_refuse_infinite_ratios(method, denominator):
+    history = statements()
+    assert detect(method, validated_years(history, issuer_cik=42, as_of=ASOF))
+    for index in (-2, -1):
+        latest = history[index]
+        facts = {**dict(latest.facts), denominator: 5e-324}
+        history[index] = replace(latest, facts=tuple(facts.items()))
+
+    years = validated_years(history, issuer_cik=42, as_of=ASOF)
+
+    assert years[-1][denominator] == 5e-324
+    assert not detect(method, years)
