@@ -450,6 +450,38 @@ def test_matching_missing_identity_fields_never_bind(
                       "ROSS_RVOL_ADV20_IDENTITY_MISMATCH"}
 
 
+@pytest.mark.parametrize("session", ["PRE", "RTH_OPEN"])
+@pytest.mark.parametrize(
+    ("identity_changes", "eligible"),
+    [
+        ({}, True),
+        ({"con_id": None}, False),
+        ({"con_id": 123.0}, False),
+        ({"con_id_is_synthetic": True}, False),
+        ({"symbol": None}, False),
+    ],
+)
+def test_strict_focus_binds_volume_to_candidate_identity(session, identity_changes, eligible):
+    from ross_rvol_test_support import strict_rvol_receipts
+
+    row = _context(session=session)
+    observed = datetime.now(timezone.utc)
+    evidence, basis = strict_rvol_receipts(
+        symbol="ROSSX", con_id=123, shares=2_000_000, average=400_000,
+        request_id=17, observed_at=observed,
+    )
+    row.update(volume=2_000_000, premarket_volume=2_000_000, avg_volume_20d=400_000,
+               volume_evidence=evidence, adv20_volume_basis=basis,
+               quote_timestamp_utc=observed.isoformat(), quote_timestamp_source="LAST_TRADE")
+    row.update(identity_changes)
+    thresholds = replace(_thresholds(), require_catalyst=True, require_bid_ask=True)
+    assert _evaluate_focus_gates(row, thresholds) == (None if eligible else "DROP_MISSING_RVOL")
+    assert row["rvol_20d"] == (5.0 if eligible else None)
+    assert row["rvol_20d_reason"] == (None if eligible else "ROSS_VOLUME_SCOPE_MISMATCH")
+    if session == "PRE":
+        assert _forced_premarket_focus_eligible(row, thresholds, session_label=session) is eligible
+
+
 def test_same_day_future_history_completion_is_rejected() -> None:
     evidence, basis = _evidence(), _basis()
     basis["completed_at_utc"] = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()

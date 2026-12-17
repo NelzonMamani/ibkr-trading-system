@@ -1986,13 +1986,14 @@ def _resolve_rvol_for_focus_gate(context: Dict[str, Any]) -> tuple[str, Optional
 def _strict_ross_rvol_20d(context: Dict[str, Any]) -> tuple[Optional[float], Optional[str]]:
     """Resolve daily Ross RVOL only from one exact quote/history receipt pair."""
     evidence = context.get("volume_evidence")
-    source_rejection = native_stock_volume_rejection(
-        evidence,
-        con_id=context.get("con_id"),
-        symbol=context.get("symbol"),
-    )
+    con_id, symbol = context.get("con_id"), context.get("symbol")
+    source_rejection = native_stock_volume_rejection(evidence, con_id=con_id, symbol=symbol)
     if source_rejection:
         return None, source_rejection
+    # Matching receipts cannot provide identity on behalf of the candidate.
+    if (type(con_id) is not int or con_id <= 0 or context.get("con_id_is_synthetic")
+            or not isinstance(symbol, str) or not symbol.strip()):
+        return None, "ROSS_VOLUME_SCOPE_MISMATCH"
     shares = verified_volume_shares(evidence)
     if (type(shares) not in (int, float)
             or not isfinite(float(shares))
