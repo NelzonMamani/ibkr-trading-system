@@ -238,3 +238,58 @@ def test_two_r_room_boundary_uses_completed_pullback_low_and_costs(resistance, e
     )
     assert result["chart"]["room_after_costs"] is expected
     assert result["technical_review"] is expected
+
+
+def test_one_miss_research_and_forward_marks():
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
+    from src.market_data.session_pct_change import compute_phase_aware_rvol
+    from src.strategies.ross_momentum.policy.contextual_selection import research_cohort, five_minute_mark
+
+    dates = [(NOW - timedelta(days=i)).date() for i in range(1, 36)]
+    dates = [d for d in dates if d.weekday() < 5 and d != date(2026, 11, 26)][:20]
+    scope = dict(con_id=13, client_id=71, connection_epoch=1, server_version=226,
+                 unit="SHARES", calibration_id="test")
+
+    def tick(day, shares):
+        stamp = datetime.combine(day, NOW.timetz()).isoformat()
+        return dict(scope, symbol="TEST", request_id=5, sdk_distribution=OFFICIAL_SDK_VERSION,
+                    source="IBKR_NATIVE_TICK_SIZE", session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
+                    security_type="STK", currency="USD", primary_exchange="NASDAQ", tick_type=8,
+                    market_data_status="LIVE", raw_value=shares, shares=shares,
+                    unit_source="TWS_WATCHLIST_SHARE_COMPARISON", scanner_session="PRE",
+                    market_timestamp_utc=stamp, received_at_utc=stamp)
+
+    def check(volume=2000000, baseline=360000, cost=.01, **changes):
+        phase = compute_phase_aware_rvol(session_label="PRE", session_volume=volume, avg_volume_20d=400000)
+        row = dict(ROW, session="PRE", volume=volume, volume_evidence=tick(NOW.date(), volume),
+                   float_source="fixture", float_asof=NOW, con_id=13, quote_request_id=5,
+                   quote_timestamp_utc=NOW, quote_received_at_utc=NOW, avg_volume_20d=400000,
+                   average_daily_volume_window_days=20, scanner_rvol=phase.rvol_phase,
+                   expected_phase_volume=phase.expected_phase_volume,
+                   adv20_volume_basis=dict(scope, request_id=4, basis="IBKR_RTH_TRADES_DAILY",
+                                           average=400000, sample_count=20, end_received=True))
+        row.update(changes)
+        return research_cohort(row, NEWS, snapshot(), as_of=NOW, round_trip_cost=cost,
+                               history=[tick(d, baseline) for d in dates], prior_dates=dates)
+
+    strict = check()
+    assert strict["group"] == "STRICT" and not strict["execution_allowed"]
+    assert check(1800000)["group"] == "MATCHED_CLOCK"
+    assert check(1800000, 360001) is None and check(1799999) is None
+    assert check(1800000, 10) is None and check(1800000, quote_request_id=9) is None
+    assert check(21000000, float_shares=21000000)["group"] == "FLOAT_TURNOVER"
+    assert check(20999999, float_shares=21000000) is None
+    assert check(23000000, float_shares=23000000) is None
+    assert check(average_daily_volume_window_days=2, adv20_volume_basis=dict(scope, request_id=4,
+                 basis="IBKR_RTH_TRADES_DAILY", average=400000, sample_count=2, end_received=True)) is None
+    assert check(1800000, catalyst_status="UNKNOWN") is None
+    assert check(catalyst_status="DATA_UNAVAILABLE")["group"] == "UNKNOWN_CATALYST"
+    assert check(catalyst_status="ABSENT") is None
+    assert check(cost=.20) is None and check(halted=True) is None
+    assert check(quote_timestamp_utc=NOW-timedelta(seconds=3)) is None
+    quote = dict(con_id=13, symbol="TEST", quote_timestamp_utc=NOW+timedelta(minutes=5),
+                 market_data_status="LIVE", bid=2.35, ask=2.36, halted=False)
+    assert five_minute_mark(strict, quote) == pytest.approx(.06)
+    assert five_minute_mark(strict, dict(quote, bid=2.20)) == pytest.approx(-.09)
+    for patch in (dict(con_id=14), dict(quote_timestamp_utc=NOW), dict(halted=True), dict(bid=3)):
+        assert five_minute_mark(strict, dict(quote, **patch)) is None

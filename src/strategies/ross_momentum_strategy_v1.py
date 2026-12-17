@@ -2273,12 +2273,18 @@ class RossMomentumStrategyV1(BaseStrategy):
             if RossMomentumStrategyV1._normalize_setup_family_id(c.get("setup_family_id")) == family
         ]
         indexed = [c for c in candidates if "canonical_result_index" in c]
-        if indexed or type(selected_candidate_index) is int:
-            if type(selected_candidate_index) is int:
-                candidates = [c for c in indexed if c["canonical_result_index"] == selected_candidate_index]
-            else:
-                # Legacy caller can resolve only an unambiguous occurrence.
-                candidates = indexed if len({c["canonical_result_index"] for c in indexed}) == 1 else []
+        if selected_candidate_index is not None:
+            if type(selected_candidate_index) is not int or selected_candidate_index < 0:
+                return None
+            # One bridge occurrence emits one receipt. Never rank a fired
+            # duplicate above a veto, or let False/0.0 impersonate index 0.
+            matches = [c for c in indexed if type(c["canonical_result_index"]) is int
+                       and c["canonical_result_index"] == selected_candidate_index]
+            return matches[0] if len(matches) == 1 else None
+        if indexed:
+            # Without an index a legacy caller needs a single valid receipt.
+            index = indexed[0]["canonical_result_index"]
+            return indexed[0] if len(indexed) == 1 and type(index) is int and index >= 0 else None
         if not candidates:
             return None
         ranked = sorted(
@@ -2906,7 +2912,12 @@ class RossMomentumStrategyV1(BaseStrategy):
         target_model: str | None = None,
         setup_rationale: str | None = None,
     ) -> TradeIntent | None:
-        if not str(target_model or "").strip() or not str(setup_rationale or "").strip():
+        if trigger_ready is not True or not all(
+            isinstance(value, str) and value.strip() for value in (target_model, setup_rationale)
+        ):
+            return None
+        entry, stop = finite_measurement(entry), finite_measurement(stop)
+        if entry is None or stop is None or not 0 < stop < entry:
             return None
         # Only an omitted legacy component argument defaults to the risk stop.
         # Explicit missing/invalid authority from the active path never does.
@@ -3299,3 +3310,4 @@ class RossMomentumStrategyV1(BaseStrategy):
             "trigger_type": (trigger or {}).get("trigger_type") or (setup.get("required_trigger_types") or [None])[0],
             "session_valid": True,
         }
+

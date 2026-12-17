@@ -311,9 +311,13 @@ class TriggerEngine:
         if canonical_authority_present:
             valid_occurrence, rejection = execution_occurrence_context(setup)
             if not valid_occurrence or rejection:
-                if rejection == "INVALID_EXECUTION_CONTEXT" and setup.get("setup_family_id") == "GAP_GO":
-                    return False, "gap_go_invalid_execution_stream", ["BLOCKED"], None
-                return False, (rejection or "INVALID_EXECUTION_CONTEXT").lower(), ["BLOCKED"], None
+                reason = rejection or "INVALID_EXECUTION_CONTEXT"
+                if (
+                    reason == "INVALID_EXECUTION_CONTEXT"
+                    and str(setup.get("setup_family_id") or "").upper() == "GAP_GO"
+                ):
+                    reason = "GAP_GO_INVALID_EXECUTION_STREAM"
+                return False, reason.lower(), ["BLOCKED"], None
         if isinstance(stream, dict) and stream.get("stream_provenance") not in ("PRESENT", "COMPUTED"):
             reason = "execution_stream_" + str(stream.get("stream_provenance") or "MISSING").lower()
             return False, reason, ["BLOCKED", "EXECUTION_STREAM_UNAVAILABLE"], {"execution_stream": stream}
@@ -629,3 +633,4 @@ class TriggerEngine:
             symbol = str(structure.get("symbol") or "UNKNOWN")
             print(f"[ROSS][PRE_TRIGGER_PROMOTION] symbol={symbol} reason=PRE_ACTIVATION_BREAKOUT")
         return ready, reason
+

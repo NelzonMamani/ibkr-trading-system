@@ -603,3 +603,70 @@ def replay_watchlist(watch, focus, news, inputs_by_symbol, *, as_of, costs=None,
                                 replay_status="ERROR", error=type(exc).__name__,
                                 shadow_focus=False, technical_review=False, chart=None))
     return results
+
+
+def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), prior_dates=()):
+    """Freeze a one-miss chart observation before reading any forward marks.
+
+    Cost is per share, excluding the spread already represented by ask and bid.
+    This is a screening experiment only. Never promotes Focus or emits intents.
+    """
+    from src.market_data.market_metrics_context import matched_clock_rvol
+
+    result = replay(row, news, inputs, as_of=as_of, round_trip_cost=round_trip_cost)
+    chart = result["chart"]
+    tick = row.get("volume_evidence")
+    received = _timestamp(row.get("quote_received_at_utc"))
+    trade = _timestamp(row.get("quote_timestamp_utc"))
+    now = _timestamp(as_of)
+    cost = number(round_trip_cost)
+    market_time = _timestamp(tick.get("market_timestamp_utc")) if isinstance(tick, dict) else None
+    if (not chart or not now or not received or not trade or not trade <= received <= now
+            or market_time != trade or row.get("snapshot_timeout") or row.get("price_status") == "STALE"
+            or any(flag != "NEWS_DELAYED" or not result["technical_review"]
+                   for flag in (row.get("data_quality_flags") or ()))
+            or (now - trade).total_seconds() > 2 or cost is None or cost < 0
+            or not isinstance(tick, dict) or tick.get("scanner_session") != row.get("session")
+            or row.get("session") not in ("PRE", "RTH_OPEN", "RTH_MID", "RTH_LATE")
+            or not row.get("float_source") or not row.get("float_asof")
+            or not (result["leader"] and result["tight_spread"] and result["above_vwap"])
+            or not all(chart[key] is True for key in (
+                "trend", "higher_lows", "breakout", "volume_expansion", "room_after_costs"))
+            or result["decision"] == "BLOCKED"):
+        return None
+    ask, last = number(row.get("ask")), number(row.get("last_price"))
+    support = inputs.timeframe_candles["1m"][-2].low
+    if (not ask or not number(row.get("bid")) <= last <= ask or ask <= support
+            or chart["resistance"] - ask - cost < 2 * (ask - support + cost)):
+        return None
+    if result["technical_review"]:
+        group = "UNKNOWN_CATALYST"
+    elif result["decision"] == "STRICT_WATCH" and result["shadow_focus"]:
+        group = "STRICT"
+    elif result["shadow_focus"] and result["failed"] == ["rvol"]:
+        ratio = matched_clock_rvol(tick, history, prior_dates=prior_dates)
+        if ratio is None or ratio < STRICT_RVOL or result["volume"] / ratio < MIN_EXPECTED:
+            return None
+        group = "MATCHED_CLOCK"
+    elif result["shadow_focus"] and result["failed"] == ["float"]:
+        if result["volume"] < result["pillars"]["float"]["value"]:
+            return None
+        group = "FLOAT_TURNOVER"
+    else:
+        return None
+    return dict(group=group, symbol=row["symbol"], con_id=row["con_id"], at=now,
+                ask=ask, cost=cost, execution_allowed=False)
+
+
+def five_minute_mark(observation, quote):
+    """Net per-share screen return in dollars. Missing marks are never zero P&L."""
+    from datetime import timedelta
+    stamp = _timestamp(quote.get("quote_timestamp_utc"))
+    bid, ask = number(quote.get("bid")), number(quote.get("ask"))
+    if (not observation or not stamp or stamp != observation["at"] + timedelta(minutes=5)
+            or type(quote.get("con_id")) is not int or quote["con_id"] != observation["con_id"]
+            or quote.get("symbol") != observation["symbol"] or quote.get("data_quality_flags")
+            or quote.get("market_data_status") != "LIVE" or quote.get("halted") is not False
+            or not bid or not ask or not 0 < bid <= ask):
+        return None
+    return bid - observation["ask"] - observation["cost"]

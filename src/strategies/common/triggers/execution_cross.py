@@ -47,3 +47,4 @@ def execution_cross_candle_rejection(candles, stream, *, canonical: bool):
     if current - previous != timedelta(seconds=timeframe.bar_seconds):
         return "EXECUTION_CROSS_HISTORY_MISSING"
     return None
+

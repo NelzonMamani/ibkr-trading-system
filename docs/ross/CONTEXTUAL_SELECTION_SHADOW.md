@@ -122,3 +122,21 @@ PAPER release. OFFLINE_MODEL results remain separate from supplied costs.
 With --include-symbols, inspect entry_reasons_by_cost_basis alongside
 actual_focus_drops and missing_pillars. NOT_RECORDED means an older
 candidate lacks an entry review. It does not imply a failed trade.
+
+### Offline comparison of single exceptions
+
+Call `research_cohort` in the contextual selection policy with the original
+quote, news, completed chart, decision clock and documented per-share round
+trip costs excluding spread. Supply the prior 20 exchange dates and native
+same-minute cumulative receipts for the clock comparison. Freeze the group
+before looking ahead. Keep strict cases as controls. Unknown catalyst requires
+the technical review. For daily RVOL from 4.5 up to 5 require at least 5 at
+the matched minute. For float above 20M through 22M require at least one
+turnover. These are experimental cutoffs. None grants entry permission.
+
+For each contract and session retain the first eligible observation and
+record missing outcomes separately. Use five_minute_mark with a fresh
+same-contract bid exactly five minutes later. Compare coverage and net
+dollars per share by group and session on later dates. Do not use the mark
+as a simulated fill, strategy P&L or evidence of stop execution. Require
+separate trade lifecycle replay before considering operational changes.

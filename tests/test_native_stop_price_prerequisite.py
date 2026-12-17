@@ -3012,6 +3012,8 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
     if official:
         report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
     else:
+        supply_paper_release_volume_comparison(facts)
+        facts["observe_pristine_native_scanner"] = True
         database=tmp_path/'pristine-paper-first-fill.sqlite3'
         shutil.copyfile(runtime_schema_template,database)
         path=tmp_path/'pristine-paper-facts.json';path.write_text(json.dumps(facts,default=str))
@@ -3116,6 +3118,9 @@ def test_pristine_fresh_process_pmh_paper_ack_then_later_accounted_protected_fil
         assert state['capital_reserved']==0 and state['capital_used']==10.53
         assert not state['capital_reservations'] and not state['allocation_reservations']
     history=[row for row in report['native_read_requests'] if row['request_type']=='HISTORICAL_DATA']
+    daily = [read for read in history if read['timeframe'] == '1 day']
+    assert len(daily) == 2 and all(read['source_count'] == 20 for read in daily)
+    history = [read for read in history if read['timeframe'] != '1 day']
     evaluations=report['selected_failure_evaluations']
     assert len(history)==len(evaluations)==3 and not report['native_history_pending_ids']
     original_bars=facts['source_timeframe_bars']['10s']
@@ -3237,6 +3242,8 @@ def _pristine_paper_loss_facts(reassessment,monkeypatch,tmp_path,*,loss_limit=.2
         source = facts['candidate_observations']['JPM']
         facts['paper_cycle_steps'][0]['market_quote'].update(
             last_price=source['last_price'], bid=source['bid'], ask=source['ask'])
+    supply_paper_release_volume_comparison(facts)
+    facts["observe_pristine_native_scanner"] = True
     return facts
 
 
@@ -3247,7 +3254,9 @@ def supply_paper_release_volume_comparison(facts):
         watchlist_shares_setting=True, historical_shares_setting=True,
     )
     facts['paper_adv20_wire_bars'] = [
-        dict(date='20261019', open=9.4, high=9.6, low=9.3, close=9.4, volume=80_000),
+        dict(date='2026' + day, open=9.4, high=9.6, low=9.3, close=9.4, volume=80_000)
+        for day in ('0922 0923 0924 0925 0928 0929 0930 1001 1002 1005 '
+                    '1006 1007 1008 1009 1012 1013 1014 1015 1016 1019').split()
     ]
 
 
@@ -3497,8 +3506,6 @@ def test_controlled_paper_cash_spend_and_final_limit_refuse_without_native_entry
     facts['config'].update(RISK_PROFILE="MICRO", FORCE_EXECUTION_ON_TRADE_READY=False,
         FORCE_RISK_APPROVAL_FOR_TRADE_READY=False,
         MARKET_SESSION_COVERAGE=json.dumps(receipt('2026-10-19', '2026-10-20')))
-    supply_paper_release_volume_comparison(facts)
-    facts['observe_pristine_native_scanner'] = True
     facts['paper_test_reprice_after_prepare'] = tamper
     facts['paper_cycle_steps'] = facts['paper_cycle_steps'][:1]
     monkeypatch.setenv('ROSS_PAPER_RELEASE_ENABLED', '1')

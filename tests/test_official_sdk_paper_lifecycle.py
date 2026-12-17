@@ -20,7 +20,6 @@ import pytest
 from test_native_stop_price_prerequisite import (
     _pristine_paper_loss_facts,
     _prepare_pristine_paper_cash_facts,
-    supply_paper_release_volume_comparison,
     reassessment,
     lifecycle,
     forbid_io,
@@ -277,7 +276,6 @@ def _ordinary_facts(reassessment, monkeypatch, tmp_path, *, release=True, candid
     facts["observe_pristine_native_scanner"] = True
     monkeypatch.setenv("ROSS_PAPER_RELEASE_ENABLED", "1" if release else "0")
     if release:
-        supply_paper_release_volume_comparison(facts)
         monkeypatch.setenv("ROSS_PAPER_EXPECTED_ACCOUNT", facts["account"])
         monkeypatch.setenv("ROSS_PAPER_EXCLUSIVE_START_ATTESTED", "1")
         _prepare_pristine_paper_cash_facts(facts, tmp_path, monkeypatch)

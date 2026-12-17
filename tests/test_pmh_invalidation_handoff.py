@@ -258,3 +258,21 @@ def test_common_builder_retains_equal_stop_invalidation_and_legacy_omission(expl
         setup_family="MICRO_PULLBACK",trigger_ready=True,entry=10.2,stop=10.05,
         target_model="Prior high / HOD",setup_rationale="Synthetic equal-anchor compatibility",**kwargs)
     assert intent.stop_loss_price==intent.invalidation_level==10.05
+
+
+@pytest.mark.parametrize("changes", [
+    {"trigger_ready": False}, {"trigger_ready": "False"}, {"trigger_ready": 1},
+    {"entry": float("nan")}, {"entry": True}, {"stop": 0.0},
+    {"stop": float("inf")}, {"stop": True}, {"stop": 10.3},
+    {"setup_rationale": True}, {"target_model": 42},
+])
+def test_intent_builder_requires_ready_signal_and_valid_long_risk(changes):
+    from types import SimpleNamespace
+    from src.strategies.ross_momentum_strategy_v1 import RossMomentumStrategyV1 as V1
+    strategy = V1.__new__(V1)
+    strategy.name = "RossMomentumStrategyV1"
+    strategy.trader_type = "SCALPER"
+    args = dict(symbol="PMH", best_pattern=SimpleNamespace(pattern_id="P_PREMARKET_HIGH_BREAK", confidence=.8),
+                setup_family="PREMARKET_HIGH_BREAK", trigger_ready=True, entry=10.3, stop=10.1,
+                invalidation_level=10.2, target_model="HOD / next resistance", setup_rationale="Test")
+    assert strategy._build_trade_intent(**(args | changes)) is None

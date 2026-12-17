@@ -283,3 +283,4 @@ def test_unindexed_legacy_registered_trigger_remains_supported(monkeypatch):
     result, = _evaluate_batch([setup], candles)
     assert result["trigger_state"] == "FIRED"
     assert result["trigger_event_emitted"] is True
+

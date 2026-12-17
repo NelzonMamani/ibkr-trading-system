@@ -545,3 +545,37 @@ def test_ross_canonical_candidate_marks_occurrence_authority(monkeypatch, tmp_pa
     assert candidate["source"] == "canonical_pattern_result"
     assert candidate["ross_occurrence_authority"] is True
     assert candidate["canonical_result_index"] == 0
+
+
+@pytest.mark.parametrize("bad_index", [False, True, 0.0, 1.0, -1, "0", []])
+def test_trigger_binding_rejects_malformed_indices_on_either_side(bad_index):
+    from src.strategies.ross_momentum_strategy_v1 import RossMomentumStrategyV1 as V1
+
+    select = V1._select_trigger_candidate
+    setup = dict(setup_family_id="MICRO_PULLBACK", trigger_ready_now=True)
+    bad = dict(setup, canonical_result_index=bad_index)
+    valid = dict(setup, canonical_result_index=0)
+    for index in (0, 1, None):
+        assert select(setup_family_id="MICRO_PULLBACK", trigger_candidates=[bad],
+                      selected_candidate_index=index) is None
+    assert select(setup_family_id="MICRO_PULLBACK", trigger_candidates=[valid],
+                  selected_candidate_index=bad_index) is None
+    assert select(setup_family_id="MICRO_PULLBACK", trigger_candidates=[bad, valid],
+                  selected_candidate_index=0) is valid
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_trigger_receipts_cannot_override_a_veto_or_consume_peers(reverse):
+    from src.strategies.ross_momentum_strategy_v1 import RossMomentumStrategyV1 as V1
+
+    strategy = V1.__new__(V1)
+    result = _viable_micro_contract()
+    fired = dict(setup_family_id=result.setup_family_id, canonical_result_index=0,
+                 trigger_ready_now=True, trigger_state="FIRED")
+    blocked = dict(fired, trigger_ready_now=False, trigger_state="BLOCKED")
+    pair = [fired, blocked] if reverse else [blocked, fired]
+    assert strategy._select_trigger_candidate(
+        setup_family_id=result.setup_family_id, trigger_candidates=pair) is None
+    batch = pair + [dict(fired, canonical_result_index=1)]
+    assert strategy._candidate_trigger_readiness(0, result, batch) == (False, "no_trigger_candidate")
+    assert strategy._candidate_trigger_readiness(1, result, batch) == (True, "trigger_ready")
