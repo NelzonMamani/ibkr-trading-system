@@ -9,9 +9,17 @@ from collections.abc import Mapping
 from math import isfinite
 
 
+def _finite_number(value):
+    try:
+        return type(value) in (int, float) and isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _compounds(values, rate):
     """Three consecutive positive growth intervals plus a three-year hurdle."""
-    return (values[0] > 0 and all(b > a for a, b in zip(values, values[1:]))
+    return (all(_finite_number(value) for value in values)
+            and values[0] > 0 and all(b > a for a, b in zip(values, values[1:]))
             and values[-1] >= values[0] * (1 + rate)**3)
 
 
@@ -46,7 +54,13 @@ def _per_share(rows, metric):
             return False
         amounts = [r["operating_cash_flow"] - r["capex"] for r in rows]
     # Require growth in the business as well as in the shareholder's claim.
-    return amounts[-1] > amounts[0] and _compounds([a/s for a, s in zip(amounts, shares)], .08)
+    if amounts[-1] <= amounts[0]:
+        return False
+    try:
+        per_share = [amount / count for amount, count in zip(amounts, shares)]
+    except OverflowError:
+        return False
+    return _compounds(per_share, .08)
 
 
 def _margin_resilience(rows):
@@ -94,8 +108,7 @@ def detect(method, filings):
         if not isinstance(row, Mapping):
             return False
         for key in REQUIREMENTS[method]:
-            value = row.get(key)
-            if type(value) not in (int, float) or not isfinite(value):
+            if not _finite_number(row.get(key)):
                 return False
     if method == "INCREMENTAL_ROIC":
         return _incremental_roic(rows)
