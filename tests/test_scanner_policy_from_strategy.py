@@ -48,7 +48,11 @@ def test_scanner_policy_limits_applied_in_teaching_mode():
 
     ovn_enabled = os.environ.get("ENABLE_OVN_TRADING", "").lower() == "true"
     try:
-        payload = run_scanner_cycle(mode="READONLY", policy=scanner_policy)
+        payload = run_scanner_cycle(
+            mode="READONLY",
+            policy=scanner_policy,
+            forced_session_label="OVN",
+        )
     finally:
         if prior_ovn is None:
             os.environ.pop("ENABLE_OVN_TRADING", None)
