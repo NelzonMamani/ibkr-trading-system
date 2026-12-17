@@ -96,6 +96,12 @@ as a simulated fill, strategy P&L or evidence of stop execution. Require
 separate trade lifecycle replay before considering operational changes.
 
 
+Freeze the catalyst assessment at decision time, including unknown outcomes.
+For every non-synthetic screen require the scanner row's `news_asof`.
+Every explicit `news_asof` on the row or news record must have a time zone
+and be at or before the decision. Legacy synthetic fixtures may omit it.
+Publication time alone cannot establish when the scanner assessed the news.
+
 Require explicit `evidence_class` and `mode` on both screen and mark.
 The allowed pairs are SYNTHETIC/SIM, NATURAL_READ_ONLY/READ_ONLY,
 SUPERVISED_PAPER/PAPER and LIVE/LIVE. These labels describe the supplied

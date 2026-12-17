@@ -515,6 +515,15 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
     source = _research_source(row)
     if not source or not now or row.get("reference_is_previous_completed_session") is not True:
         return None
+    # Freeze the catalyst assessment, including an unresolved status.
+    # An article publication time cannot prove when the scanner knew about it.
+    if not isinstance(news, dict) or (source != "SYNTHETIC" and "news_asof" not in row):
+        return None
+    for payload in (row, news):
+        if "news_asof" in payload:
+            assessed = _timestamp(payload["news_asof"])
+            if assessed is None or assessed > now:
+                return None
     prior_day = previous_valid_trading_day(now).isoformat()
     if row.get("reference_trading_date") not in (prior_day, prior_day.replace("-", "")):
         return None

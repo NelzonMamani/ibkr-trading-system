@@ -264,7 +264,7 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
         tick["scanner_session"] = "PRE"
         return tick, basis
 
-    def check(volume=2000000, baseline=360000, cost=.01, completed=NOW, receipt_dates=dates, **changes):
+    def check(volume=2000000, baseline=360000, cost=.01, completed=NOW, receipt_dates=dates, news=NEWS, **changes):
         phase = compute_phase_aware_rvol(session_label="PRE", session_volume=volume, avg_volume_20d=400000)
         tick, basis = receipts(NOW.date(), volume)
         basis["completed_at_utc"] = completed
@@ -277,7 +277,7 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
                    expected_phase_volume=phase.expected_phase_volume,
                    adv20_volume_basis=basis)
         row.update(changes)
-        return research_cohort(row, NEWS, snapshot(), as_of=NOW, round_trip_cost=cost,
+        return research_cohort(row, news, snapshot(), as_of=NOW, round_trip_cost=cost,
                                history=[receipts(d, baseline)[0] for d in receipt_dates], prior_dates=receipt_dates)
 
     # The scanner rounds both sides of the cutoff to the same display value.
@@ -300,6 +300,13 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
     assert check(completed=NOW - timedelta(seconds=1))["group"] == "STRICT"
     assert check(reference_trading_date=dates[0].strftime("%Y%m%d"))["group"] == "STRICT"
     assert check(reference_trading_date=dates[1].strftime("%Y%m%d")) is None
+    for status, group in (("CONFIRMED", "STRICT"), ("DATA_UNAVAILABLE", "UNKNOWN_CATALYST")):
+        for bad in (None, "invalid", NOW.replace(tzinfo=None), NOW + timedelta(microseconds=1),
+                    NOW + timedelta(minutes=5)):
+            assert check(catalyst_status=status, news_asof=bad) is None
+            assert check(catalyst_status=status, news_asof=NOW, news=dict(NEWS, news_asof=bad)) is None
+        for valid in (NOW - timedelta(seconds=1), NOW.isoformat(), NOW.astimezone(timezone(timedelta(hours=-5)))):
+            assert check(catalyst_status=status, news_asof=valid)["group"] == group
     strict = check()
     assert strict["group"] == "STRICT" and not strict["execution_allowed"]
     # Both histories agree, but a genuine interior session is missing.
@@ -339,7 +346,8 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
     from src.strategies.ross_momentum.policy.contextual_selection import summarize_research_marks
     mixed = [(strict, quote)]
     for label, mode in (("NATURAL_READ_ONLY", "READ_ONLY"), ("SUPERVISED_PAPER", "PAPER"), ("LIVE", "LIVE")):
-        screen = check(evidence_class=label, mode=mode)
+        assert check(evidence_class=label, mode=mode) is None
+        screen = check(evidence_class=label, mode=mode, news_asof=NOW)
         assert screen["mode"] == mode and screen["execution_allowed"] is False
         mark = dict(quote, evidence_class=label, mode=mode, bid=2.20)
         assert five_minute_mark(strict, mark) is None
