@@ -75,6 +75,8 @@ def event_windows(events, sessions, *, as_of, con_id=None, releases=()):
     """
     if not _aware(as_of):
         raise ValueError("timezone-aware decision required")
+    if con_id is not None and (type(con_id) is not int or con_id <= 0):
+        raise ValueError("invalid decision contract ID")
     sessions = tuple(sessions)
     events = tuple(events)
     if not all(isinstance(s, MarketSession) and type(s.day) is date for s in sessions):
@@ -105,6 +107,14 @@ def event_windows(events, sessions, *, as_of, con_id=None, releases=()):
                for r in releases):
         raise ValueError("invalid actual publication")
     published = _latest(releases, lambda r: r.event_id, as_of)
+    # Validate visible scopes before revision equality can alias bools or floats to integers.
+    for event in events:
+        if not _aware(event.known_at) or event.known_at > as_of:
+            continue
+        scope = event.affected_ids
+        if (not isinstance(scope, (frozenset, set, tuple, list))
+                or any(type(member) is not int or member <= 0 for member in scope)):
+            raise ValueError("invalid event contract scope")
     result = []
     for event_id, e in sorted(_latest(events, lambda e: e.event_id, as_of).items()):
         if type(e.cancelled) is not bool or not _aware(e.effective_at) or not isinstance(e.source, str) or not e.source.strip():
