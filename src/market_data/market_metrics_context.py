@@ -158,3 +158,50 @@ def log_market_metrics_context(context: MarketMetricsContext) -> None:
         f"float_millions={context.float_millions} "
         f"sources=pct:{context.pct_source}|rvol:{context.rvol_source}|ref:{context.reference_source}"
     )
+
+
+def matched_clock_rvol(current, history, *, prior_dates):
+    """Offline comparison of authenticated cumulative share snapshots.
+
+    Caller supplies the ordered exchange sessions from its approved calendar.
+    No interpolation, phase multiplier, or substitution of a different minute.
+    """
+    from datetime import date, datetime
+    from zoneinfo import ZoneInfo
+    from src.domain.volume_evidence import native_stock_volume_rejection, verified_volume_shares
+
+    def point(item):
+        if not isinstance(item, dict):
+            return None
+        try:
+            stamp = datetime.fromisoformat(item["market_timestamp_utc"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if stamp.utcoffset() is None or native_stock_volume_rejection(item, now=stamp):
+            return None
+        shares = verified_volume_shares(item)
+        if shares is None or not item.get("calibration_id"):
+            return None
+        local = stamp.astimezone(ZoneInfo("America/New_York"))
+        scope = (item.get("symbol"), item.get("con_id"), item.get("primary_exchange"),
+                 item.get("scanner_session"), local.hour, local.minute)
+        if not scope[0] or scope[3] not in PHASE_SESSIONS or local.weekday() >= 5:
+            return None
+        return local.date(), scope, shares
+
+    PHASE_SESSIONS = {"PRE", "RTH_OPEN", "RTH_MID", "RTH_LATE", "AH"}
+    latest = point(current)
+    if (not latest or not isinstance(prior_dates, (list, tuple)) or len(prior_dates) != 20
+            or any(type(d) is not date or d >= latest[0] for d in prior_dates)
+            or len(set(prior_dates)) != 20 or not isinstance(history, (tuple, list))
+            or len(history) != 20):
+        return None
+    samples = {}
+    for item in history:
+        sample = point(item)
+        if (not sample or sample[1] != latest[1] or sample[0] in samples
+                or sample[0] not in prior_dates):
+            return None
+        samples[sample[0]] = sample[2]
+    total = sum(samples.values())
+    return latest[2] * 20 / total if total > 0 else None

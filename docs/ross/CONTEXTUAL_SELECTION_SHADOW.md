@@ -42,3 +42,73 @@ higher lows, buying volume expansion and room after costs. A falling five-minute
 trend vetoes the label when that frame is present. The comparison retains
 RECOVER_DATA and shadow_focus=false. A second missing pillar, including
 unverified RVOL, prevents review. No signal is sent to operational selection.
+
+## Flexible Ross decision-making
+
+Decision record, 17 December 2026. P01 research only. The broader CONTEXT_WATCH
+diagnostic above can surface ideas that do not qualify for this study. Keep
+the original pillar result and drop reason even when a chart qualifies.
+These are project hypotheses, not verified rules used by Ross Cameron.
+
+| Group | Qualification with all other pillars passing |
+| --- | --- |
+| STRICT | All five pass. Use as the control. |
+| UNKNOWN_CATALYST | Coverage unresolved and technical review passes. Explicit absence, adverse news, dilution or stale news cannot substitute. |
+| MATCHED_CLOCK | Daily RVOL from 4.5 inclusive to below 5. Require at least 5 times the average cumulative volume at the same New York minute across 20 prior sessions, with a mean of at least 1,000 shares. |
+| FLOAT_TURNOVER | Float above 20M through 22M. Verified cumulative shares must cover the entire float at least once. |
+
+All groups require a top-three rank, spread at most 1% of bid, price above
+VWAP, rising lows, trend, breakout and expanding buying volume. Use a quote
+no older than two seconds and require at least 2R to resistance after costs
+at the ask. Reject multiple misses, unverified units, stale data and
+blocked candidates. A closed-market display cannot qualify. Price and gain
+exceptions remain outside this study.
+
+### Previous close required for the study
+
+Supply reference_trading_date as an ISO date and set
+reference_is_previous_completed_session only for a verified prior close.
+The study checks the previous New York trading day against the configured
+holiday list and the last selected ADV20 session. An incomplete holiday
+calendar can invalidate the comparison. Verify the calendar before use.
+The study recomputes the gain from the supplied prices before applying the
+10% threshold. It also checks the rounded display for consistency.
+
+### Offline comparison of single exceptions
+
+Call `research_cohort` in the contextual selection policy with the original
+quote, news, completed chart, decision clock and documented per-share round
+trip costs excluding spread. Supply the prior 20 exchange dates and native
+same-minute cumulative receipts for the clock comparison. Freeze the group
+before looking ahead. Keep strict cases as controls. Unknown catalyst requires
+the technical review. For daily RVOL from 4.5 up to 5 require at least 5 at
+the matched minute. For float above 20M through 22M require at least one
+turnover. These are experimental cutoffs. None grants entry permission.
+
+For each contract and session retain the first eligible observation and
+record missing outcomes separately. Use five_minute_mark with a fresh
+same-contract bid exactly five minutes later. Compare coverage and net
+dollars per share by group and session on later dates. Do not use the mark
+as a simulated fill, strategy P&L or evidence of stop execution. Require
+separate trade lifecycle replay before considering operational changes.
+
+
+Use `summarize_research_marks` with pairs of frozen observations and their
+five-minute quotes, retaining a missing quote as None. Keep the earliest
+screen per New York date, session phase and contract even when a later
+screen has a better outcome. Conflicting first records are counted
+separately. Report measured and missing counts alongside the mean. Separate
+synthetic and natural runs. A group with no measured observations has no
+return estimate.
+
+### Release checklist
+
+1. Capture contract-matched unit evidence, ADV20, chart and quote times,
+   float provenance, catalyst coverage, VWAP and costs. Collect same-minute
+   historical witnesses for the RVOL hypothesis.
+2. Compare each group with strict controls on held-out dates by phase.
+   Include losses and coverage. Check sensitivity to spreads and slippage.
+3. Replay trigger, entry, fill, stop, exit and reconciliation for qualifying
+   setups. Review drawdown and net outcomes before changing selection.
+4. Require supervised PAPER evidence and a separate LIVE release decision.
+   No research label grants order authority.

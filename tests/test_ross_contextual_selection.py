@@ -238,3 +238,91 @@ def test_two_r_room_boundary_uses_completed_pullback_low_and_costs(resistance, e
     )
     assert result["chart"]["room_after_costs"] is expected
     assert result["technical_review"] is expected
+
+
+@pytest.mark.parametrize("holiday", [False, True])
+def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
+    from ross_rvol_test_support import strict_rvol_receipts
+    from src.market_data import session_pct_change
+    original = session_pct_change.get_config
+    holidays = {date(2026, 11, 26)}
+    if holiday:
+        holidays.add(date(2026, 12, 11))
+    monkeypatch.setattr(session_pct_change, "get_config",
+                        lambda key: holidays if key == "MARKET_HOLIDAYS" else original(key))
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
+    from src.market_data.session_pct_change import compute_phase_aware_rvol
+    from src.strategies.ross_momentum.policy.contextual_selection import research_cohort, five_minute_mark
+
+    dates = [(NOW - timedelta(days=i)).date() for i in range(1, 36)]
+    dates = [d for d in dates if d.weekday() < 5 and d not in holidays][:20]
+
+    def receipts(day, shares):
+        tick, basis = strict_rvol_receipts(
+            symbol="TEST", con_id=13, shares=shares, average=400000, request_id=5,
+            observed_at=datetime.combine(day, NOW.timetz()), sdk_distribution=OFFICIAL_SDK_VERSION)
+        tick["scanner_session"] = "PRE"
+        return tick, basis
+
+    def check(volume=2000000, baseline=360000, cost=.01, **changes):
+        phase = compute_phase_aware_rvol(session_label="PRE", session_volume=volume, avg_volume_20d=400000)
+        tick, basis = receipts(NOW.date(), volume)
+        basis["selected_dates"] = tuple(d.isoformat() for d in reversed(dates))
+        row = dict(ROW, reference_trading_date=dates[0].isoformat(), reference_is_previous_completed_session=True,
+                   pct_change=98.26, session="PRE", volume=volume, volume_evidence=tick,
+                   float_source="fixture", float_asof=NOW, con_id=13, quote_request_id=5,
+                   quote_timestamp_utc=NOW, quote_received_at_utc=NOW, avg_volume_20d=400000,
+                   average_daily_volume_window_days=20, scanner_rvol=phase.rvol_phase,
+                   expected_phase_volume=phase.expected_phase_volume,
+                   adv20_volume_basis=basis)
+        row.update(changes)
+        return research_cohort(row, NEWS, snapshot(), as_of=NOW, round_trip_cost=cost,
+                               history=[receipts(d, baseline)[0] for d in dates], prior_dates=dates)
+
+    # The scanner rounds both sides of the cutoff to the same display value.
+    assert check(prev_close=2.0728, pct_change=10.0) is None
+    assert check(prev_close=2.0727, pct_change=10.0)["group"] == "STRICT"
+    assert check(prev_close=2.07, last_price=2.277, pct_change=10.0)["group"] == "STRICT"
+    assert check(prev_close=2.0728, pct_change=10.0, catalyst_status="UNKNOWN") is None
+    assert check(prev_close=2.0728, pct_change=10.0, volume=1800000) is None
+    assert check(prev_close=2.0728, pct_change=10.0, volume=21000000, float_shares=21000000) is None
+    assert check(pct_change=75) is None
+    for invalid in (None, True, 0, -1, float("nan"), float("inf")):
+        assert check(prev_close=invalid) is None
+    for stale in (None, "2026-12-11" if holiday else "2026-12-10", "2026-12-12", "2026-12-13", "2026-12-14"):
+        assert check(reference_trading_date=stale) is None
+    assert check(reference_is_previous_completed_session=False) is None
+    strict = check()
+    assert strict["group"] == "STRICT" and not strict["execution_allowed"]
+    assert check(1800000)["group"] == "MATCHED_CLOCK"
+    assert check(1800000, 360001) is None and check(1799999) is None
+    assert check(1800000, 10) is None and check(1800000, quote_request_id=9) is None
+    assert check(21000000, float_shares=21000000)["group"] == "FLOAT_TURNOVER"
+    assert check(20999999, float_shares=21000000) is None
+    assert check(23000000, float_shares=23000000) is None
+    assert check(average_daily_volume_window_days=2) is None
+    assert check(1800000, catalyst_status="UNKNOWN") is None
+    assert check(catalyst_status="DATA_UNAVAILABLE")["group"] == "UNKNOWN_CATALYST"
+    assert check(catalyst_status="ABSENT") is None
+    assert check(cost=.20) is None and check(halted=True) is None
+    assert check(quote_timestamp_utc=NOW-timedelta(seconds=3)) is None
+    quote = dict(con_id=13, symbol="TEST", quote_timestamp_utc=NOW+timedelta(minutes=5),
+                 market_data_status="LIVE", bid=2.35, ask=2.36, halted=False)
+    assert five_minute_mark(strict, quote) == pytest.approx(.06)
+    assert five_minute_mark(strict, dict(quote, bid=2.29)) == 0
+    assert five_minute_mark(strict, dict(quote, bid=2.20)) == pytest.approx(-.09)
+    for patch in (dict(con_id=14), dict(quote_timestamp_utc=NOW), dict(halted=True), dict(bid=3)):
+        assert five_minute_mark(strict, dict(quote, **patch)) is None
+
+    from src.strategies.ross_momentum.policy.contextual_selection import summarize_research_marks
+    later = dict(strict, at=NOW + timedelta(seconds=1))
+    later_quote = dict(quote, quote_timestamp_utc=later["at"] + timedelta(minutes=5))
+    other = dict(strict, con_id=14)
+    batch = [(later, later_quote), (strict, None), (other, dict(quote, con_id=14))]
+    for items in (batch, reversed(batch)):
+        report = summarize_research_marks(items)
+        control = report["by_session"]["PRE"]["STRICT"]
+        assert (control["screens"], control["measured"], control["missing"]) == (2, 1, 1)
+        assert control["mean_net_usd_per_share"] == pytest.approx(.06)
+    assert summarize_research_marks([(strict, None), (strict, quote)])["conflicting_first_screens"] == 1
+    assert summarize_research_marks([(strict, None)])["by_session"]["PRE"]["STRICT"]["mean_net_usd_per_share"] is None

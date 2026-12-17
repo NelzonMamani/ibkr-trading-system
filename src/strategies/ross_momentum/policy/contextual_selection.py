@@ -31,6 +31,15 @@ def number(value):
         return None
 
 
+def _timestamp(value):
+    from datetime import datetime
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+    except (ValueError, OverflowError):
+        return None
+    return stamp if isinstance(stamp, datetime) and stamp.tzinfo is not None else None
+
+
 def assess(row, news):
     """Evaluate every pillar independently, retaining the observed value on a quality veto."""
     from datetime import datetime, timedelta
@@ -38,14 +47,7 @@ def assess(row, news):
         native_stock_volume_rejection, ross_selected_adv20_rejection, verified_volume_shares,
     )
 
-    def timestamp(value):
-        try:
-            stamp = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
-        except (ValueError, OverflowError):
-            return None
-        return stamp if isinstance(stamp, datetime) and stamp.tzinfo is not None else None
-
-    received = timestamp(row.get("quote_received_at_utc"))
+    received = _timestamp(row.get("quote_received_at_utc"))
     pillars = {}
     flags = set(row.get("data_quality_flags") or ())
 
@@ -185,7 +187,7 @@ def assess(row, news):
 
     if shares is not None and ("float_source" in row or "float_asof" in row):
         source = row.get("float_source")
-        asof = timestamp(row.get("float_asof"))
+        asof = _timestamp(row.get("float_asof"))
         if not isinstance(source, str) or source.strip().upper() in ("", "UNKNOWN", "NONE", "N/A"):
             pillars["float"].update(status="UNKNOWN", reason="FLOAT_SOURCE_MISSING")
         elif not asof or not received:
@@ -484,3 +486,129 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
         ))
     )
     return result
+
+
+def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), prior_dates=()):
+    """Freeze a one-miss chart observation before reading any forward marks.
+
+    Cost is per share, excluding the spread already represented by ask and bid.
+    This is a screening experiment only. Never promotes Focus or emits intents.
+    """
+    from src.market_data.market_metrics_context import matched_clock_rvol
+    from fractions import Fraction
+    from src.market_data.session_pct_change import _pct_change, previous_valid_trading_day, resolve_market_session_label
+
+    now = _timestamp(as_of)
+    if (not now or row.get("reference_is_previous_completed_session") is not True
+            or row.get("reference_trading_date") != previous_valid_trading_day(now).isoformat()):
+        return None
+
+    # Display rounding can move a sub-threshold gain into any study group.
+    # Compare decimal quote prices exactly, including the inclusive boundary.
+    last = number(row.get("last_price"))
+    previous = number(row.get("prev_close"))
+    if last is None or previous is None or previous <= 0 or last <= 0:
+        return None
+    gain = 100 * (Fraction(str(last)) / Fraction(str(previous)) - 1)
+    if gain < Fraction(str(BASE.gap_min_pct)) or number(row.get("pct_change")) != _pct_change(last, previous):
+        return None
+
+    result = replay(row, news, inputs, as_of=as_of, round_trip_cost=round_trip_cost)
+    chart = result["chart"]
+    tick = row.get("volume_evidence")
+    received = _timestamp(row.get("quote_received_at_utc"))
+    trade = _timestamp(row.get("quote_timestamp_utc"))
+    cost = number(round_trip_cost)
+    market_time = _timestamp(tick.get("market_timestamp_utc")) if isinstance(tick, dict) else None
+    if (not chart or not now or not received or not trade or not trade <= received <= now
+            or resolve_market_session_label(now) != row.get("session")
+            or market_time != trade or row.get("snapshot_timeout") or row.get("price_status") == "STALE"
+            or any(flag != "NEWS_DELAYED" or not result["technical_review"]
+                   for flag in (row.get("data_quality_flags") or ()))
+            or (now - trade).total_seconds() > 2 or cost is None or cost < 0
+            or not isinstance(tick, dict) or tick.get("scanner_session") != row.get("session")
+            or row.get("session") not in ("PRE", "RTH_OPEN", "RTH_MID", "RTH_LATE")
+            or not row.get("float_source") or not row.get("float_asof")
+            or not (result["leader"] and result["tight_spread"] and result["above_vwap"])
+            or not all(chart[key] is True for key in (
+                "trend", "higher_lows", "breakout", "volume_expansion", "room_after_costs"))
+            or result["decision"] == "BLOCKED"):
+        return None
+    ask = number(row.get("ask"))
+    support = inputs.timeframe_candles["1m"][-2].low
+    if (not ask or not number(row.get("bid")) <= last <= ask or ask <= support
+            or chart["resistance"] - ask - cost < 2 * (ask - support + cost)):
+        return None
+    basis = row.get("adv20_volume_basis")
+    dates = basis.get("selected_dates") if isinstance(basis, dict) else None
+    if not isinstance(dates, tuple) or len(dates) != 20 or dates[-1] != row["reference_trading_date"]:
+        return None
+    if result["technical_review"]:
+        group = "UNKNOWN_CATALYST"
+    elif result["decision"] == "STRICT_WATCH" and result["shadow_focus"]:
+        group = "STRICT"
+    elif result["shadow_focus"] and result["failed"] == ["rvol"]:
+        ratio = matched_clock_rvol(tick, history, prior_dates=prior_dates)
+        if (ratio is None or ratio < STRICT_RVOL or result["volume"] / ratio < MIN_EXPECTED
+                or {day.isoformat() for day in prior_dates} != set(dates)):
+            return None
+        group = "MATCHED_CLOCK"
+    elif result["shadow_focus"] and result["failed"] == ["float"]:
+        if result["volume"] < result["pillars"]["float"]["value"]:
+            return None
+        group = "FLOAT_TURNOVER"
+    else:
+        return None
+    return dict(group=group, session=row["session"], symbol=row["symbol"], con_id=row["con_id"], at=now,
+                ask=ask, cost=cost, execution_allowed=False)
+
+
+def five_minute_mark(observation, quote):
+    """Net per-share screen return in dollars. Missing marks are never zero P&L."""
+    from datetime import timedelta
+    stamp = _timestamp(quote.get("quote_timestamp_utc"))
+    bid, ask = number(quote.get("bid")), number(quote.get("ask"))
+    if (not observation or not stamp or stamp != observation["at"] + timedelta(minutes=5)
+            or type(quote.get("con_id")) is not int or quote["con_id"] != observation["con_id"]
+            or quote.get("symbol") != observation["symbol"] or quote.get("data_quality_flags")
+            or quote.get("market_data_status") != "LIVE" or quote.get("halted") is not False
+            or not bid or not ask or not 0 < bid <= ask):
+        return None
+    from decimal import Decimal
+    return float(Decimal(str(bid)) - Decimal(str(observation["ask"])) - Decimal(str(observation["cost"])))
+
+
+def summarize_research_marks(pairs):
+    """First qualifying screen per NY date, phase and contract, before outcomes."""
+    from math import fsum
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    first = {}
+    for observation, quote in pairs:
+        if observation is None:
+            continue
+        at = observation["at"]
+        key = (at.astimezone(ny).date(), observation["session"], observation["con_id"])
+        previous = first.get(key)
+        if previous is None or at < previous[0]["at"]:
+            first[key] = (observation, quote, False)
+        elif at == previous[0]["at"] and (observation != previous[0] or quote != previous[1]):
+            first[key] = (previous[0], None, True)
+
+    groups = {}
+    conflicts = 0
+    for observation, quote, conflict in first.values():
+        if conflict:
+            conflicts += 1
+            continue
+        bucket = groups.setdefault(observation["session"], {}).setdefault(observation["group"], [])
+        bucket.append(five_minute_mark(observation, quote) if isinstance(quote, dict) else None)
+    for session in groups.values():
+        for name, values in session.items():
+            marks = [v for v in values if v is not None]
+            session[name] = dict(screens=len(values), measured=len(marks), missing=len(values)-len(marks),
+                                 positive=sum(v > 0 for v in marks), negative=sum(v < 0 for v in marks),
+                                 flat=sum(v == 0 for v in marks),
+                                 mean_net_usd_per_share=fsum(marks)/len(marks) if marks else None)
+    return dict(by_session=groups, conflicting_first_screens=conflicts, execution_allowed=False)
