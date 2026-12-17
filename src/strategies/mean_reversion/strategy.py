@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import List
 
 from src.config.runtime_config import RunMode
@@ -56,13 +57,30 @@ class MeanReversionStrategy(BaseStrategy):
             f"session_phase={session_phase} utc={now.isoformat() if now else 'UNKNOWN'}"
         )
         regime = build_market_regime_facts(None)
-        intents: List[TradeIntent] = []
-        considered = 0
+        candidates = []
+        symbol_counts: Counter[str] = Counter()
+        contract_counts: Counter[int] = Counter()
         for entry in watchlist:
             symbol = getattr(entry, "symbol", None)
             if not isinstance(symbol, str) or not symbol.strip():
                 continue
-            considered += 1
+            symbol_key = symbol.strip().upper()
+            symbol_counts[symbol_key] += 1
+            con_id = getattr(entry, "con_id", None)
+            if type(con_id) is int and con_id > 0:
+                contract_counts[con_id] += 1
+            else:
+                con_id = None
+            candidates.append((entry, symbol, symbol_key, con_id))
+
+        intents: List[TradeIntent] = []
+        for entry, symbol, symbol_key, con_id in candidates:
+            duplicate_symbol = symbol_counts[symbol_key] > 1
+            duplicate_contract = con_id is not None and contract_counts[con_id] > 1
+            if duplicate_symbol or duplicate_contract:
+                reason = "DUPLICATE_WATCHLIST_SYMBOL" if duplicate_symbol else "DUPLICATE_WATCHLIST_CONTRACT"
+                print(f"[MEAN_REVERSION][EVAL] symbol={symbol} decision=SKIP reason={reason}")
+                continue
             snapshot = snapshots.get(symbol)
             facts = build_scanner_facts(
                 entry,
@@ -104,6 +122,6 @@ class MeanReversionStrategy(BaseStrategy):
             print("[MEAN_REVERSION][ORDERS] intents_ready mode=SIM")
         print(
             "[MEAN_REVERSION][SUMMARY] "
-            f"considered={considered} signals={len(intents)}"
+            f"considered={len(candidates)} signals={len(intents)}"
         )
         return intents
