@@ -117,6 +117,13 @@ def assess(row, news):
                   ("rvol_phase" in row and number(row["rvol_phase"]) != phase.rvol_phase)):
                 issue = "PHASE_RVOL_MISMATCH"
     record("rvol", row.get("scanner_rvol"), lambda v: v >= STRICT_RVOL, issue, 0)
+    evidence = row.get("volume_evidence")
+    diagnostic = evidence.get("unit_unverified_reason") if isinstance(evidence, dict) else None
+    if (issue == "UNVERIFIED_UNITS"
+            and pillars["rvol"].get("status") == PillarStatus.INVALID.value
+            and pillars["rvol"].get("reason") == "UNVERIFIED_UNITS"
+            and isinstance(diagnostic, str) and diagnostic.strip()):
+        pillars["rvol"]["unit_unverified_reason"] = diagnostic
     # Unit or freshness failures must not hide a second, tiny denominator.
     if expected is not None and expected < MIN_EXPECTED:
         pillars["rvol"]["baseline_review"] = True
