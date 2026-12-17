@@ -92,11 +92,19 @@ class VwapReclaimStrategy(BaseStrategy):
         if self._replay_session != window.target_session:
             self._replay_session = window.target_session
             self._replay_entries.clear()
-        intents = []
+        proposals_by_contract = {}
         for replay in candidates:
             intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window)
             if intent is not None:
-                intents.append(intent)
+                proposals_by_contract.setdefault(replay.candidate.con_id, []).append(intent)
+
+        intents = []
+        for contract, proposals in proposals_by_contract.items():
+            first = proposals[0]
+            if any(proposal != first or proposal.entry_price != first.entry_price for proposal in proposals[1:]):
+                continue
+            self._replay_entries.add(contract)
+            intents.append(first)
         return intents
 
     def _replay_entry(self, replay, snapshot, assessed_at, window):
@@ -163,7 +171,6 @@ class VwapReclaimStrategy(BaseStrategy):
         target = snapshot.ask + replay.target_r * (snapshot.ask - stop)
         if not isfinite(target) or target <= snapshot.ask:
             return None
-        self._replay_entries.add(row.con_id)
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.70,
             rationale=f"Measured SIM {pattern_name}. Target and holding time are replay hypotheses.",

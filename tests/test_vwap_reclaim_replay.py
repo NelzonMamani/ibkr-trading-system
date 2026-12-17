@@ -494,3 +494,45 @@ def test_exit_requires_valid_entry_assessment_after_trigger(measured_reclaim, cl
     assert runner.strategies[0].replay_exit_reason(
         intent, bar=bar, filled_at=assessed, assessed_at=bar.timestamp + timedelta(minutes=1),
     ) is None
+
+
+@pytest.mark.parametrize("variant", ["original_first", "revised_first", "matching"])
+def test_p06_same_cycle_variants_require_an_agreed_proposal(measured_reclaim, variant):
+    original, quote, now = measured_reclaim
+    first, prior, trigger = original.history.bars
+    revised = replace(original, history=replace(
+        original.history, bars=(first, replace(prior, low=10.19), trigger),
+    ))
+    peer_row = replace(original.candidate, symbol="PEER", con_id=84)
+    peer_identity = replace(original.history.contract_identity, symbol=peer_row.symbol, con_id=peer_row.con_id)
+    peer = replace(original, candidate=peer_row, history=replace(
+        original.history, contract_identity=peer_identity, dispatched_contract_identity=peer_identity,
+    ))
+    snapshots = {original.symbol: quote, peer.symbol: replace(quote, symbol=peer.symbol, con_id=peer_row.con_id)}
+    runner = StrategyRunner()
+
+    def dispatch(rows):
+        return runner.process(
+            strategy_key="vwap_reclaim", watchlist=rows, snapshots=snapshots, session_label="RTH",
+            timestamp_utc=now.isoformat(), mode=RunMode.SIM, session_phase="RTH_OPEN",
+        )
+
+    if variant == "matching":
+        entries = [original, replace(original), peer]
+        expected = [original.symbol, peer.symbol]
+    elif variant == "original_first":
+        entries = [original, peer, revised]
+        expected = [peer.symbol]
+    else:
+        entries = [revised, peer, original]
+        expected = [peer.symbol]
+
+    intents = dispatch(entries)
+    assert [intent.symbol for intent in intents] == expected
+    assert all(intent.synthetic and intent.stop_loss_price == 10.20 for intent in intents)
+    assert dispatch([peer]) == []
+    if variant == "matching":
+        assert dispatch([original]) == []
+    else:
+        retry, = dispatch([original])
+        assert retry.symbol == original.symbol and retry.stop_loss_price == 10.20
