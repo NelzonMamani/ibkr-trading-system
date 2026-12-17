@@ -2365,6 +2365,24 @@ def acquire_benchmark_volume_companion(client, contract, quote, assessed, snapsh
                                 or not assessed <= started_at <= received_at <= copied_at):
                             raise BenchmarkCaptureRefused("BENCHMARK_VOLUME_COMPANION_TIMING_UNVERIFIED")
                         evidence = client.snapshot_volume_evidence(ticker, retain_for_calibration=False)
+                        # P01 retains the fully qualified contract fields on its
+                        # native receipt.  This older P02 companion schema is an
+                        # exact, independently reviewed projection and must not
+                        # change when the shared receipt grows.
+                        companion_volume_fields = {
+                            "raw_value", "source", "tick_type", "session_basis",
+                            "symbol", "con_id", "security_type", "currency",
+                            "primary_exchange", "request_id", "client_id",
+                            "connection_epoch", "server_version", "sdk_distribution",
+                            "received_at_utc", "market_timestamp_utc",
+                            "market_data_status", "mixed_volume_tick_types",
+                            "nonlive_type_observed", "broker_error_observed",
+                            "unit", "unit_source", "shares",
+                        }
+                        evidence = {
+                            field: evidence[field]
+                            for field in companion_volume_fields
+                        }
                         completion = "live_tick8_observed"
                         break
                     failure = "BENCHMARK_VOLUME_COMPANION_VALUE_UNUSABLE"

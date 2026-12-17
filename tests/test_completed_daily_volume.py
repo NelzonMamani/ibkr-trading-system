@@ -85,13 +85,13 @@ def test_native_completed_request_keeps_current_bar_but_basis_excludes_it(owner,
             c.historicalData(req, row)
         c.historicalDataEnd(req, 'original-start', 'original-end')
     monkeypatch.setattr(EClient, 'reqHistoricalData', send)
-    result = c.reqHistoricalData(contract(), durationStr='20 D', barSizeSetting='1 day',
+    result = c.reqHistoricalData(contract(), durationStr='35 D', barSizeSetting='1 day',
                                  whatToShow='TRADES', useRTH=1, formatDate=1)
     assert result.completed and result.end_received
     assert len(result.raw_source_bars) == 20
     assert result.raw_source_bars[-1]['date'] == '20261124'
     assert result.raw_source_bars[-1]['volume'] == 8415991
-    assert result.request_spec.duration_str == '20 D'
+    assert result.request_spec.duration_str == '35 D'
     assert (result.volume_basis['average'], result.volume_basis['sample_count']) == (414900, 19)
     assert result.volume_basis['unit'] == 'UNKNOWN'
     assert result.volume_basis['calibration_id'] is None
@@ -106,7 +106,7 @@ def test_native_completed_request_preserves_ambiguous_source_but_refuses_average
             c.historicalData(req, row)
         c.historicalDataEnd(req, '', '')
     monkeypatch.setattr(EClient, 'reqHistoricalData', send)
-    result = c.reqHistoricalData(contract(), durationStr='20 D', barSizeSetting='1 day',
+    result = c.reqHistoricalData(contract(), durationStr='35 D', barSizeSetting='1 day',
                                  whatToShow='TRADES', useRTH=1, formatDate=1)
     assert result.completed and len(result.raw_source_bars) == 20
     assert result.raw_source_bars[-1]['date'] == bad_date
@@ -121,7 +121,7 @@ def test_native_basis_cannot_replace_missing_or_naive_completion_time(owner, mon
     state = dict(status='COMPLETE_BARS', end_received=True, bars=rows(), completed_at_utc=bad,
                  volume_scope=(c.client_id, c._position_connection_epoch, c.serverVersion()),
                  contract_identity=CandidateIdentity.from_contract(contract()),
-                 request_spec=historical_request_spec(end_date_time='', duration_str='20 D',
+                 request_spec=historical_request_spec(end_date_time='', duration_str='35 D',
                      bar_size_setting='1 day', what_to_show='TRADES', use_rth=1, format_date=1,
                      keep_up_to_date=False, chart_options=[]))
     basis = c._historical_volume_basis(state, 991)
@@ -289,8 +289,36 @@ def test_adv20_rejects_mistyped_native_scope_and_unset_average(change):
 
     scope = dict(con_id=123, client_id=71, connection_epoch=1, server_version=226,
                  calibration_id="synthetic")
-    basis = dict(scope, unit="SHARES", basis="IBKR_RTH_TRADES_DAILY", request_id=17,
-                 end_received=True, average=400000, sample_count=20)
+    basis = dict(
+        scope,
+        unit="SHARES",
+        basis="IBKR_RTH_TRADES_DAILY",
+        contract_identity=dict(
+            symbol="SYNTH", con_id=123, sec_type="STK", exchange="SMART",
+            primary_exchange="NASDAQ", trading_class="NMS", currency="USD",
+            local_symbol="SYNTH",
+        ),
+        sdk_distribution="9.81.1.post1",
+        request_id=17,
+        request_duration="35 D",
+        request_end="",
+        request_bar_size="1 day",
+        request_what_to_show="TRADES",
+        request_use_rth=1,
+        request_format_date=1,
+        request_keep_up_to_date=False,
+        request_chart_options_empty=True,
+        completed_at_utc="2026-11-24T18:00:00+00:00",
+        end_received=True,
+        average=400000,
+        total_shares=8_000_000,
+        sample_count=20,
+        selected_dates=tuple(f"2026-11-{day:02d}" for day in range(1, 21)),
+    )
+    scope.update(symbol="SYNTH", security_type="STK", currency="USD",
+                 exchange="SMART", primary_exchange="NASDAQ", trading_class="NMS",
+                 local_symbol="SYNTH", sdk_distribution="9.81.1.post1",
+                 received_at_utc="2026-11-24T17:59:00+00:00")
     assert ross_adv20_volume_rejection(scope, basis) is None
     expected = ("ROSS_RVOL_ADV20_VALUE_UNAVAILABLE" if "average" in change
                 else "ROSS_RVOL_ADV20_BASIS_MISMATCH")

@@ -394,6 +394,7 @@ class GateThresholds:
     validation_override_active: bool = False
     run_mode: str = "LIVE"
     ross_paper_volume_required: bool = False
+    ross_daily_volume: bool = False
 
 
 @dataclass(frozen=True)
@@ -1554,7 +1555,12 @@ def _resolve_runtime_thresholds(policy: StockSelectionPolicy, session_label: str
     )
 
 
-def _gate_thresholds(policy: StockSelectionPolicy, runtime: RuntimeThresholdResolution) -> GateThresholds:
+def _gate_thresholds(
+    policy: StockSelectionPolicy,
+    runtime: RuntimeThresholdResolution,
+    *,
+    native_adv20_authority: Optional[bool] = None,
+) -> GateThresholds:
     ross_policy = _ross_policy_for_stock_selection(policy)
     price_policy = ross_policy.price
     float_policy = ross_policy.float
@@ -1604,6 +1610,18 @@ def _gate_thresholds(policy: StockSelectionPolicy, runtime: RuntimeThresholdReso
         validation_override_active=runtime.validation_override_active,
         run_mode=runtime.run_mode,
         ross_paper_volume_required=runtime.run_mode == "PAPER" and policy.policy_name == "ROSS_MOMENTUM",
+        # Provider capability controls whether the receipt can be acquired; it
+        # must never control whether Ross requires the receipt. Missing native
+        # authority therefore fails closed at Focus instead of restoring the
+        # legacy phase/discovery RVOL path.
+        # Runtime call sites always pass an observed capability boolean. False
+        # still means the receipt is required and unavailable (fail closed).
+        # None is reserved for isolated legacy policy/gate unit construction;
+        # it cannot occur in the scanner or reassessment paths.
+        ross_daily_volume=(
+            policy.policy_name == "ROSS_MOMENTUM"
+            and native_adv20_authority is not None
+        ),
     )
 
 
@@ -1965,6 +1983,62 @@ def _resolve_rvol_for_focus_gate(context: Dict[str, Any]) -> tuple[str, Optional
     return "rvol_discovery", _safe_float(context.get("rvol_discovery"), None)
 
 
+def _strict_ross_rvol_20d(context: Dict[str, Any]) -> tuple[Optional[float], Optional[str]]:
+    """Resolve daily Ross RVOL only from one exact quote/history receipt pair."""
+    evidence = context.get("volume_evidence")
+    source_rejection = native_stock_volume_rejection(
+        evidence,
+        con_id=context.get("con_id"),
+        symbol=context.get("symbol"),
+    )
+    if source_rejection:
+        return None, source_rejection
+    shares = verified_volume_shares(evidence)
+    if (type(shares) not in (int, float)
+            or not isfinite(float(shares))
+            or not float(shares).is_integer()):
+        return None, "ROSS_VOLUME_UNIT_UNVERIFIED"
+    basis = context.get("adv20_volume_basis")
+    selected_rejection = ross_selected_adv20_rejection(
+        evidence,
+        basis,
+        average=context.get("avg_volume_20d"),
+        window=context.get("average_daily_volume_window_days"),
+    )
+    if selected_rejection:
+        if (selected_rejection == "ROSS_RVOL_ADV20_VALUE_UNAVAILABLE"
+                and isinstance(basis, Mapping)
+                and type(basis.get("sample_count")) is int
+                and basis["sample_count"] != 20):
+            return None, "INCOMPLETE_ADV20"
+        return None, selected_rejection
+    quote_request_id = context.get("quote_request_id")
+    if (type(quote_request_id) is not int
+            or type(evidence.get("request_id")) is not int
+            or quote_request_id != evidence["request_id"]):
+        return None, "ROSS_VOLUME_REQUEST_MISMATCH"
+    context_volume = context.get("volume")
+    if (type(context_volume) not in (int, float)
+            or not isfinite(float(context_volume))
+            or not float(context_volume).is_integer()
+            or context_volume != shares):
+        return None, "ROSS_VOLUME_VALUE_MISMATCH"
+    average = context.get("avg_volume_20d")
+    if type(average) not in (int, float) or not isfinite(float(average)) or average <= 0:
+        return None, "ROSS_RVOL_ADV20_VALUE_UNAVAILABLE"
+    total_shares = basis.get("total_shares")
+    sample_count = basis.get("sample_count")
+    if (type(total_shares) is not int or total_shares <= 0
+            or type(sample_count) is not int or sample_count != 20):
+        return None, "ROSS_RVOL_ADV20_VALUE_UNAVAILABLE"
+    # Use the exact selected-session sum. The retained integer average is only
+    # a compatibility projection and can floor a fractional-share denominator.
+    ratio = (float(shares) * float(sample_count)) / float(total_shares)
+    if not isfinite(ratio) or ratio < 0:
+        return None, "ROSS_RVOL_VALUE_INVALID"
+    return ratio, None
+
+
 def _load_premarket_prep_candidates() -> Dict[str, Dict[str, Any]]:
     payload = load_canonical_premarket_prep_artifact() or {}
     symbols = payload.get("symbols") if isinstance(payload, dict) else []
@@ -2293,7 +2367,12 @@ def _forced_premarket_focus_eligible(
     if _safe_float(context.get("pct_change"), 0.0) < thresholds.min_pct_change:
         return False
     pre_focus_rvol_min = _resolve_focus_rvol_min_for_session(session_label, thresholds)
-    if _safe_float(context.get("rvol_phase"), 0.0) < pre_focus_rvol_min:
+    if thresholds.ross_daily_volume:
+        daily_rvol, daily_reason = _strict_ross_rvol_20d(context)
+        context["rvol_20d"], context["rvol_20d_reason"] = daily_rvol, daily_reason
+        if daily_reason or daily_rvol is None or daily_rvol < pre_focus_rvol_min:
+            return False
+    elif _safe_float(context.get("rvol_phase"), 0.0) < pre_focus_rvol_min:
         return False
     if _safe_float(context.get("last_price"), None) is None:
         return False
@@ -2352,7 +2431,7 @@ def _evaluate_focus_gates(
         return "DROP_SSR"
     if bool(context.get("live_confirmation_pending")):
         return "DROP_LIVE_CONFIRMATION_PENDING"
-    if session == "PRE":
+    if session == "PRE" and not thresholds.ross_daily_volume:
         _, pre_focus_rvol_value = _resolve_rvol_for_focus_gate(context)
         if pre_focus_rvol_value is None and not _allow_pre_rvol_bypass(context, thresholds):
             context.setdefault("eligibility_reason_codes", []).append("PRE_RVOL_BYPASS_REJECTED")
@@ -2393,7 +2472,13 @@ def _evaluate_focus_gates(
         if status == CatalystStatus.ABSENT:
             return "DROP_NO_CATALYST"
         return "DROP_CATALYST_UNKNOWN"
-    rvol_metric_used, focus_rvol_value = _resolve_rvol_for_focus_gate(context)
+    if thresholds.ross_daily_volume:
+        rvol_metric_used = "rvol_20d"
+        focus_rvol_value, daily_reason = _strict_ross_rvol_20d(context)
+        context["rvol_20d"], context["rvol_20d_reason"] = focus_rvol_value, daily_reason
+    else:
+        rvol_metric_used, focus_rvol_value = _resolve_rvol_for_focus_gate(context)
+        daily_reason = None
     rvol_phase = _safe_float(context.get("rvol_phase"), None)
     rvol_discovery = _safe_float(context.get("rvol_discovery"), None)
     threshold_value = _resolve_focus_rvol_min_for_session(session, thresholds)
@@ -2401,9 +2486,9 @@ def _evaluate_focus_gates(
         "[FOCUS][RVOL_THRESHOLD] "
         f"session={session} rvol_min={threshold_value} source=RossPolicy.session_focus_rvol_min"
     )
-    if focus_rvol_value is None:
+    if daily_reason or focus_rvol_value is None:
         context["rvol_status"] = "UNKNOWN"
-        if _allow_pre_rvol_bypass(context, thresholds):
+        if not thresholds.ross_daily_volume and _allow_pre_rvol_bypass(context, thresholds):
             context["degraded_rvol_gate_bypass"] = True
             context.setdefault("eligibility_reason_codes", []).append("PRE_RVOL_BYPASS_APPLIED")
             _apply_degraded_contract(context)
@@ -2414,12 +2499,14 @@ def _evaluate_focus_gates(
                 "reason=PRE_RVOL_BYPASS_APPLIED decision=KEEP_DEGRADED"
             )
             return None
-        context.setdefault("eligibility_reason_codes", []).append("PRE_RVOL_BYPASS_REJECTED")
+        context.setdefault("eligibility_reason_codes", []).append(
+            str(daily_reason or "PRE_RVOL_BYPASS_REJECTED")
+        )
         print(
             "[FOCUS_GATE] "
             f"symbol={context.get('symbol')} focus_threshold_used={threshold_value} "
             f"rvol_metric_used={rvol_metric_used} rvol_metric_value=None "
-            "reason=WAIT_MISSING_RVOL decision=WAIT"
+            f"reason={daily_reason or 'WAIT_MISSING_RVOL'} decision=WAIT"
         )
         _emit_scanner_reference_trace("focus_gate_wait_missing_rvol", context)
         return "DROP_MISSING_RVOL"
@@ -2427,7 +2514,7 @@ def _evaluate_focus_gates(
 
     print(
         "[RVOL][AUTHORITY] "
-        f"symbol={context.get('symbol')} primary=session_normalized_rvol "
+        f"symbol={context.get('symbol')} primary={rvol_metric_used} "
         f"primary_value={focus_rvol_value} threshold={threshold_value} "
         f"rvol_discovery={rvol_discovery} rvol_phase={rvol_phase}"
     )
@@ -2442,7 +2529,7 @@ def _evaluate_focus_gates(
             if thresholds.live_quality_required:
                 context["selection_tier"] = context.get("selection_tier") or "SESSION_ADAPTATION"
     else:
-        fallback_values = [rvol_discovery, rvol_phase]
+        fallback_values = [] if thresholds.ross_daily_volume else [rvol_discovery, rvol_phase]
         fallback_pass = any(v is not None and v >= threshold_value for v in fallback_values)
         if fallback_pass:
             print(
@@ -4065,13 +4152,18 @@ def _candidate_selection_rationale(
         thresholds,
         focus_stage=focus_stage,
     )
-    rvol_value = (
-        candidate.rvol_phase
-        if focus_stage and candidate.rvol_phase is not None
-        else candidate.rvol_discovery
-        if candidate.rvol_discovery is not None
-        else candidate.rvol
-    )
+    if focus_stage and thresholds.ross_daily_volume:
+        rvol_value = candidate.rvol_20d
+        rvol_source = "rvol_20d"
+    else:
+        rvol_value = (
+            candidate.rvol_phase
+            if focus_stage and candidate.rvol_phase is not None
+            else candidate.rvol_discovery
+            if candidate.rvol_discovery is not None
+            else candidate.rvol
+        )
+        rvol_source = "phase_or_discovery"
     rvol_quality, rvol_threshold = _classify_rvol_for_rationale(
         rvol_value,
         thresholds,
@@ -4110,6 +4202,8 @@ def _candidate_selection_rationale(
         "pct_change_source": candidate.pct_source or candidate.reference_source or "UNKNOWN",
         "rvol": rvol_quality,
         "rvol_value": rvol_value,
+        "rvol_source": rvol_source,
+        "rvol_reason": candidate.rvol_20d_reason if focus_stage and thresholds.ross_daily_volume else None,
         "rvol_threshold": rvol_threshold,
         "rvol_session_tier": session,
         "float": float_decision.quality.value,
@@ -4213,6 +4307,8 @@ def _candidate_from_context(
         rvol=context.get("rvol"),
         rvol_discovery=context.get("rvol_discovery"),
         rvol_phase=context.get("rvol_phase"),
+        rvol_20d=context.get("rvol_20d"),
+        rvol_20d_reason=context.get("rvol_20d_reason"),
         phase_volume_ratio=context.get("phase_volume_ratio"),
         relative_volume=context.get("relative_volume"),
         avg_volume_20d=context.get("avg_volume_20d"),
@@ -4865,6 +4961,7 @@ def _build_symbol_context(
         **_quote_market_data_provenance(quote),
         "universe_rank": universe_rank,
     }
+    context["rvol_20d"], context["rvol_20d_reason"] = _strict_ross_rvol_20d(context)
     attach_session_contract(context, session_contract)
     # Provisional rows intentionally omit their pct-change projection.
     # Calculate eligibility once that projection has been populated.
@@ -5276,6 +5373,19 @@ def _provider_symbol_scan_details(provider: ScannerDataProvider | None) -> Dict[
     return scan_details
 
 
+def _configure_provider_adv20_lookback(
+    provider: ScannerDataProvider | None,
+    *,
+    policy_name: str,
+) -> None:
+    """Keep the wider calendar horizon scoped to a Ross scanner cycle."""
+    if provider is None or getattr(provider, "source_name", None) != "IBKR":
+        return
+    configure = getattr(provider, "set_adv20_lookback_days", None)
+    if callable(configure):
+        configure(35 if policy_name == "ROSS_MOMENTUM" else 20)
+
+
 def _provider_contract_details_by_symbol(provider: ScannerDataProvider | None) -> Dict[str, Dict[str, Any]]:
     details = _provider_symbol_scan_details(provider)
     if not isinstance(details, dict):
@@ -5639,9 +5749,16 @@ def _reassess_ross_watchlist(payload, symbols, *, news_maintenance, market_data_
     session = resolve_session_diagnostics(now, forced_session_label=forced_session_label,
                                          forced_session_source=forced_session_source).resolved_session
     provider = _PERSISTENT_PROVIDER
+    native_adv20_authority = callable(
+        getattr(provider, "set_adv20_lookback_days", None)
+    )
     if (not bool(get_config("NEWS_ENABLED")) or policy is None
             or policy != bundle.get("policy")
-            or _gate_thresholds(policy, _resolve_runtime_thresholds(policy, session)) != bundle["thresholds"]):
+            or _gate_thresholds(
+                policy,
+                _resolve_runtime_thresholds(policy, session),
+                native_adv20_authority=native_adv20_authority,
+            ) != bundle["thresholds"]):
         print("[ROSS][REASSESS] reason=CURRENT_POLICY_INCOMPATIBLE focus_count=0")
         return []
     if (bundle["date"] != now.date().isoformat() or bundle["session"] != session
@@ -5649,6 +5766,7 @@ def _reassess_ross_watchlist(payload, symbols, *, news_maintenance, market_data_
             or getattr(provider, "market_data_client", None) is not market_data_client):
         print("[ROSS][REASSESS] reason=INCOMPATIBLE_SCAN_CONTEXT focus_count=0")
         return []
+    _configure_provider_adv20_lookback(provider, policy_name="ROSS_MOMENTUM")
     cache = cycle_cache()
     if cache is not None:
         # Only successful same-client identity qualification from this TopN
@@ -6146,6 +6264,10 @@ def run_scanner_cycle(
         raise
     if provider is not None:
         provider_source = provider.source_name
+        _configure_provider_adv20_lookback(
+            provider,
+            policy_name=resolved_policy.policy_name,
+        )
     if run_mode == RunMode.LIVE and provider_source == "MOCK":
         print("[CRITICAL] LIVE mode requires real broker")
         print("[CRITICAL] Scanner provider MOCK is not permitted")
@@ -6350,7 +6472,13 @@ def run_scanner_cycle(
             float_cache = _bootstrap_float_cache(symbols, provider)
             float_discovery_proof = _empty_float_discovery_proof()
             float_discovery_proof["float_discovery_cache_hit_count"] = len(_FLOAT_CACHE_HIT_SYMBOLS)
-        thresholds = _gate_thresholds(resolved_policy, runtime_thresholds)
+        thresholds = _gate_thresholds(
+            resolved_policy,
+            runtime_thresholds,
+            native_adv20_authority=callable(
+                getattr(provider, "set_adv20_lookback_days", None)
+            ),
+        )
         if explicit_mock and validation_override_active:
             thresholds = replace(
                 thresholds,

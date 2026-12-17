@@ -155,6 +155,18 @@ class IbkrScannerProvider(ScannerDataProvider):
         self.last_scan_details: dict[str, Any] = {}
         self.last_float_source: Optional[str] = None
         self.last_float_failures: list[tuple[str, str]] = []
+        # Generic acquisition keeps the historical 20-day request. A Ross
+        # cycle explicitly widens the calendar horizon before enrichment.
+        self._adv20_lookback_days = 20
+
+    @property
+    def adv20_lookback_days(self) -> int:
+        return getattr(self, "_adv20_lookback_days", 20)
+
+    def set_adv20_lookback_days(self, lookback_days: int) -> None:
+        if lookback_days not in (20, 35) or type(lookback_days) is not int:
+            raise ValueError("ADV20 lookback must be exactly 20 or 35 days")
+        self._adv20_lookback_days = lookback_days
 
     def connect(self) -> None:
         try:
@@ -455,7 +467,12 @@ class IbkrScannerProvider(ScannerDataProvider):
 
     def get_average_daily_volume(self, identity, window: int) -> tuple[Optional[int], Optional[int]]:
         contract = self._qualify_identity_contract(identity)
-        return self.market_data_client.average_daily_volume_from_history(contract if contract is not None else getattr(identity, "symbol", identity), window=window, use_rth=True)
+        return self.market_data_client.average_daily_volume_from_history(
+            contract if contract is not None else getattr(identity, "symbol", identity),
+            window=window,
+            use_rth=True,
+            lookback_days=self.adv20_lookback_days if window == 20 else None,
+        )
 
     def get_daily_bars(self, identity, lookback_days: int, *, use_rth: bool = True, end_datetime: str = ""):
         candidate = self._candidate_identity(identity)
@@ -578,7 +595,12 @@ class IbkrScannerProvider(ScannerDataProvider):
         contract = self._qualified_contract_for_symbol(symbol)
         if contract is None:
             return None, None
-        return self.market_data_client.average_daily_volume_from_history(contract, window=20, use_rth=True)
+        return self.market_data_client.average_daily_volume_from_history(
+            contract,
+            window=20,
+            use_rth=True,
+            lookback_days=self.adv20_lookback_days,
+        )
 
     @staticmethod
     def _fetch_yahoo_float(symbol: str) -> Optional[int]:

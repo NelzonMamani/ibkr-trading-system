@@ -18,6 +18,7 @@ from src.market_data.market_data_snapshot_manager import MarketDataSnapshotManag
 def contract():
     c = Contract()
     c.symbol, c.secType, c.exchange, c.currency, c.conId = "AEMD", "STK", "SMART", "USD", 123
+    c.tradingClass, c.localSymbol = "NMS", "AEMD"
     return c
 
 
@@ -1090,7 +1091,11 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
     # This volume-calibration test advances only its synthetic monotonic pacing
     # clock; durable wall-clock recovery is covered independently.
     monkeypatch.setattr(native._historical_pacing_owner, "reserve", lambda **_kwargs: None)
-    previous = (datetime.now().date() - timedelta(days=2)).strftime("%Y%m%d")
+    history_dates = [
+        (datetime.now().date() - timedelta(days=28 - index)).strftime("%Y%m%d")
+        for index in range(20)
+    ]
+    previous = history_dates[-1]
     volume = [1_500_000]
     def send_quote(self, req, *args):
         trade_time = str(datetime.now(timezone.utc).timestamp())
@@ -1100,13 +1105,19 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
         self.tickString(req, 45, trade_time)
         self.tickSnapshotEnd(req)
     def send_history(self, req, *args):
-        self.historicalData(req, SimpleNamespace(date=previous, volume=86_400))
+        for trading_date in history_dates:
+            self.historicalData(req, SimpleNamespace(date=trading_date, volume=86_400))
         self.historicalDataEnd(req, "", "")
     monkeypatch.setattr(EClient, "reqMktData", send_quote)
     monkeypatch.setattr(EClient, "reqHistoricalData", send_history)
     original = native.get_market_snapshot(selected.symbol).volume_evidence
-    previous_daily = native.reqHistoricalData(selected, durationStr="20 D")
+    previous_daily = native.reqHistoricalData(selected, durationStr="35 D")
     assert previous_daily.volume_basis["unit"] == "UNKNOWN"
+    assert previous_daily.volume_basis["request_duration"] == "35 D"
+    assert previous_daily.volume_basis["sample_count"] == 20
+    assert previous_daily.volume_basis["selected_dates"] == tuple(
+        datetime.strptime(value, "%Y%m%d").date().isoformat() for value in history_dates
+    )
     probe = tmp_path / "volume-probe.json"
     comparison = tmp_path / "tws-observations.json"
     witness = tmp_path / "volume-witness.json"
@@ -1142,8 +1153,11 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
     assert verified_volume_shares(live) == 1_650_000
     assert live["request_id"] != original["request_id"]
     pacing_now[0] += 15.0  # The second identical history request is pacing-eligible.
-    adv20 = native.reqHistoricalData(selected, durationStr="20 D")
+    adv20 = native.reqHistoricalData(selected, durationStr="35 D")
     assert adv20.volume_basis["unit"] == "SHARES"
+    assert adv20.volume_basis["contract_identity"]["con_id"] == selected.conId
+    assert adv20.volume_basis["request_duration"] == "35 D"
+    assert adv20.volume_basis["sample_count"] == 20
     evidence = dict(live, scanner_session="OPENING_0_30", scanner_execution_eligible=True)
     intent = dict(strategy_name="ross_momentum", symbol=selected.symbol, volume_evidence=evidence)
     assert ross_entry_volume_rejection(intent, "PAPER") == "ROSS_RVOL_ADV20_UNIT_UNVERIFIED"
@@ -1174,7 +1188,7 @@ def test_private_exact_contract_calibration_binds_fresh_ticks_and_native_complet
 
     selected.conId = 456
     assert verified_volume_shares(native.get_market_snapshot(selected.symbol).volume_evidence) is None
-    assert native.reqHistoricalData(selected, durationStr="20 D").volume_basis["unit"] == "UNKNOWN"
+    assert native.reqHistoricalData(selected, durationStr="35 D").volume_basis["unit"] == "UNKNOWN"
     selected.conId = 123
     witness.write_text(witness.read_text() + "\n")
     assert not native.ross_volume_source_current(evidence)

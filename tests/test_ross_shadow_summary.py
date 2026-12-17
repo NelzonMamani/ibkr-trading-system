@@ -46,14 +46,27 @@ def test_selected_adv_mismatch_survives_quote_veto_without_focus_or_mutation(
     from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
 
     stamp = "2026-12-15T16:00:00+00:00"
+    from datetime import date, timedelta
     scope = dict(con_id=4321, client_id=71, connection_epoch=3, server_version=226,
                  calibration_id="fixture", unit="SHARES")
+    identity = dict(symbol="FIX", con_id=4321, sec_type="STK", exchange="SMART",
+                    primary_exchange="NASDAQ", trading_class="NMS", currency="USD",
+                    local_symbol="FIX")
     history = dict(scope, basis="IBKR_RTH_TRADES_DAILY", request_id=5,
-                   average=400000, sample_count=20, end_received=True)
+                   average=400000, total_shares=8_000_000,
+                   sample_count=20, end_received=True,
+                   contract_identity=identity, sdk_distribution=OFFICIAL_SDK_VERSION,
+                   request_duration="35 D", request_end="", request_bar_size="1 day",
+                   request_what_to_show="TRADES", request_use_rth=1, request_format_date=1,
+                   request_keep_up_to_date=False, request_chart_options_empty=True,
+                   completed_at_utc=stamp, selected_dates=tuple(
+                       (date(2026, 11, 20) + timedelta(days=index)).isoformat()
+                       for index in range(20)))
     tick = dict(scope, symbol="FIX", source="IBKR_NATIVE_TICK_SIZE", request_id=8,
                 sdk_distribution=OFFICIAL_SDK_VERSION,
                 session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
-                security_type="STK", currency="USD", primary_exchange="NASDAQ",
+                security_type="STK", exchange="SMART", currency="USD", primary_exchange="NASDAQ",
+                trading_class="NMS", local_symbol="FIX",
                 tick_type=8, market_data_status="LIVE", raw_value=1500000,
                 shares=1500000, unit_source="TWS_WATCHLIST_SHARE_COMPARISON",
                 scanner_session="RTH_MID", market_timestamp_utc=stamp,

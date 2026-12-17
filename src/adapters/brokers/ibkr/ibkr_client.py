@@ -54,6 +54,7 @@ from src.ibkr.quote_diagnostics import QuoteDiagnostics
 from src.ibkr.position_snapshot import BrokerPositionResult
 from src.domain.market_snapshot import MarketSnapshot
 from src.ibkr.market_data_client import (
+    ADV20_LOOKBACK_DAYS,
     MarketDataSnapshot,
     HistoricalDataResult,
     _clean,
@@ -64,6 +65,8 @@ from src.ibkr.market_data_client import (
     _snapshot_authority_metadata,
     _copy_snapshot_ticker,
     average_daily_bar_volume,
+    selected_prior_daily_volume_total,
+    selected_prior_daily_dates,
     exact_raw_volume,
 )
 from src.ibkr.read_only_guard import assert_read_only_allows
@@ -4171,7 +4174,9 @@ class IbkrClient(EWrapper, EClient):
         spec, identity = state.get("request_spec"), state.get("contract_identity")
         if (state["status"] != "COMPLETE_BARS" or not state["end_received"] or spec is None
                 or spec.what_to_show != "TRADES" or spec.bar_size_setting != "1 day"
-                or spec.duration_str != "20 D" or spec.end_date_time != "" or spec.format_date != 1
+                or spec.duration_str not in {"20 D", f"{ADV20_LOOKBACK_DAYS} D"}
+                or spec.end_date_time != ""
+                or spec.format_date != 1
                 or spec.use_rth != 1 or spec.keep_up_to_date or not spec.chart_options_empty
                 or identity is None or identity.con_id is None):
             return None
@@ -4182,11 +4187,50 @@ class IbkrClient(EWrapper, EClient):
             historical_average, sample_count = (average_daily_bar_volume(
                 state["bars"], 20, now=state["completed_at_utc"])
                 if state.get("completed_at_utc") is not None else (None, None))
-            basis = {"basis": HISTORICAL_BASIS, "con_id": identity.con_id, "client_id": scope[0],
-                     "connection_epoch": scope[1], "server_version": scope[2], "request_id": request_id,
-                     "completed_at_utc": state.get("completed_at_utc"), "end_received": True,
-                     "unit": "UNKNOWN", "calibration_id": None,
-                     "average": historical_average, "sample_count": sample_count}
+            historical_total, total_count = (selected_prior_daily_volume_total(
+                state["bars"], 20, now=state["completed_at_utc"])
+                if state.get("completed_at_utc") is not None else (None, None))
+            if total_count != sample_count:
+                historical_total = None
+            selected_dates = (selected_prior_daily_dates(
+                state["bars"], 20, now=state["completed_at_utc"])
+                if historical_average is not None else None)
+            contract_identity = {
+                "symbol": identity.symbol,
+                "con_id": identity.con_id,
+                "sec_type": identity.sec_type,
+                "exchange": identity.exchange,
+                "primary_exchange": identity.primary_exchange,
+                "trading_class": identity.trading_class,
+                "currency": identity.currency,
+                "local_symbol": identity.local_symbol,
+            }
+            basis = {
+                "basis": HISTORICAL_BASIS,
+                "contract_identity": contract_identity,
+                "con_id": identity.con_id,
+                "client_id": scope[0],
+                "connection_epoch": scope[1],
+                "server_version": scope[2],
+                "sdk_distribution": self._quote_trace.sdk_distribution,
+                "request_id": request_id,
+                "request_duration": spec.duration_str,
+                "request_end": spec.end_date_time,
+                "request_bar_size": spec.bar_size_setting,
+                "request_what_to_show": spec.what_to_show,
+                "request_use_rth": spec.use_rth,
+                "request_format_date": spec.format_date,
+                "request_keep_up_to_date": spec.keep_up_to_date,
+                "request_chart_options_empty": spec.chart_options_empty,
+                "completed_at_utc": state.get("completed_at_utc"),
+                "end_received": True,
+                "unit": "UNKNOWN",
+                "calibration_id": None,
+                "average": historical_average,
+                "total_shares": historical_total,
+                "sample_count": sample_count,
+                "selected_dates": selected_dates,
+            }
             calibration = self._contract_volume_calibration(identity.con_id)
             if (calibration is not None and calibration["con_id"] == identity.con_id
                     and identity.symbol == calibration["symbol"] and identity.sec_type == "STK"
@@ -4204,17 +4248,22 @@ class IbkrClient(EWrapper, EClient):
         if tick_type is None:
             return None
         contract = ticker.contract
+        from src.market_data.candidate_identity import CandidateIdentity
+        identity = CandidateIdentity.from_contract(contract)
         timestamp = _resolve_snapshot_timestamp(ticker)
         evidence = {
             "raw_value": ticker.volumeRawValue,
             "source": "IBKR_NATIVE_TICK_SIZE",
             "tick_type": tick_type,
             "session_basis": "IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
-            "symbol": str(getattr(contract, "symbol", "")).upper(),
-            "con_id": getattr(contract, "conId", None),
-            "security_type": getattr(contract, "secType", None),
-            "currency": getattr(contract, "currency", None),
-            "primary_exchange": getattr(contract, "primaryExchange", None),
+            "symbol": identity.symbol,
+            "con_id": identity.con_id,
+            "security_type": identity.sec_type,
+            "exchange": identity.exchange,
+            "currency": identity.currency,
+            "primary_exchange": identity.primary_exchange,
+            "trading_class": identity.trading_class,
+            "local_symbol": identity.local_symbol,
             "request_id": ticker.reqId,
             "client_id": ticker.volumeClientId,
             "connection_epoch": ticker.volumeConnectionEpoch,

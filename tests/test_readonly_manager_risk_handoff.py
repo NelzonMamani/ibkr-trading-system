@@ -45,7 +45,9 @@ def test_actual_manager_canonical_cache_real_bullflag_risk(reassessment, monkeyp
                      SCANNER_DATA_SOURCE='IBKR', LIVE_EXECUTION_PROBE_MODE=False)
     config_resolver.set_config_overrides(overrides)
     _, policy = core._build_scanner_policy_for_strategy('ross_momentum', 'RTH_OPEN')
-    bundle.update(policy=policy, thresholds=ross._gate_thresholds(policy, ross._resolve_runtime_thresholds(policy, 'RTH_OPEN')))
+    bundle.update(policy=policy, thresholds=ross._gate_thresholds(
+        policy, ross._resolve_runtime_thresholds(policy, 'RTH_OPEN'),
+        native_adv20_authority=True))
     core.connection_manager._client = object()
     c.provider.market_data_client = core.connection_manager.optional_client
     scanner_stub = core_module.run_scanner_cycle

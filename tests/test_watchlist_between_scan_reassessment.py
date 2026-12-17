@@ -1,7 +1,7 @@
 """Canonical publication -> genuine cached shortlist -> strict quote/Focus gates."""
 from copy import deepcopy
 from dataclasses import replace
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 
 import pytest
@@ -11,6 +11,23 @@ from src.scanner import scanner_runner as ross
 from src.strategies.ross_momentum.strategy_policy import RossMomentumPolicy
 from test_news_catalyst_lifecycle_audit import lifecycle, CANDIDATE
 from test_pr1082_rth_watchlist_continuity import _install_runtime_harness, _row, _payload, _cadence, _age_cache
+from ross_rvol_test_support import strict_rvol_receipts as _strict_rvol_receipts
+
+
+def _refreshed_strict_rvol_context(row, quote):
+    context = dict(deepcopy(row), quote_request_id=quote.request_id,
+                   quote_timestamp_utc=quote.timestamp_utc)
+    symbol = str(context['symbol'])
+    context.update(instrument_type='STK', exchange='SMART', primary_exchange='NASDAQ',
+                   trading_class='NMS', local_symbol=symbol, currency='USD')
+    evidence, basis = _strict_rvol_receipts(
+        symbol=symbol, con_id=context['con_id'], shares=int(context['volume']),
+        average=int(context['avg_volume_20d']), request_id=quote.request_id,
+        observed_at=datetime.fromisoformat(quote.timestamp_utc.replace('Z', '+00:00')),
+    )
+    context.update(volume_evidence=evidence, adv20_volume_basis=basis,
+                   average_daily_volume_window_days=20)
+    return context
 
 
 @pytest.fixture
@@ -19,27 +36,37 @@ def reassessment(lifecycle, monkeypatch):
     from src.domain import quote_freshness
     monkeypatch.setattr(quote_freshness, 'datetime', life.clock)
     policy = replace(RossMomentumPolicy().stock_selection, spread_max_pct=1.5)
-    thresholds = replace(ross._gate_thresholds(policy, ross._resolve_runtime_thresholds(policy, "RTH_OPEN")),
+    thresholds = replace(ross._gate_thresholds(policy, ross._resolve_runtime_thresholds(policy, "RTH_OPEN"),
+                                                native_adv20_authority=True),
                          spread_max_pct=1.5)  # Explicit existing spread gate, not a production policy change.
     session = 'RTH_OPEN'
     now = life.clock.now(timezone.utc)
+    volume_evidence, adv20_basis = _strict_rvol_receipts(
+        symbol="JPM", con_id=123, shares=2_000_000, average=200_000,
+        request_id=17, observed_at=now,
+    )
     row = dict(symbol='JPM', company_name=CANDIDATE.company_name, con_id=123, exchange='SMART',
+               instrument_type='STK', primary_exchange='NASDAQ', trading_class='NMS',
+               local_symbol='JPM', currency='USD',
                session=session, quote_timestamp_utc=(now-timedelta(seconds=30)).isoformat(),
                quote_timestamp_source='LAST_TRADE', data_quality_flags=[], eligibility_reason_codes=[],
                last_price=6., bid=5.99, ask=6.01, spread_pct=.0034, pct_change=25.,
                float_shares=8_000_000, rvol=10., rvol_discovery=10., rvol_phase=10.,
                volume=2_000_000, premarket_volume=2_000_000, dollar_volume=12_000_000,
-               scanner_score=1.)
+               scanner_score=1., quote_request_id=17, volume_evidence=volume_evidence,
+               adv20_volume_basis=adv20_basis, avg_volume_20d=200_000,
+               average_daily_volume_window_days=20)
     client = object()
     calls = []
     def refresh(symbol):
         calls.append(symbol)
         return NS(symbol=symbol, request_id=1000 + len(calls), timestamp_utc=life.clock.now(timezone.utc).isoformat(), timestamp_source='LAST_TRADE')
-    provider = NS(source_name='IBKR', market_data_client=client, refresh_quote=refresh)
+    provider = NS(source_name='IBKR', market_data_client=client, refresh_quote=refresh,
+                  set_adv20_lookback_days=lambda days: None)
     monkeypatch.setattr(ross, '_PERSISTENT_PROVIDER', provider)
     monkeypatch.setattr(ross, 'resolve_session_diagnostics', lambda *a, **kw: NS(resolved_session=session))
     def rebuild(provider, symbol, session, **kw):
-        return dict(deepcopy(row), quote_request_id=kw['quote_override'].request_id, quote_timestamp_utc=kw['quote_override'].timestamp_utc)
+        return _refreshed_strict_rvol_context(row, kw['quote_override'])
     monkeypatch.setattr(ross, '_build_symbol_context', rebuild)
     reads = []
     def read(candidates, request, policy):
@@ -97,7 +124,9 @@ def test_positive_event_cannot_bypass_market_gates(reassessment, fault):
     if fault == 'spread': c.row.update(bid=4., ask=8., spread_pct=100.)
     elif fault == 'halt': c.row['halted'] = True
     elif fault == 'float': c.row['float_shares'] = 500_000_000
-    elif fault == 'rvol': c.row.update(rvol=0., rvol_phase=0., rvol_discovery=0.)
+    elif fault == 'rvol':
+        c.row.update(rvol=0., rvol_phase=0., rvol_discovery=0., avg_volume_20d=2_000_000)
+        c.row['adv20_volume_basis'].update(average=2_000_000, total_shares=40_000_000)
     assert c.run() == []
     assert len(c.calls) == 1
 
@@ -219,7 +248,7 @@ def test_reassessment_reuses_identity_but_not_prior_attempt_history(reassessment
     # attempt-local and must not survive into a later cached reconsideration.
     def rebuild(provider, symbol, session, **kwargs):
         provider.get_intraday_stats(symbol)
-        return dict(deepcopy(c.row), quote_request_id=kwargs['quote_override'].request_id, quote_timestamp_utc=kwargs['quote_override'].timestamp_utc)
+        return _refreshed_strict_rvol_context(c.row, kwargs['quote_override'])
     monkeypatch.setattr(ross, '_build_symbol_context', rebuild)
     for _ in range(2):
         assert [r.symbol for r in c.run(market_data_client=md)] == ['JPM']
@@ -259,7 +288,7 @@ def test_multiple_positive_rows_slow_tail_keeps_leader_inside_outer_deadline(rea
     c.provider.refresh_quote = refresh
     def rebuild(provider, symbol, session, **kwargs):
         source = next(row for row in bundle['contexts'] if row['symbol'] == symbol)
-        return dict(deepcopy(source), quote_request_id=kwargs['quote_override'].request_id, quote_timestamp_utc=kwargs['quote_override'].timestamp_utc)
+        return _refreshed_strict_rvol_context(source, kwargs['quote_override'])
     monkeypatch.setattr(ross, '_build_symbol_context', rebuild)
     rows = c.run(('JPM', 'TAIL'), deadline_s=10.)
     assert [r.symbol for r in rows] == ['JPM']
@@ -283,7 +312,10 @@ def test_core_real_helper_handoff_after_empty_focus(reassessment, monkeypatch):
     _, policy = core._build_scanner_policy_for_strategy('ross_momentum', 'RTH_OPEN')
     bundle = payload['ross_watchlist_reassessment']
     bundle['policy'] = policy
-    bundle['thresholds'] = ross._gate_thresholds(policy, ross._resolve_runtime_thresholds(policy, 'RTH_OPEN'))
+    bundle['thresholds'] = ross._gate_thresholds(
+        policy, ross._resolve_runtime_thresholds(policy, 'RTH_OPEN'),
+        native_adv20_authority=True,
+    )
     core.connection_manager._client = object()  # Controlled, never connected.
     c.provider.market_data_client = core.connection_manager.optional_client
     # Core resets scanner globals before its first scan. The controlled scan

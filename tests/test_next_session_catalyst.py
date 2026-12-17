@@ -369,7 +369,10 @@ def test_next_session_canonical_to_actual_core_focus(reassessment,monkeypatch,co
     c.life.request=ross._ross_news_request()
     c.life.policy=ross._ross_retrieval_policy(refresh_mode='force_refresh',network_allowed=True)
     _,policy=core._build_scanner_policy_for_strategy('ross_momentum','RTH_OPEN')
-    bundle['policy']=policy;bundle['thresholds']=ross._gate_thresholds(policy,ross._resolve_runtime_thresholds(policy,'RTH_OPEN'))
+    bundle['policy'] = policy
+    bundle['thresholds'] = ross._gate_thresholds(
+        policy, ross._resolve_runtime_thresholds(policy, 'RTH_OPEN'),
+        native_adv20_authority=True)
     core.connection_manager._client=object()
     c.provider.market_data_client=core.connection_manager.optional_client
     stub=core_module.run_scanner_cycle

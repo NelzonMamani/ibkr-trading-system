@@ -3,6 +3,7 @@ from __future__ import annotations
 from quote_fixtures import current_broker_time
 
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 
@@ -30,6 +31,14 @@ class _ControlledProvider:
     def __init__(self, rows: list[dict[str, object]]) -> None:
         self._rows = {str(row["symbol"]).upper(): row for row in rows}
         self._symbols = [str(row["symbol"]).upper() for row in rows]
+        self.last_scan_details = {
+            symbol: {
+                "conId": 1_000 + index, "secType": "STK", "exchange": "SMART",
+                "primaryExchange": "NASDAQ", "tradingClass": "NMS",
+                "localSymbol": symbol, "currency": "USD",
+            }
+            for index, symbol in enumerate(self._symbols)
+        }
 
     def connect(self) -> None:
         return None
@@ -47,6 +56,11 @@ class _ControlledProvider:
         bid = row.get("bid", round(last - 0.01, 2))
         ask = row.get("ask", round(last + 0.01, 2))
         volume = float(row.get("volume", 1_000_000))
+        con_id = self.last_scan_details[symbol.upper()]["conId"]
+        evidence, _basis = _volume_receipt(
+            symbol=symbol.upper(), con_id=con_id, shares=int(volume),
+            average=int(row.get("avg_volume", 200_000)),
+        )
         pct_change = round(((last - prev_close) / prev_close) * 100.0, 2)
         return QuoteData(timestamp_source='LAST_TRADE',
             symbol=symbol,
@@ -62,6 +76,9 @@ class _ControlledProvider:
             volume=volume,
             timestamp_utc=current_broker_time().isoformat(),
             data_quality_flags=(),
+            received_at_utc=current_broker_time().isoformat(),
+            request_id=17,
+            volume_evidence=evidence,
         )
 
     def get_prev_close(self, symbol: str) -> float:
@@ -71,6 +88,11 @@ class _ControlledProvider:
         row = self._rows[symbol.upper()]
         volume = int(row.get("volume", 1_000_000))
         avg_volume = int(row.get("avg_volume", 200_000))
+        normalized = symbol.upper()
+        _evidence, basis = _volume_receipt(
+            symbol=normalized, con_id=self.last_scan_details[normalized]["conId"],
+            shares=volume, average=avg_volume,
+        )
         rvol = round(volume / avg_volume, 2) if avg_volume else None
         return IntradayStats(
             current_intraday_volume=volume,
@@ -82,6 +104,9 @@ class _ControlledProvider:
             volume_velocity_5m=None,
             volume_velocity_15m=None,
             volume_data_quality_flag="TEST",
+            historical_outcome="COMPLETE_BARS",
+            historical_end_received=True,
+            adv20_volume_basis=basis,
         )
 
     def get_float(self, symbol: str) -> int | None:
@@ -118,12 +143,59 @@ def _thresholds_for(session: str, *, mode: str = "LIVE", policy=None):
     set_config_overrides({"RUN_MODE": mode})
     stock_policy = policy or RossMomentumPolicy().stock_selection
     runtime = _resolve_runtime_thresholds(stock_policy, session)
-    return _gate_thresholds(stock_policy, runtime)
+    return _gate_thresholds(stock_policy, runtime, native_adv20_authority=True)
+
+
+def _volume_receipt(*, symbol: str, con_id: int, shares: int, average: int):
+    now = current_broker_time()
+    start = now.date() - timedelta(days=28)
+    evidence = {
+        "raw_value": shares, "shares": shares, "source": "IBKR_NATIVE_TICK_SIZE",
+        "tick_type": 8, "session_basis": "IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
+        "symbol": symbol, "con_id": con_id, "security_type": "STK",
+        "exchange": "SMART", "currency": "USD", "primary_exchange": "NASDAQ",
+        "trading_class": "NMS", "local_symbol": symbol, "request_id": 17,
+        "client_id": 71, "connection_epoch": 3, "server_version": 226,
+        "sdk_distribution": "9.81.1.post1", "received_at_utc": now.isoformat(),
+        "market_timestamp_utc": now.isoformat(), "market_data_status": "LIVE",
+        "mixed_volume_tick_types": False, "nonlive_type_observed": False,
+        "broker_error_observed": False, "unit": "SHARES",
+        "unit_source": "TWS_WATCHLIST_SHARE_COMPARISON",
+        "calibration_id": f"cal-{con_id}",
+    }
+    basis = {
+        "basis": "IBKR_RTH_TRADES_DAILY",
+        "contract_identity": {
+            "symbol": symbol, "con_id": con_id, "sec_type": "STK",
+            "exchange": "SMART", "primary_exchange": "NASDAQ",
+            "trading_class": "NMS", "currency": "USD", "local_symbol": symbol,
+        },
+        "con_id": con_id, "client_id": 71, "connection_epoch": 3,
+        "server_version": 226, "sdk_distribution": "9.81.1.post1",
+        "request_id": 91, "request_duration": "35 D", "request_end": "",
+        "request_bar_size": "1 day", "request_what_to_show": "TRADES",
+        "request_use_rth": 1, "request_format_date": 1,
+        "request_keep_up_to_date": False, "request_chart_options_empty": True,
+        "completed_at_utc": now.isoformat(), "end_received": True,
+        "unit": "SHARES", "calibration_id": f"cal-{con_id}",
+        "average": average, "total_shares": average * 20, "sample_count": 20,
+        "selected_dates": tuple(
+            (start + timedelta(days=index)).isoformat() for index in range(20)
+        ),
+    }
+    return evidence, basis
 
 
 def _focus_context(**overrides: object) -> dict[str, object]:
+    daily_rvol = float(overrides.pop("daily_rvol", 5.5))
+    shares = 1_000_000
+    average = int(shares / daily_rvol)
+    evidence, basis = _volume_receipt(
+        symbol="ROSSX", con_id=123, shares=shares, average=average,
+    )
     context: dict[str, object] = {
         "symbol": "ROSSX",
+        "con_id": 123,
         "session": "RTH_OPEN",
         "pct_change": 18.0,
         "scanner_rvol": 5.5,
@@ -131,6 +203,11 @@ def _focus_context(**overrides: object) -> dict[str, object]:
         "rvol_phase": 5.5,
         "rvol_discovery": 5.5,
         "volume": 1_000_000,
+        "quote_request_id": 17,
+        "volume_evidence": evidence,
+        "adv20_volume_basis": basis,
+        "avg_volume_20d": average,
+        "average_daily_volume_window_days": 20,
         "premarket_volume": 1_000_000,
         "dollar_volume": 5_000_000,
         "last_price": 7.0,
@@ -307,7 +384,7 @@ def test_price_rejected_symbol_cannot_leak_through_selector_into_watchlist() -> 
         ("DROP_FLOAT_UNKNOWN", {"float_shares": None}, {}, "DROP_FLOAT_UNKNOWN"),
         ("DROP_FLOAT_MAX", {"float_shares": 25_000_000}, {}, "DROP_FLOAT_MAX"),
         ("DROP_CATALYST_UNAVAILABLE", {"catalyst_present": False, "catalyst_status": "DATA_UNAVAILABLE"}, {}, "DROP_CATALYST_UNAVAILABLE"),
-        ("DROP_LOW_RVOL", {"scanner_rvol": 1.6, "rvol": 1.6, "rvol_phase": 1.6, "rvol_discovery": 1.6}, {}, "DROP_RVOL_FOCUS"),
+        ("DROP_LOW_RVOL", {"daily_rvol": 1.6, "scanner_rvol": 6.23, "rvol": 6.23, "rvol_phase": 6.23, "rvol_discovery": 10.71}, {}, "DROP_RVOL_FOCUS"),
         ("DROP_LOW_PCT_CHANGE", {"pct_change": 7.0}, {}, "DROP_PCT_CHANGE_FOCUS"),
         ("DROP_SPREAD", {"spread_pct": 0.10}, {"spread_max_pct": 0.02}, "DROP_SPREAD"),
         ("DROP_LIQUIDITY", {"dollar_volume": 100_000}, {"liquidity_min_dollar_volume": 1_000_000.0}, "DROP_DOLLAR_VOLUME"),
@@ -368,7 +445,8 @@ def test_pre_forced_promotion_cannot_bypass_final_gates() -> None:
         {"float_shares": None},
         {"float_shares": 25_000_000},
         {"pct_change": 4.0},
-        {"scanner_rvol": 1.0, "rvol": 1.0, "rvol_phase": 1.0, "rvol_discovery": 1.0},
+        {"daily_rvol": 1.0, "scanner_rvol": 6.0, "rvol": 6.0,
+         "rvol_phase": 6.0, "rvol_discovery": 10.71},
     ]
 
     for overrides in cases:
