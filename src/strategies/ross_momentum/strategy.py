@@ -138,9 +138,15 @@ def _first_valid_fast_trigger(symbol: str, inputs: StrategyInput) -> PatternResu
 
     price = _market_number(getattr(inputs.market_context, "price", None))
     rvol = _market_number(getattr(inputs.market_context, "rvol", None))
-    pct_change = _market_number((inputs.news_context or {}).get("pct_change"))
-    if pct_change is None:
-        pct_change = _market_number((inputs.news_context or {}).get("gap_pct"))
+    news = inputs.news_context or {}
+    raw_gain = news.get("pct_change")
+    if raw_gain is None:
+        raw_gain = news.get("gap_pct")
+    pct_change = _market_number(raw_gain)
+    if raw_gain is not None and pct_change is None:
+        # A corrupt supplied measurement cannot grant either fast path.
+        print(f"[ROSS][TRIGGER_SKIP] symbol={symbol} trigger_type=FAST_PATH reason=INVALID_GAIN")
+        return None
 
     levels = getattr(inputs.market_context, "key_levels", {}) or {}
     pattern_levels = {}

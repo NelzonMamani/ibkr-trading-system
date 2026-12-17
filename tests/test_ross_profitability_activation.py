@@ -223,3 +223,27 @@ def test_invalid_supplied_hod_cannot_fall_back_to_pattern_hod(bad_level):
     )
 
     assert _first_valid_fast_trigger("ROSSX", inputs) is None
+
+
+@pytest.mark.parametrize("bad", [True, False, "unknown", float("nan"), float("inf"), 10 ** 400])
+@pytest.mark.parametrize("primary", [True, False])
+def test_bad_gain_cannot_authorize_fast_entry(bad, primary):
+    from dataclasses import replace
+    from src.strategies.ross_momentum.strategy import _first_valid_fast_trigger
+
+    news = {"pct_change": bad, "gap_pct": 15} if primary else {"gap_pct": bad}
+    inputs = replace(_inputs(), news_context=news)
+    assert _first_valid_fast_trigger("ROSSX", inputs) is None
+
+
+@pytest.mark.parametrize("news,override", [
+    ({}, False), ({"gap_pct": 15}, True), ({"pct_change": None, "gap_pct": 15}, True),
+    ({"pct_change": 9, "gap_pct": 15}, False), ({"pct_change": 10}, True),
+])
+def test_fast_entry_retains_valid_gain_precedence(news, override):
+    from dataclasses import replace
+    from src.strategies.ross_momentum.strategy import _first_valid_fast_trigger
+
+    result = _first_valid_fast_trigger("ROSSX", replace(_inputs(), news_context=news))
+    assert result is not None
+    assert ("OVERRIDE" in result.setup_id) is override
