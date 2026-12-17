@@ -261,7 +261,7 @@ def test_one_miss_research_and_forward_marks():
 
     def check(volume=2000000, baseline=360000, cost=.01, **changes):
         phase = compute_phase_aware_rvol(session_label="PRE", session_volume=volume, avg_volume_20d=400000)
-        row = dict(ROW, session="PRE", volume=volume, volume_evidence=tick(NOW.date(), volume),
+        row = dict(ROW, pct_change=98.26, session="PRE", volume=volume, volume_evidence=tick(NOW.date(), volume),
                    float_source="fixture", float_asof=NOW, con_id=13, quote_request_id=5,
                    quote_timestamp_utc=NOW, quote_received_at_utc=NOW, avg_volume_20d=400000,
                    average_daily_volume_window_days=20, scanner_rvol=phase.rvol_phase,
@@ -272,6 +272,16 @@ def test_one_miss_research_and_forward_marks():
         return research_cohort(row, NEWS, snapshot(), as_of=NOW, round_trip_cost=cost,
                                history=[tick(d, baseline) for d in dates], prior_dates=dates)
 
+    # The scanner rounds both sides of the cutoff to the same display value.
+    assert check(prev_close=2.0728, pct_change=10.0) is None
+    assert check(prev_close=2.0727, pct_change=10.0)["group"] == "STRICT"
+    assert check(prev_close=2.07, last_price=2.277, pct_change=10.0)["group"] == "STRICT"
+    assert check(prev_close=2.0728, pct_change=10.0, catalyst_status="UNKNOWN") is None
+    assert check(prev_close=2.0728, pct_change=10.0, volume=1800000) is None
+    assert check(prev_close=2.0728, pct_change=10.0, volume=21000000, float_shares=21000000) is None
+    assert check(pct_change=75) is None
+    for invalid in (None, True, 0, -1, float("nan"), float("inf")):
+        assert check(prev_close=invalid) is None
     strict = check()
     assert strict["group"] == "STRICT" and not strict["execution_allowed"]
     assert check(1800000)["group"] == "MATCHED_CLOCK"
