@@ -2274,7 +2274,7 @@ try:
                 report['native_read_requests'].append(dict(opcode=opcode,request_type='OWNED_MARKET_DATA_CANCEL',request_id=int(fields[2])))
                 return  # Read subscription cleanup, never an order cancellation.
             if (facts.get('paper_volume_comparison') and opcode == str(OUT.REQ_HISTORICAL_DATA)
-                    and len(fields) == 24 and fields[16:23] == ['1 day', '20 D', '1', 'TRADES', '1', '0', '']):
+                    and len(fields) == 24 and fields[16:23] == ['1 day', '35 D', '1', 'TRADES', '1', '0', '']):
                 from ibapi.common import BarData
                 request_id = int(fields[1])
                 plan = facts['paper_memory_plan']
@@ -2345,7 +2345,7 @@ try:
             from src.ibkr.volume_calibration import prepare_paper_volume_calibration
             from src.domain.volume_evidence import verified_volume_shares
             volume_contract = client.resolve_contract(symbol).contract
-            native_history = client.reqHistoricalData(volume_contract, durationStr='20 D')
+            native_history = client.reqHistoricalData(volume_contract, durationStr='35 D')
             probe = Path.cwd() / 'volume-probe.json'
             comparison = Path.cwd() / 'volume-comparison.json'
             witness = Path.cwd() / 'volume-witness.json'

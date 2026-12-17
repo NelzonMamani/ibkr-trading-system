@@ -394,6 +394,7 @@ class GateThresholds:
     validation_override_active: bool = False
     run_mode: str = "LIVE"
     ross_paper_volume_required: bool = False
+    ross_daily_volume: bool = False
 
 
 @dataclass(frozen=True)
@@ -1298,6 +1299,9 @@ def _resolve_reference_snapshot(
         "identity": identity,
         "qualified_identity": result.qualified_identity,
         "prev_close": result.reference_price,
+        "completed_pct": getattr(result, "completed_pct", None),
+        "completed_rvol": getattr(result, "completed_rvol", None),
+        "completed_date": getattr(result, "completed_date", None),
         "average_daily_volume_20d": result.avg_volume_20d,
         "average_daily_volume_window_days": result.average_daily_volume_window_days,
         "historical_outcome": result.historical_outcome,
@@ -1603,6 +1607,7 @@ def _gate_thresholds(policy: StockSelectionPolicy, runtime: RuntimeThresholdReso
         live_quality_required=runtime.live_quality_required,
         validation_override_active=runtime.validation_override_active,
         run_mode=runtime.run_mode,
+        ross_daily_volume=policy.policy_name == "ROSS_MOMENTUM",
         ross_paper_volume_required=runtime.run_mode == "PAPER" and policy.policy_name == "ROSS_MOMENTUM",
     )
 
@@ -1794,7 +1799,7 @@ def _populate_pct_change(
         # quarantine IDs whose history had already ended. Never reacquire here.
         failure = guard.unavailable_reason()
         for key in ("avg_volume_20d", "average_daily_volume_window_days", "rvol",
-                    "relative_volume", "rvol_discovery", "rvol_phase", "persisted_rvol",
+                    "relative_volume", "rvol_discovery", "rvol_phase", "persisted_rvol", "rvol_20d",
                     "scanner_rvol", "time_normalized_rvol", "rvol_baseline",
                     "scanner_rvol_source", "expected_volume_source",
                     "expected_phase_volume", "phase_volume_ratio"):
@@ -1884,6 +1889,9 @@ def _populate_pct_change(
     context["qualification_usable_reference"] = reference_snapshot.get("qualification_usable_reference")
     context["pct_change_qualification_usable"] = bool(reference_snapshot.get("qualification_usable_reference")) and metrics_context.pct_change is not None
     context["pct_change_execution_usable"] = bool(reference_snapshot.get("execution_usable_reference")) and metrics_context.pct_change is not None
+    if metrics_context.session_phase in {"OVN", "WEEKEND", "HOLIDAY"}:
+        context["pct_change_qualification_usable"] = False
+        context["pct_change_execution_usable"] = False
     context["pct_change_source_quality"] = reference_snapshot.get("reference_quality_tier")
     context["pct_change_degraded"] = metrics_context.pct_change is not None and str(reference_snapshot.get("reference_quality_tier") or "NONE") in {"SECONDARY", "WEAK", "DEGRADED_SYNTHETIC"}
     context["pct_change_synthetic"] = bool(reference_snapshot.get("reference_synthetic")) and metrics_context.pct_change is not None
@@ -1955,6 +1963,8 @@ def _missingness_map(drop_reason: str, context: Dict[str, Any]) -> Dict[str, boo
 
 def _resolve_rvol_for_focus_gate(context: Dict[str, Any]) -> tuple[str, Optional[float]]:
     """Return canonical RVOL input for FOCUS promotion with provenance."""
+    if context.get("session") and normalize_session_label(str(context["session"])) in {"OVN", "WEEKEND", "HOLIDAY"}:
+        return "closed_session", None
     scanner_rvol = _safe_float(context.get("scanner_rvol"), None)
     if scanner_rvol is not None:
         return "scanner_rvol", scanner_rvol
@@ -2394,6 +2404,13 @@ def _evaluate_focus_gates(
             return "DROP_NO_CATALYST"
         return "DROP_CATALYST_UNKNOWN"
     rvol_metric_used, focus_rvol_value = _resolve_rvol_for_focus_gate(context)
+    if thresholds.ross_daily_volume and "rvol_20d_reason" in context:
+        # Discovery can rank diagnostics. An unverified ratio must never
+        # substitute for authenticated daily volume at Focus admission.
+        daily = context.get("rvol_20d")
+        if context["rvol_20d_reason"] or type(daily) not in (int, float) or not 0 <= daily < 1e38:
+            return "DROP_MISSING_RVOL"
+        rvol_metric_used, focus_rvol_value = "rvol_20d", daily
     rvol_phase = _safe_float(context.get("rvol_phase"), None)
     rvol_discovery = _safe_float(context.get("rvol_discovery"), None)
     threshold_value = _resolve_focus_rvol_min_for_session(session, thresholds)
@@ -2427,7 +2444,7 @@ def _evaluate_focus_gates(
 
     print(
         "[RVOL][AUTHORITY] "
-        f"symbol={context.get('symbol')} primary=session_normalized_rvol "
+        f"symbol={context.get('symbol')} primary={rvol_metric_used} "
         f"primary_value={focus_rvol_value} threshold={threshold_value} "
         f"rvol_discovery={rvol_discovery} rvol_phase={rvol_phase}"
     )
@@ -2442,7 +2459,7 @@ def _evaluate_focus_gates(
             if thresholds.live_quality_required:
                 context["selection_tier"] = context.get("selection_tier") or "SESSION_ADAPTATION"
     else:
-        fallback_values = [rvol_discovery, rvol_phase]
+        fallback_values = [] if rvol_metric_used == "rvol_20d" else [rvol_discovery, rvol_phase]
         fallback_pass = any(v is not None and v >= threshold_value for v in fallback_values)
         if fallback_pass:
             print(
@@ -4072,6 +4089,9 @@ def _candidate_selection_rationale(
         if candidate.rvol_discovery is not None
         else candidate.rvol
     )
+    if focus_stage and thresholds.ross_daily_volume and (
+            candidate.rvol_20d is not None or candidate.rvol_20d_reason):
+        rvol_value = candidate.rvol_20d
     rvol_quality, rvol_threshold = _classify_rvol_for_rationale(
         rvol_value,
         thresholds,
@@ -4213,6 +4233,10 @@ def _candidate_from_context(
         rvol=context.get("rvol"),
         rvol_discovery=context.get("rvol_discovery"),
         rvol_phase=context.get("rvol_phase"),
+        rvol_20d=context.get("rvol_20d"),
+        rvol_20d_reason=context.get("rvol_20d_reason"),
+        opening_gap_pct=context.get("opening_gap_pct"),
+        after_hours_pct=context.get("after_hours_pct"),
         phase_volume_ratio=context.get("phase_volume_ratio"),
         relative_volume=context.get("relative_volume"),
         avg_volume_20d=context.get("avg_volume_20d"),
@@ -4362,6 +4386,9 @@ def _format_watchlist_line(candidate: CandidateMetrics) -> str:
         f"watchlist_source={getattr(candidate, 'watchlist_source', 'LIVE_SCAN')} "
         f"source_of_candidate={'PREP_SEED' if getattr(candidate, 'prep_seeded', False) else 'LIVE_RTH'} "
         f"adv20={_format_int(getattr(candidate, 'avg_volume_20d', None))} "
+        f"rvol20={_format_value(getattr(candidate, 'rvol_20d', None))} "
+        f"opening_gap_pct={_format_value(getattr(candidate, 'opening_gap_pct', None))} "
+        f"after_hours_pct={_format_value(getattr(candidate, 'after_hours_pct', None))} "
         f"adv20_source={getattr(candidate, 'adv20_source', 'NA')} "
         f"adv20_resolved={getattr(candidate, 'adv20_resolved', False)} "
         f"rvol_status={getattr(candidate, 'rvol_status', 'NA')} "
@@ -4470,7 +4497,10 @@ def _rvol_baseline_trace(symbol, context):
         f"scanner_rvol={context.get('scanner_rvol')} "
         f"telemetry_method={context.get('rvol_method') or 'UNKNOWN'} "
         f"telemetry_rvol={context.get('time_normalized_rvol')} "
-        f"telemetry_baseline={context.get('rvol_baseline') or 'UNKNOWN'}"
+        f"telemetry_baseline={context.get('rvol_baseline') or 'UNKNOWN'} "
+        f"daily_rvol={context.get('rvol_20d')} daily_issue={context.get('rvol_20d_reason')} "
+        f"sample_days={context.get('average_daily_volume_window_days')} "
+        f"completed_date={context.get('completed_date')}"
     )
 
 
@@ -4634,6 +4664,10 @@ def _build_symbol_context(
         ibkr_change_pct=ibkr_change_pct,
         persisted_pct_change=_safe_float(getattr(quote, "persisted_pct_change", None), None),
     )
+    saved_pct = _safe_float(getattr(quote, "persisted_pct_change", None), None)
+    if reference_snapshot.get("completed_date"):
+        saved_pct = reference_snapshot["completed_pct"]
+        persisted_rvol = reference_snapshot["completed_rvol"]
     prev_close = session_close if session_close is not None else reference_snapshot.get("prev_close")
     avg_volume_20d = avg_volume_20d if avg_volume_20d is not None else reference_snapshot.get("average_daily_volume_20d")
     avg_volume_window_days = avg_volume_window_days if avg_volume_window_days is not None else reference_snapshot.get("average_daily_volume_window_days")
@@ -4661,7 +4695,7 @@ def _build_symbol_context(
         rth_open_price=session_open,
         rth_close_price=session_close,
         ibkr_change_pct=ibkr_change_pct,
-        persisted_pct_change=_safe_float(getattr(quote, "persisted_pct_change", None), None),
+        persisted_pct_change=saved_pct,
         persisted_rvol=persisted_rvol,
         float_shares=_safe_float(float_shares, None),
         reference_source=str(reference_snapshot.get("reference_source") or "UNRESOLVED"),
@@ -4800,7 +4834,8 @@ def _build_symbol_context(
         "execution_ready": execution_ready,
         "prep_only": prep_only,
         "hod_pct": hod_pct,
-        "persisted_pct_change": _safe_float(getattr(quote, "persisted_pct_change", None), None),
+        "persisted_pct_change": saved_pct,
+        "completed_date": reference_snapshot.get("completed_date"),
         "persisted_rvol": persisted_rvol,
         "ibkr_change_pct": ibkr_change_pct,
         "volume": volume,
@@ -4865,6 +4900,32 @@ def _build_symbol_context(
         **_quote_market_data_provenance(quote),
         "universe_rank": universe_rank,
     }
+    # Keep daily RVOL separate from partial-session approximations. Only
+    # matched, independently calibrated receipts may populate the daily field.
+    context["opening_gap_pct"] = metrics_context.opening_gap_pct
+    context["after_hours_pct"] = metrics_context.after_hours_pct
+    context["rvol_20d"] = None
+    if normalize_session_label(session_label) in {"OVN", "WEEKEND", "HOLIDAY"}:
+        context["pct_change_execution_usable"] = False
+        context["pct_change_qualification_usable"] = False
+    elif volume_evidence is not None:
+        reason = native_stock_volume_rejection(
+            volume_evidence, con_id=context.get("con_id"), symbol=symbol,
+        ) or ross_selected_adv20_rejection(
+            volume_evidence, context["adv20_volume_basis"], average=avg_volume_20d,
+            window=avg_volume_window_days,
+        )
+        if reason is None and (type(con_id) is not int or con_id <= 0
+                or type(context.get("quote_request_id")) is not int
+                or volume_evidence.get("request_id") != context["quote_request_id"]):
+            reason = "VOLUME_REQUEST_MISMATCH"
+        if reason is None and avg_volume_window_days != 20:
+            reason = "INCOMPLETE_ADV20"
+        if reason is None and (volume is None or verified_volume_shares(volume_evidence) != volume):
+            reason = "UNVERIFIED_UNITS"
+        if reason is None:
+            context["rvol_20d"] = volume / avg_volume_20d
+        context["rvol_20d_reason"] = reason
     attach_session_contract(context, session_contract)
     # Provisional rows intentionally omit their pct-change projection.
     # Calculate eligibility once that projection has been populated.
@@ -5818,6 +5879,52 @@ def _select_ross_focus_contexts(watchlist_contexts, news_by_symbol, thresholds, 
     return focus_contexts
 
 
+def _trace_ross_watch(rows, watch, focus, news, *, run_mode, policy, strategy, mock,
+                      cycle, drop_ledger, provider, market_data_client, deadline_s,
+                      inputs, as_of, costs, priors):
+    """Observe rejected candidates only after official selection. Never delay a focused setup."""
+    if (run_mode != RunMode.READ_ONLY or mock or strategy != "ross_momentum"
+            or policy != "ROSS_MOMENTUM"):
+        return
+    from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
+
+    refine = None
+    if inputs is None and watch and not focus and market_data_client is not None:
+        # Freeze the decision minute before history acquisition. A long scan
+        # can span several minutes, so its start is not the decision clock.
+        as_of = _utc_now()
+        inputs = {}
+        try:
+            from src.scanner.ross_watch_history import acquire_watch_history, acquire_watch_ten_seconds
+            from src.strategies.ross_momentum.patterns.watch_chart import build_watch_chart
+
+            history, status = acquire_watch_history(
+                watch, focus, market_data_client=market_data_client, provider=provider,
+                run_mode=run_mode, deadline_s=deadline_s, as_of=as_of,
+            )
+            for row in watch:
+                symbol = row["symbol"]
+                if symbol in history:
+                    chart = build_watch_chart(row, history[symbol], as_of=as_of)
+                    if chart is not None:
+                        inputs[symbol] = chart
+                    else:
+                        status = "INVALID_OR_INCOMPLETE_BARS"
+            print(f"[ROSS][WATCH_HISTORY] cycle={cycle} status={status} charts={len(inputs)}")
+
+            def refine(row):
+                return acquire_watch_ten_seconds(
+                    row, focus=focus, market_data_client=market_data_client, provider=provider,
+                    run_mode=run_mode, deadline_s=deadline_s, as_of=as_of,
+                )
+        except Exception as exc:
+            # AcquisitionCancelled inherits BaseException and still propagates.
+            print(f"[ROSS][WATCH_HISTORY] cycle={cycle} status=ERROR type={type(exc).__name__}")
+    emit_snapshot(rows, watch, focus, news, mode=run_mode.value, policy=policy,
+                  cycle=cycle, drop_ledger=drop_ledger, inputs_by_symbol=inputs,
+                  as_of=as_of, costs=costs, priors=priors, strategy=strategy, mock=mock, refine=refine)
+
+
 @acquisition_cycle
 def run_scanner_cycle(
     mode: str = "integrated",
@@ -5832,6 +5939,9 @@ def run_scanner_cycle(
     runtime_deadline_s: float | None = None,
     runtime_news_reserve_s: float | None = None,
     news_maintenance=None,
+    ross_replay_inputs=None,
+    ross_replay_costs=None,
+    ross_replay_priors=None,
 ) -> Dict[str, Any]:
     global _SCAN_CYCLE_COUNT, _WATCHLIST_HASH, _LAST_SESSION_LABEL, _LAST_PRINT_CYCLE, _PERSISTENT_PROVIDER, _PERSISTENT_PROVIDER_SOURCE, _LAST_BROKER_SCAN_TS, _LAST_SCANNER_PAYLOAD
     _SCAN_CYCLE_COUNT += 1
@@ -7265,11 +7375,15 @@ def run_scanner_cycle(
         )
         if (run_mode == RunMode.READ_ONLY and resolved_policy.policy_name == "ROSS_MOMENTUM"
                 and resolved_policy.ranking_intent == request.ranking_intent == "ROSS_MOMENTUM_STOCK_SELECTION"):
-            from src.strategies.ross_momentum.policy.contextual_selection import emit_snapshot
-            emit_snapshot(evaluated_contexts, watchlist_contexts, focus_contexts, news_by_symbol,
-                          mode=run_mode.value, policy=request.policy_name, cycle=_SCAN_CYCLE_COUNT,
-                          drop_ledger=drop_ledger,
-                          strategy=str(request.strategy_name).strip().lower(), mock=explicit_mock)
+            _trace_ross_watch(
+                evaluated_contexts, watchlist_contexts, focus_contexts, news_by_symbol,
+                run_mode=run_mode, policy=request.policy_name,
+                strategy=str(request.strategy_name).strip().lower(), mock=explicit_mock,
+                cycle=_SCAN_CYCLE_COUNT, drop_ledger=drop_ledger, provider=provider,
+                market_data_client=market_data_client, deadline_s=runtime_deadline_value,
+                inputs=ross_replay_inputs, as_of=utc_now, costs=ross_replay_costs,
+                priors=ross_replay_priors,
+            )
         focus_summary = _focus_summary_counts(watchlist_contexts, focus_contexts)
         print(
             "[ROSS][FOCUS][SUMMARY] "

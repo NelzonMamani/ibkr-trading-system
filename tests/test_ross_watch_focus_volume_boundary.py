@@ -32,9 +32,29 @@ _INVALID_RAW_VALUES = {
 
 
 class _DiagnosticVolumeProvider(_ControlledProvider):
+    def get_intraday_stats(self, symbol):
+        stats = super().get_intraday_stats(symbol)
+        scope = self._rows[symbol].get("scope")
+        if not scope:
+            return stats
+        return replace(stats, historical_end_received=True, adv20_volume_basis=dict(
+            scope, request_id=scope["con_id"] + 100, basis="IBKR_RTH_TRADES_DAILY",
+            end_received=True, average=100000, sample_count=20))
+
     def get_quote(self, symbol: str):
         quote = super().get_quote(symbol)
         row = self._rows[symbol.upper()]
+        if "scope" in row:
+            from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
+            scope = row["scope"]
+            tick = dict(scope, symbol=symbol, sdk_distribution=OFFICIAL_SDK_VERSION,
+                        source="IBKR_NATIVE_TICK_SIZE", session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
+                        security_type="STK", currency="USD", primary_exchange="NASDAQ", tick_type=8,
+                        market_data_status="LIVE", raw_value=row["raw_value"], shares=row["raw_value"],
+                        unit_source="TWS_WATCHLIST_SHARE_COMPARISON", scanner_session="RTH_OPEN",
+                        market_timestamp_utc=quote.timestamp_utc, received_at_utc=quote.timestamp_utc,
+                        request_id=scope["con_id"])
+            return replace(quote, request_id=tick["request_id"], volume_evidence=tick)
         return replace(
             quote,
             volume_evidence=row.get("volume_evidence", {
@@ -163,7 +183,8 @@ def test_valid_readonly_raw_volume_remains_diagnostic_and_execution_ineligible()
     assert context["execution_eligible"] is False
 
 
-def test_invalid_volume_leaders_cannot_displace_valid_watch15_or_focus5(monkeypatch) -> None:
+@pytest.mark.parametrize("verified", [False, True])
+def test_invalid_volume_leaders_cannot_displace_valid_watch15_or_focus5(monkeypatch, verified) -> None:
     set_config_overrides({
         "RUN_MODE": "READ_ONLY",
         "NEWS_ENABLED": False,
@@ -179,6 +200,13 @@ def test_invalid_volume_leaders_cannot_displace_valid_watch15_or_focus5(monkeypa
     ]
     rows = invalid_rows + valid_rows
     provider = _DiagnosticVolumeProvider(rows)
+    if verified:
+        provider.last_scan_details = {}
+        for cid, row in enumerate(valid_rows, 1):
+            provider.last_scan_details[row["symbol"]] = {"conId": cid}
+            row["volume"] = row["raw_value"]
+            row["scope"] = dict(con_id=cid, client_id=71, connection_epoch=1, server_version=226,
+                                unit="SHARES", calibration_id=str(cid))
     seeded_float_cache = {
         row["symbol"]: {
             "float_value": row["float_shares"],
@@ -204,7 +232,7 @@ def test_invalid_volume_leaders_cannot_displace_valid_watch15_or_focus5(monkeypa
     )
 
     assert payload["watchlist_k_symbols"] == _VALID_SYMBOLS
-    assert payload["focus_m_symbols"] == _VALID_SYMBOLS[:5]
+    assert payload["focus_m_symbols"] == (_VALID_SYMBOLS[:5] if verified else [])
     assert set(payload["focus_m_symbols"]).issubset(payload["watchlist_k_symbols"])
     assert payload["diagnostics"]["scanner_contract"]["contract_valid"] is True
 
@@ -215,6 +243,9 @@ def test_invalid_volume_leaders_cannot_displace_valid_watch15_or_focus5(monkeypa
     metrics = {row.symbol: row for row in payload["candidate_metrics"]}
     for symbol in _VALID_SYMBOLS:
         metric = metrics[symbol]
+        if verified:
+            assert scanner_runner.READ_ONLY_VOLUME_DIAGNOSTIC not in metric.data_quality_flags
+            continue
         assert scanner_runner.READ_ONLY_VOLUME_DIAGNOSTIC in metric.data_quality_flags
         assert metric.execution_eligible is False
 

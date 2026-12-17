@@ -39,6 +39,19 @@ def test_bad_close_does_not_create_performance(bad):
     assert tracker.snapshot() == []
 
 
+@pytest.mark.parametrize("gross_key", ["gross_realised_pnl", "realised_pnl", "pnl"])
+@pytest.mark.parametrize("fee", [.006, .014])
+def test_gross_only_close_matches_factory_net_at_subcent_fees(gross_key, fee):
+    execution = SimpleNamespace(symbol="TEST", direction="LONG", quantity=1, entry_price=10.,
+                                exit_price=10.01, commission=fee)
+    outcome = TradeOutcomeFactory.from_execution_result(execution, "ross_momentum", "MOMENTUM")
+    tracker = StrategyPerformanceTracker()
+    tracker.record_trade_close({"strategy_name": "ross_momentum", gross_key: .01, "commission": fee})
+    row, = tracker.snapshot()
+    assert row.net_pnl == outcome.net_realised_pnl == 0.
+    assert row.total_commissions == fee
+    assert (row.wins, row.losses, row.flats) == (0, 0, 1)
+
 def test_consistent_explicit_close_remains_shared_across_strategies():
     tracker = StrategyPerformanceTracker()
     tracker.record_trade_close({

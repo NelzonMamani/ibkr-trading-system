@@ -54,6 +54,7 @@ from src.ibkr.quote_diagnostics import QuoteDiagnostics
 from src.ibkr.position_snapshot import BrokerPositionResult
 from src.domain.market_snapshot import MarketSnapshot
 from src.ibkr.market_data_client import (
+    ADV20_LOOKBACK_DAYS,
     MarketDataSnapshot,
     HistoricalDataResult,
     _clean,
@@ -3554,6 +3555,7 @@ class IbkrClient(EWrapper, EClient):
             callback_start=state.get("callback_start"), callback_end=state.get("callback_end"),
             raw_bar_timestamps=tuple(getattr(bar, "date", None) for bar in state["bars"]),
             source_bar_count=len(state["bars"]), raw_source_bars=historical_bar_facts(state["bars"]),
+            raw_source_waps=tuple(state.get("source_waps", ())) if state["end_received"] else None,
             volume_basis=volume_basis)
 
     def _retire_historical_request(self, req_id, state):
@@ -4171,7 +4173,7 @@ class IbkrClient(EWrapper, EClient):
         spec, identity = state.get("request_spec"), state.get("contract_identity")
         if (state["status"] != "COMPLETE_BARS" or not state["end_received"] or spec is None
                 or spec.what_to_show != "TRADES" or spec.bar_size_setting != "1 day"
-                or spec.duration_str != "20 D" or spec.end_date_time != "" or spec.format_date != 1
+                or spec.duration_str not in ("20 D", f"{ADV20_LOOKBACK_DAYS} D") or spec.end_date_time != "" or spec.format_date != 1
                 or spec.use_rth != 1 or spec.keep_up_to_date or not spec.chart_options_empty
                 or identity is None or identity.con_id is None):
             return None
@@ -4651,6 +4653,7 @@ class IbkrClient(EWrapper, EClient):
             if time.monotonic() >= state["deadline"]:
                 return
             state["bars"].append(bar)
+            state.setdefault("source_waps", []).append(getattr(bar, "wap", None))
 
     def historicalDataEnd(self, reqId: int, start: str, end: str):  # type: ignore[override]
         with self._lock:

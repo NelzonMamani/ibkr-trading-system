@@ -7,7 +7,7 @@ from src.strategies.ross_momentum.policy.contextual_selection import assess
 
 
 @pytest.mark.parametrize("average, days, reason", [
-    (400000, 20, "PASS"),
+    (400000, 20, "FAIL"),
     (4000, 20, "ROSS_RVOL_ADV20_VALUE_MISMATCH"),
     (400000, 10, "ROSS_RVOL_ADV20_WINDOW_MISMATCH"),
     (400000, True, "ROSS_RVOL_ADV20_WINDOW_MISMATCH"),
@@ -32,7 +32,15 @@ def test_shadow_rvol_uses_selected_daily_receipt(average, days, reason):
                expected_phase_volume=phase.expected_phase_volume, scanner_rvol=phase.rvol_phase)
     pillar = assess(row, {})["rvol"]
     assert pillar["reason"] == reason
-    assert pillar["status"] == ("PASS" if reason == "PASS" else "INVALID")
+    assert pillar["status"] == ("FAIL" if reason == "FAIL" else "INVALID")
+    if reason == "FAIL":
+        assert pillar["value"] == 3.75  # phase ratio 10.71 must not qualify
+        assert phase.rvol_phase > 5
+        row.update(volume=2000000, scanner_rvol=14.29)
+        tick.update(raw_value=2000000, shares=2000000)
+        assert assess(row, {})["rvol"]["status"] == "PASS"
+        row["rvol_20d"] = 99
+        assert assess(row, {})["rvol"]["reason"] == "DAILY_RVOL_MISMATCH"
 
 
 @pytest.mark.parametrize("volume,average,expected,ratio", [
@@ -53,7 +61,6 @@ def test_late_phase_tiny_baseline_remains_visible_under_unit_failure(volume, ave
     assert pillar["reason"] == "UNVERIFIED_UNITS"
     assert pillar["baseline_review"] is True
     assert assess(dict(row, data_quality_flags=[]), {})["rvol"]["reason"] == "BASELINE_REVIEW"
-
 
 
 def test_tiny_baseline_preserves_contract_specific_volume_diagnostic():
@@ -80,3 +87,16 @@ def test_tiny_baseline_preserves_contract_specific_volume_diagnostic():
     assert stale["reason"] == "MD_STALE"
     assert stale["volume_issue"] == "UNVERIFIED_UNITS"
     assert stale["unit_unverified_reason"] == reason
+
+
+@pytest.mark.parametrize("volume,average,days", [(6715741, 47, 19), (78688, 306, 20)])
+def test_december_16_unverified_native_values_never_pass(volume, average, days):
+    phase = compute_phase_aware_rvol(session_label="RTH_LATE", session_volume=volume,
+                                     avg_volume_20d=average)
+    row = dict(session="RTH_LATE", volume=volume, avg_volume_20d=average,
+               expected_phase_volume=phase.expected_phase_volume,
+               average_daily_volume_window_days=days, scanner_rvol=phase.rvol_phase,
+               data_quality_flags=["VOLUME_UNIT_UNVERIFIED"])
+    result = assess(row, {})["rvol"]
+    assert result["reason"] == "UNVERIFIED_UNITS" and result["baseline_review"]
+    assert assess(dict(row, data_quality_flags=[]), {})["rvol"]["reason"] == "BASELINE_REVIEW"

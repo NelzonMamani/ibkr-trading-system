@@ -104,3 +104,51 @@ def test_ross_pipeline_read_only_is_explicitly_blocked() -> None:
 
     finally:
         set_config_overrides(None)
+
+
+def test_selected_pre_breakout_emits_symbol_bound_intent_in_sim():
+    """Exercise the actual gates and strategy together with synthetic market inputs."""
+    from dataclasses import replace
+    from test_ross_pr3_watchlist_focus_proof import _focus_context, _thresholds_for
+    from src.scanner.scanner_runner import _candidate_from_context, _evaluate_gates, _evaluate_focus_gates
+    from src.strategies.ross_momentum.strategy_policy import select_watchlist
+
+    try:
+        thresholds = _thresholds_for("PRE", mode="SIM")
+        set_config_overrides({"RUN_MODE": "SIM", "EXECUTION_ENABLED": False, "ACTIVE_SESSIONS": ["PRE", "RTH"]})
+        row = _focus_context(
+            session="PRE", symbol="BRKX", last_price=11.28, bid=11.27, ask=11.29,
+            pct_change=15.1, prev_close=9.8, dollar_volume=11280000,
+            float_shares=10000000, catalyst_status="CONFIRMED",
+        )
+        news = dict(news_present=True, catalyst_type="CONTRACT", news_count=1, ross_catalyst_valid=True)
+        assert _evaluate_gates(row, thresholds) is None
+        candidate = _candidate_from_context(
+            row, news, thresholds, drop_reason=None, timestamp_utc="2026-06-12T12:45:00+00:00",
+        )
+        selected, = select_watchlist([candidate])
+        assert _evaluate_focus_gates(row, thresholds) is None
+        base = _ross_inputs(selected.symbol)
+        pattern, = base.pattern_inputs
+        liquidity = replace(pattern.liquidity_context, rvol=selected.rvol)
+        inputs = replace(
+            base, pattern_inputs=[replace(pattern, liquidity_context=liquidity)],
+            market_context=replace(base.market_context, price=selected.last_price,
+                                   volume=selected.volume, rvol=selected.rvol),
+            news_context={**news, "gap_pct": selected.pct_change, "session_phase": "PREMARKET"},
+        )
+        strategy = RossMomentumStrategy()
+        decision = strategy.evaluate(selected.symbol, inputs)
+        assert decision.decision_type == DecisionType.EMIT_INTENT
+        intent, = decision.intents
+        assert intent.symbol == row["symbol"]
+        assert "trigger_name=HOD_BREAK_FAST" in intent.rationale_text
+        assert intent.invalidations
+        risk = RiskEngine(stop_controller=StopController()).evaluate_strategy_payload(
+            strategy.to_risk_payload(decision)
+        )
+        assert risk.symbol == selected.symbol
+        assert not risk.allowed
+        assert "EXECUTION_DISABLED" in risk.risk_reasons
+    finally:
+        set_config_overrides(None)

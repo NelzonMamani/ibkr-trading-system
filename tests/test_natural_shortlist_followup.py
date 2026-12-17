@@ -277,15 +277,13 @@ def test_refresh_binds_selected_adv_after_ignored_old_sentinel(monkeypatch):
     from src.market_data.session_pct_change import compute_phase_aware_rvol
     from src.strategies.ross_momentum.policy.contextual_selection import assess
 
-    bars = [
-        NS(date="20261213", volume=2**127 - 1),
-        NS(date="20261214", volume=400000),
-        NS(date="20261215", volume=400000),
-    ]
+    dates = "1116 1117 1118 1119 1120 1123 1124 1125 1127 1130 1201 1202 1203 1204 1207 1208 1209 1210 1211 1214 1215".split()
+    bars = [NS(date="2026" + day, volume=400000) for day in dates]
+    bars[0].volume = 2**127 - 1
     before_bars = [(bar.date, bar.volume) for bar in bars]
     average, days = average_daily_bar_volume(
-        bars, 2, now=datetime(2026, 12, 16, 15, tzinfo=timezone.utc))
-    assert (average, days) == (400000, 2)
+        bars, 20, now=datetime(2026, 12, 16, 15, tzinfo=timezone.utc))
+    assert (average, days) == (400000, 20)
     assert [(bar.date, bar.volume) for bar in bars] == before_bars
 
     stamp = datetime.now(timezone.utc).isoformat()
@@ -297,15 +295,15 @@ def test_refresh_binds_selected_adv_after_ignored_old_sentinel(monkeypatch):
                 sdk_distribution=OFFICIAL_SDK_VERSION,
                 session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
                 security_type="STK", currency="USD", primary_exchange="NASDAQ",
-                tick_type=8, market_data_status="LIVE", raw_value=1500000,
-                shares=1500000, unit_source="TWS_WATCHLIST_SHARE_COMPARISON",
+                tick_type=8, market_data_status="LIVE", raw_value=2000000,
+                shares=2000000, unit_source="TWS_WATCHLIST_SHARE_COMPARISON",
                 scanner_session="RTH_MID", market_timestamp_utc=stamp,
                 received_at_utc=stamp)
     phase = compute_phase_aware_rvol(
-        session_label="RTH_MID", session_volume=1500000, avg_volume_20d=average)
+        session_label="RTH_MID", session_volume=2000000, avg_volume_20d=average)
     refreshed = dict(
         context(age=0), quote_request_id=102, quote_received_at_utc=stamp,
-        session="RTH_MID", volume=1500000, avg_volume_20d=average,
+        session="RTH_MID", volume=2000000, avg_volume_20d=average,
         average_daily_volume_window_days=days, volume_evidence=tick,
         adv20_volume_basis=history,
         expected_phase_volume=phase.expected_phase_volume,

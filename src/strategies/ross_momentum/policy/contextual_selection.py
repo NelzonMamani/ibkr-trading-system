@@ -31,6 +31,15 @@ def number(value):
         return None
 
 
+def _timestamp(value):
+    from datetime import datetime
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+    except (ValueError, OverflowError):
+        return None
+    return stamp if isinstance(stamp, datetime) and stamp.tzinfo is not None else None
+
+
 def assess(row, news):
     """Evaluate every pillar independently, retaining the observed value on a quality veto."""
     from datetime import datetime, timedelta
@@ -38,14 +47,7 @@ def assess(row, news):
         native_stock_volume_rejection, ross_selected_adv20_rejection, verified_volume_shares,
     )
 
-    def timestamp(value):
-        try:
-            stamp = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
-        except (ValueError, OverflowError):
-            return None
-        return stamp if isinstance(stamp, datetime) and stamp.tzinfo is not None else None
-
-    received = timestamp(row.get("quote_received_at_utc"))
+    received = _timestamp(row.get("quote_received_at_utc"))
     pillars = {}
     flags = set(row.get("data_quality_flags") or ())
 
@@ -116,7 +118,15 @@ def assess(row, news):
             elif (number(row.get("scanner_rvol")) != phase.rvol_phase or
                   ("rvol_phase" in row and number(row["rvol_phase"]) != phase.rvol_phase)):
                 issue = "PHASE_RVOL_MISMATCH"
-    record("rvol", row.get("scanner_rvol"), lambda v: v >= STRICT_RVOL, issue, 0)
+    selected = row.get("scanner_rvol")
+    if "volume_evidence" in row and issue is None:
+        if row.get("average_daily_volume_window_days") != 20:
+            issue = "INCOMPLETE_ADV20"
+        else:
+            selected = number(row["volume"]) / number(row["avg_volume_20d"])
+            if "rvol_20d" in row and selected != number(row["rvol_20d"]):
+                issue = "DAILY_RVOL_MISMATCH"
+    record("rvol", selected, lambda v: v >= STRICT_RVOL, issue, 0)
     evidence = row.get("volume_evidence")
     diagnostic = evidence.get("unit_unverified_reason") if isinstance(evidence, dict) else None
     if (issue == "UNVERIFIED_UNITS"
@@ -153,7 +163,7 @@ def assess(row, news):
 
     if shares is not None and ("float_source" in row or "float_asof" in row):
         source = row.get("float_source")
-        asof = timestamp(row.get("float_asof"))
+        asof = _timestamp(row.get("float_asof"))
         if not isinstance(source, str) or source.strip().upper() in ("", "UNKNOWN", "NONE", "N/A"):
             pillars["float"].update(status="UNKNOWN", reason="FLOAT_SOURCE_MISSING")
         elif not asof or not received:
@@ -289,12 +299,39 @@ def event_reasons(news):
     return sorted(reasons)
 
 
-def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cycle=None, drop_ledger=None):
+def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cycle=None, drop_ledger=None,
+                  inputs_by_symbol=None, as_of=None, costs=None, priors=None, refine=None):
     if mode != "READ_ONLY" or policy != "ROSS_MOMENTUM" or strategy != "ross_momentum" or mock:
         return
     try:
         watched = {r["symbol"]: r for r in watch}
         focused = {r["symbol"] for r in focus}
+        reviews = {item["symbol"]: item for item in replay_watchlist(
+            watch, focus, news, inputs_by_symbol if inputs_by_symbol is not None else {},
+            as_of=as_of, costs=costs, priors=priors, cycle=cycle,
+        )}
+        if refine is not None and not focused:
+            from dataclasses import replace
+            for symbol, review in reviews.items():
+                if not review.get("pattern_review", {}).get("trigger_candidates"):
+                    continue
+                try:
+                    row = watched[symbol]
+                    bars, status = refine(row)
+                    review["refinement_status"] = status
+                    if status == "COMPLETE_BARS" and bars:
+                        chart = inputs_by_symbol[symbol]
+                        refined = replace(chart, execution_refinement_timeframe="10s",
+                            timeframe_candles={**chart.timeframe_candles, "10s": bars},
+                            timeframe_provenance={**chart.timeframe_provenance, "10s": "READ_ONLY_WATCH_COMPLETED"})
+                        updated = _watch_result(row, news, {symbol: refined}, as_of, costs, priors, cycle)
+                        if updated.get("pattern_review", {}).get("status") == "EVALUATED":
+                            review["pattern_review"] = updated["pattern_review"]
+                        else:
+                            review["refinement_status"] = "REASSESSMENT_UNAVAILABLE"
+                except Exception as exc:
+                    review["refinement_status"] = "ERROR_" + type(exc).__name__
+                break  # Only the single owner of this cycle's one-minute request can refine.
         for original in rows:
             try:
                 symbol = original.get("symbol")
@@ -306,7 +343,12 @@ def emit_snapshot(rows, watch, focus, news, *, mode, policy, strategy, mock, cyc
                 # after an earlier rejection, so its current Focus result takes priority.
                 if symbol not in watched and drop_ledger and drop_ledger.get(symbol):
                     row = dict(row, drop_reason=drop_ledger[symbol])
-                result = compare(row, news.get(symbol, {}))
+                result = reviews.get(symbol)
+                if result is None or result.get("replay_status") == "ERROR":
+                    error = result is not None
+                    result = compare(row, news.get(symbol, {}))
+                    if error:
+                        result["replay_status"] = "ERROR"
                 result.update(cycle=cycle, watched=symbol in watched, focused=symbol in focused,
                               event_reasons=event_reasons(news.get(symbol, {})))
                 print("[ROSS][SHADOW_V1] " + json.dumps(result, separators=(",", ":"), allow_nan=False))
@@ -345,9 +387,25 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
             or not isinstance(inputs, PatternInputs) or inputs.symbol != symbol
             or news.get("symbol", symbol) != symbol or utc(inputs.observed_at_utc) != as_of
             or utc(row.get("observed_at_utc", as_of)) != as_of
-            or inputs.data_quality_flags or not isinstance(inputs.timeframe_candles, Mapping)
+            or not isinstance(inputs.timeframe_candles, Mapping)
             or not isinstance(inputs.indicators, IndicatorSet) or not isinstance(inputs.levels, LevelSet)):
         return compare(row, news)
+    # A chart can still be measured when its corresponding scanner pillar
+    # is unresolved. Both records must agree and the veto must survive assess().
+    if inputs.data_quality_flags:
+        from src.domain.volume_evidence import READ_ONLY_VOLUME_DIAGNOSTIC
+        allowed = {"NEWS_DELAYED": "catalyst", "VOLUME_UNIT_UNVERIFIED": "rvol",
+                   READ_ONLY_VOLUME_DIAGNOSTIC: "rvol", "RVOL_UNKNOWN": "rvol",
+                   "FLOAT_UNKNOWN": "float"}
+        flags = row.get("data_quality_flags") or ()
+        missing = compare(row, news)["missing"]
+        if any(not isinstance(flag, str) or flag not in flags or allowed.get(flag) not in missing
+               for flag in inputs.data_quality_flags):
+            return compare(row, news)
+        if ("NEWS_DELAYED" in inputs.data_quality_flags and
+                row.get("catalyst_status") not in (None, "UNKNOWN", "DATA_UNAVAILABLE", "UNAVAILABLE")):
+            return compare(row, news)
+
     def completed(frame, minutes):
         bars = inputs.timeframe_candles.get(frame)
         if not isinstance(bars, (list, tuple)) or len(bars) < 3:
@@ -427,12 +485,32 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
     risk = price - b.low
     room = bool(resistance and cost is not None and cost >= 0 and risk > 0
                 and resistance - price - cost >= 2 * (risk + cost))
+    # Use completed session evidence only inside this diagnostic. Never write
+    # a derived value back to the scanner's authoritative quote or watchlist.
+    vwap_source = "QUOTE" if (number(row.get("vwap")) or 0) > 0 else "MISSING"
+    if inputs.timeframe_provenance.get("1m") == "READ_ONLY_WATCH_COMPLETED":
+        from src.scanner.ross_watch_history import WatchMinute, session_window
+        session, elapsed = session_window(as_of.replace(second=0, microsecond=0))
+        source = inputs.indicator_provenance.get("vwap")
+        if (elapsed and source == f"IBKR_TRADES_1M_WAP_{session}"
+                and type(row.get("con_id")) is int and row["con_id"] > 0
+                and finite(indicators.vwap) and indicators.vwap > 0
+                and all(type(bar) is WatchMinute and bar.symbol == symbol
+                        and bar.con_id == row["con_id"]
+                        for bar in inputs.timeframe_candles["1m"][-elapsed:])):
+            row = dict(row, vwap=indicators.vwap)
+            vwap_source = source
+    quote_time = utc(_timestamp(row.get("quote_received_at_utc")))
     result = compare(row, news, dict(
+        vwap=number(row.get("vwap")), vwap_source=vwap_source,
         prior_event=event, continuation=continuation, higher_lows=a.low < b.low < last.low,
         breakout=last.close > max(a.high, b.high),
         volume_expansion=last.volume > max(a.volume, b.volume) and last.close > last.open,
         trend=bool(fast and slow and price > fast > slow > 0 and trend_5m != "DOWN"),
         trend_5m=trend_5m, support=support, room_after_costs=room,
+        costs_available=cost is not None and cost >= 0, observed_at_utc=as_of.isoformat(),
+        round_trip_cost=cost, ask=number(row.get("ask")),
+        quote_received_at_utc=quote_time.isoformat() if quote_time else None,
         resistance=resistance, ema9=fast, ema20=slow, ema50=number(indicators.ema50),
         ema200=number(indicators.ema200), macd_histogram=number(indicators.macd_histogram)))
 
@@ -452,3 +530,182 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
         ))
     )
     return result
+
+
+def _watch_result(row, news, inputs_by_symbol, as_of, costs, priors, cycle):
+    symbol = row["symbol"]
+    evidence = news.get(symbol, {})
+    inputs = inputs_by_symbol.get(symbol)
+    result = replay(row, evidence, inputs, as_of=as_of, prior=(priors or {}).get(symbol),
+                    round_trip_cost=(costs or {}).get(symbol))
+    status = "MISSING_INPUTS" if inputs is None else "INVALID_INPUTS"
+    if result["chart"] is not None:
+        status = "EVALUATED"
+    if type(row.get("con_id")) is int and row["con_id"] > 0:
+        result["con_id"] = row["con_id"]
+    result.update(replay_status=status, watched=True, focused=False, cycle=cycle,
+                  event_reasons=event_reasons(evidence))
+    if status == "EVALUATED" and inputs.timeframe_provenance.get("1m") == "READ_ONLY_WATCH_COMPLETED":
+        try:
+            _review_measured_watch(result, row, evidence, inputs, as_of, costs, priors)
+        except Exception as exc:
+            # Optional measurement must not remove the original selection evidence.
+            result["pattern_review"] = dict(status="ERROR", error=type(exc).__name__,
+                                            execution_allowed=False)
+    return result
+
+
+def _review_measured_watch(result, row, evidence, inputs, as_of, costs, priors):
+    from src.execution.commission_model import one_share_cost_scenarios
+    from src.strategies.ross_momentum.patterns.watch_patterns import review_watch_patterns
+
+    symbol = result["symbol"]
+    selection = result
+    basis = "SUPPLIED"
+    if costs is None:
+        scenarios = one_share_cost_scenarios(bid=row.get("bid"), ask=row.get("ask"))
+        result["cost_scenarios"] = scenarios
+        basis = "NO_COST_EVIDENCE"
+        if set(scenarios) == {"FIXED", "TIERED_FIRST"}:
+            # Room after costs decreases monotonically. Require the higher
+            # modeled cost to pass and retain the original unpriced verdict.
+            worst = max(v["round_trip_cost"] for v in scenarios.values())
+            measured = replay(row, evidence, inputs, as_of=as_of, prior=(priors or {}).get(symbol),
+                              round_trip_cost=worst)
+            selection = dict(result, **measured)
+            basis = "OFFLINE_MODEL"
+            result["modeled_review"] = dict(
+                round_trip_cost=worst, room_after_costs=measured["chart"]["room_after_costs"],
+                technical_review=measured["technical_review"], shadow_focus=measured["shadow_focus"])
+    elif not result["chart"]["costs_available"]:
+        basis = "NO_COST_EVIDENCE"
+    report = review_watch_patterns(selection, inputs)
+    result["pattern_review"] = dict(report, cost_basis=basis)
+
+
+def replay_watchlist(watch, focus, news, inputs_by_symbol, *, as_of, costs=None, priors=None, cycle=None):
+    """Compare unfocused watch rows from one scan using already available chart inputs.
+
+    Supply the scan's decision clock, never a later chart retrieval time.
+    Costs, prior-session records, news and PatternInputs are keyed by symbol.
+    No requests, order intents, promotion or changes to scanner rows.
+    """
+    focused = {row["symbol"] for row in focus}
+    results = []
+    for row in watch:
+        symbol = row["symbol"]
+        if symbol in focused:
+            continue
+        try:
+            results.append(_watch_result(row, news, inputs_by_symbol, as_of, costs, priors, cycle))
+        except (ValueError, TypeError, AttributeError, OverflowError, KeyError) as exc:
+            results.append(dict(symbol=symbol, cycle=cycle, watched=True, focused=False,
+                                replay_status="ERROR", error=type(exc).__name__,
+                                shadow_focus=False, technical_review=False, chart=None))
+    return results
+
+
+def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), prior_dates=()):
+    """Freeze a one-miss chart observation before reading any forward marks.
+
+    Cost is per share, excluding the spread already represented by ask and bid.
+    This is a screening experiment only. Never promotes Focus or emits intents.
+    """
+    from src.market_data.market_metrics_context import matched_clock_rvol
+    from src.market_data.session_pct_change import resolve_market_session_label
+
+    result = replay(row, news, inputs, as_of=as_of, round_trip_cost=round_trip_cost)
+    chart = result["chart"]
+    tick = row.get("volume_evidence")
+    received = _timestamp(row.get("quote_received_at_utc"))
+    trade = _timestamp(row.get("quote_timestamp_utc"))
+    now = _timestamp(as_of)
+    cost = number(round_trip_cost)
+    market_time = _timestamp(tick.get("market_timestamp_utc")) if isinstance(tick, dict) else None
+    if (not chart or not now or not received or not trade or not trade <= received <= now
+            or resolve_market_session_label(now) != row.get("session")
+            or market_time != trade or row.get("snapshot_timeout") or row.get("price_status") == "STALE"
+            or any(flag != "NEWS_DELAYED" or not result["technical_review"]
+                   for flag in (row.get("data_quality_flags") or ()))
+            or (now - trade).total_seconds() > 2 or cost is None or cost < 0
+            or not isinstance(tick, dict) or tick.get("scanner_session") != row.get("session")
+            or row.get("session") not in ("PRE", "RTH_OPEN", "RTH_MID", "RTH_LATE")
+            or not row.get("float_source") or not row.get("float_asof")
+            or not (result["leader"] and result["tight_spread"] and result["above_vwap"])
+            or not all(chart[key] is True for key in (
+                "trend", "higher_lows", "breakout", "volume_expansion", "room_after_costs"))
+            or result["decision"] == "BLOCKED"):
+        return None
+    ask, last = number(row.get("ask")), number(row.get("last_price"))
+    support = inputs.timeframe_candles["1m"][-2].low
+    if (not ask or not number(row.get("bid")) <= last <= ask or ask <= support
+            or chart["resistance"] - ask - cost < 2 * (ask - support + cost)):
+        return None
+    if result["technical_review"]:
+        group = "UNKNOWN_CATALYST"
+    elif result["decision"] == "STRICT_WATCH" and result["shadow_focus"]:
+        group = "STRICT"
+    elif result["shadow_focus"] and result["failed"] == ["rvol"]:
+        ratio = matched_clock_rvol(tick, history, prior_dates=prior_dates)
+        if ratio is None or ratio < STRICT_RVOL or result["volume"] / ratio < MIN_EXPECTED:
+            return None
+        group = "MATCHED_CLOCK"
+    elif result["shadow_focus"] and result["failed"] == ["float"]:
+        if result["volume"] < result["pillars"]["float"]["value"]:
+            return None
+        group = "FLOAT_TURNOVER"
+    else:
+        return None
+    return dict(group=group, session=row["session"], symbol=row["symbol"], con_id=row["con_id"], at=now,
+                ask=ask, cost=cost, execution_allowed=False)
+
+
+def five_minute_mark(observation, quote):
+    """Net per-share screen return in dollars. Missing marks are never zero P&L."""
+    from datetime import timedelta
+    stamp = _timestamp(quote.get("quote_timestamp_utc"))
+    bid, ask = number(quote.get("bid")), number(quote.get("ask"))
+    if (not observation or not stamp or stamp != observation["at"] + timedelta(minutes=5)
+            or type(quote.get("con_id")) is not int or quote["con_id"] != observation["con_id"]
+            or quote.get("symbol") != observation["symbol"] or quote.get("data_quality_flags")
+            or quote.get("market_data_status") != "LIVE" or quote.get("halted") is not False
+            or not bid or not ask or not 0 < bid <= ask):
+        return None
+    from decimal import Decimal
+    return float(Decimal(str(bid)) - Decimal(str(observation["ask"])) - Decimal(str(observation["cost"])))
+
+
+def summarize_research_marks(pairs):
+    """First qualifying screen per NY date, phase and contract, before outcomes."""
+    from math import fsum
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    first = {}
+    for observation, quote in pairs:
+        if observation is None:
+            continue
+        at = observation["at"]
+        key = (at.astimezone(ny).date(), observation["session"], observation["con_id"])
+        previous = first.get(key)
+        if previous is None or at < previous[0]["at"]:
+            first[key] = (observation, quote, False)
+        elif at == previous[0]["at"] and (observation != previous[0] or quote != previous[1]):
+            first[key] = (previous[0], None, True)
+
+    groups = {}
+    conflicts = 0
+    for observation, quote, conflict in first.values():
+        if conflict:
+            conflicts += 1
+            continue
+        bucket = groups.setdefault(observation["session"], {}).setdefault(observation["group"], [])
+        bucket.append(five_minute_mark(observation, quote) if isinstance(quote, dict) else None)
+    for session in groups.values():
+        for name, values in session.items():
+            marks = [v for v in values if v is not None]
+            session[name] = dict(screens=len(values), measured=len(marks), missing=len(values)-len(marks),
+                                 positive=sum(v > 0 for v in marks), negative=sum(v < 0 for v in marks),
+                                 flat=sum(v == 0 for v in marks),
+                                 mean_net_usd_per_share=fsum(marks)/len(marks) if marks else None)
+    return dict(by_session=groups, conflicting_first_screens=conflicts, execution_allowed=False)

@@ -487,7 +487,7 @@ def test_ambiguous_legacy_binding_fails_closed_without_removing_registry_duplica
 
 
 @pytest.mark.parametrize("field", ["trigger_level", "stop_level", "invalidation_level"])
-@pytest.mark.parametrize("bad", [10**400, 0, -1, True])
+@pytest.mark.parametrize("bad", [10**400, 0, -1, True, float("nan"), float("inf"), -float("inf")])
 def test_invalid_explicit_price_preserves_ready_peer(monkeypatch, tmp_path, field, bad):
     damaged = replace(_detected_three(), confidence=.99, **{field: bad})
     valid = _viable_micro_contract()

@@ -215,9 +215,9 @@ class PreMarketPrepEngine:
             snapshot.levels_asof = _parse_datetime(entry.get("levels_asof")) or now
             snapshot.news_context = list(entry.get("news_context") or [])
             snapshot.news_asof = _parse_datetime(entry.get("news_asof")) or now
-            snapshot.persisted_pct_change = entry.get("persisted_pct_change") or entry.get("pct_change_context")
-            snapshot.persisted_rvol = entry.get("persisted_rvol") or entry.get("scanner_rvol")
-            snapshot.persisted_volume = entry.get("persisted_volume") or entry.get("volume")
+            snapshot.persisted_pct_change = entry["persisted_pct_change"] if entry.get("persisted_pct_change") is not None else entry.get("pct_change_context")
+            snapshot.persisted_rvol = entry["persisted_rvol"] if entry.get("persisted_rvol") is not None else entry.get("scanner_rvol")
+            snapshot.persisted_volume = entry["persisted_volume"] if entry.get("persisted_volume") is not None else entry.get("volume")
             snapshot.persisted_reference_label = entry.get("persisted_reference_label") or entry.get("reference_label")
             snapshot.persisted_session_label = entry.get("persisted_session_label") or entry.get("session_label")
             snapshot.persisted_asof = _parse_datetime(entry.get("persisted_asof")) or now
