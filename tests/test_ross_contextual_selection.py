@@ -1,9 +1,11 @@
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, date, timedelta, timezone
 import json
 
 import pytest
 
+from src.market_data.candidate_identity import CandidateIdentity
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.ross_momentum.patterns.pattern_inputs import IndicatorSet, LevelSet, LiquidityContext, PatternInputs
 from src.strategies.ross_momentum.policy.contextual_selection import compare, emit_snapshot, replay
@@ -238,3 +240,177 @@ def test_two_r_room_boundary_uses_completed_pullback_low_and_costs(resistance, e
     )
     assert result["chart"]["room_after_costs"] is expected
     assert result["technical_review"] is expected
+
+
+@pytest.mark.parametrize("holiday", [False, True])
+def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
+    from ross_rvol_test_support import strict_rvol_receipts
+    from src.market_data import session_pct_change
+    original = session_pct_change.get_config
+    holidays = {date(2026, 11, 26)}
+    if holiday:
+        holidays.add(date(2026, 12, 11))
+    monkeypatch.setattr(session_pct_change, "get_config",
+                        lambda key: holidays if key == "MARKET_HOLIDAYS" else original(key))
+    from src.ibkr.sdk_profile import OFFICIAL_SDK_VERSION
+    from src.market_data.session_pct_change import compute_phase_aware_rvol
+    from src.strategies.ross_momentum.policy.contextual_selection import research_cohort, five_minute_mark
+
+    dates = [(NOW - timedelta(days=i)).date() for i in range(1, 36)]
+    dates = [d for d in dates if d.weekday() < 5 and d not in holidays][:20]
+
+    def receipts(day, shares):
+        tick, basis = strict_rvol_receipts(
+            symbol="TEST", con_id=13, shares=shares, average=400000, request_id=5,
+            observed_at=datetime.combine(day, NOW.timetz()), sdk_distribution=OFFICIAL_SDK_VERSION)
+        tick["scanner_session"] = "PRE"
+        return tick, basis
+
+    def check(volume=2000000, baseline=360000, cost=.01, completed=NOW, receipt_dates=dates, news=NEWS, inputs=None, **changes):
+        phase = compute_phase_aware_rvol(session_label="PRE", session_volume=volume, avg_volume_20d=400000)
+        tick, basis = receipts(NOW.date(), volume)
+        basis["completed_at_utc"] = completed
+        basis["selected_dates"] = tuple(d.isoformat() for d in reversed(receipt_dates))
+        row = dict(ROW, evidence_class="SYNTHETIC", mode="SIM", reference_trading_date=dates[0].isoformat(), reference_is_previous_completed_session=True,
+                   pct_change=98.26, session="PRE", volume=volume, volume_evidence=tick,
+                   float_source="fixture", float_asof=NOW, con_id=13, quote_request_id=5,
+                   quote_timestamp_utc=NOW, quote_received_at_utc=NOW, avg_volume_20d=400000,
+                   average_daily_volume_window_days=20, scanner_rvol=phase.rvol_phase,
+                   expected_phase_volume=phase.expected_phase_volume,
+                   adv20_volume_basis=basis)
+        row.update(changes)
+        return research_cohort(row, news, inputs or snapshot(), as_of=NOW, round_trip_cost=cost,
+                               history=[receipts(d, baseline)[0] for d in receipt_dates], prior_dates=receipt_dates)
+
+    # The scanner rounds both sides of the cutoff to the same display value.
+    assert check(prev_close=2.0728, pct_change=10.0) is None
+    assert check(prev_close=2.0727, pct_change=10.0)["group"] == "STRICT"
+    assert check(prev_close=2.07, last_price=2.277, pct_change=10.0)["group"] == "STRICT"
+    assert check(prev_close=2.0728, pct_change=10.0, catalyst_status="UNKNOWN") is None
+    assert check(prev_close=2.0728, pct_change=10.0, volume=1800000) is None
+    assert check(prev_close=2.0728, pct_change=10.0, volume=21000000, float_shares=21000000) is None
+    assert check(pct_change=75) is None
+    for invalid in (None, True, 0, -1, float("nan"), float("inf")):
+        assert check(prev_close=invalid) is None
+    for stale in (None, "2026-12-11" if holiday else "2026-12-10", "2026-12-12", "2026-12-13", "2026-12-14"):
+        assert check(reference_trading_date=stale) is None
+    assert check(reference_is_previous_completed_session=False) is None
+    for seconds in (1, 300):
+        assert check(completed=NOW + timedelta(seconds=seconds)) is None
+    assert check(completed=None) is None
+    assert check(completed=NOW.replace(tzinfo=None)) is None
+    assert check(completed=NOW - timedelta(seconds=1))["group"] == "STRICT"
+    assert check(reference_trading_date=dates[0].strftime("%Y%m%d"))["group"] == "STRICT"
+    assert check(reference_trading_date=dates[1].strftime("%Y%m%d")) is None
+    for status, group in (("CONFIRMED", "STRICT"), ("DATA_UNAVAILABLE", "UNKNOWN_CATALYST")):
+        for bad in (None, "invalid", NOW.replace(tzinfo=None), NOW + timedelta(microseconds=1),
+                    NOW + timedelta(minutes=5)):
+            assert check(catalyst_status=status, news_asof=bad) is None
+            assert check(catalyst_status=status, news_asof=NOW, news=dict(NEWS, news_asof=bad)) is None
+        for valid in (NOW - timedelta(seconds=1), NOW.isoformat(), NOW.astimezone(timezone(timedelta(hours=-5)))):
+            assert check(catalyst_status=status, news_asof=valid)["group"] == group
+    strict = check()
+    assert strict["group"] == "STRICT" and not strict["execution_allowed"]
+    matching_chart = replace(snapshot(), candidate_identity=CandidateIdentity("TEST", con_id=13))
+    other_contract = replace(snapshot(), candidate_identity=CandidateIdentity("TEST", con_id=14))
+    other_symbol = replace(
+        snapshot(), symbol="OTHER",
+        candidate_identity=CandidateIdentity("OTHER", con_id=13),
+    )
+    assert check(inputs=matching_chart)["group"] == "STRICT"
+    assert check(inputs=other_contract) is None
+    assert check(inputs=other_symbol) is None
+    for invalid_con_id in (None, True, 0, -1, "13"):
+        invalid_chart = replace(
+            snapshot(), candidate_identity=CandidateIdentity("TEST", con_id=invalid_con_id),
+        )
+        assert check(inputs=invalid_chart) is None
+        assert check(inputs=matching_chart, con_id=invalid_con_id) is None
+    natural = dict(evidence_class="NATURAL_READ_ONLY", mode="READ_ONLY", news_asof=NOW)
+    assert check(inputs=matching_chart, **natural)["group"] == "STRICT"
+    assert check(inputs=other_contract, **natural) is None
+    assert check(**natural) is None
+    # Both histories agree, but a genuine interior session is missing.
+    for substitute in (date(2026, 11, 26), date(2026, 11, 28), date(2026, 11, 10)):
+        wrong = sorted(dates[:5] + dates[6:] + [substitute], reverse=True)
+        assert check(receipt_dates=wrong) is None
+        assert check(1800000, receipt_dates=wrong) is None
+    assert check(1800000)["group"] == "MATCHED_CLOCK"
+    assert check(1800000, 360001) is None and check(1799999) is None
+    assert check(1800000, 10) is None and check(1800000, quote_request_id=9) is None
+    assert check(21000000, float_shares=21000000)["group"] == "FLOAT_TURNOVER"
+    assert check(20999999, float_shares=21000000) is None
+    assert check(23000000, float_shares=23000000) is None
+    assert check(average_daily_volume_window_days=2) is None
+    assert check(1800000, catalyst_status="UNKNOWN") is None
+    assert check(catalyst_status="DATA_UNAVAILABLE")["group"] == "UNKNOWN_CATALYST"
+    assert check(catalyst_status="ABSENT") is None
+    assert check(cost=.20) is None and check(halted=True) is None
+    assert check(quote_timestamp_utc=NOW-timedelta(seconds=3)) is None
+    quote = dict(con_id=13, symbol="TEST", evidence_class="SYNTHETIC", mode="SIM",
+                 quote_received_at_utc=NOW+timedelta(minutes=5), quote_timestamp_utc=NOW+timedelta(minutes=5),
+                 market_data_status="LIVE", bid=2.35, ask=2.36, halted=False)
+    assert five_minute_mark(strict, quote) == pytest.approx(.06)
+    target = quote["quote_timestamp_utc"]
+    for bad in (None, "invalid", target.replace(tzinfo=None), target-timedelta(microseconds=1),
+                target+timedelta(seconds=2, microseconds=1)):
+        assert five_minute_mark(strict, dict(quote, quote_received_at_utc=bad)) is None
+    assert five_minute_mark(strict, dict(quote, quote_received_at_utc=target+timedelta(seconds=2))) == pytest.approx(.06)
+    assert five_minute_mark(strict, dict(quote, snapshot_timeout=True)) is None
+    assert five_minute_mark(strict, dict(quote, price_status="STALE")) is None
+    assert check(evidence_class=None) is None and check(mode="LIVE") is None
+    assert five_minute_mark(strict, dict(quote, bid=2.29)) == 0
+    assert five_minute_mark(strict, dict(quote, bid=2.20)) == pytest.approx(-.09)
+    for patch in (dict(con_id=14), dict(quote_timestamp_utc=NOW), dict(halted=True), dict(bid=3)):
+        assert five_minute_mark(strict, dict(quote, **patch)) is None
+
+    from src.strategies.ross_momentum.policy.contextual_selection import summarize_research_marks
+    mixed = [(strict, quote)]
+    for label, mode in (("NATURAL_READ_ONLY", "READ_ONLY"), ("SUPERVISED_PAPER", "PAPER"), ("LIVE", "LIVE")):
+        assert check(evidence_class=label, mode=mode) is None
+        screen = check(evidence_class=label, mode=mode, news_asof=NOW, inputs=matching_chart)
+        assert screen["mode"] == mode and screen["execution_allowed"] is False
+        mark = dict(quote, evidence_class=label, mode=mode, bid=2.20)
+        assert five_minute_mark(strict, mark) is None
+        mixed.append((screen, mark))
+    separated = summarize_research_marks(mixed)["by_evidence"]
+    assert len(separated) == 4
+    for screen, _ in mixed:
+        result = separated[screen["evidence_class"]]["by_session"]["PRE"]["STRICT"]
+        assert result["screens"] == result["measured"] == 1
+        assert result["positive"] == int(screen is strict)
+    later = dict(strict, at=NOW + timedelta(seconds=1))
+    later_quote = dict(quote, quote_received_at_utc=target+timedelta(seconds=1), quote_timestamp_utc=later["at"] + timedelta(minutes=5))
+    other = dict(strict, con_id=14)
+    batch = [(later, later_quote), (strict, None), (other, dict(quote, con_id=14))]
+    for items in (batch, reversed(batch)):
+        report = summarize_research_marks(items)
+        control = report["by_evidence"]["SYNTHETIC"]["by_session"]["PRE"]["STRICT"]
+        assert (control["screens"], control["measured"], control["missing"]) == (2, 1, 1)
+        assert control["mean_net_usd_per_share"] == pytest.approx(.06)
+    assert summarize_research_marks([(strict, None), (strict, quote)])["by_evidence"]["SYNTHETIC"]["conflicting_first_screens"] == 1
+    assert summarize_research_marks([(strict, None)])["by_evidence"]["SYNTHETIC"]["by_session"]["PRE"]["STRICT"]["mean_net_usd_per_share"] is None
+
+
+@pytest.mark.parametrize("market_ms,delay_ms,accepted", [
+    (0, 0, True), (0, 250, True), (59900, 250, True),
+    (0, -250, False), (0, 60000, False), (60000, 0, False),
+])
+def test_matched_clock_uses_market_minute_and_receipt_freshness(market_ms, delay_ms, accepted):
+    from ross_rvol_test_support import strict_rvol_receipts
+    from src.market_data.market_metrics_context import matched_clock_rvol
+
+    def tick(at, shares):
+        item, _ = strict_rvol_receipts(symbol="TEST", con_id=13, shares=shares,
+                                       average=400000, request_id=5, observed_at=at)
+        item["scanner_session"] = "PRE"
+        return item
+
+    previous = [NOW - timedelta(days=i) for i in range(1, 36)]
+    previous = [t for t in previous if t.weekday() < 5 and t.date() != date(2026, 11, 26)][:20]
+    history = [tick(t, 360000) for t in previous]
+    market = previous[0] + timedelta(milliseconds=market_ms)
+    history[0].update(market_timestamp_utc=market.isoformat(),
+                      received_at_utc=(market + timedelta(milliseconds=delay_ms)).isoformat())
+    ratio = matched_clock_rvol(tick(NOW, 1800000), history, prior_dates=[t.date() for t in previous])
+    assert ratio == (5.0 if accepted else None)

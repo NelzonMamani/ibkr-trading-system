@@ -31,6 +31,15 @@ def number(value):
         return None
 
 
+def _timestamp(value):
+    from datetime import datetime
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+    except (ValueError, OverflowError):
+        return None
+    return stamp if isinstance(stamp, datetime) and stamp.tzinfo is not None else None
+
+
 def assess(row, news):
     """Evaluate every pillar independently, retaining the observed value on a quality veto."""
     from datetime import datetime, timedelta
@@ -38,14 +47,7 @@ def assess(row, news):
         native_stock_volume_rejection, ross_selected_adv20_rejection, verified_volume_shares,
     )
 
-    def timestamp(value):
-        try:
-            stamp = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
-        except (ValueError, OverflowError):
-            return None
-        return stamp if isinstance(stamp, datetime) and stamp.tzinfo is not None else None
-
-    received = timestamp(row.get("quote_received_at_utc"))
+    received = _timestamp(row.get("quote_received_at_utc"))
     pillars = {}
     flags = set(row.get("data_quality_flags") or ())
 
@@ -185,7 +187,7 @@ def assess(row, news):
 
     if shares is not None and ("float_source" in row or "float_asof" in row):
         source = row.get("float_source")
-        asof = timestamp(row.get("float_asof"))
+        asof = _timestamp(row.get("float_asof"))
         if not isinstance(source, str) or source.strip().upper() in ("", "UNKNOWN", "NONE", "N/A"):
             pillars["float"].update(status="UNKNOWN", reason="FLOAT_SOURCE_MISSING")
         elif not asof or not received:
@@ -484,3 +486,198 @@ def replay(row, news, inputs, *, as_of, prior=None, round_trip_cost=None):
         ))
     )
     return result
+
+
+def _research_source(record):
+    """Dataset provenance is independent of the quote feed status."""
+    if not isinstance(record, dict):
+        return None
+    label = record.get("evidence_class")
+    modes = {"SYNTHETIC": "SIM", "NATURAL_READ_ONLY": "READ_ONLY",
+             "SUPERVISED_PAPER": "PAPER", "LIVE": "LIVE"}
+    if isinstance(label, str) and label in modes and record.get("mode") == modes[label]:
+        return label
+    return None
+
+
+def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), prior_dates=()):
+    """Freeze a one-miss chart observation before reading any forward marks.
+
+    Cost is per share, excluding the spread already represented by ask and bid.
+    This is a screening experiment only. Never promotes Focus or emits intents.
+    """
+    from datetime import datetime, time, timezone
+    from src.market_data.market_metrics_context import matched_clock_rvol
+    from fractions import Fraction
+    from src.market_data.session_pct_change import _pct_change, previous_valid_trading_day, resolve_market_session_label
+
+    now = _timestamp(as_of)
+    source = _research_source(row)
+    if not source or not now or row.get("reference_is_previous_completed_session") is not True:
+        return None
+    # Freeze the catalyst assessment, including an unresolved status.
+    # An article publication time cannot prove when the scanner knew about it.
+    if not isinstance(news, dict) or (source != "SYNTHETIC" and "news_asof" not in row):
+        return None
+    for payload in (row, news):
+        if "news_asof" in payload:
+            assessed = _timestamp(payload["news_asof"])
+            if assessed is None or assessed > now:
+                return None
+    prior_day = previous_valid_trading_day(now).isoformat()
+    if row.get("reference_trading_date") not in (prior_day, prior_day.replace("-", "")):
+        return None
+    basis = row.get("adv20_volume_basis")
+    completed = _timestamp(basis.get("completed_at_utc")) if isinstance(basis, dict) else None
+    if completed is None or completed > now:
+        return None
+
+    # Display rounding can move a sub-threshold gain into any study group.
+    # Compare decimal quote prices exactly, including the inclusive boundary.
+    last = number(row.get("last_price"))
+    previous = number(row.get("prev_close"))
+    if last is None or previous is None or previous <= 0 or last <= 0:
+        return None
+    gain = 100 * (Fraction(str(last)) / Fraction(str(previous)) - 1)
+    if gain < Fraction(str(BASE.gap_min_pct)) or number(row.get("pct_change")) != _pct_change(last, previous):
+        return None
+
+    result = replay(row, news, inputs, as_of=as_of, round_trip_cost=round_trip_cost)
+    chart = result["chart"]
+    tick = row.get("volume_evidence")
+    received = _timestamp(row.get("quote_received_at_utc"))
+    trade = _timestamp(row.get("quote_timestamp_utc"))
+    cost = number(round_trip_cost)
+    market_time = _timestamp(tick.get("market_timestamp_utc")) if isinstance(tick, dict) else None
+    if (not chart or not now or not received or not trade or not trade <= received <= now
+            or resolve_market_session_label(now) != row.get("session")
+            or market_time != trade or row.get("snapshot_timeout") or row.get("price_status") == "STALE"
+            or any(flag != "NEWS_DELAYED" or not result["technical_review"]
+                   for flag in (row.get("data_quality_flags") or ()))
+            or (now - trade).total_seconds() > 2 or cost is None or cost < 0
+            or not isinstance(tick, dict) or tick.get("scanner_session") != row.get("session")
+            or row.get("session") not in ("PRE", "RTH_OPEN", "RTH_MID", "RTH_LATE")
+            or not row.get("float_source") or not row.get("float_asof")
+            or not (result["leader"] and result["tight_spread"] and result["above_vwap"])
+            or not all(chart[key] is True for key in (
+                "trend", "higher_lows", "breakout", "volume_expansion", "room_after_costs"))
+            or result["decision"] == "BLOCKED"):
+        return None
+    # A matching ticker and decision clock do not establish chart contract identity.
+    row_con_id = row.get("con_id")
+    row_symbol = row.get("symbol")
+    if (type(row_con_id) is not int or row_con_id <= 0
+            or not isinstance(row_symbol, str) or not row_symbol.strip()):
+        return None
+    chart_identity = inputs.candidate_identity
+    if chart_identity is None:
+        if source != "SYNTHETIC":
+            return None
+    elif (type(chart_identity.con_id) is not int or chart_identity.con_id <= 0
+          or chart_identity.con_id != row_con_id
+          or row_symbol.strip().upper() not in chart_identity.aliases):
+        return None
+    ask = number(row.get("ask"))
+    support = inputs.timeframe_candles["1m"][-2].low
+    if (not ask or not number(row.get("bid")) <= last <= ask or ask <= support
+            or chart["resistance"] - ask - cost < 2 * (ask - support + cost)):
+        return None
+    dates = basis.get("selected_dates")
+    if not isinstance(dates, tuple) or len(dates) != 20 or dates[-1] != prior_day:
+        return None
+    # Noon UTC stays on the same New York date across both DST transitions.
+    cursor = now
+    for selected in reversed(dates):
+        expected = previous_valid_trading_day(cursor)
+        if selected != expected.isoformat():
+            return None
+        cursor = datetime.combine(expected, time(12), tzinfo=timezone.utc)
+    if result["technical_review"]:
+        group = "UNKNOWN_CATALYST"
+    elif result["decision"] == "STRICT_WATCH" and result["shadow_focus"]:
+        group = "STRICT"
+    elif result["shadow_focus"] and result["failed"] == ["rvol"]:
+        ratio = matched_clock_rvol(tick, history, prior_dates=prior_dates)
+        if (ratio is None or ratio < STRICT_RVOL or result["volume"] / ratio < MIN_EXPECTED
+                or {day.isoformat() for day in prior_dates} != set(dates)):
+            return None
+        group = "MATCHED_CLOCK"
+    elif result["shadow_focus"] and result["failed"] == ["float"]:
+        if result["volume"] < result["pillars"]["float"]["value"]:
+            return None
+        group = "FLOAT_TURNOVER"
+    else:
+        return None
+    return dict(evidence_class=source, mode=row["mode"], group=group, session=row["session"], symbol=row["symbol"], con_id=row["con_id"], at=now,
+                ask=ask, cost=cost, execution_allowed=False)
+
+
+def five_minute_mark(observation, quote):
+    """Net per-share screen return in dollars. Missing marks are never zero P&L."""
+    from datetime import timedelta
+    source = _research_source(observation)
+    if not source or _research_source(quote) != source:
+        return None
+    received = _timestamp(quote.get("quote_received_at_utc"))
+    stamp = _timestamp(quote.get("quote_timestamp_utc"))
+    bid, ask = number(quote.get("bid")), number(quote.get("ask"))
+    if (not stamp or not received or not timedelta(0) <= received - stamp <= timedelta(seconds=2)
+            or quote.get("snapshot_timeout") or quote.get("price_status") == "STALE"
+            or stamp != observation["at"] + timedelta(minutes=5)
+            or type(quote.get("con_id")) is not int or quote["con_id"] != observation["con_id"]
+            or quote.get("symbol") != observation["symbol"] or quote.get("data_quality_flags")
+            or quote.get("market_data_status") != "LIVE" or quote.get("halted") is not False
+            or not bid or not ask or not 0 < bid <= ask):
+        return None
+    from decimal import Decimal
+    return float(Decimal(str(bid)) - Decimal(str(observation["ask"])) - Decimal(str(observation["cost"])))
+
+
+def summarize_research_marks(pairs):
+    """Partition before deduplication so different datasets cannot displace each other."""
+    partitions = {}
+    rejected = 0
+    for observation, quote in pairs:
+        if observation is None:
+            continue
+        source = _research_source(observation)
+        if not source:
+            rejected += 1
+            continue
+        partitions.setdefault(source, []).append((observation, quote))
+    return dict(by_evidence={key: _summarize_source(items) for key, items in partitions.items()},
+                rejected_provenance=rejected, execution_allowed=False)
+
+
+def _summarize_source(pairs):
+    """First qualifying screen per NY date, phase and contract, before outcomes."""
+    from math import fsum
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    first = {}
+    for observation, quote in pairs:
+        at = observation["at"]
+        key = (at.astimezone(ny).date(), observation["session"], observation["con_id"])
+        previous = first.get(key)
+        if previous is None or at < previous[0]["at"]:
+            first[key] = (observation, quote, False)
+        elif at == previous[0]["at"] and (observation != previous[0] or quote != previous[1]):
+            first[key] = (previous[0], None, True)
+
+    groups = {}
+    conflicts = 0
+    for observation, quote, conflict in first.values():
+        if conflict:
+            conflicts += 1
+            continue
+        bucket = groups.setdefault(observation["session"], {}).setdefault(observation["group"], [])
+        bucket.append(five_minute_mark(observation, quote) if isinstance(quote, dict) else None)
+    for session in groups.values():
+        for name, values in session.items():
+            marks = [v for v in values if v is not None]
+            session[name] = dict(screens=len(values), measured=len(marks), missing=len(values)-len(marks),
+                                 positive=sum(v > 0 for v in marks), negative=sum(v < 0 for v in marks),
+                                 flat=sum(v == 0 for v in marks),
+                                 mean_net_usd_per_share=fsum(marks)/len(marks) if marks else None)
+    return dict(mode=pairs[0][0]["mode"], by_session=groups, conflicting_first_screens=conflicts, execution_allowed=False)
