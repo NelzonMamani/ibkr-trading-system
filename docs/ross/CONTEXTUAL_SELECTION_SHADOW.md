@@ -80,7 +80,9 @@ The study recomputes the gain from the supplied prices before applying the
 Call `research_cohort` in the contextual selection policy with the original
 quote, news, completed chart, decision clock and documented per-share round
 trip costs excluding spread. Supply the prior 20 exchange dates and native
-same-minute cumulative receipts for the clock comparison. Freeze the group
+same-minute cumulative receipts for the clock comparison. The policy checks all 20
+dates against the configured trading calendar. Verify MARKET_HOLIDAYS covers
+the full window before interpreting results. Freeze the group
 before looking ahead. Keep strict cases as controls. Unknown catalyst requires
 the technical review. For daily RVOL from 4.5 up to 5 require at least 5 at
 the matched minute. For float above 20M through 22M require at least one

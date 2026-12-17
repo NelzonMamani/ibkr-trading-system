@@ -494,6 +494,7 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
     Cost is per share, excluding the spread already represented by ask and bid.
     This is a screening experiment only. Never promotes Focus or emits intents.
     """
+    from datetime import datetime, time, timezone
     from src.market_data.market_metrics_context import matched_clock_rvol
     from fractions import Fraction
     from src.market_data.session_pct_change import _pct_change, previous_valid_trading_day, resolve_market_session_label
@@ -548,6 +549,13 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
     dates = basis.get("selected_dates")
     if not isinstance(dates, tuple) or len(dates) != 20 or dates[-1] != prior_day:
         return None
+    # Noon UTC stays on the same New York date across both DST transitions.
+    cursor = now
+    for selected in reversed(dates):
+        expected = previous_valid_trading_day(cursor)
+        if selected != expected.isoformat():
+            return None
+        cursor = datetime.combine(expected, time(12), tzinfo=timezone.utc)
     if result["technical_review"]:
         group = "UNKNOWN_CATALYST"
     elif result["decision"] == "STRICT_WATCH" and result["shadow_focus"]:

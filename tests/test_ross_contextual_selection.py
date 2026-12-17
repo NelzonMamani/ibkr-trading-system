@@ -264,11 +264,11 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
         tick["scanner_session"] = "PRE"
         return tick, basis
 
-    def check(volume=2000000, baseline=360000, cost=.01, completed=NOW, **changes):
+    def check(volume=2000000, baseline=360000, cost=.01, completed=NOW, receipt_dates=dates, **changes):
         phase = compute_phase_aware_rvol(session_label="PRE", session_volume=volume, avg_volume_20d=400000)
         tick, basis = receipts(NOW.date(), volume)
         basis["completed_at_utc"] = completed
-        basis["selected_dates"] = tuple(d.isoformat() for d in reversed(dates))
+        basis["selected_dates"] = tuple(d.isoformat() for d in reversed(receipt_dates))
         row = dict(ROW, reference_trading_date=dates[0].isoformat(), reference_is_previous_completed_session=True,
                    pct_change=98.26, session="PRE", volume=volume, volume_evidence=tick,
                    float_source="fixture", float_asof=NOW, con_id=13, quote_request_id=5,
@@ -278,7 +278,7 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
                    adv20_volume_basis=basis)
         row.update(changes)
         return research_cohort(row, NEWS, snapshot(), as_of=NOW, round_trip_cost=cost,
-                               history=[receipts(d, baseline)[0] for d in dates], prior_dates=dates)
+                               history=[receipts(d, baseline)[0] for d in receipt_dates], prior_dates=receipt_dates)
 
     # The scanner rounds both sides of the cutoff to the same display value.
     assert check(prev_close=2.0728, pct_change=10.0) is None
@@ -302,6 +302,11 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
     assert check(reference_trading_date=dates[1].strftime("%Y%m%d")) is None
     strict = check()
     assert strict["group"] == "STRICT" and not strict["execution_allowed"]
+    # Both histories agree, but a genuine interior session is missing.
+    for substitute in (date(2026, 11, 26), date(2026, 11, 28), date(2026, 11, 10)):
+        wrong = sorted(dates[:5] + dates[6:] + [substitute], reverse=True)
+        assert check(receipt_dates=wrong) is None
+        assert check(1800000, receipt_dates=wrong) is None
     assert check(1800000)["group"] == "MATCHED_CLOCK"
     assert check(1800000, 360001) is None and check(1799999) is None
     assert check(1800000, 10) is None and check(1800000, quote_request_id=9) is None

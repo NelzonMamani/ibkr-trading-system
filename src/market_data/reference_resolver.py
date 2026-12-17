@@ -26,6 +26,7 @@ from src.market_data.session_pct_change import (
     compute_scanner_rvol,
     compute_session_aligned_pct_change,
     normalize_session_label,
+    previous_valid_trading_day,
 )
 
 
@@ -567,6 +568,7 @@ class CanonicalReferenceResolver:
                         else:
                             self.cache.put(cache_keys, payload)
                     if _to_float(payload.get("reference_price")) is not None:
+                        payload["cached_origin"] = payload.get("reference_source")
                         payload["reference_source"] = "PERSISTENT_CACHE_PREV_CLOSE"
                     persistent_payload = payload
                     persistent_lookup_key = key
@@ -992,7 +994,8 @@ class CanonicalReferenceResolver:
     ) -> tuple[Optional[float], Optional[str], bool]:
         normalized_session = normalize_session_label(session_label)
         current_date_value = _parse_trading_date(current_trading_date)
-        current_trading_day = get_us_eastern_now().date()
+        now = get_us_eastern_now()
+        current_trading_day = now.date()
         eligible: list[tuple[HistoricalDailyBar, Optional[date]]] = []
         for bar in bars:
             if bar.close is None:
@@ -1012,6 +1015,17 @@ class CanonicalReferenceResolver:
         print(
             f"[REFERENCE_FILTER] total_bars={len(eligible)} filtered_bars={len(valid_bars)} current_day={current_trading_day.isoformat()}"
         )
+        if normalized_session in {"PRE", "RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE"}:
+            expected = previous_valid_trading_day(now)
+            matches = [bar for bar, day in valid_bars if day == expected]
+            if len(matches) == 1:
+                return matches[0].close, matches[0].trading_date, True
+            # Retain an older observation for diagnostics only. Never promote
+            # the developing bar, an ambiguous session or a weekend row.
+            if valid_bars:
+                bar, _ = max(valid_bars, key=lambda pair: pair[1])
+                return bar.close, bar.trading_date, False
+            return None, None, False
         if valid_bars:
             last_completed_bar, _last_completed_bar_date = valid_bars[-1]
             return last_completed_bar.close, last_completed_bar.trading_date, True
@@ -1059,6 +1073,26 @@ class CanonicalReferenceResolver:
         if reference_semantics != "PREVIOUS_COMPLETED_RTH_CLOSE" and normalize_session_label(session_label) in {"RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE"}:
             qualification_usable_reference = False
             execution_usable_reference = False
+        # Cached historical values must satisfy the same session contract
+        # as fresh bars, including entries written by earlier versions.
+        # A same-day IBKR close tick has no historical bar date of its own.
+        cached_snapshot = (reference_source == "PERSISTENT_CACHE_PREV_CLOSE"
+                           and payload.get("cached_origin") == "IBKR_PREV_CLOSE"
+                           and payload.get("cache_trading_date") == get_us_eastern_now().date().isoformat()
+                           and reference_semantics == "PREVIOUS_COMPLETED_RTH_CLOSE"
+                           and payload.get("reference_is_previous_completed_session") is True)
+        invalid_history = (reference_source in {"HISTORICAL_LAST_RTH_CLOSE", "PERSISTENT_CACHE_PREV_CLOSE"}
+                and not cached_snapshot
+                and normalize_session_label(session_label) in {"PRE", "RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE"}
+                and (payload.get("reference_is_previous_completed_session") is not True
+                     or reference_semantics != "PREVIOUS_COMPLETED_RTH_CLOSE"
+                     or _parse_trading_date(payload.get("reference_trading_date"))
+                     != previous_valid_trading_day(get_us_eastern_now())))
+        if invalid_history:
+            qualification_usable_reference = execution_usable_reference = False
+            reference_is_previous_completed_session = False
+            if reference_semantics == "PREVIOUS_COMPLETED_RTH_CLOSE":
+                reference_semantics = "DEGRADED_FALLBACK"
         result = CanonicalReferenceResult(
             identity_key=identity.key,
             symbol=identity.symbol,
@@ -1085,7 +1119,7 @@ class CanonicalReferenceResolver:
             history_lookup_key_used=payload.get("history_lookup_key_used"),
             reference_failure_reason=payload.get("reference_failure_reason"),
             rvol_failure_reason=payload.get("rvol_failure_reason"),
-            reference_degraded=bool(payload.get("reference_degraded")) or (normalize_session_label(session_label) in {"RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE"} and reference_semantics != "PREVIOUS_COMPLETED_RTH_CLOSE"),
+            reference_degraded=bool(payload.get("reference_degraded")) or invalid_history or (normalize_session_label(session_label) in {"RTH", "RTH_OPEN", "RTH_MID", "RTH_LATE"} and reference_semantics != "PREVIOUS_COMPLETED_RTH_CLOSE"),
             reference_synthetic=bool(payload.get("reference_synthetic")),
             historical_outcome=payload.get("historical_outcome"),
             historical_end_received=payload.get("historical_end_received"),
