@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
+from src.strategies.common.triggers.execution_cross import native_cross_rejection
 from src.strategies.common.watchlist_measurement import finite_measurement
 
 
@@ -24,13 +24,10 @@ def evaluate_key_level_break_trigger(pattern_result, inputs):
             "trigger_reason": "missing_candles",
         }
 
-    stream = payload.get("execution_stream")
-    canonical = "execution_stream" in payload and payload.get("source") == "canonical_pattern_result"
-    if canonical or isinstance(stream, dict):
-        rejection = execution_cross_candle_rejection(candles, stream, canonical=canonical)
-        if rejection:
-            return {"trigger_type": "XL_KEY_LEVEL_BREAK", "trigger_state": "BLOCKED",
-                    "trigger_ready_now": False, "trigger_reason": "key_level_break_" + rejection.lower()}
+    rejection = native_cross_rejection(candles, payload)
+    if rejection:
+        return {"trigger_type": "XL_KEY_LEVEL_BREAK", "trigger_state": "BLOCKED",
+                "trigger_ready_now": False, "trigger_reason": "key_level_break_" + rejection.lower()}
 
     trigger_level = finite_measurement(payload.get("trigger_level"))
     if trigger_level is None or trigger_level <= 0:

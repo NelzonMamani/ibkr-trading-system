@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
+from src.strategies.common.triggers.execution_cross import native_cross_rejection
 
 
 def _safe_float(value):
@@ -41,13 +41,10 @@ def evaluate_ema_pullback_trigger(payload, values):
         print(f"[TRIGGER][EMA_PULLBACK] fired=False reason={out['trigger_reason']}")
         return out
 
-    stream = data.get("execution_stream")
-    canonical = "execution_stream" in data and data.get("source") == "canonical_pattern_result"
-    if canonical or isinstance(stream, dict):
-        rejection = execution_cross_candle_rejection(candles, stream, canonical=canonical)
-        if rejection:
-            return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
-                "trigger_reason": "ema_pullback_" + rejection.lower()}
+    rejection = native_cross_rejection(candles, data)
+    if rejection:
+        return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
+            "trigger_reason": "ema_pullback_" + rejection.lower()}
 
     prev = candles[-2]
     last = candles[-1]
