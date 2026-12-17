@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.strategies.common.triggers.execution_cross import execution_cross_candle_rejection
+from src.strategies.common.triggers.execution_cross import native_cross_rejection
 
 
 def _safe_float(value):
@@ -46,13 +46,10 @@ def evaluate_cup_handle_trigger(pattern_result, inputs):
         print(f"[TRIGGER][CUP_HANDLE] fired=False reason={out['trigger_reason']}")
         return out
 
-    stream = payload.get("execution_stream")
-    canonical = "execution_stream" in payload and payload.get("source") == "canonical_pattern_result"
-    if canonical or isinstance(stream, dict):
-        rejection = execution_cross_candle_rejection(candles, stream, canonical=canonical)
-        if rejection:
-            return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
-                "trigger_reason": "cup_handle_" + rejection.lower(), "trigger_quality_flags": ["BLOCKED"]}
+    rejection = native_cross_rejection(candles, payload)
+    if rejection:
+        return {**base, "trigger_state": "BLOCKED", "trigger_ready_now": False,
+            "trigger_reason": "cup_handle_" + rejection.lower(), "trigger_quality_flags": ["BLOCKED"]}
 
     last = candles[-1]
     prev = candles[-2] if len(candles) > 1 else None
