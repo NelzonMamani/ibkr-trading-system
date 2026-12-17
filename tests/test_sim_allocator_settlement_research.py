@@ -1,6 +1,6 @@
 from dataclasses import replace
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, Inexact, ROUND_UP, localcontext
 
 import pytest
 
@@ -61,6 +61,39 @@ def test_p20_keeps_gross_research_observations_separate_by_strategy_owner(owned_
         SimSleeveSettlementObservation("OpeningDriveStrategy", 2, Decimal("-0.52")),
         SimSleeveSettlementObservation("TrendFollowingClassicStrategy", 1, Decimal("-0.26")),
     )
+
+
+def test_p20_runner_keeps_valid_receipt_under_caller_rounding(owned_settlement, capsys):
+    trade, now = owned_settlement
+    cohort = SimSettlementCohort((trade,))
+    with localcontext() as context:
+        context.rounding = ROUND_UP
+        assert _process(cohort, now) == []
+    assert "settled_trades=1 gross_realised_pnl=-0.26" in capsys.readouterr().out
+
+
+def test_p20_aggregates_all_cents_under_low_caller_precision(owned_settlement):
+    trade, now = owned_settlement
+    cohort = SimSettlementCohort(tuple(replace(trade, decision_id=f"sim-{index}") for index in range(13)))
+    with localcontext() as context:
+        context.prec = 2
+        result = measure_sim_sleeve_settlements(cohort, assessed_at=now)
+    assert result == (SimSleeveSettlementObservation("OpeningDriveStrategy", 13, Decimal("-3.38")),)
+
+
+def test_p20_keeps_half_even_cent_validation_under_caller_traps(owned_settlement):
+    trade, now = owned_settlement
+    tie = replace(
+        trade, entry_filled=1, initial_protection=1, entry_fill_price=Decimal("10"),
+        exit_fill_price=Decimal("10.125"), gross_realised_pnl=Decimal("0.12"),
+    )
+    with localcontext() as context:
+        context.rounding = ROUND_UP
+        context.traps[Inexact] = True
+        result = measure_sim_sleeve_settlements(SimSettlementCohort((tie,)), assessed_at=now)
+        wrong = replace(tie, gross_realised_pnl=Decimal("0.13"))
+        assert measure_sim_sleeve_settlements(SimSettlementCohort((wrong,)), assessed_at=now) == ()
+    assert result == (SimSleeveSettlementObservation("OpeningDriveStrategy", 1, Decimal("0.12")),)
 
 
 @pytest.mark.parametrize("fault", ["duplicate", "open", "future", "unmatched_gross", "missing_gross", "no_exit"])
