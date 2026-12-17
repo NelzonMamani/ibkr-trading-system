@@ -24,6 +24,18 @@ def execution_occurrence_context(payload):
     return True, None
 
 
+def native_cross_rejection(candles, payload, *, validate_legacy_candles=False):
+    """Check occurrence authority before applying the legacy no-stream path."""
+    _, rejection = execution_occurrence_context(payload)
+    if rejection:
+        return rejection
+    stream = payload.get("execution_stream")
+    canonical = "execution_stream" in payload and payload.get("source") == "canonical_pattern_result"
+    if canonical or isinstance(stream, dict) or validate_legacy_candles:
+        return execution_cross_candle_rejection(candles, stream, canonical=canonical)
+    return None
+
+
 def execution_cross_candle_rejection(candles, stream, *, canonical: bool):
     has_stream = isinstance(stream, dict)
     if canonical and not has_stream:
@@ -47,4 +59,3 @@ def execution_cross_candle_rejection(candles, stream, *, canonical: bool):
     if current - previous != timedelta(seconds=timeframe.bar_seconds):
         return "EXECUTION_CROSS_HISTORY_MISSING"
     return None
-

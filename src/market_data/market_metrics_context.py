@@ -175,9 +175,13 @@ def matched_clock_rvol(current, history, *, prior_dates):
             return None
         try:
             stamp = datetime.fromisoformat(item["market_timestamp_utc"])
+            received = datetime.fromisoformat(item["received_at_utc"])
         except (KeyError, TypeError, ValueError):
             return None
-        if stamp.utcoffset() is None or native_stock_volume_rejection(item, now=stamp):
+        # Receipt latency may cross a minute boundary. Group by trade time
+        # while validating freshness at the actual receipt, never in reverse.
+        if (stamp.utcoffset() is None or received.utcoffset() is None or received < stamp
+                or native_stock_volume_rejection(item, now=received)):
             return None
         shares = verified_volume_shares(item)
         if shares is None or not item.get("calibration_id"):

@@ -326,3 +326,27 @@ def test_one_miss_research_and_forward_marks(monkeypatch, holiday):
         assert control["mean_net_usd_per_share"] == pytest.approx(.06)
     assert summarize_research_marks([(strict, None), (strict, quote)])["conflicting_first_screens"] == 1
     assert summarize_research_marks([(strict, None)])["by_session"]["PRE"]["STRICT"]["mean_net_usd_per_share"] is None
+
+
+@pytest.mark.parametrize("market_ms,delay_ms,accepted", [
+    (0, 0, True), (0, 250, True), (59900, 250, True),
+    (0, -250, False), (0, 60000, False), (60000, 0, False),
+])
+def test_matched_clock_uses_market_minute_and_receipt_freshness(market_ms, delay_ms, accepted):
+    from ross_rvol_test_support import strict_rvol_receipts
+    from src.market_data.market_metrics_context import matched_clock_rvol
+
+    def tick(at, shares):
+        item, _ = strict_rvol_receipts(symbol="TEST", con_id=13, shares=shares,
+                                       average=400000, request_id=5, observed_at=at)
+        item["scanner_session"] = "PRE"
+        return item
+
+    previous = [NOW - timedelta(days=i) for i in range(1, 36)]
+    previous = [t for t in previous if t.weekday() < 5 and t.date() != date(2026, 11, 26)][:20]
+    history = [tick(t, 360000) for t in previous]
+    market = previous[0] + timedelta(milliseconds=market_ms)
+    history[0].update(market_timestamp_utc=market.isoformat(),
+                      received_at_utc=(market + timedelta(milliseconds=delay_ms)).isoformat())
+    ratio = matched_clock_rvol(tick(NOW, 1800000), history, prior_dates=[t.date() for t in previous])
+    assert ratio == (5.0 if accepted else None)

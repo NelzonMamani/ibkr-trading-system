@@ -186,6 +186,8 @@ def test_paper_fixture_entry_stop_restart_fill_and_duplicate_reconciliation():
     for remaining in (True, 1.5, "invalid", float("nan")):
         assert not snapshot({}, [{**pending, "metadata": {"remaining": remaining}}])
     assert not snapshot({}, [pending, pending])
+    assert not manager.reconcile_relationship("r", confirmed_quantity=0, pending_orders={"entry": True}, complete=True)
+    assert not manager.reconcile_relationship("r", confirmed_quantity=0, pending_orders={"entry": 1}, complete="false")
     assert snapshot({}, [pending])
     report("entry", "ENTRY", 10.)
     assert manager.snapshot_positions()["FIXTURE"].stop_loss_price == 9.
@@ -197,6 +199,10 @@ def test_paper_fixture_entry_stop_restart_fill_and_duplicate_reconciliation():
     plan.orders[child] = protection
     position = {"FIXTURE": {"quantity": 1, "con_id": 123}}
     orders = [{"symbol": "FIXTURE", "order_type": "STP", "order_id": "72"}]
+    for malformed in (True, "1", Decimal("1.000000000000000001"), None, Decimal("sNaN")):
+        assert not snapshot({"FIXTURE": {"quantity": malformed, "con_id": 123}}, orders)
+        assert not manager.reconcile_relationship("r", confirmed_quantity=malformed,
+                                                  pending_orders={}, complete=True)
     assert snapshot(position, orders)
     manager = restart()
     stop = SimpleNamespace(quantity=1, trigger_price=9., broker_order_id="72")
@@ -213,3 +219,48 @@ def test_paper_fixture_entry_stop_restart_fill_and_duplicate_reconciliation():
     assert manager.snapshot_positions() == {}
     assert manager._relationship_plans["r"].orders[child]["filled"] == 1
     assert snapshot({}, [])
+
+
+@pytest.mark.parametrize("complete,quantity,expected", [
+    ("false", 1, False), (1, 1, False), (False, 1, False),
+    (True, True, False), (True, "1", False), (True, None, False),
+    (True, Decimal("1.000000000000000001"), False), (True, Decimal("sNaN"), False),
+    (True, 1, True), (True, 1.0, True), (True, Decimal("1.0"), True),
+])
+def test_uncertain_exit_requires_exact_snapshot_before_release(complete, quantity, expected):
+    from datetime import datetime, timezone
+    from src.execution.trade_management_engine import BullFlagMicroPlan
+
+    now = datetime(2026, 12, 16, 15, 30, tzinfo=timezone.utc)
+    manager = TradeManagementEngine()
+    plan = BullFlagMicroPlan("r", "FIXTURE", "conId:123", "p", "entry", 9.0)
+    manager._relationship_plans["r"] = plan
+    manager._positions["FIXTURE"] = SimpleNamespace(relationship_id="r", quantity=1)
+    manager._pending_exit.add("FIXTURE")
+    order = plan.orders["exit"] = dict(action="EXIT", requested=1, filled=0,
+                                        terminal=False, submission_uncertain_at=now.isoformat())
+    manager.reconcile_broker_snapshot(
+        positions={"FIXTURE": {"quantity": quantity, "con_id": 123}},
+        open_orders=[], complete=complete, as_of=now, orders_as_of=now)
+    assert plan.reconciled is expected
+    assert order["terminal"] is expected
+    assert order.get("release_reservation", False) is expected
+    assert ("FIXTURE" in manager._pending_exit) is not expected
+
+
+@pytest.mark.parametrize("complete,metadata,expected", [
+    ("false", {"remaining": 1}, False), (True, ["bad"], False),
+    (True, {"remaining": True}, False), (True, {"remaining": 1}, True),
+])
+def test_pending_entry_requires_literal_completion_and_valid_metadata(complete, metadata, expected):
+    from datetime import datetime, timezone
+    from src.execution.trade_management_engine import BullFlagMicroPlan
+
+    manager = TradeManagementEngine()
+    plan = BullFlagMicroPlan("r", "FIXTURE", "conId:123", "p", "entry", 9.0)
+    manager._relationship_plans["r"] = plan
+    plan.orders["entry"] = dict(action="ENTRY", requested=1, filled=0, terminal=False)
+    manager.reconcile_broker_snapshot(
+        positions={}, open_orders=[dict(symbol="FIXTURE", order_id="entry", metadata=metadata)],
+        complete=complete, as_of=datetime(2026, 12, 16, 15, 30, tzinfo=timezone.utc))
+    assert plan.reconciled is expected
