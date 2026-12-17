@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 
@@ -65,3 +65,14 @@ def test_reject_ambiguous_turtle_bar_insufficient_or_malformed_history():
         assert not detect(name, [bar(100.)] * 2)
         assert not detect(name, rows + [Bar(120, 115, 116, 121)])
         assert not detect(name, rows + [bar(float("nan"))])
+
+
+@pytest.mark.parametrize("field", ("open", "high", "low", "close"))
+def test_breakout_refuses_unrepresentable_ohlc(field):
+    rows = [bar(100. + .1 * (i % 2)) for i in range(61)] + [bar(106.)]
+    signal = breakout_signal("DONCHIAN_20", rows)
+    assert signal is not None
+    assert (signal.direction, signal.trigger_level, signal.stop_level) == ("LONG", 101.1, 99.0)
+
+    malformed = [*rows[:-1], replace(rows[-1], **{field: 10**400})]
+    assert breakout_signal("DONCHIAN_20", malformed) is None
