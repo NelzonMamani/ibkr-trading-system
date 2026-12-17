@@ -71,8 +71,22 @@ def test_tiny_baseline_preserves_contract_specific_volume_diagnostic():
                volume_evidence={"unit_unverified_reason": reason})
     pillar = assess(row, {})["rvol"]
     assert pillar["status"] == "INVALID"
+    assert pillar["reason"] == "UNVERIFIED_UNITS"
     assert pillar["unit_unverified_reason"] == reason
     assert pillar["baseline_review"] is True
+
+    unknown = assess(dict(row, scanner_rvol=None), {})["rvol"]
+    assert unknown["status"] == "UNKNOWN"
+    assert "unit_unverified_reason" not in unknown
+    assert unknown["baseline_review"] is True
+
+    stale = assess(dict(row, data_quality_flags=[
+        "VOLUME_UNIT_UNVERIFIED", "MD_STALE",
+    ]), {})["rvol"]
+    assert stale["status"] == "STALE"
+    assert stale["reason"] == "MD_STALE"
+    assert stale["volume_issue"] == "UNVERIFIED_UNITS"
+    assert stale["unit_unverified_reason"] == reason
 
 
 @pytest.mark.parametrize("volume,average,days", [(6715741, 47, 19), (78688, 306, 20)])

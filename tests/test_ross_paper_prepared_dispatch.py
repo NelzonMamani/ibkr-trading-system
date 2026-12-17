@@ -11,8 +11,9 @@ from test_ross_paper_release import Client, clean_account_observer, engine
 def _prepare(gate, client, engine):
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
                               quantity=1, limit_price=10.25, stop_loss_price=10, take_profit_price=None)
-    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
-    return gate.authorize(request, client, SimpleNamespace(secType="STK"), order,
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100",
+                            orderType="LMT", lmtPrice=10.25)
+    return gate.authorize(request, client, SimpleNamespace(secType="STK", conId=99, symbol="CLEAN"), order,
                           datetime.now(timezone.utc), engine)
 
 
@@ -64,9 +65,10 @@ def test_preparation_refuses_invalid_or_crossed_protective_stop(
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
                               quantity=1, limit_price=10.25, stop_loss_price=stop,
                               take_profit_price=None)
-    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100",
+                            orderType="LMT", lmtPrice=10.25)
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE"):
-        gate.authorize(request, Client(), SimpleNamespace(secType="STK"), order,
+        gate.authorize(request, Client(), SimpleNamespace(secType="STK", conId=99, symbol="CLEAN"), order,
                        datetime.now(timezone.utc), engine)
     assert not gate.attempted and gate.scope is None
 
@@ -77,8 +79,9 @@ def test_preparation_requires_finite_limit_to_evaluate_stop(engine, clean_accoun
     request = SimpleNamespace(setup_family_id="ABCD", relationship_context=None,
                               quantity=1, limit_price=limit, stop_loss_price=0.75,
                               take_profit_price=None)
-    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100")
+    order = SimpleNamespace(totalQuantity=1, action="BUY", account="DU100",
+                            orderType="LMT", lmtPrice=10.25)
     with pytest.raises(RuntimeError, match="PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE"):
-        gate.authorize(request, Client(), SimpleNamespace(secType="STK"), order,
+        gate.authorize(request, Client(), SimpleNamespace(secType="STK", conId=99, symbol="CLEAN"), order,
                        datetime.now(timezone.utc), engine)
     assert not gate.attempted and gate.scope is None

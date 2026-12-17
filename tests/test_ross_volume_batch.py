@@ -20,8 +20,8 @@ def pair(root, cid, **changes):
                  security_type="STK", currency="USD", primary_exchange="NASDAQ", tick_type=8,
                  market_data_status="LIVE", raw_value=100000 + cid,
                  market_timestamp_utc=stamp, received_at_utc=stamp)
-    history = dict(common, basis=HISTORICAL_BASIS, end_received=True, completed_at_utc=stamp,
-                   bars=[["20261215", 8000 + cid]])
+    history = dict(common, basis=HISTORICAL_BASIS, request_id=10000 + cid,
+                   end_received=True, completed_at_utc=stamp, bars=[["20261215", 8000 + cid]])
     display = dict(tws_build="10.37.1", con_id=cid, watchlist_observed_at=stamp,
                    watchlist_shares=100000 + cid, historical_bar_date="20261215",
                    historical_bar_shares=8000 + cid, watchlist_shares_setting=True,
@@ -39,6 +39,7 @@ def test_independent_receipts_and_no_overwrite(tmp_path):
     result = prepare_volume_calibration_batch(inputs, directory, now=NOW)
     assert set(result) == {101, 102}
     assert result[101]["calibration_id"] != result[102]["calibration_id"]
+    assert {(receipt["client_id"], receipt["connection_epoch"]) for receipt in result.values()} == {(5, 1)}
     paths = [directory / f"{cid}.json" for cid in result]
     assert load_volume_calibration_batch(paths, now=NOW) == result
     with pytest.raises(FileExistsError):
@@ -47,6 +48,63 @@ def test_independent_receipts_and_no_overwrite(tmp_path):
         load_volume_calibration_batch(paths * 2, now=NOW)
     with pytest.raises(RuntimeError, match="TRADING_DATE_CHANGED"):
         load_volume_calibration_batch(paths, now=NOW + timedelta(days=1))
+
+
+@pytest.mark.parametrize(("leg", "value", "gate"), [
+    ("watchlist", -1, "WATCHLIST_REQUEST_ID"),
+    ("watchlist", False, "WATCHLIST_REQUEST_ID"),
+    ("watchlist", 1.5, "WATCHLIST_REQUEST_ID"),
+    ("history", -1, "HISTORICAL_REQUEST_ID"),
+    ("history", False, "HISTORICAL_REQUEST_ID"),
+    ("history", 1.5, "HISTORICAL_REQUEST_ID"),
+])
+def test_request_ids_are_nonnegative_integers(tmp_path, leg, value, gate):
+    probe, comparison = pair(tmp_path, 101)
+    record = json.loads(probe.read_text())
+    record[leg]["request_id"] = value
+    probe.write_text(json.dumps(record))
+    directory = tmp_path / "output"
+    with pytest.raises(RuntimeError, match=gate):
+        prepare_volume_calibration_batch([(probe, comparison)], directory, now=NOW)
+    assert not directory.exists()
+
+
+@pytest.mark.parametrize(("source_leg", "target_leg"), [
+    ("watchlist", "watchlist"),
+    ("watchlist", "history"),
+])
+def test_write_rejects_global_request_id_collisions(
+        tmp_path, source_leg, target_leg):
+    first = pair(tmp_path, 101)
+    second = pair(tmp_path, 102)
+    first_probe = json.loads(first[0].read_text())
+    second_probe = json.loads(second[0].read_text())
+    second_probe[target_leg]["request_id"] = first_probe[source_leg]["request_id"]
+    second[0].write_text(json.dumps(second_probe))
+    directory = tmp_path / "output"
+    with pytest.raises(RuntimeError, match="BATCH_REQUEST_ID_CONFLICT"):
+        prepare_volume_calibration_batch([first, second], directory, now=NOW)
+    assert not directory.exists()
+
+
+def test_runtime_load_revalidates_cross_leg_request_id_uniqueness(tmp_path):
+    from src.ibkr.volume_calibration import batch_digest, read_only_batch
+
+    root = tmp_path / "batch"
+    receipts = prepare_volume_calibration_batch(
+        [pair(tmp_path, 101), pair(tmp_path, 102)], root, now=NOW)
+    digest = batch_digest(receipts)
+    first = json.loads((root / "101.json").read_text())
+    second_path = root / "102.json"
+    second = json.loads(second_path.read_text())
+    second["probe"]["history"]["request_id"] = first["probe"]["watchlist"]["request_id"]
+    second_path.write_text(json.dumps(second))
+    paths = sorted(root.iterdir())
+
+    with pytest.raises(RuntimeError, match="BATCH_REQUEST_ID_CONFLICT"):
+        load_volume_calibration_batch(paths, now=NOW)
+    with pytest.raises(RuntimeError, match="BATCH_REQUEST_ID_CONFLICT"):
+        read_only_batch(root, digest, now=NOW)
 
 
 @pytest.mark.parametrize("issue", ["duplicate", "swapped", "history", "setting", "empty", "duplicate_key"])
@@ -72,16 +130,24 @@ def test_failed_batch_leaves_no_receipts(tmp_path, issue):
     assert not directory.exists()
 
 
-@pytest.mark.parametrize("mode,read_only,allowed", [
-    ("READ_ONLY", True, True), ("PAPER", True, False), ("LIVE", True, False),
-    ("SIM", True, False), ("READ_ONLY", False, False)])
-def test_pinned_batch_on_one_readonly_connection(tmp_path, monkeypatch, mode, read_only, allowed):
+@pytest.mark.parametrize("mode,read_only,allowed,reason", [
+    ("READ_ONLY", True, True, None),
+    ("PAPER", True, False, "ROSS_VOLUME_BATCH_MODE_UNAVAILABLE"),
+    ("LIVE", True, False, "ROSS_VOLUME_BATCH_MODE_UNAVAILABLE"),
+    ("SIM", True, False, "ROSS_VOLUME_BATCH_MODE_UNAVAILABLE"),
+    ("READ_ONLY", False, False, "ROSS_VOLUME_BATCH_MODE_UNAVAILABLE"),
+])
+def test_pinned_batch_on_one_readonly_connection(
+        tmp_path, monkeypatch, mode, read_only, allowed, reason):
     from threading import Event
     from types import SimpleNamespace
     from src.config import runtime_config
     from src.adapters.brokers.ibkr import ibkr_client
     from src.ibkr.volume_calibration import batch_digest
 
+    monkeypatch.delenv("ROSS_PAPER_RELEASE_ENABLED", raising=False)
+    monkeypatch.delenv("ROSS_TWS_VOLUME_COMPARATOR_PATH", raising=False)
+    monkeypatch.delenv("ROSS_TWS_VOLUME_CALIBRATION_SHA256", raising=False)
     root = tmp_path / "batch"
     receipts = prepare_volume_calibration_batch([pair(tmp_path, 101), pair(tmp_path, 102)], root, now=NOW)
     monkeypatch.setenv("ROSS_READ_ONLY_VOLUME_DIRECTORY", str(root))
@@ -98,11 +164,15 @@ def test_pinned_batch_on_one_readonly_connection(tmp_path, monkeypatch, mode, re
     client._quote_trace = SimpleNamespace(sdk_distribution=OFFICIAL_SDK_VERSION)
     for cid in receipts:
         assert client._contract_volume_calibration(cid) == (receipts[cid] if allowed else None)
+    if reason:
+        assert client._volume_calibration_refusal_reason == reason
     assert client._contract_volume_calibration(103) is None
     if allowed:
         (root / "101.json").write_text("{}")
-        assert client._contract_volume_calibration(101) is None
+        # Every lookup revalidates the complete pinned directory. Mutating A
+        # invalidates B even when B is requested first.
         assert client._contract_volume_calibration(102) is None
+        assert client._contract_volume_calibration(101) is None
 
 
 def test_directory_digest_and_filename_binding(tmp_path):
@@ -189,3 +259,69 @@ def test_removing_batch_settings_cannot_restore_an_earlier_component_witness(tmp
     monkeypatch.delenv("ROSS_READ_ONLY_VOLUME_SHA256")
     assert client._contract_volume_calibration(102) is None
     assert not client._has_volume_witness(sample)
+
+
+
+def test_batch_requires_one_connection_scope_before_writing(tmp_path):
+    first = pair(tmp_path, 101)
+    second = pair(tmp_path, 102)
+    probe = json.loads(second[0].read_text())
+    for source in probe.values():
+        source["connection_epoch"] = 2
+    second[0].write_text(json.dumps(probe))
+    output = tmp_path / "output"
+    with pytest.raises(RuntimeError, match="BATCH_SCOPE_MISMATCH"):
+        prepare_volume_calibration_batch([first, second], output, now=NOW)
+    assert not output.exists()
+
+
+def test_batch_root_symlink_is_rejected(tmp_path):
+    from src.ibkr.volume_calibration import batch_digest, read_only_batch
+
+    root = tmp_path / "batch"
+    receipts = prepare_volume_calibration_batch([pair(tmp_path, 101)], root, now=NOW)
+    link = tmp_path / "batch-link"
+    try:
+        link.symlink_to(root, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable on this host")
+    with pytest.raises(RuntimeError, match="BATCH_CONTENTS"):
+        read_only_batch(link, batch_digest(receipts), now=NOW)
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("partial", "ROSS_VOLUME_BATCH_CONFIGURATION_MISSING"),
+    ("paper", "ROSS_VOLUME_BATCH_PAPER_RELEASE_CONFLICT"),
+    ("comparator", "ROSS_VOLUME_BATCH_CONFIGURATION_CONFLICT"),
+    ("disconnected", "ROSS_VOLUME_BATCH_SCOPE_UNAVAILABLE"),
+])
+def test_batch_refusal_reason_is_specific(tmp_path, monkeypatch, case, reason):
+    from threading import Event
+    from types import SimpleNamespace
+    from src.config import runtime_config
+    from src.adapters.brokers.ibkr import ibkr_client
+    from src.ibkr.volume_calibration import batch_digest
+
+    root = tmp_path / "batch"
+    receipts = prepare_volume_calibration_batch([pair(tmp_path, 101)], root, now=NOW)
+    monkeypatch.setenv("ROSS_READ_ONLY_VOLUME_DIRECTORY", str(root))
+    monkeypatch.setenv("ROSS_READ_ONLY_VOLUME_SHA256", batch_digest(receipts))
+    monkeypatch.setattr(runtime_config, "get_run_mode", lambda: runtime_config.RunMode.READ_ONLY)
+    monkeypatch.setattr(ibkr_client, "datetime", SimpleNamespace(now=lambda tz: NOW))
+    client = object.__new__(ibkr_client.IbkrClient)
+    client._stop_event = Event()
+    client.readonly_enabled = True
+    client.isConnected = lambda: case != "disconnected"
+    client.client_id = 5
+    client._position_connection_epoch = 1
+    client.serverVersion = lambda: 221
+    client._quote_trace = SimpleNamespace(sdk_distribution=OFFICIAL_SDK_VERSION)
+    if case == "partial":
+        monkeypatch.delenv("ROSS_READ_ONLY_VOLUME_SHA256")
+    elif case == "paper":
+        monkeypatch.setenv("ROSS_PAPER_RELEASE_ENABLED", "1")
+    elif case == "comparator":
+        monkeypatch.setenv("ROSS_TWS_VOLUME_COMPARATOR_PATH", "private")
+
+    assert client._contract_volume_calibration(101) is None
+    assert client._volume_calibration_refusal_reason == reason

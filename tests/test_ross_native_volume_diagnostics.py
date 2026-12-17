@@ -15,11 +15,13 @@ from test_post_pr1090_market_data_authority import contract, native
     ("other", "CALIBRATION_CONTRACT_MISMATCH"),
     ("source", "DATA_NOT_LIVE"),
     ("scope", "SCOPE_MISMATCH"),
-    ("skip", "CALIBRATION_NOT_ATTEMPTED"),
+    ("skip", None),
     ("match", None),
 ])
 def test_native_calibration_diagnosis(native, monkeypatch, case, reason):
     monkeypatch.delenv("ROSS_TWS_VOLUME_COMPARATOR_PATH", raising=False)
+    monkeypatch.delenv("ROSS_READ_ONLY_VOLUME_DIRECTORY", raising=False)
+    monkeypatch.delenv("ROSS_READ_ONLY_VOLUME_SHA256", raising=False)
     native.serverVersion_ = 221
     target = contract()
     target.primaryExchange = "NASDAQ"
@@ -40,7 +42,11 @@ def test_native_calibration_diagnosis(native, monkeypatch, case, reason):
     monkeypatch.setattr(native, "_paper_volume_calibration",
                         lambda: calibration if case in ("match", "other") else None)
     evidence = native.snapshot_volume_evidence(ticker, retain_for_calibration=case != "skip")
-    if reason:
+    if case == "skip":
+        assert "unit_unverified_reason" not in evidence
+        assert verified_volume_shares(evidence) is None
+        assert "calibration_id" not in evidence
+    elif reason:
         assert evidence["unit_unverified_reason"] == "ROSS_VOLUME_" + reason
         assert verified_volume_shares(evidence) is None
         assert "calibration_id" not in evidence
@@ -51,6 +57,8 @@ def test_native_calibration_diagnosis(native, monkeypatch, case, reason):
 
 def test_component_witnesses_are_contract_bound_and_revoked_together(native, monkeypatch):
     monkeypatch.delenv("ROSS_TWS_VOLUME_COMPARATOR_PATH", raising=False)
+    monkeypatch.delenv("ROSS_READ_ONLY_VOLUME_DIRECTORY", raising=False)
+    monkeypatch.delenv("ROSS_READ_ONLY_VOLUME_SHA256", raising=False)
     monkeypatch.delenv("ROSS_PAPER_RELEASE_ENABLED", raising=False)
     monkeypatch.setattr(native, "isConnected", lambda: True)
     native.serverVersion_ = 221
@@ -90,3 +98,26 @@ def test_component_witnesses_are_contract_bound_and_revoked_together(native, mon
     assert verify(snapshot("AAA", 101), 150101)
     native._invalidate_position_queries()
     assert verified_volume_shares(snapshot("AAA", 101)) is None
+
+
+
+def test_batch_refusal_reason_survives_snapshot_diagnostics(native, monkeypatch):
+    monkeypatch.delenv("ROSS_TWS_VOLUME_COMPARATOR_PATH", raising=False)
+    monkeypatch.setenv("ROSS_READ_ONLY_VOLUME_DIRECTORY", "private-batch")
+    monkeypatch.setenv("ROSS_READ_ONLY_VOLUME_SHA256", "fixture")
+    native.serverVersion_ = 221
+    target = contract()
+    target.primaryExchange = "NASDAQ"
+    ticker = native.reqMktData(target, snapshot=True)
+    native.marketDataType(ticker.reqId, 1)
+    native.tickString(ticker.reqId, 45, str(datetime.now(timezone.utc).timestamp()))
+    native.tickSize(ticker.reqId, 8, Decimal("123456"))
+
+    def refuse(_):
+        native._volume_calibration_refusal_reason = "ROSS_VOLUME_BATCH_MODE_UNAVAILABLE"
+        return None
+
+    monkeypatch.setattr(native, "_contract_volume_calibration", refuse)
+    evidence = native.snapshot_volume_evidence(ticker)
+    assert evidence["unit_unverified_reason"] == "ROSS_VOLUME_BATCH_MODE_UNAVAILABLE"
+    assert verified_volume_shares(evidence) is None

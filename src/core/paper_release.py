@@ -124,6 +124,61 @@ class ExternalPaperInventory:
         return managed, external == expected
 
 
+@dataclass(frozen=True)
+class PreparedPaperEntryTerms:
+    fingerprint: tuple
+    con_id: int
+    symbol: str
+
+
+def _paper_entry_terms(request, contract, order, expected_account):
+    """Return the immutable typed terms of one reviewed standalone entry."""
+    missing = object()
+    setup = getattr(request, "setup_family_id", missing)
+    relationship = getattr(request, "relationship_context", missing)
+    quantity = getattr(request, "quantity", missing)
+    stop = getattr(request, "stop_loss_price", missing)
+    limit = getattr(request, "limit_price", missing)
+    target = getattr(request, "take_profit_price", missing)
+    security_type = getattr(contract, "secType", missing)
+    con_id = getattr(contract, "conId", missing)
+    symbol = getattr(contract, "symbol", missing)
+    action = getattr(order, "action", missing)
+    account = getattr(order, "account", missing)
+    order_type = getattr(order, "orderType", missing)
+    order_quantity = getattr(order, "totalQuantity", missing)
+    order_limit = getattr(order, "lmtPrice", missing)
+    numeric = lambda value: type(value) in (int, float) and isfinite(value)
+    try:
+        valid = (
+            type(setup) is str and setup == "ABCD"
+            and relationship is None
+            and type(quantity) is int and quantity == 1
+            and numeric(stop) and numeric(limit) and 0 < stop < limit
+            and target is None
+            and type(security_type) is str and security_type == "STK"
+            and type(con_id) is int and 0 < con_id < 2**31 - 1
+            and type(symbol) is str and bool(symbol.strip()) and symbol == symbol.strip()
+            and type(action) is str and action == "BUY"
+            and type(account) is str and account == expected_account
+            and type(order_type) is str and order_type == "LMT"
+            and type(order_quantity) is int and order_quantity == 1
+            and numeric(order_limit) and order_limit == limit
+        )
+    except OverflowError:
+        valid = False
+    if not valid:
+        return None
+    values = (setup, relationship, quantity, stop, limit, target,
+              security_type, con_id, symbol, action, account, order_type,
+              order_quantity, order_limit)
+    return PreparedPaperEntryTerms(
+        fingerprint=tuple((type(value), value) for value in values),
+        con_id=con_id,
+        symbol=symbol,
+    )
+
+
 class PaperRelease:
     def __init__(self, expected_account, *, entry_fee_ceiling=None, external_inventory=None):
         self.expected_account = expected_account
@@ -351,43 +406,21 @@ class PaperRelease:
             self._account_orders_observed_at = all_orders.completed_at
         return positions
 
-    def _entry_terms(self, request, contract, order):
-        # The supervised long entry is limit-only. A truthy stop may still
-        # be unrepresentable or already crossed at this entry price.
-        stop = getattr(request, "stop_loss_price", None)
-        limit = getattr(request, "limit_price", None)
-        try:
-            protected = (all(type(v) in (int, float) and isfinite(v) for v in (stop, limit))
-                         and 0 < stop < limit)
-        except OverflowError:
-            protected = False
-        if (request.setup_family_id != "ABCD" or request.relationship_context
-                or type(request.quantity) is not int or request.quantity != 1
-                or type(order.totalQuantity) not in (int, float, Decimal)
-                or (type(order.totalQuantity) is Decimal and not order.totalQuantity.is_finite())
-                or order.totalQuantity != 1 or order.action != "BUY"
-                or order.account != self.expected_account or contract.secType != "STK"
-                or not protected or request.take_profit_price is not None):
-            raise RuntimeError("PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE")
-        terms = (stop, limit, getattr(contract, "conId", None), getattr(contract, "symbol", None),
-                 getattr(contract, "currency", None), getattr(contract, "exchange", None),
-                 getattr(order, "orderType", None), getattr(order, "lmtPrice", None),
-                 getattr(order, "parentId", None), getattr(order, "outsideRth", None),
-                 getattr(order, "tif", None), getattr(order, "transmit", None),
-                 getattr(order, "whatIf", None))
-        return tuple((type(value), value) for value in terms)
-
     def authorize(self, request, client, contract, order, now, engine):
-        # Keep mutable SDK objects bound to the reviewed entry during account reads.
-        prepared = self._entry_terms(request, contract, order)
+        entry_terms = _paper_entry_terms(request, contract, order, self.expected_account)
+        if entry_terms is None:
+            raise RuntimeError("PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE")
         positions = self.check_start(client, engine, now, final_entry=True)
+        if _paper_entry_terms(request, contract, order, self.expected_account) != entry_terms:
+            raise RuntimeError("PAPER_RELEASE_ENTRY_TERMS_CHANGED")
         orders_observed_at = self._account_orders_observed_at
-        con_id = getattr(contract, "conId", None)
+        # All downstream decisions use the already-validated immutable snapshot.
+        # Never re-read a mutable IB contract between fingerprint checks.
+        con_id = entry_terms.con_id
+        symbol = entry_terms.symbol
         if self.external_inventory is not None:
-            if type(con_id) is not int or not 0 < con_id < 2**31 - 1:
-                raise RuntimeError("PAPER_RELEASE_ENTRY_CONTRACT_UNAVAILABLE")
             if (con_id in dict(self.external_inventory.quantities)
-                    or str(getattr(contract, "symbol", "")).upper() in positions):
+                    or symbol.upper() in positions):
                 raise RuntimeError("PAPER_RELEASE_ENTRY_CONTRACT_OCCUPIED")
         def consume():
             with self.lock:
@@ -397,7 +430,7 @@ class PaperRelease:
                     raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE")
                 if not _fresh(positions.completed_at):
                     raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
-                if self._entry_terms(request, contract, order) != prepared:
+                if _paper_entry_terms(request, contract, order, self.expected_account) != entry_terms:
                     raise RuntimeError("PAPER_RELEASE_ENTRY_TERMS_CHANGED")
                 self._entry_con_id = con_id
                 self.attempted = True

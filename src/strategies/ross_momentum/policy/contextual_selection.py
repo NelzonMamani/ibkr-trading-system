@@ -127,13 +127,13 @@ def assess(row, news):
             if "rvol_20d" in row and selected != number(row["rvol_20d"]):
                 issue = "DAILY_RVOL_MISMATCH"
     record("rvol", selected, lambda v: v >= STRICT_RVOL, issue, 0)
-    if issue == "UNVERIFIED_UNITS":
-        from collections.abc import Mapping
-        evidence = row.get("volume_evidence")
-        reason = evidence.get("unit_unverified_reason") if isinstance(evidence, Mapping) else None
-        if (isinstance(reason, str) and reason.startswith("ROSS_VOLUME_")
-                and len(reason) <= 80 and reason.replace("_", "").isalnum() and reason.isupper()):
-            pillars["rvol"]["unit_unverified_reason"] = reason
+    evidence = row.get("volume_evidence")
+    diagnostic = evidence.get("unit_unverified_reason") if isinstance(evidence, dict) else None
+    if (issue == "UNVERIFIED_UNITS"
+            and pillars["rvol"].get("status") == PillarStatus.INVALID.value
+            and pillars["rvol"].get("reason") == "UNVERIFIED_UNITS"
+            and isinstance(diagnostic, str) and diagnostic.strip()):
+        pillars["rvol"]["unit_unverified_reason"] = diagnostic
     # Unit or freshness failures must not hide a second, tiny denominator.
     if expected is not None and expected < MIN_EXPECTED:
         pillars["rvol"]["baseline_review"] = True
@@ -612,6 +612,7 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
     This is a screening experiment only. Never promotes Focus or emits intents.
     """
     from src.market_data.market_metrics_context import matched_clock_rvol
+    from src.market_data.session_pct_change import resolve_market_session_label
 
     result = replay(row, news, inputs, as_of=as_of, round_trip_cost=round_trip_cost)
     chart = result["chart"]
@@ -622,6 +623,7 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
     cost = number(round_trip_cost)
     market_time = _timestamp(tick.get("market_timestamp_utc")) if isinstance(tick, dict) else None
     if (not chart or not now or not received or not trade or not trade <= received <= now
+            or resolve_market_session_label(now) != row.get("session")
             or market_time != trade or row.get("snapshot_timeout") or row.get("price_status") == "STALE"
             or any(flag != "NEWS_DELAYED" or not result["technical_review"]
                    for flag in (row.get("data_quality_flags") or ()))
@@ -654,7 +656,7 @@ def research_cohort(row, news, inputs, *, as_of, round_trip_cost, history=(), pr
         group = "FLOAT_TURNOVER"
     else:
         return None
-    return dict(group=group, symbol=row["symbol"], con_id=row["con_id"], at=now,
+    return dict(group=group, session=row["session"], symbol=row["symbol"], con_id=row["con_id"], at=now,
                 ask=ask, cost=cost, execution_allowed=False)
 
 
@@ -669,4 +671,41 @@ def five_minute_mark(observation, quote):
             or quote.get("market_data_status") != "LIVE" or quote.get("halted") is not False
             or not bid or not ask or not 0 < bid <= ask):
         return None
-    return bid - observation["ask"] - observation["cost"]
+    from decimal import Decimal
+    return float(Decimal(str(bid)) - Decimal(str(observation["ask"])) - Decimal(str(observation["cost"])))
+
+
+def summarize_research_marks(pairs):
+    """First qualifying screen per NY date, phase and contract, before outcomes."""
+    from math import fsum
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    first = {}
+    for observation, quote in pairs:
+        if observation is None:
+            continue
+        at = observation["at"]
+        key = (at.astimezone(ny).date(), observation["session"], observation["con_id"])
+        previous = first.get(key)
+        if previous is None or at < previous[0]["at"]:
+            first[key] = (observation, quote, False)
+        elif at == previous[0]["at"] and (observation != previous[0] or quote != previous[1]):
+            first[key] = (previous[0], None, True)
+
+    groups = {}
+    conflicts = 0
+    for observation, quote, conflict in first.values():
+        if conflict:
+            conflicts += 1
+            continue
+        bucket = groups.setdefault(observation["session"], {}).setdefault(observation["group"], [])
+        bucket.append(five_minute_mark(observation, quote) if isinstance(quote, dict) else None)
+    for session in groups.values():
+        for name, values in session.items():
+            marks = [v for v in values if v is not None]
+            session[name] = dict(screens=len(values), measured=len(marks), missing=len(values)-len(marks),
+                                 positive=sum(v > 0 for v in marks), negative=sum(v < 0 for v in marks),
+                                 flat=sum(v == 0 for v in marks),
+                                 mean_net_usd_per_share=fsum(marks)/len(marks) if marks else None)
+    return dict(by_session=groups, conflicting_first_screens=conflicts, execution_allowed=False)

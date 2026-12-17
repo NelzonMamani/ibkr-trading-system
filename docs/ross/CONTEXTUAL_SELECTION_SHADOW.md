@@ -2,7 +2,7 @@
 
 The READ_ONLY scanner prints one [ROSS][SHADOW_V1] JSON record per evaluated symbol per completed selection pass. Compare cycle, watched, focused, actual_drop and decision. The records never enter the ranking, trade, news cache, risk or order paths. Earlier universe limits still apply. A row outside the broker scan cannot be recovered here.
 
-The comparison uses $1–20, gain at least 10%, RVOL at least 5, float at most 20M and a qualifying catalyst. Operational session thresholds remain unchanged. The observed RVOL is the scanner's metric, which can be time normalized. It is not necessarily the same measure used in a trade recap. Unknown, stale, unavailable or invalid data request recovery. A missing feed never counts as a verified failure. Review the provider and float provenance separately before relying on any numeric pass.
+The comparison uses $1–20, gain at least 10%, RVOL at least 5, float at most 20M and a qualifying catalyst. Operational session thresholds remain unchanged. For native observations the comparison uses cumulative verified shares divided by the mean of 20 completed daily volumes. The phase estimate is retained for discovery and diagnostic comparison. Unknown, stale, unavailable or invalid data request recovery. A missing feed never counts as a verified failure. Review the provider and float provenance separately before relying on any numeric pass.
 
 Experimental settings for this diagnostic only
 
@@ -123,6 +123,27 @@ With --include-symbols, inspect entry_reasons_by_cost_basis alongside
 actual_focus_drops and missing_pillars. NOT_RECORDED means an older
 candidate lacks an entry review. It does not imply a failed trade.
 
+## Flexible Ross decision-making
+
+Decision record, 17 December 2026. P01 research only. The broader CONTEXT_WATCH
+diagnostic above can surface ideas that do not qualify for this study. Keep
+the original pillar result and drop reason even when a chart qualifies.
+These are project hypotheses, not verified rules used by Ross Cameron.
+
+| Group | Qualification with all other pillars passing |
+| --- | --- |
+| STRICT | All five pass. Use as the control. |
+| UNKNOWN_CATALYST | Coverage unresolved and technical review passes. Explicit absence, adverse news, dilution or stale news cannot substitute. |
+| MATCHED_CLOCK | Daily RVOL from 4.5 inclusive to below 5. Require at least 5 times the average cumulative volume at the same New York minute across 20 prior sessions, with a mean of at least 1,000 shares. |
+| FLOAT_TURNOVER | Float above 20M through 22M. Verified cumulative shares must cover the entire float at least once. |
+
+All groups require a top-three rank, spread at most 1% of bid, price above
+VWAP, rising lows, trend, breakout and expanding buying volume. Use a quote
+no older than two seconds and require at least 2R to resistance after costs
+at the ask. Reject multiple misses, unverified units, stale data and
+blocked candidates. A closed-market display cannot qualify. Price and gain
+exceptions remain outside this study.
+
 ### Offline comparison of single exceptions
 
 Call `research_cohort` in the contextual selection policy with the original
@@ -140,3 +161,24 @@ same-contract bid exactly five minutes later. Compare coverage and net
 dollars per share by group and session on later dates. Do not use the mark
 as a simulated fill, strategy P&L or evidence of stop execution. Require
 separate trade lifecycle replay before considering operational changes.
+
+
+Use `summarize_research_marks` with pairs of frozen observations and their
+five-minute quotes, retaining a missing quote as None. Keep the earliest
+screen per New York date, session phase and contract even when a later
+screen has a better outcome. Conflicting first records are counted
+separately. Report measured and missing counts alongside the mean. Separate
+synthetic and natural runs. A group with no measured observations has no
+return estimate.
+
+### Release checklist
+
+1. Capture contract-matched unit evidence, ADV20, chart and quote times,
+   float provenance, catalyst coverage, VWAP and costs. Collect same-minute
+   historical witnesses for the RVOL hypothesis.
+2. Compare each group with strict controls on held-out dates by phase.
+   Include losses and coverage. Check sensitivity to spreads and slippage.
+3. Replay trigger, entry, fill, stop, exit and reconciliation for qualifying
+   setups. Review drawdown and net outcomes before changing selection.
+4. Require supervised PAPER evidence and a separate LIVE release decision.
+   No research label grants order authority.

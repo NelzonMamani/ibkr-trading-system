@@ -290,6 +290,20 @@ def test_one_miss_research_and_forward_marks():
     quote = dict(con_id=13, symbol="TEST", quote_timestamp_utc=NOW+timedelta(minutes=5),
                  market_data_status="LIVE", bid=2.35, ask=2.36, halted=False)
     assert five_minute_mark(strict, quote) == pytest.approx(.06)
+    assert five_minute_mark(strict, dict(quote, bid=2.29)) == 0
     assert five_minute_mark(strict, dict(quote, bid=2.20)) == pytest.approx(-.09)
     for patch in (dict(con_id=14), dict(quote_timestamp_utc=NOW), dict(halted=True), dict(bid=3)):
         assert five_minute_mark(strict, dict(quote, **patch)) is None
+
+    from src.strategies.ross_momentum.policy.contextual_selection import summarize_research_marks
+    later = dict(strict, at=NOW + timedelta(seconds=1))
+    later_quote = dict(quote, quote_timestamp_utc=later["at"] + timedelta(minutes=5))
+    other = dict(strict, con_id=14)
+    batch = [(later, later_quote), (strict, None), (other, dict(quote, con_id=14))]
+    for items in (batch, reversed(batch)):
+        report = summarize_research_marks(items)
+        control = report["by_session"]["PRE"]["STRICT"]
+        assert (control["screens"], control["measured"], control["missing"]) == (2, 1, 1)
+        assert control["mean_net_usd_per_share"] == pytest.approx(.06)
+    assert summarize_research_marks([(strict, None), (strict, quote)])["conflicting_first_screens"] == 1
+    assert summarize_research_marks([(strict, None)])["by_session"]["PRE"]["STRICT"]["mean_net_usd_per_share"] is None

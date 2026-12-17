@@ -4075,46 +4075,70 @@ class IbkrClient(EWrapper, EClient):
 
     # --- Market data snapshot ---
     def _contract_volume_calibration(self, con_id):
-        """Use a separate pinned bundle exclusively in genuine READ_ONLY sessions."""
+        """Use a pinned bundle exclusively in genuine READ_ONLY sessions."""
         root = os.environ.get("ROSS_READ_ONLY_VOLUME_DIRECTORY")
         digest = os.environ.get("ROSS_READ_ONLY_VOLUME_SHA256")
+        self._volume_calibration_refusal_reason = None
         if not root and not digest:
             return self._paper_volume_calibration()
+        if not root or not digest:
+            self._volume_calibration_refusal_reason = "ROSS_VOLUME_BATCH_CONFIGURATION_MISSING"
+            return None
+        if type(con_id) is not int or con_id <= 0:
+            self._volume_calibration_refusal_reason = "ROSS_VOLUME_BATCH_CONTRACT_UNAVAILABLE"
+            return None
         from src.config.runtime_config import RunMode, get_run_mode
         from src.ibkr.volume_calibration import read_only_batch
-        if (not root or not digest or type(con_id) is not int or con_id <= 0
-                or self.readonly_enabled is not True or get_run_mode() is not RunMode.READ_ONLY
-                or os.environ.get("ROSS_PAPER_RELEASE_ENABLED") == "1"
-                or os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH")
-                or os.environ.get("ROSS_TWS_VOLUME_CALIBRATION_SHA256")
-                or getattr(self, "_volume_calibration_invalidated", False)
-                or self._stop_event.is_set() or not self.isConnected()):
+        if self.readonly_enabled is not True or get_run_mode() is not RunMode.READ_ONLY:
+            self._volume_calibration_refusal_reason = "ROSS_VOLUME_BATCH_MODE_UNAVAILABLE"
+            return None
+        if os.environ.get("ROSS_PAPER_RELEASE_ENABLED") == "1":
+            self._volume_calibration_refusal_reason = "ROSS_VOLUME_BATCH_PAPER_RELEASE_CONFLICT"
+            return None
+        if (os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH")
+                or os.environ.get("ROSS_TWS_VOLUME_CALIBRATION_SHA256")):
+            self._volume_calibration_refusal_reason = "ROSS_VOLUME_BATCH_CONFIGURATION_CONFLICT"
+            return None
+        if getattr(self, "_volume_calibration_invalidated", False):
+            self._volume_calibration_refusal_reason = "ROSS_VOLUME_CALIBRATION_INVALIDATED"
+            return None
+        if self._stop_event.is_set() or not self.isConnected():
+            self._volume_calibration_refusal_reason = "ROSS_VOLUME_BATCH_SCOPE_UNAVAILABLE"
             return None
         now = datetime.now(timezone.utc)
+        trading_date = now.astimezone(ZoneInfo("America/New_York")).date()
+        try:
+            root_path = Path(root)
+            if root_path.is_symlink():
+                raise RuntimeError("batch root symlink")
+            canonical_root = str(root_path.resolve(strict=True))
+            receipts = read_only_batch(canonical_root, digest, now=now)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            self._volume_calibration_invalidated = True
+            self._volume_calibration_refusal_reason = "ROSS_VOLUME_BATCH_CONTENTS_INVALID"
+            return None
         scope = (self.client_id, self._position_connection_epoch, self.serverVersion(),
-                 self._quote_trace.sdk_distribution, root, digest, now.astimezone(ZoneInfo("America/New_York")).date())
+                 self._quote_trace.sdk_distribution, canonical_root, digest, trading_date)
+        receipt = next(iter(receipts.values()))
+        receipt_scope = (receipt["client_id"], receipt["connection_epoch"],
+                         receipt["server_version"], receipt["sdk_distribution"],
+                         receipt["trading_date"])
+        if receipt_scope != (scope[0], scope[1], scope[2], scope[3], scope[6]):
+            self._volume_calibration_invalidated = True
+            self._volume_calibration_refusal_reason = "ROSS_VOLUME_BATCH_SCOPE_MISMATCH"
+            return None
         previous = getattr(self, "_volume_calibration_binding", None)
         if previous is None:
-            try:
-                receipts = read_only_batch(root, digest, now=now)
-            except (OSError, RuntimeError, TypeError, ValueError):
-                self._volume_calibration_invalidated = True
-                return None
             self._read_only_volume_receipts = receipts
             self._volume_calibration_binding = scope
-        elif previous != scope:
+        elif (previous != scope
+              or receipts != getattr(self, "_read_only_volume_receipts", None)):
             self._volume_calibration_invalidated = True
+            self._volume_calibration_refusal_reason = "ROSS_VOLUME_CALIBRATION_INVALIDATED"
             return None
-        selected = self._read_only_volume_receipts.get(con_id)
-        if (selected is None or selected["server_version"] != scope[2]
-                or selected["sdk_distribution"] != scope[3]):
-            return None
-        try:
-            current = load_paper_volume_calibration(Path(root) / f"{con_id}.json", now=now)
-        except (OSError, RuntimeError, TypeError, ValueError):
-            current = None
-        if current != selected:
-            self._volume_calibration_invalidated = True
+        selected = receipts.get(con_id)
+        if selected is None:
+            self._volume_calibration_refusal_reason = "ROSS_VOLUME_BATCH_UNAVAILABLE_FOR_CONTRACT"
             return None
         return selected
 
@@ -4212,7 +4236,6 @@ class IbkrClient(EWrapper, EClient):
             "shares": None,
         }
         if not retain_for_calibration:
-            evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_NOT_ATTEMPTED"
             return evidence
         with self._lock:
             scope = (self.client_id, self._position_connection_epoch, self.serverVersion())
@@ -4237,10 +4260,13 @@ class IbkrClient(EWrapper, EClient):
                                         shares=evidence["raw_value"])
                     elif calibration is not None:
                         evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_CONTRACT_MISMATCH"
+                    elif (os.environ.get("ROSS_READ_ONLY_VOLUME_DIRECTORY")
+                          or os.environ.get("ROSS_READ_ONLY_VOLUME_SHA256")):
+                        evidence["unit_unverified_reason"] = (
+                            getattr(self, "_volume_calibration_refusal_reason", None)
+                            or "ROSS_VOLUME_BATCH_UNAVAILABLE_FOR_CONTRACT")
                     elif getattr(self, "_volume_calibration_invalidated", False):
                         evidence["unit_unverified_reason"] = "ROSS_VOLUME_CALIBRATION_INVALIDATED"
-                    elif os.environ.get("ROSS_READ_ONLY_VOLUME_DIRECTORY") or os.environ.get("ROSS_READ_ONLY_VOLUME_SHA256"):
-                        evidence["unit_unverified_reason"] = "ROSS_VOLUME_BATCH_UNAVAILABLE_FOR_CONTRACT"
                     elif os.environ.get("ROSS_TWS_VOLUME_COMPARATOR_PATH"):
                         evidence["unit_unverified_reason"] = "ROSS_VOLUME_COMPARATOR_REJECTED"
                     else:
@@ -4293,8 +4319,8 @@ class IbkrClient(EWrapper, EClient):
 
     def _has_volume_witness(self, evidence):
         witness = getattr(self, "_volume_unit_witnesses", {}).get(evidence["con_id"])
-        # A pinned calibration supersedes component-only witnesses for this
-        # connection, even if its environment settings are later removed.
+        # Once pinned batch authority is used on this connection, removing its
+        # environment settings cannot restore an older component-only witness.
         if (not witness or getattr(self, "_volume_calibration_invalidated", False)
                 or getattr(self, "_volume_calibration_binding", None) is not None):
             return False
