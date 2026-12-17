@@ -1,5 +1,7 @@
 """Fresh bullish transitions on completed daily bars. Caller validates OHLC chronology."""
 
+from math import isfinite
+
 METHODS = frozenset({"DMI_ADX_TREND", "AROON_LEADERSHIP", "ICHIMOKU_CLOUD_BREAK",
                      "ICHIMOKU_TENKAN_KIJUN"})
 
@@ -42,14 +44,22 @@ def _aroon(bars):
     return high > low and high * 4 >= 70
 
 
+def _midpoint(left, right):
+    midpoint = (left + right) / 2
+    if isfinite(midpoint):
+        return midpoint
+    # Halve first when the sum of finite prices exceeds the float range.
+    return left / 2 + right / 2
+
+
 def _mid(bars, n):
     subset = bars[-n:]
-    return (max(b.high for b in subset) + min(b.low for b in subset)) / 2
+    return _midpoint(max(b.high for b in subset), min(b.low for b in subset))
 
 
 def _cloud(bars):
     past = bars[:-26]
-    return max((_mid(past, 9) + _mid(past, 26)) / 2, _mid(past, 52))
+    return max(_midpoint(_mid(past, 9), _mid(past, 26)), _mid(past, 52))
 
 
 def detect(method, bars):
