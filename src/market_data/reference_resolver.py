@@ -1083,7 +1083,8 @@ class CanonicalReferenceResolver:
         if invalid_history:
             qualification_usable_reference = execution_usable_reference = False
             reference_is_previous_completed_session = False
-            reference_semantics = "DEGRADED_FALLBACK"
+            if reference_semantics == "PREVIOUS_COMPLETED_RTH_CLOSE":
+                reference_semantics = "DEGRADED_FALLBACK"
         result = CanonicalReferenceResult(
             identity_key=identity.key,
             symbol=identity.symbol,

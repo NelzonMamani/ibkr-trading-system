@@ -96,7 +96,15 @@ class _BaseProvider(ScannerDataProvider):
 
 class _DailyBarProvider(_BaseProvider):
     def get_daily_bars(self, identity, lookback_days: int):
-        return [_Bar("2025-01-01", 100.0, 120_000)] * 20
+        from src.market_data.session_pct_change import previous_valid_trading_day
+
+        cursor = datetime.now(NY_TZ)
+        bars = []
+        for _ in range(20):
+            prior = previous_valid_trading_day(cursor)
+            bars.append(_Bar(prior.isoformat(), 100.0, 120_000))
+            cursor = datetime.combine(prior, datetime.min.time(), tzinfo=NY_TZ)
+        return bars[::-1]
 
 
 class _WeakSnapshotProvider(_BaseProvider):
