@@ -2396,7 +2396,7 @@ class CoreOrchestrator:
             return "SIM_EXTERNAL_EXPOSURE"
         if not self._startup_recovery_complete_for_arbitration():
             return "STARTUP_RECOVERY"
-        clock = datetime.fromtimestamp(now, timezone.utc)
+        clock = session.decision_at
         if not self._autonomous_recovery_allows_new_entries(cycle_started_at=clock):
             return "AUTONOMOUS_RECOVERY"
         if not self._daily_risk_allows_new_entries(cycle_started_at=clock):
@@ -2414,6 +2414,7 @@ class CoreOrchestrator:
         accepted = session.advance(frame)
         self._trace_event("ROSS_SIM_CYCLE", {
             "observed_at": frame.now,
+            "decision_at_utc": session.decision_at.isoformat(),
             "watch": [s.key for s in session.selection.watch],
             "focus": [s.key for s in session.selection.focus],
             "prepared": [p.key for p in session.pending.values()],

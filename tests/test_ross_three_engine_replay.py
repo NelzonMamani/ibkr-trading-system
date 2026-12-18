@@ -368,3 +368,53 @@ assert a.exit_and_end(key) == 100
             for mode in ("PAPER", "READ_ONLY", "LIVE"):
                 with self.assertRaises(ValueError):
                     governor.evaluate(run_mode=mode, now=when, sim_closes=rows)
+
+
+class FirstComplete(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        from datetime import timedelta
+        config = patch("src.domain.quote_freshness.get_config", return_value=2)
+        config.start()
+        self.addCleanup(config.stop)
+        self.instant = stamp(NOW) + timedelta(milliseconds=137)
+        self.row = dict(quote_request_id=17, bid=3.29, ask=3.31, last_price=3.30,
+                        quote_timestamp_utc=stamp(NOW), quote_timestamp_source="LAST_TRADE")
+        self.receipt = dict(symbol=X.symbol, con_id=X.con_id, request_id=17,
+                            market_data_type=1, bid=3.29, ask=3.31, last=3.30,
+                            last_trade_epoch=str(NOW), raw_volume="600",
+                            requested_utc=stamp(NOW), frozen_utc=self.instant)
+        for name in ("bid", "ask", "last", "raw_volume", "market_data_type", "last_trade_epoch"):
+            self.receipt[name + "_received_utc"] = self.instant.isoformat()
+
+    def check_receipt(self, at, **changes):
+        from src.strategies.ross_momentum.three_engine_replay import first_complete_quote
+
+        return first_complete_quote(X, self.row, dict(self.receipt, **changes), decision_at=at)
+
+    def test_first_complete_before_batch_and_inclusive_boundary(self):
+        from datetime import timedelta
+        quote, reason = self.check_receipt(self.instant)
+        self.assertIsNone(reason)
+        self.assertEqual(quote, ReplayQuote(X, 331, stamp(NOW), self.instant, "LAST_TRADE"))
+        self.assertIsNone(self.check_receipt(stamp(NOW + 2))[1])
+        self.assertEqual(self.check_receipt(stamp(NOW + 2) + timedelta(microseconds=1))[1], "MD_STALE")
+        self.assertEqual(self.check_receipt(stamp(NOW + 13))[1], "MD_STALE")
+        self.assertEqual(self.check_receipt(stamp(NOW))[1], "MD_SNAPSHOT_ASOF_FUTURE")
+
+    def test_no_late_repair_cross_request_or_future_trade(self):
+        for change in (dict(last_trade_epoch=str(NOW + 1)), dict(ask_received_utc=stamp(NOW + 1)),
+                       dict(raw_volume_received_utc=None), dict(market_data_type=3), dict(request_id=18),
+                       dict(con_id=43), dict(bid=3.32), dict(ask=3.32), dict(raw_volume="NaN"),
+                       dict(last_trade_epoch_received_utc=stamp(NOW - 1), requested_utc=stamp(NOW - 2))):
+            with self.subTest(change=change):
+                self.assertIsNone(self.check_receipt(stamp(NOW + 1), **change)[0])
+
+    def test_direct_entry_obeys_session_quote(self):
+        a = account(Selection())
+        a.frame_epoch = NOW
+        a.entry_asks = {X: 331}
+        plan = Plan(X, "direct", frozenset(), NOW, NOW + 20, 330, 324, 332, 100)
+        self.assertIsNone(a.buy_and_manage(plan, NOW, 332))
+        self.assertEqual(a.risk_reasons[plan.key], ("ROSS_SIM_QUOTE_MISMATCH",))
+        self.assertFalse(a.trades)

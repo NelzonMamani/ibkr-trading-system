@@ -573,7 +573,7 @@ def test_three_engine_scan_keeps_manual_watch_and_separates_focus():
     assert not s.watch and s.sources(other) == {"manual"}
 
 
-@pytest.mark.parametrize("gate", ["allow", "startup", "recovery", "daily", "risk", "external", "manual", "services", "breaker"])
+@pytest.mark.parametrize("gate", ["allow", "startup", "recovery", "daily", "risk", "external", "manual", "services", "breaker", "mismatch", "callback"])
 def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
     from src.core import orchestrator as core
     from src.risk.risk_engine import SimulationRiskAssessment
@@ -611,7 +611,21 @@ def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
         row.update(volume_evidence=evidence, adv20_volume_basis=basis,
                    quote_timestamp_utc=stamp(current).isoformat(), quote_timestamp_source="LAST_TRADE")
         rows = ((stock, row),) if current <= now + 10 else ()
-        quote = ReplayQuote(stock, 331, stamp(current), stamp(current), "LAST_TRADE")
+        row.update(last_price=3.30, bid=3.29, ask=3.31)
+        quote = ReplayQuote(stock, 332 if gate == "mismatch" else 331,
+                            stamp(current), stamp(current), "LAST_TRADE")
+        if gate in {"callback", "services", "breaker"}:
+            at = stamp(current) + timedelta(milliseconds=137)
+            receipt = dict(symbol=stock.symbol, con_id=stock.con_id, request_id=17,
+                           bid=3.29, ask=3.31, last=3.30, raw_volume="600",
+                           last_trade_epoch=str(current), market_data_type=1,
+                           requested_utc=stamp(current), frozen_utc=at)
+            for name in ("bid", "ask", "last", "raw_volume", "last_trade_epoch", "market_data_type"):
+                receipt[name + "_received_utc"] = at
+            receipt["raw_volume_received_utc"] = stamp(current)
+            return RossSimFrame(current, rows, replace(_thresholds(), run_mode="SIM"), {},
+                                {stock: (now + 20, 332, 100)} if current == now else {},
+                                decision_at=at, first_complete={stock: receipt})
         manual = gate == "manual"
         return RossSimFrame(current, () if manual else rows, replace(_thresholds(), run_mode="SIM"),
                             {stock: quote}, {stock: (now + 20, 332, 100)} if current == now else {},
@@ -624,7 +638,8 @@ def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
         assert intent.strategy_name == "RossMomentumStrategy"
         assert (intent.gap_percent, intent.rvol, intent.float_millions) == (18., 6., 8.)
         assert intent.tick == 2 and intent.synthetic and intent.entry_price == 3.32
-        assert assessed_at == stamp(current) and exposure.occupied_slots == 0
+        assert assessed_at == stamp(current) + timedelta(milliseconds=137 if gate == "callback" else 0)
+        assert exposure.occupied_slots == 0
         return SimulationRiskAssessment(gate != "risk", 7, ("risk",) if gate == "risk" else ())
 
     owner = object.__new__(CoreOrchestrator)
@@ -713,8 +728,11 @@ def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
             assert not owner._daily_risk_allows_new_entries(cycle_started_at=stamp(current))
             assert owner.daily_risk_governor.last_decision.realized_pnl == -1.10
         return
-    assert len(calls) == int(gate in {"allow", "manual", "risk"})
-    assert len(session.account.trades) == int(gate in {"allow", "manual"})
+    if gate == "mismatch":
+        assert session.rejected[stock.key] == "ROSS_SIM_QUOTE_MISMATCH"
+        assert stock not in session.selection.risk_facts
+    assert len(calls) == int(gate in {"allow", "manual", "risk", "callback"})
+    assert len(session.account.trades) == int(gate in {"allow", "manual", "callback"})
     if gate == "manual":
         assert not session.selection.watch and not session.selection.focus
     if gate == "risk":

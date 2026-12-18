@@ -158,6 +158,81 @@ class ReplayQuote:
     source: str
 
 
+def _utc(value):
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+    if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+        raise ValueError("expected an aware time")
+    return stamp.astimezone(timezone.utc)
+
+
+def first_complete_quote(stock, row, receipt, *, decision_at):
+    """Join a frozen V3.1 callback to independent scanner evidence. Never copy raw volume into RVOL."""
+    from src.domain.quote_freshness import evidence_rejection
+
+    try:
+        if (not resolved(stock) or not isinstance(receipt, dict)
+                or not positive(receipt["request_id"], receipt["con_id"], row["quote_request_id"])
+                or receipt["request_id"] != row["quote_request_id"]
+                or receipt["symbol"] != stock.symbol or receipt["con_id"] != stock.con_id
+                or receipt["market_data_type"] != 1 or type(receipt["market_data_type"]) is not int):
+            return None, "ROSS_RECEIPT_IDENTITY_OR_FEED"
+        clock = _utc(decision_at)
+        frozen = _utc(receipt["frozen_utc"])
+        started = _utc(receipt["requested_utc"])
+        epoch = receipt["last_trade_epoch"]
+        if type(epoch) not in (str, int) or not str(epoch).isascii() or not str(epoch).isdigit():
+            return None, "MD_TIMESTAMP_UNKNOWN"
+        market = datetime.fromtimestamp(int(epoch), timezone.utc)
+        fields = ("bid", "ask", "last", "raw_volume", "market_data_type", "last_trade_epoch")
+        times = {name: _utc(receipt[name + "_received_utc"]) for name in fields}
+        if (max(times.values()) != frozen or min(times.values()) < started
+                or market > times["last_trade_epoch"]):
+            return None, "MD_SNAPSHOT_RECEIPT_CHRONOLOGY"
+        reason = evidence_rejection(dict(timestamp_utc=market, timestamp_source="LAST_TRADE",
+                                         snapshot_asof_utc=frozen), now=clock)
+        if reason:
+            return None, reason
+        volume = Decimal(str(receipt["raw_volume"]))
+        if not volume.is_finite() or volume <= 0:
+            return None, "MD_MISSING_VOLUME"
+        # The scanner validates unit calibration and ADV20 separately. A
+        # different request or a later volume tick cannot repair this event.
+        evidence = row.get("volume_evidence")
+        if evidence is not None and (
+                not isinstance(evidence, dict) or evidence.get("request_id") != receipt["request_id"]
+                or Decimal(str(evidence["raw_value"])) != volume
+                or _utc(evidence["received_at_utc"]) != times["raw_volume"]
+                or _utc(evidence["market_timestamp_utc"]) != market):
+            return None, "ROSS_RECEIPT_VOLUME_MISMATCH"
+        for name, column in (("ask", "ask"), ("bid", "bid"), ("last", "last_price")):
+            value = receipt[name]
+            if (type(value) not in (int, float) or not isfinite(value) or value <= 0
+                    or type(row[column]) not in (int, float) or row[column] != value):
+                return None, "ROSS_RECEIPT_PRICE_MISMATCH"
+        cents = Decimal(str(receipt["ask"])) * 100
+        if receipt["bid"] > receipt["ask"] or cents != int(cents):
+            return None, "ROSS_RECEIPT_INVALID_SPREAD_OR_TICK"
+        return ReplayQuote(stock, int(cents), market, frozen, "LAST_TRADE"), None
+    except (KeyError, ValueError, TypeError, ArithmeticError, OSError):
+        return None, "ROSS_RECEIPT_INVALID"
+
+
+def _quote_rejection(stock, row, quote, clock):
+    from src.domain.quote_freshness import quote_time_rejection, snapshot_acquisition_rejection
+
+    try:
+        if (not isinstance(quote, ReplayQuote) or not resolved(quote.stock) or quote.stock != stock
+                or not positive(quote.ask) or type(row["ask"]) not in (float, int)
+                or Decimal(str(row["ask"])) * 100 != quote.ask
+                or row["quote_timestamp_source"] != quote.source
+                or _utc(row["quote_timestamp_utc"]) != _utc(quote.market_timestamp)):
+            return "ROSS_SIM_QUOTE_MISMATCH"
+        return (quote_time_rejection(quote.market_timestamp, quote.source, now=clock)
+                or snapshot_acquisition_rejection(quote.received, quote.market_timestamp, now=clock))
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return "ROSS_SIM_QUOTE_MISMATCH"
+
+
 class SetupMonitor:
     def __init__(self, selection, load_inputs):
         self.selection = selection
@@ -217,7 +292,7 @@ class SetupMonitor:
                     return None
         return inputs
 
-    def confirm_bar(self, account, plan, *, now, quote):
+    def confirm_bar(self, account, plan, *, now, quote, decision_at=None):
         """Use the next completed 10s continuation and current SIM ask, both in this replay."""
         from src.setup_engine.setup_families.micro_pullback import MicroPullbackPattern
 
@@ -229,8 +304,9 @@ class SetupMonitor:
                 or not plan.created <= now < plan.expires
                 or not self.selection.sources(plan.stock) & plan.sources):
             return None
-        clock = datetime.fromtimestamp(now, timezone.utc)
-        if (quote_time_rejection(quote.market_timestamp, quote.source, now=clock)
+        clock = decision_at or datetime.fromtimestamp(now, timezone.utc)
+        if (clock.utcoffset() is None or int(clock.timestamp()) != now
+                or quote_time_rejection(quote.market_timestamp, quote.source, now=clock)
                 or snapshot_acquisition_rejection(quote.received, quote.market_timestamp, now=clock)):
             return None
         inputs = self._inputs(plan.stock, now)
@@ -330,6 +406,8 @@ class ActiveTrading:
         self.risk_tick = 0
         self.risk_reasons = {}
         self.frame_epoch = None
+        self.decision_at = None
+        self.entry_asks = None
         self.trading_day_for = None
 
     def closed_outcomes(self, now):
@@ -352,6 +430,9 @@ class ActiveTrading:
 
     def _grant(self, plan, price, now, direct):
         """Use RiskEngine's execution-blocked assessment for the current SIM session."""
+        if self.entry_asks is not None and (self.frame_epoch != now or self.entry_asks.get(plan.stock) != price):
+            self.risk_reasons[plan.key] = ("ROSS_SIM_QUOTE_MISMATCH",)
+            return 0
         if self.entry_guard is not None:
             reason = self.entry_guard(plan, now)
             if reason:
@@ -390,7 +471,7 @@ class ActiveTrading:
         intent.entry_price = plan.limit / 100
         intent.quantity = plan.size
         result = self.risk.assess_simulated_trade_intent(
-            intent, assessed_at=datetime.fromtimestamp(now, timezone.utc), exposure=exposure,
+            intent, assessed_at=self.decision_at or datetime.fromtimestamp(now, timezone.utc), exposure=exposure,
         )
         self.risk_reasons[plan.key] = tuple(result.reason_codes)
         if result.qualified is not True or not positive(result.max_simulated_quantity):
@@ -640,6 +721,10 @@ class RossSimFrame:
     # Resolved contract -> (absolute expiry, entry ceiling, proposed shares).
     preparations: dict
     manual_rows: tuple = ()
+    # The host may deliver a full ranking on each callback, before snapshotEnd.
+    # now indexes closed bars. decision_at is the actual SIM processing instant.
+    decision_at: datetime | None = None
+    first_complete: dict = field(default_factory=dict)
 
 
 class RossSimSession:
@@ -652,8 +737,10 @@ class RossSimSession:
         self.monitor = SetupMonitor.from_history(self.selection, history)
         self.account = ActiveTrading(self.selection, cash, risk)
         self.account.entry_guard = entry_guard
+        self.account.entry_asks = {}
         self.pending = {}
         self.now = 0
+        self.decision_at = None
         self.rejected = {}
         self.last_decisions = {}
 
@@ -662,24 +749,50 @@ class RossSimSession:
         with self.account.lock:
             if self.account.disconnected:
                 raise RuntimeError("disconnected SIM account")
-            if not isinstance(frame, RossSimFrame) or not positive(frame.now) or frame.now <= self.now:
+            if not isinstance(frame, RossSimFrame) or not positive(frame.now):
+                raise ValueError("invalid Ross SIM frame")
+            clock = (_utc(frame.decision_at) if frame.decision_at is not None
+                     else datetime.fromtimestamp(frame.now, timezone.utc))
+            if (int(clock.timestamp()) != frame.now
+                    or (self.decision_at is not None and clock <= self.decision_at)):
                 raise ValueError("expected a newer Ross SIM frame")
+            self.account.entry_asks.clear()
+            self.last_decisions = {}
             self.now = frame.now
+            self.decision_at = self.account.decision_at = clock
             self.account.frame_epoch = frame.now
             self.account.risk_tick += 1
+            ranked, manual = tuple(frame.ranked_rows), tuple(frame.manual_rows)
             self.rejected = self.selection.scan(
-                frame.ranked_rows, frame.thresholds,
-                sim_clock=datetime.fromtimestamp(frame.now, timezone.utc), manual_rows=frame.manual_rows,
+                ranked, frame.thresholds, sim_clock=clock, manual_rows=manual,
             )
+            quotes = {}
+            for stock, row in chain(ranked, manual):
+                if stock not in self.selection.risk_facts:
+                    continue
+                quote = frame.quotes.get(stock)
+                reason = None
+                if stock in frame.first_complete:
+                    if stock in frame.quotes:
+                        reason = "ROSS_SIM_AMBIGUOUS_QUOTE"
+                    else:
+                        quote, reason = first_complete_quote(
+                            stock, row, frame.first_complete[stock], decision_at=clock)
+                reason = reason or _quote_rejection(stock, row, quote, clock)
+                if reason:
+                    self.rejected[stock.key] = reason
+                    self.selection.risk_facts.pop(stock, None)
+                    continue
+                quotes[stock] = quote
+                self.account.entry_asks[stock] = quote.ask
             accepted = []
-            self.last_decisions = {}
             for stock, plan in tuple(self.pending.items()):
                 if frame.now >= plan.expires or not self.selection.sources(stock) & plan.sources:
                     del self.pending[stock]
                     continue
-                quote = frame.quotes.get(stock)
+                quote = quotes.get(stock)
                 if quote is not None:
-                    key = self.monitor.confirm_bar(self.account, plan, now=frame.now, quote=quote)
+                    key = self.monitor.confirm_bar(self.account, plan, now=frame.now, quote=quote, decision_at=clock)
                     if key is not None:
                         accepted.append(key)
                 if plan.key in self.account.seen:
