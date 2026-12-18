@@ -295,3 +295,39 @@ assert a.exit_and_end(key) == 100
                     self.assertEqual(result is not None, accepted)
                     self.assertIsNone(monitor.confirm_bar(a, plan, now=now, quote=quote))
                     self.assertEqual(len(a.trades), int(accepted))
+
+    def test_real_ross_overlay_veto_retains_reason_and_cash(self):
+        from unittest.mock import Mock, patch
+        from src.models.risk_decision import ROSS_BLOCK_LOW_RVOL
+        from src.risk.risk_engine import RiskEngine
+        from src.strategies.ross_momentum.ross_momentum_risk_overlay import (
+            RiskContext, RossMomentumRiskOverlay,
+        )
+
+        settings = dict(ROSS_RISK_MIN_GAP=10, ROSS_RISK_MAX_GAP=100,
+                        ROSS_RISK_FLOAT_CEILING=20, ROSS_RISK_RVOL_FLOOR=5,
+                        ROSS_RISK_CONFIDENCE_FLOOR=0.5, ROSS_RISK_COOLDOWN_TICKS=2,
+                        ROSS_RISK_MAX_ATTEMPTS_PER_SYMBOL=3)
+        with patch("src.strategies.ross_momentum.ross_momentum_risk_overlay.get_config",
+                   side_effect=settings.__getitem__):
+            overlay = RossMomentumRiskOverlay(event_collector=Mock())
+
+        engine = object.__new__(RiskEngine)
+        engine._ross_strategy_names = {"RossMomentumStrategy"}
+
+        def evaluate(intent, **kwargs):
+            self.assertEqual(intent.strategy_name, "RossMomentumStrategy")
+            self.assertEqual(intent.tick, 8)
+            self.assertEqual(kwargs["simulation_exposure"].occupied_slots, 0)
+            return overlay.evaluate(intent, RiskContext(current_tick=intent.tick))
+
+        engine._evaluate_trade_intent = evaluate
+        s = Selection()
+        s.risk_facts[X] = (18.0, 4.99, 8.0)
+        a = ActiveTrading(s, 40000, engine)
+        a.risk_tick = 8
+        plan = Plan(X, "veto", frozenset(), NOW, NOW + 20, 330, 324, 332, 100, 0.9)
+        self.assertIsNone(a.buy_and_manage(plan, NOW, 331))
+        self.assertEqual(a.risk_reasons[plan.key], (ROSS_BLOCK_LOW_RVOL,))
+        self.assertEqual(a.available, 40000)
+        self.assertFalse(a.trades)

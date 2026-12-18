@@ -2418,6 +2418,8 @@ class CoreOrchestrator:
             "prepared": [p.key for p in session.pending.values()],
             "accepted": list(accepted),
             "rejected": session.rejected,
+            "risk_decisions": [{"key": key, "reasons": codes}
+                               for key, codes in session.last_decisions.items()],
             "available_cents": session.account.available,
         })
         return True

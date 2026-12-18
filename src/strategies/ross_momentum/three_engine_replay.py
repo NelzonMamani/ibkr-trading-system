@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from threading import RLock
 from math import isfinite
+from itertools import chain
 
 from src.market_data.candidate_identity import CandidateIdentity
 
@@ -52,11 +53,11 @@ class Selection:
         self.watch = tuple(unique.values())[:15]
         self._focus = self.watch[:5]
 
-    def scan(self, ranked_rows, thresholds):
+    def scan(self, ranked_rows, thresholds, *, sim_clock=None, manual_rows=()):
         """Apply existing Ross gates to ranked (resolved contract, scanner context) pairs."""
         from src.scanner.scanner_runner import (
             _evaluate_focus_gates, _evaluate_watchlist_gates, _focus_pct_change,
-            _strict_ross_rvol_20d,
+            _strict_ross_rvol_20d, _stale_market_data_drop,
         )
 
         self.refresh(())
@@ -64,7 +65,14 @@ class Selection:
             raise ValueError("strict Ross thresholds required")
         watched, focused, rejected, facts = [], [], {}, {}
         seen = set()
-        for stock, raw in ranked_rows:
+        if sim_clock is not None and (thresholds.run_mode != "SIM" or sim_clock.utcoffset() is None
+                                      or thresholds.ross_paper_volume_required):
+            raise ValueError("invalid SIM selection clock")
+        # A manual-only row may supply risk facts without occupying an automatic slot.
+        rows = chain(((True, pair) for pair in ranked_rows), ((False, pair) for pair in manual_rows))
+        for automatic, (stock, raw) in rows:
+            if not automatic and stock not in self.manual:
+                raise ValueError("manual evidence requires a pinned contract")
             if not resolved(stock) or stock.key in seen:
                 raise ValueError("unresolved or repeated contract")
             seen.add(stock.key)
@@ -75,21 +83,31 @@ class Selection:
                 continue
             # Manual watches can bypass ranking, never the Ross risk overlay.
             # Bind the original unrounded measurements to this cycle and contract.
-            rvol, rejection = _strict_ross_rvol_20d(row)
+            rvol, rejection = _strict_ross_rvol_20d(row, sim_clock=sim_clock)
             gain = _focus_pct_change(row, thresholds)
             shares = row.get("float_shares")
             if (not rejection and row.get("halted") is False
+                    and row.get("execution_eligible") is not False and not row.get("prep_only")
+                    and not row.get("live_confirmation_pending")
                     and all(type(v) in (float, int) and isfinite(v) for v in (gain, rvol, shares))
                     and shares > 0 and rvol > 0):
                 facts[stock] = (gain, rvol, shares / 1_000_000)
-            if len(watched) == 15:
+            if sim_clock is not None:
+                if (not row.get("quote_timestamp_utc") or not row.get("quote_timestamp_source")
+                        or _stale_market_data_drop(row, sim_clock=sim_clock)):
+                    facts.pop(stock, None)
+                    rejected[stock.key] = "ROSS_SIM_QUOTE_UNAVAILABLE"
+                    continue
+            if not automatic or len(watched) == 15:
                 continue
-            reason = _evaluate_watchlist_gates(row, thresholds)
+            reason = _evaluate_watchlist_gates(row, thresholds, sim_clock=sim_clock)
             if reason:
                 rejected[stock.key] = reason
                 continue
             watched.append(stock)
-            reason = _evaluate_focus_gates(row, thresholds)
+            reason = _evaluate_focus_gates(row, thresholds, sim_clock=sim_clock)
+            if row.get("execution_eligible") is False:
+                facts.pop(stock, None)
             if reason:
                 rejected[stock.key] = reason
             elif len(focused) < 5:
@@ -592,6 +610,7 @@ class RossSimFrame:
     quotes: dict
     # Resolved contract -> (absolute expiry, entry ceiling, proposed shares).
     preparations: dict
+    manual_rows: tuple = ()
 
 
 class RossSimSession:
@@ -607,6 +626,7 @@ class RossSimSession:
         self.pending = {}
         self.now = 0
         self.rejected = {}
+        self.last_decisions = {}
 
     def advance(self, frame):
         """Refresh membership before confirmation. Removal never touches owned trades."""
@@ -617,8 +637,12 @@ class RossSimSession:
                 raise ValueError("expected a newer Ross SIM frame")
             self.now = frame.now
             self.account.risk_tick += 1
-            self.rejected = self.selection.scan(frame.ranked_rows, frame.thresholds)
+            self.rejected = self.selection.scan(
+                frame.ranked_rows, frame.thresholds,
+                sim_clock=datetime.fromtimestamp(frame.now, timezone.utc), manual_rows=frame.manual_rows,
+            )
             accepted = []
+            self.last_decisions = {}
             for stock, plan in tuple(self.pending.items()):
                 if frame.now >= plan.expires or not self.selection.sources(stock) & plan.sources:
                     del self.pending[stock]
@@ -629,6 +653,7 @@ class RossSimSession:
                     if key is not None:
                         accepted.append(key)
                 if plan.key in self.account.seen:
+                    self.last_decisions[plan.key] = self.account.risk_reasons.get(plan.key, ())
                     del self.pending[stock]
             for stock, (expires, limit, size) in frame.preparations.items():
                 if stock in self.pending or any(

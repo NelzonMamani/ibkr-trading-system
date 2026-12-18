@@ -573,7 +573,7 @@ def test_three_engine_scan_keeps_manual_watch_and_separates_focus():
     assert not s.watch and s.sources(other) == {"manual"}
 
 
-@pytest.mark.parametrize("gate", ["allow", "startup", "recovery", "daily", "risk", "external"])
+@pytest.mark.parametrize("gate", ["allow", "startup", "recovery", "daily", "risk", "external", "manual"])
 def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
     from src.core import orchestrator as core
     from src.risk.risk_engine import SimulationRiskAssessment
@@ -602,11 +602,20 @@ def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
     current = now
 
     def feed():
+        from ross_rvol_test_support import strict_rvol_receipts
         row = _context(daily=6.0)
+        evidence, basis = strict_rvol_receipts(
+            symbol=stock.symbol, con_id=stock.con_id, shares=600, average=100,
+            request_id=17, observed_at=stamp(current),
+        )
+        row.update(volume_evidence=evidence, adv20_volume_basis=basis,
+                   quote_timestamp_utc=stamp(current).isoformat(), quote_timestamp_source="LAST_TRADE")
         rows = ((stock, row),) if current <= now + 10 else ()
         quote = ReplayQuote(stock, 331, stamp(current), stamp(current), "LAST_TRADE")
-        return RossSimFrame(current, rows, _thresholds(), {stock: quote},
-                            {stock: (now + 20, 332, 100)} if current == now else {})
+        manual = gate == "manual"
+        return RossSimFrame(current, () if manual else rows, replace(_thresholds(), run_mode="SIM"),
+                            {stock: quote}, {stock: (now + 20, 332, 100)} if current == now else {},
+                            manual_rows=rows if manual else ())
 
     calls = []
 
@@ -641,13 +650,19 @@ def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
             owner.configure_ross_sim(cash_cents=40000, history=history, next_frame=feed)
     owner.run_mode = core.RunMode.SIM
     session = owner.configure_ross_sim(cash_cents=40000, history=history, next_frame=feed)
+    if gate == "manual":
+        session.selection.pin(stock.symbol, lambda _: [stock])
     session.account.start_trading(stock)
     assert owner.run_once()
     assert stock in session.pending and not calls
     current += 10
     assert owner.run_once()
-    assert len(calls) == int(gate in {"allow", "risk"})
-    assert len(session.account.trades) == int(gate == "allow")
+    assert len(calls) == int(gate in {"allow", "manual", "risk"})
+    assert len(session.account.trades) == int(gate in {"allow", "manual"})
+    if gate == "manual":
+        assert not session.selection.watch and not session.selection.focus
+    if gate == "risk":
+        assert list(session.last_decisions.values()) == [("risk",)]
     if gate == "allow":
         key, = session.account.trades
         assert session.account.trades[key].grant == 7
@@ -660,3 +675,32 @@ def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
         assert session.account.trades[key].pending == 4
         with pytest.raises(RuntimeError):
             owner.configure_ross_sim(cash_cents=40000, history=history, next_frame=feed)
+
+
+def test_replay_clock_is_sim_only_and_rejects_bad_times():
+    from ross_rvol_test_support import strict_rvol_receipts
+    from src.strategies.ross_momentum.three_engine_replay import Selection
+
+    s = Selection()
+    stock = CandidateIdentity("ROSSX", con_id=123, currency="USD")
+    now = datetime(2026, 12, 17, 15, 0, tzinfo=timezone.utc)
+    sim = replace(_thresholds(), run_mode="SIM")
+    for mode in ("LIVE", "PAPER", "READ_ONLY"):
+        with pytest.raises(ValueError):
+            _evaluate_focus_gates({}, replace(sim, run_mode=mode), sim_clock=now)
+        with pytest.raises(ValueError):
+            _evaluate_watchlist_gates({}, replace(sim, run_mode=mode), sim_clock=now)
+    for seconds in (0, 1, -86400):
+        row = _context(daily=6.)
+        evidence, basis = strict_rvol_receipts(
+            symbol=stock.symbol, con_id=123, shares=600, average=100, request_id=17,
+            observed_at=now + timedelta(seconds=seconds),
+        )
+        row.update(volume_evidence=evidence, adv20_volume_basis=basis,
+                   quote_timestamp_utc=now.isoformat(), quote_timestamp_source="LAST_TRADE")
+        s.scan([(stock, row)], sim, sim_clock=now)
+        assert bool(s.focus) == (seconds == 0)
+        assert (stock in s.risk_facts) == (seconds == 0)
+        row["quote_timestamp_utc"] = (now + timedelta(seconds=5)).isoformat()
+        s.scan([(stock, row)], sim, sim_clock=now)
+        assert not s.focus and not s.risk_facts
