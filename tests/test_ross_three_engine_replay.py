@@ -1,0 +1,142 @@
+"""Architecture v1 XYZ acceptance replay. No external market or broker."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from types import SimpleNamespace
+import unittest
+
+from src.market_data.candidate_identity import CandidateIdentity
+from src.strategies.common.candles.candle_types import Candle
+from src.strategies.ross_momentum.three_engine_replay import (
+    ActiveTrading, Plan, Selection, SetupMonitor,
+)
+
+
+def xyz(n):
+    return CandidateIdentity("XYZ", con_id=n, currency="USD")
+
+
+X, Y = xyz(42), xyz(43)
+NOW = 1800000000
+
+
+def stamp(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc)
+
+
+def load(stock, frames):
+    assert frames == ("1m", "10s")
+    bars = [Candle(o, h, l, c, 1000, stamp(NOW - 50 + 10 * i))
+            for i, (o, h, l, c) in enumerate([
+                (3., 3.08, 3., 3.05), (3.05, 3.2, 3.05, 3.19),
+                (3.19, 3.30, 3.18, 3.29), (3.29, 3.30, 3.24, 3.26),
+                (3.26, 3.28, 3.25, 3.27)])]
+    minute = Candle(3., 3.30, 3., 3.29, 6000, stamp(NOW - 60))
+    return SimpleNamespace(symbol=stock.symbol, candidate_identity=stock,
+                           observed_at_utc=stamp(NOW), candles=bars, data_quality_flags=[],
+                           indicators=SimpleNamespace(ema9=3.20),
+                           timeframe_candles={"10s": bars, "1m": [minute]})
+
+
+def account(selection, cash=40000):
+    return ActiveTrading(selection, cash, lambda plan, price, funds: plan.size)
+
+
+def prepare(selection, loader=load):
+    return SetupMonitor(selection, loader).prepare(
+        X, now=NOW, expires=NOW + 20, limit=332, size=100)
+
+
+class Replay(unittest.TestCase):
+    def replay(self, manual):
+        s = Selection()
+        if manual:
+            s.pin("xyz", lambda _: [X])
+        else:
+            s.refresh([X])
+        a = account(s)
+        a.start_trading(X)
+        p = prepare(s)
+        self.assertEqual(p.sources, {"manual" if manual else "automatic"})
+        self.assertEqual((p.trigger, p.stop, a.available), (330, 324, 40000))
+        self.assertIsNone(a.confirm(p, Y, NOW, 331, True, "other"))
+        self.assertIsNone(a.confirm(p, X, NOW, 330, True, "wait"))
+        k = a.confirm(p, X, NOW + 1, 331, True, "fast")
+        self.assertIsNone(a.confirm(p, X, NOW + 1, 331, True, "regular"))
+        self.assertTrue({"fast", "regular"} <= a.reasons[k])
+        t = a.trades[k]
+        self.assertEqual((t.owned, a.available), (0, 6800))
+        self.assertFalse(a.fill(k, Y, "a", 30, 331))
+        self.assertTrue(a.fill(k, X, "a", 30, 331))
+        self.assertFalse(a.fill(k, X, "a", 30, 331))
+        self.assertTrue(t.frozen)
+        self.assertFalse(a.reconcile(k, X, 30, 70, 0, verified=True))
+        self.assertTrue(a.reconcile(k, X, 30, 70, 30, verified=True))
+        self.assertEqual((t.owned, t.pending, t.covered, a.available), (30, 70, 30, 6830))
+        s.refresh([])
+        s.manual.clear()
+        self.assertTrue(a.fill(k, X, "b", 70, 331))
+        self.assertTrue(a.reconcile(k, X, 100, 0, 100, verified=True))
+        self.assertEqual(a.exit_and_end(k), 100)
+        self.assertEqual(a.exit_and_end(k), 0)
+        self.assertTrue(a.fill(k, X, "out", -100, 340, 5))
+        self.assertFalse(t.closed)
+        self.assertTrue(a.reconcile(k, X, 0, 0, 0, verified=True))
+        self.assertEqual((t.closed, a.available), (True, 40895))
+        return k, t.fills, a.available
+
+    def test_equivalent_routes(self):
+        self.assertEqual(self.replay(False), self.replay(True))
+
+    def test_alert_expiry_slippage_and_data(self):
+        s = Selection()
+        s.pin("XYZ", lambda _: [X])
+        self.assertIsNone(prepare(s, lambda *args: load(Y, args[1])))
+        bad = load(X, ("1m", "10s"))
+        bad.timeframe_candles["1m"].clear()
+        self.assertIsNone(prepare(s, lambda *_: bad))
+        for armed, price, age in [(False, 331, 1), (True, 336, 1), (True, 331, 20)]:
+            a = account(s)
+            if armed:
+                a.start_trading(X)
+            self.assertIsNone(a.confirm(prepare(s), X, NOW + age, price, True, "fast"))
+            self.assertFalse(a.trades)
+
+    def test_capacity_and_identity(self):
+        s = Selection()
+        s.refresh([xyz(i) for i in range(1, 20)])
+        with self.assertRaises(ValueError):
+            s.pin("XYZ", lambda _: [X, Y])
+        s.pin("XYZ", lambda _: [X, Y], 42)
+        self.assertEqual((len(s.watch), len(s.focus), s.sources(X)), (15, 5, {"manual"}))
+        s.refresh([X, X, Y])
+        self.assertEqual(s.focus, (X, Y))
+        self.assertEqual(s.sources(X), {"manual", "automatic"})
+
+    def test_concurrent_grants(self):
+        s = Selection()
+        s.refresh([X, Y])
+        a = account(s, 10000)
+
+        def enter(stock):
+            a.start_trading(stock)
+            p = Plan(stock, "one", s.sources(stock), NOW, NOW + 5, 68, 65, 70, 100)
+            return a.confirm(p, stock, NOW, 69, True, "fast")
+
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sum(map(bool, pool.map(enter, (X, Y)))), 1)
+        self.assertEqual(a.available, 3000)
+
+    def test_direct_correction_cancel_race(self):
+        s = Selection()
+        a = account(s)
+        p = Plan(X, "direct", frozenset(), NOW, NOW + 5, 330, 324, 332, 100)
+        k = a.buy_and_manage(p, NOW, 329)
+        self.assertFalse(a.armed)
+        self.assertEqual(a.stop_new_entries(X), [k])
+        self.assertEqual(a.exit_and_end(k), 0)
+        a.fill(k, X, "a", 30, 329)
+        a.fill(k, X, "a", 31, 330, correction=True)
+        self.assertFalse(a.reconcile(k, X, 30, 0, 30, verified=True))
+        self.assertEqual(a.trades[k].pending, 69)
+        self.assertTrue(a.reconcile(k, X, 31, 0, 31, verified=True))
+        self.assertEqual(a.exit_and_end(k), 31)
