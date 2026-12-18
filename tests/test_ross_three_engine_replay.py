@@ -166,3 +166,40 @@ class Replay(unittest.TestCase):
         self.assertEqual(b.available, 6830)
         self.assertTrue(b.fill(k, X, "b", 70, 331))
         self.assertEqual(b.trades[k].owned, 100)
+
+    def test_contract_history_to_simulated_risk(self):
+        from src.risk.risk_engine import SimulationRiskAssessment
+
+        s = Selection()
+        s.pin("XYZ", lambda _: [X])
+        calls = []
+
+        def history(stock, frames):
+            data = load(stock, frames)
+            minutes = [Candle(3., 3.05, 2.98, 3.02, 5000, stamp(NOW - n * 60))
+                       for n in range(25, 1, -1)]
+            data.timeframe_candles["1m"][:0] = minutes
+            return stock, "RTH_OPEN", stamp(NOW), data.timeframe_candles
+
+        class RiskProbe:
+            def assess_simulated_trade_intent(self, intent, *, assessed_at, exposure):
+                calls.append((intent, assessed_at, exposure))
+                return SimulationRiskAssessment(True, 7, ())
+
+        monitor = SetupMonitor.from_history(s, history)
+        plan = monitor.prepare(X, now=NOW, expires=NOW + 20, limit=332, size=100)
+        self.assertIsNotNone(plan)
+        a = ActiveTrading(s, 40000, RiskProbe())
+        a.start_trading(X)
+        k = a.confirm(plan, X, NOW + 1, 331, True, "break")
+        self.assertEqual(a.trades[k].grant, 7)
+        intent, assessed, exposure = calls[0]
+        self.assertTrue(intent.synthetic)
+        self.assertEqual((intent.entry_price, intent.stop_loss_price), (3.32, 3.24))
+        self.assertEqual(intent.setup_metadata["con_id"], 42)
+        self.assertEqual(assessed, stamp(NOW + 1))
+        self.assertEqual(exposure.occupied_slots, 0)
+        other = Plan(Y, "direct", frozenset(), NOW, NOW + 20, 330, 324, 332, 100)
+        a.buy_and_manage(other, NOW + 2, 331)
+        self.assertEqual(calls[1][2].occupied_slots, 1)
+        self.assertEqual(str(calls[1][2].committed_notional), "23.24")

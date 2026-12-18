@@ -21,6 +21,7 @@ import re
 from pathlib import Path
 import sys
 import time
+from fractions import Fraction
 from math import isfinite
 from zoneinfo import ZoneInfo
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -1986,13 +1987,14 @@ def _resolve_rvol_for_focus_gate(context: Dict[str, Any]) -> tuple[str, Optional
 def _strict_ross_rvol_20d(context: Dict[str, Any]) -> tuple[Optional[float], Optional[str]]:
     """Resolve daily Ross RVOL only from one exact quote/history receipt pair."""
     evidence = context.get("volume_evidence")
-    source_rejection = native_stock_volume_rejection(
-        evidence,
-        con_id=context.get("con_id"),
-        symbol=context.get("symbol"),
-    )
+    con_id, symbol = context.get("con_id"), context.get("symbol")
+    source_rejection = native_stock_volume_rejection(evidence, con_id=con_id, symbol=symbol)
     if source_rejection:
         return None, source_rejection
+    # Matching receipts cannot provide identity on behalf of the candidate.
+    if (type(con_id) is not int or con_id <= 0 or context.get("con_id_is_synthetic")
+            or not isinstance(symbol, str) or not symbol.strip()):
+        return None, "ROSS_VOLUME_SCOPE_MISMATCH"
     shares = verified_volume_shares(evidence)
     if (type(shares) not in (int, float)
             or not isfinite(float(shares))
@@ -2345,6 +2347,23 @@ def _has_focus_catalyst(context: Dict[str, Any]) -> bool:
     )
 
 
+def _focus_pct_change(context: Dict[str, Any], thresholds: GateThresholds) -> Optional[float]:
+    reported = _safe_float(context.get("pct_change"), None)
+    if (reported is None or not thresholds.ross_daily_volume
+            or context.get("pct_source") != "CALC(SESSION_REF)"):
+        return reported
+    last = _safe_float(context.get("last_price"), None)
+    reference = _safe_float(context.get("reference_price"), None)
+    if (last is None or reference is None or not isfinite(last)
+            or not isfinite(reference) or last <= 0 or reference <= 0):
+        return None
+    # Compare the price-derived gain before rounding it for scanner output.
+    try:
+        return float(100 * (Fraction(str(last)) / Fraction(str(reference)) - 1))
+    except OverflowError:
+        return None
+
+
 def _forced_premarket_focus_eligible(
     context: Dict[str, Any],
     thresholds: GateThresholds,
@@ -2364,7 +2383,9 @@ def _forced_premarket_focus_eligible(
         return False
     if thresholds.require_catalyst and not _has_focus_catalyst(context):
         return False
-    if _safe_float(context.get("pct_change"), 0.0) < thresholds.min_pct_change:
+    pct_change = (_focus_pct_change(context, thresholds) if thresholds.ross_daily_volume
+                  else _safe_float(context.get("pct_change"), 0.0))
+    if pct_change is None or pct_change < thresholds.min_pct_change:
         return False
     pre_focus_rvol_min = _resolve_focus_rvol_min_for_session(session_label, thresholds)
     if thresholds.ross_daily_volume:
@@ -2436,7 +2457,7 @@ def _evaluate_focus_gates(
         if pre_focus_rvol_value is None and not _allow_pre_rvol_bypass(context, thresholds):
             context.setdefault("eligibility_reason_codes", []).append("PRE_RVOL_BYPASS_REJECTED")
             return "DROP_MISSING_RVOL"
-    pct_change = _safe_float(context.get("pct_change"), None)
+    pct_change = _focus_pct_change(context, thresholds)
     if pct_change is None:
         return "DROP_MISSING_PCT_CHANGE"
     if thresholds.max_pct_change is not None and pct_change > thresholds.max_pct_change:

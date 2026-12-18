@@ -4,7 +4,8 @@ All money is integer cents. The caller supplies already ranked candidates,
 contract resolution, historical inputs, a replay clock and a SIM risk decision.
 """
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from decimal import Decimal
 from threading import RLock
 from math import isfinite
@@ -28,10 +29,11 @@ class Selection:
     def __init__(self):
         self.watch = ()
         self.manual = set()
+        self._focus = ()
 
     @property
     def focus(self):
-        return self.watch[:5]
+        return self._focus
 
     def refresh(self, ranked):
         unique = {}
@@ -41,6 +43,40 @@ class Selection:
             if unique.setdefault(stock.key, stock) != stock:
                 raise ValueError("conflicting contract metadata")
         self.watch = tuple(unique.values())[:15]
+        self._focus = self.watch[:5]
+
+    def scan(self, ranked_rows, thresholds):
+        """Apply existing Ross gates to ranked (resolved contract, scanner context) pairs."""
+        from src.scanner.scanner_runner import _evaluate_focus_gates, _evaluate_watchlist_gates
+
+        self.refresh(())
+        if thresholds.ross_daily_volume is not True:
+            raise ValueError("strict Ross thresholds required")
+        watched, focused, rejected = [], [], {}
+        seen = set()
+        for stock, raw in ranked_rows:
+            if not resolved(stock) or stock.key in seen:
+                raise ValueError("unresolved or repeated contract")
+            seen.add(stock.key)
+            row = deepcopy(raw)
+            if (row.get("symbol") != stock.symbol or not positive(row.get("con_id"))
+                    or row["con_id"] != stock.con_id or row.get("con_id_is_synthetic")):
+                rejected[stock.key] = "CONTRACT_MISMATCH"
+                continue
+            reason = _evaluate_watchlist_gates(row, thresholds)
+            if reason:
+                rejected[stock.key] = reason
+                continue
+            watched.append(stock)
+            reason = _evaluate_focus_gates(row, thresholds)
+            if reason:
+                rejected[stock.key] = reason
+            elif len(focused) < 5:
+                focused.append(stock)
+            if len(watched) == 15:
+                break
+        self.watch, self._focus = tuple(watched), tuple(focused)
+        return rejected
 
     def pin(self, symbol, resolve, con_id=None):
         symbol = symbol.strip().upper()
@@ -68,6 +104,7 @@ class Plan:
     stop: int
     limit: int
     size: int
+    confidence: float = 0.0
 
     @property
     def key(self):
@@ -79,6 +116,30 @@ class SetupMonitor:
         self.selection = selection
         self.load_inputs = load_inputs
 
+    @classmethod
+    def from_history(cls, selection, history):
+        """Load both timeframes by contract even when the automatic list is empty."""
+        def load(stock, frames):
+            from src.strategies.ross_momentum.patterns.pattern_inputs import (
+                build_authoritative_pattern_inputs,
+            )
+
+            identity, session, observed, bars = history(stock, frames)
+            if (identity != stock or not resolved(identity) or not session
+                    or not isinstance(observed, datetime) or observed.utcoffset() is None):
+                return None
+            inputs = build_authoritative_pattern_inputs(
+                symbol=stock.symbol, candidate_identity=identity, session_label=session,
+                timeframe_candles=bars, now=observed,
+            )
+            quality = inputs.setup_quality.get("MICRO_PULLBACK")
+            if not quality or quality["action"] in {"BLOCK", "DEGRADE"}:
+                return None
+            # Preserve the builder's session EMA and provenance. The readiness
+            # detector consumes the refinement bars even during a 1m phase.
+            return replace(inputs, timeframe="10s", candles=inputs.timeframe_candles.get("10s", []))
+        return cls(selection, load)
+
     def prepare(self, stock, *, now, expires, limit, size):
         from src.setup_engine.setup_families.micro_pullback import MicroPullbackPattern
 
@@ -86,8 +147,13 @@ class SetupMonitor:
         if not sources or not positive(now, expires, limit, size) or expires <= now:
             return None
         inputs = self.load_inputs(stock, ("1m", "10s"))
+        if inputs is None:
+            return None
+        flags = [flag for flag in inputs.data_quality_flags
+                 if not flag.startswith("PATTERN_INPUT_") or flag.endswith("_MICRO_PULLBACK")]
         if (inputs.candidate_identity != stock or inputs.symbol != stock.symbol
-                or inputs.data_quality_flags or inputs.indicators.ema9 is None
+                or any(flag != "PATTERN_INPUT_WARN_MICRO_PULLBACK" for flag in flags)
+                or inputs.indicators.ema9 is None
                 or not all(inputs.timeframe_candles.get(tf) for tf in ("1m", "10s"))
                 or inputs.candles != inputs.timeframe_candles["10s"]):
             return None
@@ -113,9 +179,9 @@ class SetupMonitor:
         if not (high.is_finite() and low.is_finite() and 0 < low < high <= limit
                 and high == int(high) and low == int(low)):
             return None
-        anchor = inputs.candles[-1].timestamp
+        anchor = inputs.candles[-1].timestamp.astimezone(timezone.utc)
         return Plan(stock, f"MICRO_PULLBACK:{anchor}", sources, now, expires,
-                    int(high), int(low), limit, size)
+                    int(high), int(low), limit, size, result.confidence)
 
 
 @dataclass
@@ -167,6 +233,42 @@ class ActiveTrading:
         self.reasons = {}
         self.seen = set()
         self.disconnected = False
+
+    def _grant(self, plan, price, now, direct):
+        """Use RiskEngine's execution-blocked assessment for the current SIM session."""
+        if not hasattr(self.risk, "assess_simulated_trade_intent"):
+            # Isolated fixtures supply an explicit sizing function.
+            return self.risk(plan, price, self.available)
+        from src.models.data_models import TradeIntent
+        from src.risk.risk_engine import SimulationRiskExposure
+
+        open_trades = [t for t in self.trades.values() if not t.closed]
+        completed = [t for t in self.trades.values() if t.closed and t.fills]
+        exposure = SimulationRiskExposure(
+            occupied_slots=len(open_trades),
+            committed_notional=Decimal(sum((t.pending + t.owned) * t.plan.limit
+                                           for t in open_trades)) / 100,
+            closed_today=len(completed),
+            realised_today=Decimal(-sum(t.cost for t in completed)) / 100,
+        )
+        family = "MANUAL" if direct else "MICRO_PULLBACK"
+        intent = TradeIntent(
+            symbol=plan.stock.symbol, direction="LONG", strategy_name="ross_momentum",
+            trader_type="MOMENTUM", synthetic=True, confidence=plan.confidence,
+            rationale=plan.occurrence, decision_id=f"{plan.stock.key}:{plan.occurrence}",
+            setup_family_id=family, pattern_name=family,
+            stop_loss_price=plan.stop / 100, invalidation_level=plan.stop / 100,
+            setup_metadata={"con_id": plan.stock.con_id, "observed_price": price / 100},
+        )
+        # Size at the worst permitted fill, never at the cheaper trigger tick.
+        intent.entry_price = plan.limit / 100
+        intent.quantity = plan.size
+        result = self.risk.assess_simulated_trade_intent(
+            intent, assessed_at=datetime.fromtimestamp(now, timezone.utc), exposure=exposure,
+        )
+        if result.qualified is not True or not positive(result.max_simulated_quantity):
+            return 0
+        return min(plan.size, result.max_simulated_quantity)
 
     def disconnect(self):
         """Transfer a detached in-memory SIM checkpoint. Never carry arming across restart."""
@@ -234,7 +336,7 @@ class ActiveTrading:
             if any(t.frozen or (not t.closed and t.plan.stock.key == stock.key)
                    for t in self.trades.values()):
                 return None
-            grant = self.risk(plan, price, self.available)
+            grant = self._grant(plan, price, now, direct)
             if not positive(grant) or grant > plan.size or grant * plan.limit > self.available:
                 return None
             self.trades[key] = Trade(plan, grant)

@@ -450,6 +450,38 @@ def test_matching_missing_identity_fields_never_bind(
                       "ROSS_RVOL_ADV20_IDENTITY_MISMATCH"}
 
 
+@pytest.mark.parametrize("session", ["PRE", "RTH_OPEN"])
+@pytest.mark.parametrize(
+    ("identity_changes", "eligible"),
+    [
+        ({}, True),
+        ({"con_id": None}, False),
+        ({"con_id": 123.0}, False),
+        ({"con_id_is_synthetic": True}, False),
+        ({"symbol": None}, False),
+    ],
+)
+def test_strict_focus_binds_volume_to_candidate_identity(session, identity_changes, eligible):
+    from ross_rvol_test_support import strict_rvol_receipts
+
+    row = _context(session=session)
+    observed = datetime.now(timezone.utc)
+    evidence, basis = strict_rvol_receipts(
+        symbol="ROSSX", con_id=123, shares=2_000_000, average=400_000,
+        request_id=17, observed_at=observed,
+    )
+    row.update(volume=2_000_000, premarket_volume=2_000_000, avg_volume_20d=400_000,
+               volume_evidence=evidence, adv20_volume_basis=basis,
+               quote_timestamp_utc=observed.isoformat(), quote_timestamp_source="LAST_TRADE")
+    row.update(identity_changes)
+    thresholds = replace(_thresholds(), require_catalyst=True, require_bid_ask=True)
+    assert _evaluate_focus_gates(row, thresholds) == (None if eligible else "DROP_MISSING_RVOL")
+    assert row["rvol_20d"] == (5.0 if eligible else None)
+    assert row["rvol_20d_reason"] == (None if eligible else "ROSS_VOLUME_SCOPE_MISMATCH")
+    if session == "PRE":
+        assert _forced_premarket_focus_eligible(row, thresholds, session_label=session) is eligible
+
+
 def test_same_day_future_history_completion_is_rejected() -> None:
     evidence, basis = _evidence(), _basis()
     basis["completed_at_utc"] = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
@@ -475,6 +507,36 @@ def test_non_ross_focus_retains_phase_authority() -> None:
     assert _evaluate_focus_gates(context, _thresholds(strict=False)) is None
 
 
+@pytest.mark.parametrize("session", ["PRE", "RTH_OPEN"])
+@pytest.mark.parametrize(("prior_close", "expected"), [(7.0001, False), (7, True), (6.9999, True)])
+def test_strict_focus_compares_gain_before_display_rounding(session, prior_close, expected):
+    from ross_rvol_test_support import strict_rvol_receipts
+    from src.market_data.session_pct_change import compute_session_aligned_pct_change
+
+    row = _context(session=session)
+    observed = datetime.now(timezone.utc)
+    evidence, basis = strict_rvol_receipts(
+        symbol="ROSSX", con_id=123, shares=2_000_000, average=400_000,
+        request_id=17, observed_at=observed,
+    )
+    pct = compute_session_aligned_pct_change(
+        session_label=session, cur_last=7.7, ref_close_rth=prior_close,
+        rth_open_price=None, rth_close_price=None, ibkr_change_pct=None,
+    )
+    assert pct.final_pct == 10.0
+    row.update(last_price=7.7, bid=7.69, ask=7.71, pct_change=pct.final_pct,
+               pct_source=pct.pct_source, reference_price=pct.reference_price,
+               reference_is_previous_completed_session=True, pct_change_qualification_usable=True,
+               volume=2_000_000, premarket_volume=2_000_000, avg_volume_20d=400_000,
+               volume_evidence=evidence, adv20_volume_basis=basis,
+               quote_timestamp_utc=observed.isoformat(), quote_timestamp_source="LAST_TRADE")
+    thresholds = replace(_thresholds(), min_pct_change=10.0, require_catalyst=True, require_bid_ask=True)
+    assert _evaluate_focus_gates(row, thresholds) == (None if expected else "DROP_PCT_CHANGE_FOCUS")
+    assert row["pct_change"] == 10.0
+    if session == "PRE":
+        assert _forced_premarket_focus_eligible(row, thresholds, session_label=session) is expected
+
+
 def test_watch_fifteen_can_compete_but_only_five_daily_leaders_reach_focus() -> None:
     thresholds = _thresholds()
     watch = []
@@ -492,3 +554,20 @@ def test_watch_fifteen_can_compete_but_only_five_daily_leaders_reach_focus() -> 
     focus = [row for row in watch if _evaluate_focus_gates(row, thresholds) is None]
     assert [row["symbol"] for row in focus] == [f"R{index:02d}" for index in range(5)]
     assert all("intent" not in row and "order" not in row for row in watch)
+
+
+def test_three_engine_scan_keeps_manual_watch_and_separates_focus():
+    from src.strategies.ross_momentum.three_engine_replay import Selection
+
+    s = Selection()
+    stock = CandidateIdentity("ROSSX", con_id=123, currency="USD")
+    other = CandidateIdentity("ROSSX", con_id=999, currency="USD")
+    s.pin("ROSSX", lambda _: [other])
+    s.scan([(stock, _context(daily=6.0))], _thresholds())
+    assert s.focus == (stock,)
+    assert s.sources(other) == {"manual"}
+    dropped = s.scan([(stock, _context(daily=2.49))], _thresholds())
+    assert dropped[stock.key] == "DROP_RVOL_FOCUS"
+    assert s.watch == (stock,) and not s.focus
+    assert s.scan([(other, _context())], _thresholds()) == {other.key: "CONTRACT_MISMATCH"}
+    assert not s.watch and s.sources(other) == {"manual"}
