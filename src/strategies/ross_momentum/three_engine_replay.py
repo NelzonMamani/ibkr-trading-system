@@ -3,6 +3,7 @@
 All money is integer cents. The caller supplies already ranked candidates,
 contract resolution, historical inputs, a replay clock and a SIM risk decision.
 """
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
@@ -165,6 +166,12 @@ def _utc(value):
     return stamp.astimezone(timezone.utc)
 
 
+def _entry_age_rejection(market, clock):
+    # Preserve the observer's two-second P01 limit even when the shared
+    # scanner allows older discovery snapshots. The shared gate also runs.
+    return "MD_STALE" if (clock - market).total_seconds() > 2 else None
+
+
 def first_complete_quote(stock, row, receipt, *, decision_at):
     """Join a frozen V3.1 callback to independent scanner evidence. Never copy raw volume into RVOL."""
     from src.domain.quote_freshness import evidence_rejection
@@ -189,7 +196,7 @@ def first_complete_quote(stock, row, receipt, *, decision_at):
                 or market > times["last_trade_epoch"]):
             return None, "MD_SNAPSHOT_RECEIPT_CHRONOLOGY"
         reason = evidence_rejection(dict(timestamp_utc=market, timestamp_source="LAST_TRADE",
-                                         snapshot_asof_utc=frozen), now=clock)
+                                         snapshot_asof_utc=frozen), now=clock) or _entry_age_rejection(market, clock)
         if reason:
             return None, reason
         volume = Decimal(str(receipt["raw_volume"]))
@@ -228,9 +235,14 @@ def _quote_rejection(stock, row, quote, clock):
                 or _utc(row["quote_timestamp_utc"]) != _utc(quote.market_timestamp)):
             return "ROSS_SIM_QUOTE_MISMATCH"
         return (quote_time_rejection(quote.market_timestamp, quote.source, now=clock)
-                or snapshot_acquisition_rejection(quote.received, quote.market_timestamp, now=clock))
+                or snapshot_acquisition_rejection(quote.received, quote.market_timestamp, now=clock)
+                or _entry_age_rejection(_utc(quote.market_timestamp), clock))
     except (KeyError, TypeError, ValueError, ArithmeticError):
         return "ROSS_SIM_QUOTE_MISMATCH"
+
+
+class HistoryUnavailable(Exception):
+    """Isolate a history provider outage without masking errors from the risk service."""
 
 
 class SetupMonitor:
@@ -246,7 +258,10 @@ class SetupMonitor:
                 build_authoritative_pattern_inputs,
             )
 
-            identity, session, observed, bars = history(stock, frames)
+            try:
+                identity, session, observed, bars = history(stock, frames)
+            except (TimeoutError, ConnectionError) as exc:
+                raise HistoryUnavailable(stock.key) from exc
             if (identity != stock or not resolved(identity) or not session
                     or session not in {"PRE", "RTH_OPEN", "RTH_MID", "RTH_LATE", "RTH", "AH"}
                     or not isinstance(observed, datetime) or observed.utcoffset() is None):
@@ -263,7 +278,7 @@ class SetupMonitor:
             return replace(inputs, timeframe="10s", candles=inputs.timeframe_candles.get("10s", []))
         return cls(selection, load)
 
-    def _inputs(self, stock, now):
+    def _inputs(self, stock, now, decision_at=None):
         inputs = self.load_inputs(stock, ("1m", "10s"))
         if inputs is None:
             return None
@@ -276,7 +291,8 @@ class SetupMonitor:
                 or inputs.candles != inputs.timeframe_candles["10s"]):
             return None
         stamp = inputs.observed_at_utc
-        if stamp is None or stamp.utcoffset() is None or stamp.timestamp() != now:
+        if (stamp is None or stamp.utcoffset() is None or stamp.timestamp() < now
+                or stamp > (decision_at or datetime.fromtimestamp(now, timezone.utc))):
             return None
         if type(inputs.indicators.ema9) not in (int, float) or not isfinite(inputs.indicators.ema9) or inputs.indicators.ema9 <= 0:
             return None
@@ -307,9 +323,10 @@ class SetupMonitor:
         clock = decision_at or datetime.fromtimestamp(now, timezone.utc)
         if (clock.utcoffset() is None or int(clock.timestamp()) != now
                 or quote_time_rejection(quote.market_timestamp, quote.source, now=clock)
-                or snapshot_acquisition_rejection(quote.received, quote.market_timestamp, now=clock)):
+                or snapshot_acquisition_rejection(quote.received, quote.market_timestamp, now=clock)
+                or _entry_age_rejection(_utc(quote.market_timestamp), clock)):
             return None
-        inputs = self._inputs(plan.stock, now)
+        inputs = self._inputs(plan.stock, now, clock)
         if inputs is None or len(inputs.candles) < 6:
             return None
         anchor = inputs.candles[-2].timestamp.astimezone(timezone.utc)
@@ -330,13 +347,13 @@ class SetupMonitor:
             return None
         return account.confirm(plan, plan.stock, now, quote.ask, True, "MICRO_PULLBACK_CLOSE")
 
-    def prepare(self, stock, *, now, expires, limit, size):
+    def prepare(self, stock, *, now, expires, limit, size, decision_at=None):
         from src.setup_engine.setup_families.micro_pullback import MicroPullbackPattern
 
         sources = self.selection.sources(stock)
         if not sources or not positive(now, expires, limit, size) or expires <= now:
             return None
-        inputs = self._inputs(stock, now)
+        inputs = self._inputs(stock, now, decision_at)
         if inputs is None:
             return None
         result = MicroPullbackPattern().evaluate_readiness(inputs)
@@ -730,7 +747,10 @@ class RossSimFrame:
 class RossSimSession:
     """One account and one history stream for the orchestrator's opt-in SIM route."""
 
-    def __init__(self, *, cash, history, risk, entry_guard):
+    def __init__(self, *, cash, history, risk, entry_guard, setup_workers=1):
+        if not positive(setup_workers) or setup_workers > 5:
+            raise ValueError("expected 1-5 SIM setup workers")
+        self.setup_workers = setup_workers
         if not callable(history) or not callable(getattr(risk, "assess_simulated_trade_intent", None)):
             raise ValueError("history and SIM risk service required")
         self.selection = Selection()
@@ -743,6 +763,36 @@ class RossSimSession:
         self.decision_at = None
         self.rejected = {}
         self.last_decisions = {}
+
+    def _prepare_setups(self, frame, clock):
+        # Snapshot membership once. Workers only read this copy and closed
+        # history. Risk, cash, reservations and all mutations stay serialized.
+        if not frame.preparations:
+            return
+        busy = {t.plan.stock.key for t in self.account.trades.values() if not t.closed}
+        selected = deepcopy(self.selection)
+        monitor = SetupMonitor(selected, self.monitor.load_inputs)
+        jobs = [(stock, terms) for stock, terms in frame.preparations.items()
+                if stock not in self.pending and stock.key not in busy and selected.sources(stock)]
+
+        def prepare(job):
+            stock, (expires, limit, size) = job
+            try:
+                return monitor.prepare(stock, now=frame.now, expires=expires, limit=limit,
+                                       size=size, decision_at=clock), None
+            except HistoryUnavailable:
+                return None, "ROSS_SIM_HISTORY_UNAVAILABLE"
+
+        if self.setup_workers == 1 or len(jobs) < 2:
+            results = list(map(prepare, jobs))
+        else:
+            with ThreadPoolExecutor(max_workers=self.setup_workers, thread_name_prefix="ross-sim") as pool:
+                results = list(pool.map(prepare, jobs))
+        for (stock, _), (plan, reason) in zip(jobs, results):
+            if reason:
+                self.rejected[stock.key] = reason
+            elif plan is not None and plan.key not in self.account.seen:
+                self.pending[stock] = plan
 
     def advance(self, frame):
         """Refresh membership before confirmation. Removal never touches owned trades."""
@@ -758,10 +808,12 @@ class RossSimSession:
                 raise ValueError("expected a newer Ross SIM frame")
             self.account.entry_asks.clear()
             self.last_decisions = {}
+            # Count closed 10s decision bars, never per-symbol callback bursts.
+            if self.decision_at is None or frame.now // 10 != self.now // 10:
+                self.account.risk_tick += 1
             self.now = frame.now
             self.decision_at = self.account.decision_at = clock
             self.account.frame_epoch = frame.now
-            self.account.risk_tick += 1
             ranked, manual = tuple(frame.ranked_rows), tuple(frame.manual_rows)
             self.rejected = self.selection.scan(
                 ranked, frame.thresholds, sim_clock=clock, manual_rows=manual,
@@ -792,17 +844,16 @@ class RossSimSession:
                     continue
                 quote = quotes.get(stock)
                 if quote is not None:
-                    key = self.monitor.confirm_bar(self.account, plan, now=frame.now, quote=quote, decision_at=clock)
+                    try:
+                        key = self.monitor.confirm_bar(
+                            self.account, plan, now=frame.now, quote=quote, decision_at=clock)
+                    except HistoryUnavailable:
+                        self.rejected[stock.key] = "ROSS_SIM_HISTORY_UNAVAILABLE"
+                        continue
                     if key is not None:
                         accepted.append(key)
                 if plan.key in self.account.seen:
                     self.last_decisions[plan.key] = self.account.risk_reasons.get(plan.key, ())
                     del self.pending[stock]
-            for stock, (expires, limit, size) in frame.preparations.items():
-                if stock in self.pending or any(
-                        not t.closed and t.plan.stock.key == stock.key for t in self.account.trades.values()):
-                    continue
-                plan = self.monitor.prepare(stock, now=frame.now, expires=expires, limit=limit, size=size)
-                if plan is not None and plan.key not in self.account.seen:
-                    self.pending[stock] = plan
+            self._prepare_setups(frame, clock)
             return tuple(accepted)

@@ -374,7 +374,7 @@ class FirstComplete(unittest.TestCase):
     def setUp(self):
         from unittest.mock import patch
         from datetime import timedelta
-        config = patch("src.domain.quote_freshness.get_config", return_value=2)
+        config = patch("src.domain.quote_freshness.get_config", return_value=15)
         config.start()
         self.addCleanup(config.stop)
         self.instant = stamp(NOW) + timedelta(milliseconds=137)
@@ -418,3 +418,72 @@ class FirstComplete(unittest.TestCase):
         self.assertIsNone(a.buy_and_manage(plan, NOW, 332))
         self.assertEqual(a.risk_reasons[plan.key], ("ROSS_SIM_QUOTE_MISMATCH",))
         self.assertFalse(a.trades)
+
+    def test_first_complete_requires_matching_independent_volume(self):
+        self.row["volume_evidence"] = dict(request_id=17, raw_value=601, received_at_utc=self.instant,
+                                           market_timestamp_utc=stamp(NOW))
+        self.assertEqual(self.check_receipt(self.instant)[1], "ROSS_RECEIPT_VOLUME_MISMATCH")
+        self.row["volume_evidence"]["raw_value"] = 600
+        self.assertIsNone(self.check_receipt(self.instant)[1])
+
+    def test_parallel_preparation_keeps_order_and_isolates_missing_history(self):
+        from threading import Barrier
+        from src.strategies.ross_momentum.three_engine_replay import RossSimFrame, RossSimSession
+
+        stocks = [CandidateIdentity("SIM" + str(i), con_id=i, currency="USD") for i in range(1, 7)]
+        barrier = Barrier(5, timeout=5)
+
+        def history(stock, frames):
+            barrier.wait()
+            if stock == stocks[1]:
+                raise TimeoutError()
+            bars = load(stock, frames).timeframe_candles
+            bars["1m"][:0] = [Candle(3., 3.05, 2.98, 3.02, 5000, stamp(NOW - n * 60))
+                               for n in range(25, 1, -1)]
+            return stock, "RTH_OPEN", self.instant, bars
+
+        risk = SimpleNamespace(assess_simulated_trade_intent=lambda *a, **k: self.fail("unexpected risk"))
+        options = dict(cash=40000, history=history, risk=risk, entry_guard=lambda *a: None)
+        for invalid in (0, True, 6):
+            with self.assertRaises(ValueError):
+                RossSimSession(**options, setup_workers=invalid)
+        session = RossSimSession(**options, setup_workers=5)
+        session.selection.refresh(stocks)
+        frame = RossSimFrame(NOW, (), None, {}, {s: (NOW + 20, 332, 100) for s in stocks})
+        session._prepare_setups(frame, self.instant)
+        self.assertEqual(list(session.pending), [stocks[0], *stocks[2:5]])
+        self.assertEqual(session.rejected, {stocks[1].key: "ROSS_SIM_HISTORY_UNAVAILABLE"})
+        self.assertEqual(session.account.available, 40000)
+
+    def test_subsecond_frames_and_direct_entry_rejection(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+        from src.strategies.ross_momentum.three_engine_replay import RossSimFrame, RossSimSession
+
+        risk = SimpleNamespace(assess_simulated_trade_intent=lambda *a, **k: self.fail("unexpected risk"))
+        session = RossSimSession(cash=40000, history=load, risk=risk, entry_guard=lambda *a: None)
+
+        def scan(selection, ranked, thresholds, *, sim_clock, manual_rows):
+            selection.risk_facts = {X: (18., 6., 8.)}
+            return {}
+
+        def event(when, **changes):
+            return RossSimFrame(NOW, ((X, self.row),), None, {}, {}, decision_at=when,
+                                first_complete={X: dict(self.receipt, **changes)})
+
+        with patch.object(Selection, "scan", scan):
+            session.advance(event(self.instant))
+            self.assertEqual(session.account.entry_asks, {X: 331})
+            with self.assertRaises(ValueError):
+                session.advance(event(self.instant))
+            later = self.instant + timedelta(milliseconds=1)
+            session.advance(event(later, request_id=99))
+            self.assertEqual(session.rejected[X.key], "ROSS_RECEIPT_IDENTITY_OR_FEED")
+            self.assertEqual(session.account.risk_tick, 1)
+            self.assertFalse(session.account.entry_asks)
+            self.assertFalse(session.selection.risk_facts)
+            with self.assertRaises(ValueError):
+                session.advance(event(stamp(NOW + 1)))
+            plan = Plan(X, "direct", frozenset(), NOW, NOW + 20, 330, 324, 332, 100)
+            self.assertIsNone(session.account.buy_and_manage(plan, NOW, 331))
+            self.assertEqual(session.account.available, 40000)

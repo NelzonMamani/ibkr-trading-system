@@ -2369,8 +2369,8 @@ class CoreOrchestrator:
                 or self._paper_release is not None):
             raise RuntimeError("Ross replay requires a dedicated P01 SIM orchestrator")
 
-    def configure_ross_sim(self, *, cash_cents, history, next_frame):
-        """Opt into a dedicated replay before the first cycle. No broker dispatch."""
+    def configure_ross_sim(self, *, cash_cents, history, next_frame, setup_workers=1):
+        """Dedicated SIM replay. Parallel preparation requires thread-safe, read-only history."""
         from src.strategies.ross_momentum.three_engine_replay import RossSimSession
 
         self._require_ross_sim_mode()
@@ -2379,7 +2379,7 @@ class CoreOrchestrator:
                 or self.trade_registry.snapshot() or not callable(next_frame)):
             raise RuntimeError("a fresh SIM orchestrator and frame source are required")
         session = RossSimSession(cash=cash_cents, history=history, risk=self.risk_engine,
-                                 entry_guard=self._ross_sim_entry_guard)
+                                 entry_guard=self._ross_sim_entry_guard, setup_workers=setup_workers)
         session.account.trading_day_for = self.daily_risk_governor.trading_day_for
         self._ross_sim_next_frame = next_frame
         self._ross_sim_session = session
