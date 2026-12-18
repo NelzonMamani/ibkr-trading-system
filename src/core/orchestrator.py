@@ -2359,7 +2359,73 @@ class CoreOrchestrator:
         except Exception as exc:
             return self._handle_fault(exc)
 
+    def _require_ross_sim_mode(self):
+        if (self.run_mode != RunMode.SIM
+                or self.runtime_mode_manager.resolved_mode != RunMode.SIM
+                or RunMode(get_config("RUN_MODE_EFFECTIVE")) != RunMode.SIM
+                or self.selected_strategy_key != "ross_momentum"
+                or self.primary_strategy_key != "ross_momentum"
+                or self._enabled_strategy_keys() != ["ross_momentum"]
+                or self._paper_release is not None):
+            raise RuntimeError("Ross replay requires a dedicated P01 SIM orchestrator")
+
+    def configure_ross_sim(self, *, cash_cents, history, next_frame):
+        """Opt into a dedicated replay before the first cycle. No broker dispatch."""
+        from src.strategies.ross_momentum.three_engine_replay import RossSimSession
+
+        self._require_ross_sim_mode()
+        if (getattr(self, "_ross_sim_session", None) is not None
+                or getattr(self, "_current_cycle_id", None)
+                or self.trade_registry.snapshot() or not callable(next_frame)):
+            raise RuntimeError("a fresh SIM orchestrator and frame source are required")
+        session = RossSimSession(cash=cash_cents, history=history, risk=self.risk_engine,
+                                 entry_guard=self._ross_sim_entry_guard)
+        self._ross_sim_next_frame = next_frame
+        self._ross_sim_session = session
+        return session
+
+    def _ross_sim_entry_guard(self, plan, now):
+        self._require_ross_sim_mode()
+        session = self._ross_sim_session
+        if session.now != now or session.account.risk is not self.risk_engine:
+            return "SIM_CONTEXT_CHANGED"
+        if self._stop_requested_at_boundary("ROSS_SIM_ENTRY"):
+            return "STOP_REQUESTED"
+        if self.trade_registry.snapshot() or self.trade_management_engine.snapshot_positions():
+            return "SIM_EXTERNAL_EXPOSURE"
+        if not self._startup_recovery_complete_for_arbitration():
+            return "STARTUP_RECOVERY"
+        clock = datetime.fromtimestamp(now, timezone.utc)
+        if not self._autonomous_recovery_allows_new_entries(cycle_started_at=clock):
+            return "AUTONOMOUS_RECOVERY"
+        if not self._daily_risk_allows_new_entries(cycle_started_at=clock):
+            return "DAILY_RISK"
+        if plan.stock not in session.selection.risk_facts:
+            return "ROSS_RISK_EVIDENCE_MISSING"
+        return None
+
+    def _run_ross_sim_cycle(self, session):
+        self._require_ross_sim_mode()
+        self._current_cycle_id = str(uuid4())
+        frame = self._ross_sim_next_frame()
+        if frame is None:
+            return False
+        accepted = session.advance(frame)
+        self._trace_event("ROSS_SIM_CYCLE", {
+            "observed_at": frame.now,
+            "watch": [s.key for s in session.selection.watch],
+            "focus": [s.key for s in session.selection.focus],
+            "prepared": [p.key for p in session.pending.values()],
+            "accepted": list(accepted),
+            "rejected": session.rejected,
+            "available_cents": session.account.available,
+        })
+        return True
+
     def _run_once_inner(self) -> bool:
+        session = getattr(self, "_ross_sim_session", None)
+        if session is not None:
+            return self._run_ross_sim_cycle(session)
         print("[INFO] Starting orchestrator cycle (teaching-only).")
         reset_pipeline_trace_cycle()
         self._current_cycle_id = str(uuid4())
@@ -2651,7 +2717,9 @@ class CoreOrchestrator:
         decision = self.daily_risk_governor.evaluate(
             run_mode=self.run_mode.value,
             recovery_complete=self._startup_recovery_complete_for_arbitration(),
-            now=datetime.now(timezone.utc),
+            now=(cycle_started_at if self.run_mode == RunMode.SIM
+                 and getattr(self, "_ross_sim_session", None) is not None
+                 else datetime.now(timezone.utc)),
             is_new_entry=True,
             event_collector=self.event_collector,
             storage_engine=self.storage_engine,

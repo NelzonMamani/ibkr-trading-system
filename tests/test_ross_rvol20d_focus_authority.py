@@ -571,3 +571,92 @@ def test_three_engine_scan_keeps_manual_watch_and_separates_focus():
     assert s.watch == (stock,) and not s.focus
     assert s.scan([(other, _context())], _thresholds()) == {other.key: "CONTRACT_MISMATCH"}
     assert not s.watch and s.sources(other) == {"manual"}
+
+
+@pytest.mark.parametrize("gate", ["allow", "startup", "recovery", "daily", "risk", "external"])
+def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
+    from src.core import orchestrator as core
+    from src.risk.risk_engine import SimulationRiskAssessment
+    from src.strategies.common.candles.candle_types import Candle
+    from src.strategies.ross_momentum.three_engine_replay import ReplayQuote, RossSimFrame
+
+    stock = CandidateIdentity("ROSSX", con_id=123, currency="USD")
+    now = 1800000000
+
+    def stamp(t):
+        return datetime.fromtimestamp(t, timezone.utc)
+
+    def history(identity, frames):
+        assert identity == stock and frames == ("1m", "10s")
+        bars = [Candle(o, h, low, c, 1000, stamp(now - 50 + 10 * i))
+                for i, (o, h, low, c) in enumerate([
+                    (3., 3.08, 3., 3.05), (3.05, 3.2, 3.05, 3.19),
+                    (3.19, 3.30, 3.18, 3.29), (3.29, 3.30, 3.24, 3.26),
+                    (3.27, 3.28, 3.25, 3.26)])]
+        if current > now:
+            bars.append(Candle(3.26, 3.32, 3.25, 3.31, 2000, stamp(now)))
+        minutes = [Candle(3., 3.05, 2.98, 3.02, 5000, stamp(now - n * 60))
+                   for n in range(25, 0, -1)]
+        return stock, "RTH_OPEN", stamp(current), {"10s": bars, "1m": minutes}
+
+    current = now
+
+    def feed():
+        row = _context(daily=6.0)
+        rows = ((stock, row),) if current <= now + 10 else ()
+        quote = ReplayQuote(stock, 331, stamp(current), stamp(current), "LAST_TRADE")
+        return RossSimFrame(current, rows, _thresholds(), {stock: quote},
+                            {stock: (now + 20, 332, 100)} if current == now else {})
+
+    calls = []
+
+    def assess(intent, *, assessed_at, exposure):
+        calls.append(intent)
+        assert intent.strategy_name == "RossMomentumStrategy"
+        assert (intent.gap_percent, intent.rvol, intent.float_millions) == (18., 6., 8.)
+        assert intent.tick == 2 and intent.synthetic and intent.entry_price == 3.32
+        assert assessed_at == stamp(current) and exposure.occupied_slots == 0
+        return SimulationRiskAssessment(gate != "risk", 7, ("risk",) if gate == "risk" else ())
+
+    owner = object.__new__(CoreOrchestrator)
+    owner.run_mode = core.RunMode.SIM
+    owner.runtime_mode_manager = NS(resolved_mode=owner.run_mode)
+    owner.selected_strategy_key = owner.primary_strategy_key = "ross_momentum"
+    owner._enabled_strategy_keys = lambda: ["ross_momentum"]
+    owner._paper_release = None
+    owner._stop_requested_at_boundary = lambda stage: False
+    owner._trace_event = lambda *args: None
+    owner.trade_registry = NS(snapshot=lambda: ())
+    owner.trade_management_engine = NS(snapshot_positions=lambda: {"external": 1} if gate == "external" else {})
+    owner.risk_engine = NS(assess_simulated_trade_intent=assess)
+    owner.execution_engine = NS(startup_recovery_complete=lambda: gate != "startup")
+    owner._autonomous_recovery_allows_new_entries = lambda **kwargs: gate != "recovery"
+    owner._daily_risk_allows_new_entries = lambda **kwargs: gate != "daily"
+    owner._handle_fault = lambda exc: pytest.fail(str(exc))
+    original = core.get_config
+    monkeypatch.setattr(core, "get_config", lambda key: "SIM" if key == "RUN_MODE_EFFECTIVE" else original(key))
+    for mode in (core.RunMode.PAPER, core.RunMode.LIVE, core.RunMode.READ_ONLY):
+        owner.run_mode = mode
+        with pytest.raises(RuntimeError):
+            owner.configure_ross_sim(cash_cents=40000, history=history, next_frame=feed)
+    owner.run_mode = core.RunMode.SIM
+    session = owner.configure_ross_sim(cash_cents=40000, history=history, next_frame=feed)
+    session.account.start_trading(stock)
+    assert owner.run_once()
+    assert stock in session.pending and not calls
+    current += 10
+    assert owner.run_once()
+    assert len(calls) == int(gate in {"allow", "risk"})
+    assert len(session.account.trades) == int(gate == "allow")
+    if gate == "allow":
+        key, = session.account.trades
+        assert session.account.trades[key].grant == 7
+        assert session.account.fill(key, stock, "partial", 3, 331)
+        assert session.account.reconcile(key, stock, 3, 4, 3, verified=True)
+        current += 10
+        assert owner.run_once()
+        assert not session.selection.focus
+        assert session.account.trades[key].covered == 3
+        assert session.account.trades[key].pending == 4
+        with pytest.raises(RuntimeError):
+            owner.configure_ross_sim(cash_cents=40000, history=history, next_frame=feed)

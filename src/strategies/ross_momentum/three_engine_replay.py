@@ -34,6 +34,7 @@ class Selection:
     def __init__(self):
         self.watch = ()
         self.manual = set()
+        self.risk_facts = {}
         self._focus = ()
 
     @property
@@ -47,17 +48,21 @@ class Selection:
                 raise ValueError("unresolved ranking")
             if unique.setdefault(stock.key, stock) != stock:
                 raise ValueError("conflicting contract metadata")
+        self.risk_facts.clear()
         self.watch = tuple(unique.values())[:15]
         self._focus = self.watch[:5]
 
     def scan(self, ranked_rows, thresholds):
         """Apply existing Ross gates to ranked (resolved contract, scanner context) pairs."""
-        from src.scanner.scanner_runner import _evaluate_focus_gates, _evaluate_watchlist_gates
+        from src.scanner.scanner_runner import (
+            _evaluate_focus_gates, _evaluate_watchlist_gates, _focus_pct_change,
+            _strict_ross_rvol_20d,
+        )
 
         self.refresh(())
         if thresholds.ross_daily_volume is not True:
             raise ValueError("strict Ross thresholds required")
-        watched, focused, rejected = [], [], {}
+        watched, focused, rejected, facts = [], [], {}, {}
         seen = set()
         for stock, raw in ranked_rows:
             if not resolved(stock) or stock.key in seen:
@@ -67,6 +72,17 @@ class Selection:
             if (row.get("symbol") != stock.symbol or not positive(row.get("con_id"))
                     or row["con_id"] != stock.con_id or row.get("con_id_is_synthetic")):
                 rejected[stock.key] = "CONTRACT_MISMATCH"
+                continue
+            # Manual watches can bypass ranking, never the Ross risk overlay.
+            # Bind the original unrounded measurements to this cycle and contract.
+            rvol, rejection = _strict_ross_rvol_20d(row)
+            gain = _focus_pct_change(row, thresholds)
+            shares = row.get("float_shares")
+            if (not rejection and row.get("halted") is False
+                    and all(type(v) in (float, int) and isfinite(v) for v in (gain, rvol, shares))
+                    and shares > 0 and rvol > 0):
+                facts[stock] = (gain, rvol, shares / 1_000_000)
+            if len(watched) == 15:
                 continue
             reason = _evaluate_watchlist_gates(row, thresholds)
             if reason:
@@ -78,8 +94,7 @@ class Selection:
                 rejected[stock.key] = reason
             elif len(focused) < 5:
                 focused.append(stock)
-            if len(watched) == 15:
-                break
+        self.risk_facts = facts
         self.watch, self._focus = tuple(watched), tuple(focused)
         return rejected
 
@@ -291,9 +306,17 @@ class ActiveTrading:
         self.reasons = {}
         self.seen = set()
         self.disconnected = False
+        self.entry_guard = None
+        self.risk_tick = 0
+        self.risk_reasons = {}
 
     def _grant(self, plan, price, now, direct):
         """Use RiskEngine's execution-blocked assessment for the current SIM session."""
+        if self.entry_guard is not None:
+            reason = self.entry_guard(plan, now)
+            if reason:
+                self.risk_reasons[plan.key] = (reason,)
+                return 0
         if not hasattr(self.risk, "assess_simulated_trade_intent"):
             # Isolated fixtures supply an explicit sizing function.
             return self.risk(plan, price, self.available)
@@ -310,8 +333,10 @@ class ActiveTrading:
             realised_today=Decimal(-sum(t.cost for t in completed)) / 100,
         )
         family = "MANUAL" if direct else "MICRO_PULLBACK"
+        gain, rvol, float_millions = self.selection.risk_facts.get(plan.stock, (None, None, None))
         intent = TradeIntent(
-            symbol=plan.stock.symbol, direction="LONG", strategy_name="ross_momentum",
+            symbol=plan.stock.symbol, direction="LONG", strategy_name="RossMomentumStrategy",
+            tick=self.risk_tick, gap_percent=gain, rvol=rvol, float_millions=float_millions,
             trader_type="MOMENTUM", synthetic=True, confidence=plan.confidence,
             rationale=plan.occurrence, decision_id=f"{plan.stock.key}:{plan.occurrence}",
             setup_family_id=family, pattern_name=family,
@@ -324,6 +349,7 @@ class ActiveTrading:
         result = self.risk.assess_simulated_trade_intent(
             intent, assessed_at=datetime.fromtimestamp(now, timezone.utc), exposure=exposure,
         )
+        self.risk_reasons[plan.key] = tuple(result.reason_codes)
         if result.qualified is not True or not positive(result.max_simulated_quantity):
             return 0
         return min(plan.size, result.max_simulated_quantity)
@@ -555,3 +581,60 @@ class ActiveTrading:
                 return 0
             t.exiting = True
             return t.owned
+
+
+@dataclass(frozen=True)
+class RossSimFrame:
+    """One closed-bar observation. Monetary values use integer US cents."""
+    now: int
+    ranked_rows: tuple
+    thresholds: object
+    quotes: dict
+    # Resolved contract -> (absolute expiry, entry ceiling, proposed shares).
+    preparations: dict
+
+
+class RossSimSession:
+    """One account and one history stream for the orchestrator's opt-in SIM route."""
+
+    def __init__(self, *, cash, history, risk, entry_guard):
+        if not callable(history) or not callable(getattr(risk, "assess_simulated_trade_intent", None)):
+            raise ValueError("history and SIM risk service required")
+        self.selection = Selection()
+        self.monitor = SetupMonitor.from_history(self.selection, history)
+        self.account = ActiveTrading(self.selection, cash, risk)
+        self.account.entry_guard = entry_guard
+        self.pending = {}
+        self.now = 0
+        self.rejected = {}
+
+    def advance(self, frame):
+        """Refresh membership before confirmation. Removal never touches owned trades."""
+        with self.account.lock:
+            if self.account.disconnected:
+                raise RuntimeError("disconnected SIM account")
+            if not isinstance(frame, RossSimFrame) or not positive(frame.now) or frame.now <= self.now:
+                raise ValueError("expected a newer Ross SIM frame")
+            self.now = frame.now
+            self.account.risk_tick += 1
+            self.rejected = self.selection.scan(frame.ranked_rows, frame.thresholds)
+            accepted = []
+            for stock, plan in tuple(self.pending.items()):
+                if frame.now >= plan.expires or not self.selection.sources(stock) & plan.sources:
+                    del self.pending[stock]
+                    continue
+                quote = frame.quotes.get(stock)
+                if quote is not None:
+                    key = self.monitor.confirm_bar(self.account, plan, now=frame.now, quote=quote)
+                    if key is not None:
+                        accepted.append(key)
+                if plan.key in self.account.seen:
+                    del self.pending[stock]
+            for stock, (expires, limit, size) in frame.preparations.items():
+                if stock in self.pending or any(
+                        not t.closed and t.plan.stock.key == stock.key for t in self.account.trades.values()):
+                    continue
+                plan = self.monitor.prepare(stock, now=frame.now, expires=expires, limit=limit, size=size)
+                if plan is not None and plan.key not in self.account.seen:
+                    self.pending[stock] = plan
+            return tuple(accepted)
