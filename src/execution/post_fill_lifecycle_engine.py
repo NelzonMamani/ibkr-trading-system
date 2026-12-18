@@ -2311,6 +2311,7 @@ class PostFillLifecycleEngine:
         broker_orders: list[Any],
         *,
         lifecycle_trades: list[Any] | None = None,
+        allow_repair: bool = True,
     ) -> dict[str, Any]:
         print("[STARTUP][SAFE_STATE][BEGIN]")
         print(f"[STARTUP][SAFE_STATE][POSITIONS_FOUND] count={len(broker_positions)}")
@@ -2578,7 +2579,7 @@ class PostFillLifecycleEngine:
         for trade in self._trades.values():
             if trade.stop is None:
                 continue
-            if not trade.stop.broker_order_id:
+            if not trade.stop.broker_order_id and allow_repair:
                 if self._repair_missing_stop(trade, "startup_missing_stop"):
                     startup_repaired += 1
 

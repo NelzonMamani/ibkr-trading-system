@@ -621,6 +621,7 @@ class CoreOrchestrator:
             self.execution_engine._mark_capital_recovery_failed("PAPER_RELEASE_RETAINED_MANAGEMENT_STATE")
         self.risk_engine.relationship_manager = self.trade_management_engine
         self.execution_engine.relationship_manager = self.trade_management_engine
+        self.execution_engine.finalize_native_startup_recovery(self.trade_management_engine)
         for strategy in getattr(self.strategy_runner, "strategies", []):
             if getattr(strategy, "name", "") == "RossMomentumStrategyV1":
                 strategy.relationship_manager = self.trade_management_engine
