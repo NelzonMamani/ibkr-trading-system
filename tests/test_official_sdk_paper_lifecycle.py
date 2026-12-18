@@ -406,9 +406,13 @@ def test_official_sdk_paper_preserves_reviewed_fractional_inventory(
     assert no_external_activity == []
 
 
-def _seed_official_pmh_protected_restart(reassessment, monkeypatch, tmp_path, runtime_schema_template):
-    facts = _ordinary_facts(reassessment, monkeypatch, tmp_path, release=False, candidate="PMH")
+def _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, *,
+        candidate="PMH", release=False):
+    facts = _ordinary_facts(
+        reassessment, monkeypatch, tmp_path, release=release, candidate=candidate)
     # Stop the existing tape at its protected repeat, before the stop fills.
+    recovered_stop_steps = deepcopy(facts["paper_cycle_steps"][3:])
     facts.pop("observe_pristine_paper_loss_feedback")
     facts["paper_memory_plan"].pop("stop_fill_price")
     facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:3]
@@ -435,8 +439,210 @@ def _seed_official_pmh_protected_restart(reassessment, monkeypatch, tmp_path, ru
     }
 
     inputs = dict(now=protected_step["now"], account=entry["account"], client_id=position_client_id,
-                  positions=[position], open_orders=[inventory], cycles=2, config=facts["config"])
+                  positions=[position], open_orders=[inventory], cycles=2, config=facts["config"],
+                  restart_connect_on_demand=True)
+    if candidate == "ABCD" and release:
+        inputs["recovered_stop_steps"] = recovered_stop_steps
     return original, root, inputs
+
+
+def test_official_sdk_abcd_exact_protected_restart_restores_all_owners(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, inputs = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+        candidate="ABCD", release=True,
+    )
+    database = tmp_path / "restart-abcd.sqlite3"
+    shutil.copyfile(tmp_path / "official-ordinary.sqlite3", database)
+    path = tmp_path / "restart-abcd.json"
+    path.write_text(json.dumps(inputs), encoding="utf-8")
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    with monkeypatch.context() as restart_patch:
+        restart_patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+        report = joined.run_native_core_cold_start(
+            database, path, tmp_path / "child-abcd-restart")
+
+    summary = {key: report.get(key) for key in (
+        "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor",
+        "recovered_stop_precondition")}
+    assert report["constructor_complete"] and report["constructor_count"] == 1, summary
+    assert not report.get("harness_exception") and not report.get("cycle_exception"), summary
+    restored = report["after_constructor"]
+    assert restored["startup_recovery_state"] == "RECOVERY_COMPLETE", restored
+    assert restored["startup_recovery_result"]["reason"] == "RECOVERY_COMPLETE"
+    assert not restored["native_quarantined"] and not restored["failsafe_block_new_entries"]
+    assert report["restart_connection_bootstrap_calls"] == 1
+    assert len(report["account_order_reads"]) >= 2
+    assert set(restored["native_orders"]) == set(original["cycles"][-1]["engine"]["native_orders"])
+    assert restored["position_records"][root]["filled_qty"] == 1
+    assert restored["post_fill"][root]["filled_qty"] == 1
+    assert restored["protection"][root]["protected"]
+    assert restored["managed_positions"]["JPM"]["quantity"] == 1
+    assert len(restored["registry"]) == 1
+    assert restored["registry"][0]["symbol"] == "JPM"
+    assert restored["registry"][0]["trader_type"] == restored["native_orders"][root]["request"]["trader_type"]
+    assert not report["official_encoded_orders"] and not report["sdk_attempts"]
+    assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+    assert report["native_before"] == report["native_after_constructor"]
+    first_exit, duplicate = report["recovered_stop_cycles"]
+    assert first_exit["engine"]["canonical_trades"][root]["quantity_open"] == 0
+    assert first_exit["engine"]["canonical_trades"][root]["quantity_closed"] == 1
+    assert not first_exit["engine"]["registry"]
+    assert not first_exit["engine"]["managed_positions"]
+    assert first_exit["engine"]["capital_used"] == 0
+    assert duplicate["database"]["trade_lifecycle_events"] == first_exit["database"]["trade_lifecycle_events"]
+    assert [event["event_type"] for event in duplicate["database"]["trade_lifecycle_events"]] == [
+        "ENTRY_FILL", "STOP_EXIT"]
+    assert no_external_activity == []
+
+
+@pytest.mark.parametrize("case", (
+    "quantity", "con_id", "account", "account_order", "retained_child_account",
+    "retained_child_strategy", "retained_child_notional", "retained_child_attempt",
+))
+def test_official_sdk_abcd_restart_mismatch_remains_quarantined(
+        case, reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, inputs = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+        candidate="ABCD", release=True,
+    )
+    inputs.pop("recovered_stop_steps")
+    if case == "quantity":
+        inputs["positions"][0]["position"] = 2
+    elif case == "con_id":
+        inputs["positions"][0]["con_id"] += 1
+    elif case == "account":
+        inputs["positions"][0]["account"] = "DU-MISMATCH"
+    elif case == "account_order":
+        inputs["foreign_order_on_read"] = 1
+    database = tmp_path / f"restart-abcd-{case}.sqlite3"
+    shutil.copyfile(tmp_path / "official-ordinary.sqlite3", database)
+    if case.startswith("retained_child_"):
+        state_id = "execution.native_orders.v1:PAPER"
+        with closing(sqlite3.connect(database)) as db, db:
+            stored, = db.execute(
+                "SELECT reason FROM position_lifecycle_transitions WHERE transition_id=?",
+                (state_id,),
+            ).fetchone()
+            retained = json.loads(stored)
+            child, = [row for row in retained["orders"].values()
+                      if row.get("protection_parent_order_id") == root]
+            if case == "retained_child_account":
+                child["account"] = "DU-MISMATCH"
+            elif case == "retained_child_strategy":
+                child["request"]["strategy_name"] = "OTHER_STRATEGY"
+            elif case == "retained_child_notional":
+                child["notional"] = 0.01
+            else:
+                child["request"]["attempt_number"] = 2
+            assert db.execute(
+                "UPDATE position_lifecycle_transitions SET reason=? WHERE transition_id=?",
+                (json.dumps(retained, sort_keys=True), state_id),
+            ).rowcount == 1
+    path = tmp_path / f"restart-abcd-{case}.json"
+    path.write_text(json.dumps(inputs), encoding="utf-8")
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    with monkeypatch.context() as restart_patch:
+        restart_patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+        report = joined.run_native_core_cold_start(
+            database, path, tmp_path / f"child-abcd-{case}")
+
+    summary = {key: report.get(key) for key in (
+        "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor")}
+    assert report["constructor_complete"] and report["constructor_count"] == 1, summary
+    assert not report.get("harness_exception") and not report.get("cycle_exception"), summary
+    state = report["after_constructor"]
+    assert state["startup_recovery_state"] == "RECOVERY_FAILED"
+    assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+    assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+    assert not state["native_orders"] and not state["post_fill"]
+    assert not state["registry"] and not state["managed_positions"]
+    assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+    assert report["native_before"] == report["native_after_constructor"] == report["native_after_cycle"]
+    assert root in report["native_before"]["orders"]
+    assert no_external_activity == []
+
+
+def test_official_sdk_abcd_unrelated_execution_tombstone_stays_quarantined(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, inputs = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+        candidate="ABCD", release=True,
+    )
+    inputs.pop("recovered_stop_steps")
+    inputs["seed_unrelated_restart_exec_id"] = True
+    database = tmp_path / "restart-abcd-unrelated-execution.sqlite3"
+    shutil.copyfile(tmp_path / "official-ordinary.sqlite3", database)
+    path = tmp_path / "restart-abcd-unrelated-execution.json"
+    path.write_text(json.dumps(inputs), encoding="utf-8")
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    with monkeypatch.context() as restart_patch:
+        restart_patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+        report = joined.run_native_core_cold_start(
+            database, path, tmp_path / "child-abcd-unrelated-execution")
+
+    summary = {key: report.get(key) for key in (
+        "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor")}
+    assert report["constructor_complete"] and report["constructor_count"] == 1, summary
+    assert not report.get("harness_exception") and not report.get("cycle_exception"), summary
+    state = report["after_constructor"]
+    assert state["startup_recovery_state"] == "RECOVERY_FAILED"
+    assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+    assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+    assert state["seen_exec_ids"] == ["unrelated-restart-execution"]
+    assert not state["native_orders"] and not state["position_records"]
+    assert not state["post_fill"] and not state["registry"] and not state["managed_positions"]
+    assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+    assert report["native_before"] == report["native_after_constructor"] == report["native_after_cycle"]
+    assert root in report["native_before"]["orders"]
+    assert no_external_activity == []
+
+
+def test_official_sdk_abcd_late_recovery_failure_rolls_back_all_authorities(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
+    import test_startup_recovery_and_stop_protection as joined
+
+    original, root, inputs = _seed_official_pmh_protected_restart(
+        reassessment, monkeypatch, tmp_path, runtime_schema_template,
+        candidate="ABCD", release=True,
+    )
+    inputs.pop("recovered_stop_steps")
+    inputs["force_native_restart_late_failure"] = True
+    database = tmp_path / "restart-abcd-late-failure.sqlite3"
+    shutil.copyfile(tmp_path / "official-ordinary.sqlite3", database)
+    path = tmp_path / "restart-abcd-late-failure.json"
+    path.write_text(json.dumps(inputs), encoding="utf-8")
+    restart_source = _official_child_source(joined._NATIVE_CORE_COLD_START_CHILD)
+    with monkeypatch.context() as restart_patch:
+        restart_patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", restart_source)
+        report = joined.run_native_core_cold_start(
+            database, path, tmp_path / "child-abcd-late-failure")
+
+    summary = {key: report.get(key) for key in (
+        "constructor_exception", "harness_exception", "cycle_exception", "stage", "supervisor")}
+    assert report["constructor_complete"] and report["constructor_count"] == 1, summary
+    assert not report.get("harness_exception") and not report.get("cycle_exception"), summary
+    state = report["after_constructor"]
+    assert state["startup_recovery_state"] == "RECOVERY_FAILED"
+    assert state["startup_recovery_result"]["reason"] == "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
+    assert state["native_quarantined"] and state["failsafe_block_new_entries"]
+    assert not state["native_orders"] and not state["position_records"]
+    assert not state["post_fill"] and not state["registry"] and not state["managed_positions"]
+    assert state["capital_used"] == state["capital_reserved"] == 0
+    assert not state["capital_reservations"] and not state["allocation_reservations"]
+    assert not state["allocation_used_by_strategy"] and not state["allocation_open_positions"]
+    assert state["daily_risk_state"] == report["native_restart_financial_baseline"]["daily_risk_state"]
+    assert state["daily_risk_decision"] == report["native_restart_financial_baseline"]["daily_risk_decision"]
+    assert report["mutation_attempts"] == dict(place=0, modify=0, cancel=0)
+    assert report["native_before"] == report["native_after_constructor"] == report["native_after_cycle"]
+    assert root in report["native_before"]["orders"]
+    assert no_external_activity == []
 
 
 def test_official_sdk_pmh_restart_keeps_owned_protection_quarantined(
