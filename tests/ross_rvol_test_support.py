@@ -1,6 +1,7 @@
 """Synthetic contract-bound Ross RVOL receipts for offline tests only."""
 
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 
 def strict_rvol_receipts(
@@ -34,7 +35,7 @@ def strict_rvol_receipts(
     local_symbol = local_symbol or normalized_symbol
     trading_class = trading_class or normalized_symbol
     selected = []
-    day = observed_at.date() - timedelta(days=1)
+    day = observed_at.astimezone(ZoneInfo("America/New_York")).date() - timedelta(days=1)
     while len(selected) < 20:
         if day.weekday() < 5:
             selected.append(day.isoformat())
