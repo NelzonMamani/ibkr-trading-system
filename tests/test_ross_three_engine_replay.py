@@ -331,3 +331,40 @@ assert a.exit_and_end(key) == 100
         self.assertEqual(a.risk_reasons[plan.key], (ROSS_BLOCK_LOW_RVOL,))
         self.assertEqual(a.available, 40000)
         self.assertFalse(a.trades)
+
+    def test_real_daily_governor_uses_terminal_fills_once_and_resets_by_day(self):
+        from unittest.mock import patch
+        from src.core.daily_risk_governor import DailyRiskGovernor
+        from datetime import timedelta
+
+        config = {"DAILY_RISK_MAX_LOSS_AMOUNT": 10.0, "DAILY_RISK_GOVERNOR_ENABLED": True,
+                  "DAILY_RISK_TIMEZONE": "America/New_York"}
+        when = datetime(2026, 12, 18, 0, 5, tzinfo=timezone.utc)
+        clock = int(when.timestamp())
+        a = account(Selection())
+        a.frame_epoch = clock
+        plan = Plan(X, "daily", frozenset(), clock, clock + 15, 330, 320, 332, 100)
+        key = a.buy_and_manage(plan, clock, 331)
+        assert a.fill(key, X, "in", 100, 331, 25)
+        assert a.reconcile(key, X, 100, 0, 100, verified=True)
+        assert a.exit_and_end(key) == 100
+        assert a.fill(key, X, "out", -100, 321, 25)
+        assert not a.closed_outcomes(clock)
+        assert a.reconcile(key, X, 0, 0, 0, verified=True)
+        assert a.reconcile(key, X, 0, 0, 0, verified=True)
+        rows = a.closed_outcomes(clock)
+        self.assertEqual(len(rows), 1)
+        with patch("src.core.daily_risk_governor.get_config", side_effect=config.get):
+            governor = DailyRiskGovernor()
+            for _ in range(2):
+                decision = governor.evaluate(run_mode="SIM", now=when, sim_closes=rows)
+                self.assertEqual(decision.daily_trade_count, 1)
+                self.assertEqual(decision.realized_pnl, -10.50)
+                self.assertIn("MAX_DAILY_LOSS_AMOUNT", decision.reasons)
+                self.assertTrue(decision.blocks_new_entries)
+            tomorrow = governor.evaluate(run_mode="SIM", now=when + timedelta(days=1), sim_closes=rows)
+            self.assertEqual(tomorrow.daily_trade_count, 0)
+            self.assertEqual(tomorrow.realized_pnl, 0)
+            for mode in ("PAPER", "READ_ONLY", "LIVE"):
+                with self.assertRaises(ValueError):
+                    governor.evaluate(run_mode=mode, now=when, sim_closes=rows)

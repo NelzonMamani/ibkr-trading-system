@@ -2380,6 +2380,7 @@ class CoreOrchestrator:
             raise RuntimeError("a fresh SIM orchestrator and frame source are required")
         session = RossSimSession(cash=cash_cents, history=history, risk=self.risk_engine,
                                  entry_guard=self._ross_sim_entry_guard)
+        session.account.trading_day_for = self.daily_risk_governor.trading_day_for
         self._ross_sim_next_frame = next_frame
         self._ross_sim_session = session
         return session
@@ -2712,16 +2713,20 @@ class CoreOrchestrator:
                 print(f"[DAILY_RISK][NATIVE_FEE_NO_NET] root={root_id} reason={exc}")
 
     def _daily_risk_allows_new_entries(self, *, cycle_started_at: datetime) -> bool:
-        self._refresh_native_roundtrip_fees()
-        self._refresh_required_native_valuations()
+        session = getattr(self, "_ross_sim_session", None) if self.run_mode == RunMode.SIM else None
+        replay = {}
+        if session is None:
+            self._refresh_native_roundtrip_fees()
+            self._refresh_required_native_valuations()
+        else:
+            replay["sim_closes"] = session.account.closed_outcomes(session.now)
         # Acquisition may consume time. Retain the cycle's audit identity, but
         # assess current valuation age against the actual post-acquisition clock.
         decision = self.daily_risk_governor.evaluate(
             run_mode=self.run_mode.value,
             recovery_complete=self._startup_recovery_complete_for_arbitration(),
-            now=(cycle_started_at if self.run_mode == RunMode.SIM
-                 and getattr(self, "_ross_sim_session", None) is not None
-                 else datetime.now(timezone.utc)),
+            now=cycle_started_at if session is not None else datetime.now(timezone.utc),
+            **replay,
             is_new_entry=True,
             event_collector=self.event_collector,
             storage_engine=self.storage_engine,

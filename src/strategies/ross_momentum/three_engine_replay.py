@@ -285,6 +285,8 @@ class Trade:
     exiting: bool = False
     frozen: bool = False
     closed: bool = False
+    closed_epoch: int | None = None
+    close_sequence: int = 0
 
     @property
     def owned(self):
@@ -327,6 +329,26 @@ class ActiveTrading:
         self.entry_guard = None
         self.risk_tick = 0
         self.risk_reasons = {}
+        self.frame_epoch = None
+        self.trading_day_for = None
+
+    def closed_outcomes(self, now):
+        """Project verified terminal fills in reconciliation order, including costs."""
+        with self.lock:
+            closed = sorted((t for t in self.trades.values() if t.closed and t.fills),
+                            key=lambda t: t.close_sequence)
+            results = []
+            for t in closed:
+                if (not positive(t.closed_epoch) or t.closed_epoch > now or t.frozen
+                        or t.owned or t.pending or t.covered or not t.exiting):
+                    raise ValueError("unverified SIM outcome")
+                results.append(dict(
+                    timestamp=datetime.fromtimestamp(t.closed_epoch, timezone.utc),
+                    trade_id="ross-sim:" + ":".join(t.plan.key),
+                    strategy_name="RossMomentumStrategy", symbol=t.plan.stock.symbol,
+                    net_realized_pnl=Decimal(-t.cost) / 100,
+                ))
+            return tuple(results)
 
     def _grant(self, plan, price, now, direct):
         """Use RiskEngine's execution-blocked assessment for the current SIM session."""
@@ -342,13 +364,16 @@ class ActiveTrading:
         from src.risk.risk_engine import SimulationRiskExposure
 
         open_trades = [t for t in self.trades.values() if not t.closed]
-        completed = [t for t in self.trades.values() if t.closed and t.fills]
+        completed = self.closed_outcomes(now)
+        if self.trading_day_for is not None:
+            day = self.trading_day_for(datetime.fromtimestamp(now, timezone.utc))
+            completed = [r for r in completed if self.trading_day_for(r["timestamp"]) == day]
         exposure = SimulationRiskExposure(
             occupied_slots=len(open_trades),
             committed_notional=Decimal(sum((t.pending + t.owned) * t.plan.limit
                                            for t in open_trades)) / 100,
             closed_today=len(completed),
-            realised_today=Decimal(-sum(t.cost for t in completed)) / 100,
+            realised_today=sum((row["net_realized_pnl"] for row in completed), Decimal(0)),
         )
         family = "MANUAL" if direct else "MICRO_PULLBACK"
         gain, rvol, float_millions = self.selection.risk_facts.get(plan.stock, (None, None, None))
@@ -564,6 +589,10 @@ class ActiveTrading:
                 return False
             t.covered = covered
             t.cancelled = pending == 0
+            if not (owned or pending) and not t.closed and t.fills:
+                # No exposure is released on an exit request or an unverified callback.
+                t.closed_epoch = self.frame_epoch or t.plan.created
+                t.close_sequence = 1 + max((v.close_sequence for v in self.trades.values()), default=0)
             t.closed = not (owned or pending)
             t.frozen = False
             return True
@@ -636,6 +665,7 @@ class RossSimSession:
             if not isinstance(frame, RossSimFrame) or not positive(frame.now) or frame.now <= self.now:
                 raise ValueError("expected a newer Ross SIM frame")
             self.now = frame.now
+            self.account.frame_epoch = frame.now
             self.account.risk_tick += 1
             self.rejected = self.selection.scan(
                 frame.ranked_rows, frame.thresholds,

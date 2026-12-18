@@ -573,7 +573,7 @@ def test_three_engine_scan_keeps_manual_watch_and_separates_focus():
     assert not s.watch and s.sources(other) == {"manual"}
 
 
-@pytest.mark.parametrize("gate", ["allow", "startup", "recovery", "daily", "risk", "external", "manual"])
+@pytest.mark.parametrize("gate", ["allow", "startup", "recovery", "daily", "risk", "external", "manual", "services", "breaker"])
 def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
     from src.core import orchestrator as core
     from src.risk.risk_engine import SimulationRiskAssessment
@@ -581,7 +581,7 @@ def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
     from src.strategies.ross_momentum.three_engine_replay import ReplayQuote, RossSimFrame
 
     stock = CandidateIdentity("ROSSX", con_id=123, currency="USD")
-    now = 1800000000
+    now = int(datetime(2026, 12, 18, 14, 40, tzinfo=timezone.utc).timestamp())
 
     def stamp(t):
         return datetime.fromtimestamp(t, timezone.utc)
@@ -637,10 +637,47 @@ def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
     owner._trace_event = lambda *args: None
     owner.trade_registry = NS(snapshot=lambda: ())
     owner.trade_management_engine = NS(snapshot_positions=lambda: {"external": 1} if gate == "external" else {})
+    from src.core.daily_risk_governor import DailyRiskGovernor
+    owner.daily_risk_governor = DailyRiskGovernor()
     owner.risk_engine = NS(assess_simulated_trade_intent=assess)
     owner.execution_engine = NS(startup_recovery_complete=lambda: gate != "startup")
     owner._autonomous_recovery_allows_new_entries = lambda **kwargs: gate != "recovery"
     owner._daily_risk_allows_new_entries = lambda **kwargs: gate != "daily"
+    if gate in {"services", "breaker"}:
+        from src.risk import risk_engine as risk
+        from src.strategies.ross_momentum import ross_momentum_risk_overlay as overlay
+        from src.execution.autonomous_recovery_authority import AutonomousRecoveryAuthority
+        from src.core import daily_risk_governor as daily
+
+        # Control the fixture policy, leaving the actual decision services intact.
+        settings = dict(RUN_MODE_EFFECTIVE="SIM", RISK_MAX_POSITION_SIZE=1,
+                        RISK_MAX_OPEN_POSITIONS=5, RISK_MAX_TOTAL_EXPOSURE_PCT=15,
+                        LIFECYCLE_MANUAL_KILL_SWITCH=False, RISK_STRATEGY_LIMITS={},
+                        ROSS_RISK_MIN_GAP=10, ROSS_RISK_MAX_GAP=100,
+                        ROSS_RISK_FLOAT_CEILING=20, ROSS_RISK_RVOL_FLOOR=5,
+                        ROSS_RISK_CONFIDENCE_FLOOR=0.5, ROSS_RISK_COOLDOWN_TICKS=2,
+                        ROSS_RISK_MAX_ATTEMPTS_PER_SYMBOL=3, DAILY_RISK_MAX_LOSS_AMOUNT=1,
+                        DAILY_RISK_GOVERNOR_ENABLED=True, DAILY_RISK_TIMEZONE="America/New_York")
+        base = risk.get_config
+        monkeypatch.setattr(risk, "get_config", lambda k: settings[k] if k in settings else base(k))
+        monkeypatch.setattr(overlay, "get_config", settings.__getitem__)
+        monkeypatch.setattr(daily, "get_config", settings.get)
+        monkeypatch.setattr(risk, "get_risk_account_equity", lambda: 10000)
+        monkeypatch.setattr(risk, "get_default_capital", lambda: 400)
+        monkeypatch.setattr(risk, "get_config_max_position_pct", lambda: .1)
+        monkeypatch.setattr(risk, "get_risk_profile_name", lambda: "MICRO")
+        monkeypatch.delenv("LIFECYCLE_MANUAL_KILL_SWITCH", raising=False)
+        owner.risk_engine = risk.RiskEngine()
+        owner.trade_registry = owner.risk_engine.trade_registry
+        owner.event_collector = owner.risk_engine.event_collector
+        owner.stop_controller = owner.risk_engine.stop_controller
+        owner.trade_lifecycle_engine = owner.storage_engine = None
+        owner.autonomous_recovery_authority = AutonomousRecoveryAuthority()
+        owner._trace_halt = lambda **kwargs: None
+        del owner._autonomous_recovery_allows_new_entries
+        del owner._daily_risk_allows_new_entries
+        if gate == "breaker":
+            owner.stop_controller.trip_breaker("P01_TEST", "SIM veto", "test")
     owner._handle_fault = lambda exc: pytest.fail(str(exc))
     original = core.get_config
     monkeypatch.setattr(core, "get_config", lambda key: "SIM" if key == "RUN_MODE_EFFECTIVE" else original(key))
@@ -657,6 +694,25 @@ def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
     assert stock in session.pending and not calls
     current += 10
     assert owner.run_once()
+    if gate in {"services", "breaker"}:
+        from src.models.risk_decision import CIRCUIT_BREAKER_TRIPPED
+
+        assert not owner.autonomous_recovery_authority.last_decision.blocks_new_entries
+        assert not owner.daily_risk_governor.last_decision.blocks_new_entries
+        if gate == "breaker":
+            assert not session.account.trades
+            assert CIRCUIT_BREAKER_TRIPPED in next(iter(session.last_decisions.values()))
+        else:
+            key, = session.account.trades
+            assert session.account.trades[key].grant == 1
+            assert session.account.fill(key, stock, "entry", 1, 331, 5)
+            assert session.account.reconcile(key, stock, 1, 0, 1, verified=True)
+            assert session.account.exit_and_end(key) == 1
+            assert session.account.fill(key, stock, "exit", -1, 231, 5)
+            assert session.account.reconcile(key, stock, 0, 0, 0, verified=True)
+            assert not owner._daily_risk_allows_new_entries(cycle_started_at=stamp(current))
+            assert owner.daily_risk_governor.last_decision.realized_pnl == -1.10
+        return
     assert len(calls) == int(gate in {"allow", "manual", "risk"})
     assert len(session.account.trades) == int(gate in {"allow", "manual"})
     if gate == "manual":
