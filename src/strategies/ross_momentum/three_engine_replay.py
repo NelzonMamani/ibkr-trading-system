@@ -144,6 +144,7 @@ class Plan:
     limit: int
     size: int
     confidence: float = 0.0
+    family: str = "MICRO_PULLBACK"
 
     @property
     def key(self):
@@ -270,6 +271,8 @@ class SetupMonitor:
                 symbol=stock.symbol, candidate_identity=identity, session_label=session,
                 timeframe_candles=bars, now=observed,
             )
+            if "5m" in frames:
+                return inputs
             quality = inputs.setup_quality.get("MICRO_PULLBACK")
             if not quality or quality["action"] in {"BLOCK", "DEGRADE"}:
                 return None
@@ -307,6 +310,75 @@ class SetupMonitor:
                         or not bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high):
                     return None
         return inputs
+
+    def recognize(self, stock, clock):
+        """Evaluate the canonical registry on completed session bars, independent of arming."""
+        from src.strategies.ross_momentum.patterns.pattern_registry import RossPatternRegistry
+
+        if not self.selection.sources(stock):
+            return ()
+        inputs = self.load_inputs(stock, ("1m", "10s", "5m"))
+        if (inputs is None or inputs.candidate_identity != stock or inputs.symbol != stock.symbol
+                or not inputs.candles or inputs.observed_at_utc > clock
+                or int(inputs.observed_at_utc.timestamp()) != int(clock.timestamp())):
+            return ()
+        for name, bars in inputs.timeframe_candles.items():
+            if not bars:
+                continue
+            interval = {"10s": 10, "1m": 60, "5m": 300}.get(name)
+            if not interval:
+                return ()
+            boundary = int(clock.timestamp()) // interval * interval
+            for index, bar in enumerate(reversed(bars), 1):
+                if (bar.timestamp is None or bar.timestamp.utcoffset() is None
+                        or bar.timestamp.timestamp() != boundary - interval * index
+                        or not all(type(v) in (int, float) and isfinite(v) and v > 0
+                                   for v in (bar.open, bar.high, bar.low, bar.close, bar.volume))
+                        or not bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high):
+                    return ()
+        results = RossPatternRegistry().run(inputs, trace_context={"runtime_mode": "SIM"})
+        return inputs, tuple(results)
+
+    def confirmed_family(self, stock, observation, terms, now):
+        """Only detectors with their own completed breakout can use this SIM route."""
+        from src.strategies.ross_momentum.patterns.setup_fidelity import (
+            is_tradeable_entry_candidate, setup_policy_key, setup_quality_disposition,
+        )
+        family, expires, limit, size = terms
+        if (not observation or family not in ("FIRST_PULLBACK", "BULL_FLAG", "CONSOLIDATION_BREAKOUT")
+                or not positive(expires, limit, size) or expires <= now):
+            return None
+        inputs, results = observation
+        bar = inputs.candles[-1]
+        matches = [r for r in results if r.setup_family_id == family and r.detected]
+        if len(matches) != 1:
+            return None
+        result = matches[0]
+        policy = setup_policy_key(result.setup_id, result)
+        # Consolidation owns its own completed-source and volume checks and
+        # has no separate policy row. Respect any explicit policy if added.
+        if family == "CONSOLIDATION_BREAKOUT" and policy not in inputs.setup_quality:
+            if (result.setup_id != "P_CONSOLIDATION_BREAK"
+                    or result.setup_metadata.get("breakout_volume_confirmed") is not True):
+                return None
+        elif setup_quality_disposition(inputs, policy) not in {"IGNORE", "WARN"}:
+            return None
+        if (not result.session_valid or result.non_entry_signal or set(result.risk_flags) - {"PR4_INPUT_WARN"}
+                or any(r.detected and (r.signal_class == "RISK_OFF" or "RISK_OFF" in r.risk_flags) for r in results)
+                or (family == "CONSOLIDATION_BREAKOUT" and "volume_confirmed" not in result.setup_quality_tags)
+                or not is_tradeable_entry_candidate(result, policy_key=policy)[0]
+                or (family == "BULL_FLAG" and "breakout_volume_confirmed" not in result.setup_quality_tags)
+                or not all(type(v) in (int, float) and isfinite(v) and v > 0
+                           for v in (result.trigger_level, result.stop_level))):
+            return None
+        trigger, stop = (Decimal(str(v)) * 100 for v in (result.trigger_level, result.stop_level))
+        if (not stop < trigger <= limit or trigger != int(trigger) or stop != int(stop)
+                or bar.low <= result.stop_level or bar.close <= result.trigger_level
+                or len(inputs.candles) < 2 or bar.volume <= inputs.candles[-2].volume):
+            return None
+        anchor = bar.timestamp.astimezone(timezone.utc)
+        return Plan(stock, f"{family}:{inputs.timeframe}:{anchor}", self.selection.sources(stock),
+                    now, expires, int(trigger), int(stop), limit, size, result.confidence, family)
 
     def confirm_bar(self, account, plan, *, now, quote, decision_at=None):
         """Use the next completed 10s continuation and current SIM ask, both in this replay."""
@@ -425,6 +497,7 @@ class ActiveTrading:
         self.frame_epoch = None
         self.decision_at = None
         self.entry_asks = None
+        self.native_checks = {}
         self.trading_day_for = None
 
     def closed_outcomes(self, now):
@@ -450,6 +523,10 @@ class ActiveTrading:
         if self.entry_asks is not None and (self.frame_epoch != now or self.entry_asks.get(plan.stock) != price):
             self.risk_reasons[plan.key] = ("ROSS_SIM_QUOTE_MISMATCH",)
             return 0
+        check = self.native_checks.get(plan.stock)
+        if check is not None and not check():
+            self.risk_reasons[plan.key] = ("ROSS_NATIVE_RECEIPT_EXPIRED",)
+            return 0
         if self.entry_guard is not None:
             reason = self.entry_guard(plan, now)
             if reason:
@@ -473,7 +550,7 @@ class ActiveTrading:
             closed_today=len(completed),
             realised_today=sum((row["net_realized_pnl"] for row in completed), Decimal(0)),
         )
-        family = "MANUAL" if direct else "MICRO_PULLBACK"
+        family = "MANUAL" if direct else plan.family
         gain, rvol, float_millions = self.selection.risk_facts.get(plan.stock, (None, None, None))
         intent = TradeIntent(
             symbol=plan.stock.symbol, direction="LONG", strategy_name="RossMomentumStrategy",
@@ -492,6 +569,9 @@ class ActiveTrading:
         )
         self.risk_reasons[plan.key] = tuple(result.reason_codes)
         if result.qualified is not True or not positive(result.max_simulated_quantity):
+            return 0
+        if check is not None and not check():
+            self.risk_reasons[plan.key] = ("ROSS_NATIVE_RECEIPT_EXPIRED",)
             return 0
         return min(plan.size, result.max_simulated_quantity)
 
@@ -695,6 +775,28 @@ class ActiveTrading:
             t.frozen = False
             return True
 
+    def entry_terminal(self, key, snapshot, *, status, verified):
+        """Apply a verified rejection or cancelled remainder without synthesizing fills."""
+        with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
+            t = self.trades[key]
+            if t.closed or t.exiting or not t.pending:
+                return False
+            t.frozen = True
+            self.stop_new_entries(t.plan.stock)
+            if (status not in ("REJECTED", "CANCELLED") or verified is not True
+                    or type(snapshot) is not Snapshot or snapshot.stock != t.plan.stock
+                    or snapshot.executions != t.fills or snapshot.pending != 0
+                    or snapshot.stop != t.plan.stop or type(snapshot.stop) is not int
+                    or (status == "REJECTED" and t.owned)):
+                return False
+            if not self.reconcile(key, snapshot.stock, snapshot.owned, snapshot.pending,
+                                  snapshot.covered, verified=True):
+                return False
+            self.reasons[key].add("ENTRY_" + status)
+            return True
+
     def protection_rejected(self, key, snapshot):
         """Freeze entry. Return a SIM exit quantity only after pending buys are gone."""
         with self.lock:
@@ -742,14 +844,22 @@ class RossSimFrame:
     # now indexes closed bars. decision_at is the actual SIM processing instant.
     decision_at: datetime | None = None
     first_complete: dict = field(default_factory=dict)
+    # Contract -> (family, expiry, limit cents, quantity) or None for recognition only.
+    family_terms: dict = field(default_factory=dict)
 
 
 class RossSimSession:
     """One account and one history stream for the orchestrator's opt-in SIM route."""
 
-    def __init__(self, *, cash, history, risk, entry_guard, setup_workers=1):
+    def __init__(self, *, cash, history, risk, entry_guard, setup_workers=1, native_client=None):
         if not positive(setup_workers) or setup_workers > 5:
             raise ValueError("expected 1-5 SIM setup workers")
+        self.native_client = native_client
+        if native_client is not None:
+            self.native_scope = (native_client.client_id, native_client._position_connection_epoch)
+            if (not callable(getattr(native_client, "first_complete_snapshot", None))
+                    or any(type(n) is not int or n < 0 for n in self.native_scope)):
+                raise ValueError("native quote scope unavailable")
         self.setup_workers = setup_workers
         if not callable(history) or not callable(getattr(risk, "assess_simulated_trade_intent", None)):
             raise ValueError("history and SIM risk service required")
@@ -759,6 +869,7 @@ class RossSimSession:
         self.account.entry_guard = entry_guard
         self.account.entry_asks = {}
         self.pending = {}
+        self.observations = {}
         self.now = 0
         self.decision_at = None
         self.rejected = {}
@@ -807,6 +918,8 @@ class RossSimSession:
                     or (self.decision_at is not None and clock <= self.decision_at)):
                 raise ValueError("expected a newer Ross SIM frame")
             self.account.entry_asks.clear()
+            self.account.native_checks.clear()
+            self.observations.clear()
             self.last_decisions = {}
             # Count closed 10s decision bars, never per-symbol callback bursts.
             if self.decision_at is None or frame.now // 10 != self.now // 10:
@@ -824,7 +937,32 @@ class RossSimSession:
                     continue
                 quote = frame.quotes.get(stock)
                 reason = None
-                if stock in frame.first_complete:
+                if self.native_client is not None:
+                    if stock in frame.quotes or stock in frame.first_complete:
+                        reason = "ROSS_SIM_AMBIGUOUS_QUOTE"
+                    else:
+                        evidence = row.get("volume_evidence")
+                        if not isinstance(evidence, dict):
+                            self.rejected[stock.key] = "ROSS_NATIVE_SCOPE_MISSING"
+                            self.selection.risk_facts.pop(stock, None)
+                            continue
+                        read = self.native_client.first_complete_snapshot
+                        scope = dict(client_id=evidence.get("client_id"), connection_epoch=evidence.get("connection_epoch"))
+                        request = row.get("quote_request_id")
+                        receipt = (read(request, **scope)
+                                   if (scope["client_id"], scope["connection_epoch"]) == self.native_scope
+                                   else None)
+                        quote, reason = first_complete_quote(stock, row, receipt, decision_at=clock)
+                        if quote is not None:
+                            def current(read=read, request=request, scope=scope, receipt=receipt, quote=quote, row=deepcopy(row)):
+                                if read(request, **scope) != receipt:
+                                    return False
+                                wall = datetime.now(timezone.utc)
+                                return (clock <= wall and _quote_rejection(quote.stock, row, quote, wall) is None)
+                            self.account.native_checks[stock] = current
+                            if not current():
+                                reason = "ROSS_NATIVE_RECEIPT_EXPIRED"
+                elif stock in frame.first_complete:
                     if stock in frame.quotes:
                         reason = "ROSS_SIM_AMBIGUOUS_QUOTE"
                     else:
@@ -837,6 +975,29 @@ class RossSimSession:
                     continue
                 quotes[stock] = quote
                 self.account.entry_asks[stock] = quote.ask
+            # Read warnings before any pending entry is allowed to consume the quote.
+            candidates = {}
+            for stock in frame.family_terms:
+                if not self.selection.sources(stock):
+                    continue
+                try:
+                    observed = self.monitor.recognize(stock, clock)
+                except HistoryUnavailable:
+                    observed = None
+                if observed:
+                    self.observations[stock] = observed[1]
+                if not observed:
+                    reason = "ROSS_SIM_HISTORY_UNAVAILABLE" if observed is None else "ROSS_SIM_INVALID_HISTORY"
+                elif any(r.detected and (r.signal_class == "RISK_OFF" or "RISK_OFF" in r.risk_flags)
+                         for r in observed[1]):
+                    reason = "ROSS_SIM_RISK_OFF"
+                else:
+                    candidates[stock] = observed
+                    continue
+                self.rejected[stock.key] = reason
+                quotes.pop(stock, None)
+                self.account.entry_asks.pop(stock, None)
+                self.selection.risk_facts.pop(stock, None)
             accepted = []
             for stock, plan in tuple(self.pending.items()):
                 if frame.now >= plan.expires or not self.selection.sources(stock) & plan.sources:
@@ -855,5 +1016,19 @@ class RossSimSession:
                 if plan.key in self.account.seen:
                     self.last_decisions[plan.key] = self.account.risk_reasons.get(plan.key, ())
                     del self.pending[stock]
+            for stock, observed in candidates.items():
+                terms = frame.family_terms[stock]
+                if (terms is None or stock not in quotes or stock in self.pending
+                        or stock not in self.account.armed
+                        or any(k[0] == stock.key for k in self.last_decisions)
+                        or any(t.plan.stock == stock and not t.closed for t in self.account.trades.values())):
+                    continue
+                plan = self.monitor.confirmed_family(stock, observed, terms, frame.now)
+                if plan is not None and plan.key not in self.account.seen:
+                    key = self.account.confirm(plan, stock, frame.now, quotes[stock].ask, True, plan.family)
+                    if key is not None:
+                        accepted.append(key)
+                    if plan.key in self.account.seen:
+                        self.last_decisions[plan.key] = self.account.risk_reasons.get(plan.key, ())
             self._prepare_setups(frame, clock)
             return tuple(accepted)

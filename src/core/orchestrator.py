@@ -2369,7 +2369,7 @@ class CoreOrchestrator:
                 or self._paper_release is not None):
             raise RuntimeError("Ross replay requires a dedicated P01 SIM orchestrator")
 
-    def configure_ross_sim(self, *, cash_cents, history, next_frame, setup_workers=1):
+    def configure_ross_sim(self, *, cash_cents, history, next_frame, setup_workers=1, native_client=None):
         """Dedicated SIM replay. Parallel preparation requires thread-safe, read-only history."""
         from src.strategies.ross_momentum.three_engine_replay import RossSimSession
 
@@ -2379,7 +2379,8 @@ class CoreOrchestrator:
                 or self.trade_registry.snapshot() or not callable(next_frame)):
             raise RuntimeError("a fresh SIM orchestrator and frame source are required")
         session = RossSimSession(cash=cash_cents, history=history, risk=self.risk_engine,
-                                 entry_guard=self._ross_sim_entry_guard, setup_workers=setup_workers)
+                                 entry_guard=self._ross_sim_entry_guard, setup_workers=setup_workers,
+                                 native_client=native_client)
         session.account.trading_day_for = self.daily_risk_governor.trading_day_for
         self._ross_sim_next_frame = next_frame
         self._ross_sim_session = session
@@ -2418,6 +2419,9 @@ class CoreOrchestrator:
             "watch": [s.key for s in session.selection.watch],
             "focus": [s.key for s in session.selection.focus],
             "prepared": [p.key for p in session.pending.values()],
+            "native_receipts": session.native_client is not None,
+            "detected_setups": {stock.key: [r.setup_family_id or r.setup_id for r in results if r.detected]
+                                for stock, results in session.observations.items()},
             "accepted": list(accepted),
             "rejected": session.rejected,
             "risk_decisions": [{"key": key, "reasons": codes}
