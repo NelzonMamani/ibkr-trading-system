@@ -7,7 +7,7 @@ import unittest
 from src.market_data.candidate_identity import CandidateIdentity
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.ross_momentum.three_engine_replay import (
-    ActiveTrading, Plan, Selection, SetupMonitor, Snapshot,
+    ActiveTrading, Plan, Selection, SetupMonitor, Snapshot, ReplayQuote,
 )
 
 
@@ -203,3 +203,95 @@ class Replay(unittest.TestCase):
         a.buy_and_manage(other, NOW + 2, 331)
         self.assertEqual(calls[1][2].occupied_slots, 1)
         self.assertEqual(str(calls[1][2].committed_notional), "23.24")
+
+    def test_rejected_stop_waits_for_confirmed_cancel(self):
+        a = account(Selection())
+        p = Plan(X, "reject", frozenset(), NOW, NOW + 20, 330, 324, 332, 100)
+        k = a.buy_and_manage(p, NOW, 331)
+        a.fill(k, X, "a", 30, 331)
+        fills = {"a": (30, 331, 0)}
+        self.assertEqual(a.protection_rejected(k, Snapshot(X, 30, 70, 0, 324, fills)), 0)
+        self.assertTrue(a.trades[k].frozen)
+        self.assertEqual(a.trades[k].pending, 70)
+        a.fill(k, X, "late", 5, 332)
+        self.assertEqual(a.protection_rejected(k, Snapshot(X, 30, 0, 0, 324, fills)), 0)
+        fills["late"] = (5, 332, 0)
+        snapshot = Snapshot(X, 35, 0, 0, 324, fills)
+        self.assertEqual(a.protection_rejected(k, snapshot), 35)
+        self.assertEqual(a.protection_rejected(k, snapshot), 0)
+        self.assertTrue(a.fill(k, X, "exit", -35, 323))
+        self.assertTrue(a.reconcile(k, X, 0, 0, 0, verified=True))
+
+    def test_fresh_process_sim_recovery(self):
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        a = account(Selection())
+        p = Plan(X, "restart", frozenset(), NOW, NOW + 20, 330, 324, 332, 100)
+        k = a.buy_and_manage(p, NOW, 331)
+        a.fill(k, X, "a", 30, 331)
+        self.assertTrue(a.reconcile(k, X, 30, 70, 30, verified=True))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sim.json"
+            digest = a.save_and_disconnect(path)
+            with self.assertRaises(ValueError):
+                ActiveTrading.restore(Selection(), a.risk, path, digest, {})
+            script = """
+import sys
+from src.market_data.candidate_identity import CandidateIdentity
+from src.strategies.ross_momentum.three_engine_replay import ActiveTrading, Selection, Snapshot
+stock = CandidateIdentity("XYZ", con_id=42, currency="USD")
+key = (stock.key, "restart")
+snapshot = Snapshot(stock, 30, 70, 30, 324, {"a": (30, 331, 0)})
+a = ActiveTrading.restore(Selection(), lambda *_: 0, sys.argv[1], sys.argv[2], {key: snapshot})
+assert not a.armed and a.available == 6830
+assert not a.fill(key, stock, "a", 30, 331)
+assert a.fill(key, stock, "b", 70, 331)
+assert a.reconcile(key, stock, 100, 0, 100, verified=True)
+assert a.exit_and_end(key) == 100
+"""
+            subprocess.run([sys.executable, "-c", script, str(path), digest],
+                           cwd=Path(__file__).resolve().parents[1], check=True, timeout=30)
+            path.write_bytes(path.read_bytes() + b" ")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                ActiveTrading.restore(Selection(), a.risk, path, digest, {})
+
+    def test_confirm_on_next_closed_bar_uses_detector_volume_and_live_ask(self):
+        for manual in (False, True):
+            for volume, ask, low, accepted in (
+                    (2000, 331, 3.25, True), (10, 331, 3.25, False),
+                    (2000, 336, 3.25, False), (2000, 331, 3.24, False)):
+                with self.subTest(manual=manual, volume=volume, ask=ask, low=low):
+                    s = Selection()
+                    if manual:
+                        s.pin("XYZ", lambda _: [X])
+                    else:
+                        s.refresh([X])
+                    a = account(s)
+                    a.start_trading(X)
+                    data = load(X, ("1m", "10s")).timeframe_candles
+                    data["1m"][:0] = [
+                        Candle(3., 3.05, 2.98, 3.02, 5000, stamp(NOW - n * 60))
+                        for n in range(25, 1, -1)]
+                    data["10s"][-1] = Candle(3.27, 3.28, 3.25, 3.26, 900, stamp(NOW - 10))
+                    now = NOW
+
+                    def history(stock, frames):
+                        return stock, "RTH_OPEN", stamp(now), data
+
+                    monitor = SetupMonitor.from_history(s, history)
+                    plan = monitor.prepare(X, now=NOW, expires=NOW + 20, limit=332, size=100)
+                    self.assertIsNotNone(plan)
+                    data["10s"].append(Candle(3.26, 3.32, low, 3.31, volume, stamp(NOW)))
+                    now += 10
+                    for stock, trade, received in [(Y, now, now), (X, now + 1, now),
+                                                   (X, now, now - 1), (X, now, now + 1)]:
+                        bad = ReplayQuote(stock, ask, stamp(trade), stamp(received), "LAST_TRADE")
+                        self.assertIsNone(monitor.confirm_bar(a, plan, now=now, quote=bad))
+                    quote = ReplayQuote(X, ask, stamp(now), stamp(now), "LAST_TRADE")
+                    result = monitor.confirm_bar(a, plan, now=now, quote=quote)
+                    self.assertEqual(result is not None, accepted)
+                    self.assertIsNone(monitor.confirm_bar(a, plan, now=now, quote=quote))
+                    self.assertEqual(len(a.trades), int(accepted))

@@ -4,7 +4,12 @@ All money is integer cents. The caller supplies already ranked candidates,
 contract resolution, historical inputs, a replay clock and a SIM risk decision.
 """
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from datetime import datetime, timezone
 from decimal import Decimal
 from threading import RLock
@@ -111,6 +116,15 @@ class Plan:
         return self.stock.key, self.occurrence
 
 
+@dataclass(frozen=True)
+class ReplayQuote:
+    stock: CandidateIdentity
+    ask: int
+    market_timestamp: datetime
+    received: datetime
+    source: str
+
+
 class SetupMonitor:
     def __init__(self, selection, load_inputs):
         self.selection = selection
@@ -126,6 +140,7 @@ class SetupMonitor:
 
             identity, session, observed, bars = history(stock, frames)
             if (identity != stock or not resolved(identity) or not session
+                    or session not in {"PRE", "RTH_OPEN", "RTH_MID", "RTH_LATE", "RTH", "AH"}
                     or not isinstance(observed, datetime) or observed.utcoffset() is None):
                 return None
             inputs = build_authoritative_pattern_inputs(
@@ -140,12 +155,7 @@ class SetupMonitor:
             return replace(inputs, timeframe="10s", candles=inputs.timeframe_candles.get("10s", []))
         return cls(selection, load)
 
-    def prepare(self, stock, *, now, expires, limit, size):
-        from src.setup_engine.setup_families.micro_pullback import MicroPullbackPattern
-
-        sources = self.selection.sources(stock)
-        if not sources or not positive(now, expires, limit, size) or expires <= now:
-            return None
+    def _inputs(self, stock, now):
         inputs = self.load_inputs(stock, ("1m", "10s"))
         if inputs is None:
             return None
@@ -160,7 +170,7 @@ class SetupMonitor:
         stamp = inputs.observed_at_utc
         if stamp is None or stamp.utcoffset() is None or stamp.timestamp() != now:
             return None
-        if not isfinite(inputs.indicators.ema9) or inputs.indicators.ema9 <= 0:
+        if type(inputs.indicators.ema9) not in (int, float) or not isfinite(inputs.indicators.ema9) or inputs.indicators.ema9 <= 0:
             return None
         # The replay feed timestamps closed bars by start time.
         for tf, seconds in (("1m", 60), ("10s", 10)):
@@ -168,10 +178,58 @@ class SetupMonitor:
             for i, bar in enumerate(reversed(bars)):
                 if (bar.timestamp is None or bar.timestamp.utcoffset() is None
                         or bar.timestamp.timestamp() != now - now % seconds - seconds * (i + 1)
-                        or not all(isfinite(x) and x > 0 for x in
+                        or not all(type(x) in (float, int) and isfinite(x) and x > 0 for x in
                                    (bar.open, bar.high, bar.low, bar.close, bar.volume))
                         or not bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high):
                     return None
+        return inputs
+
+    def confirm_bar(self, account, plan, *, now, quote):
+        """Use the next completed 10s continuation and current SIM ask, both in this replay."""
+        from src.setup_engine.setup_families.micro_pullback import MicroPullbackPattern
+
+        from src.domain.quote_freshness import quote_time_rejection, snapshot_acquisition_rejection
+
+        if (account.selection is not self.selection or not isinstance(quote, ReplayQuote)
+                or quote.stock != plan.stock or not resolved(quote.stock)
+                or not positive(now, quote.ask)
+                or not plan.created <= now < plan.expires
+                or not self.selection.sources(plan.stock) & plan.sources):
+            return None
+        clock = datetime.fromtimestamp(now, timezone.utc)
+        if (quote_time_rejection(quote.market_timestamp, quote.source, now=clock)
+                or snapshot_acquisition_rejection(quote.received, quote.market_timestamp, now=clock)):
+            return None
+        inputs = self._inputs(plan.stock, now)
+        if inputs is None or len(inputs.candles) < 6:
+            return None
+        anchor = inputs.candles[-2].timestamp.astimezone(timezone.utc)
+        if plan.occurrence != f"MICRO_PULLBACK:{anchor}":
+            return None
+        trigger = inputs.candles[-1]
+        if Decimal(str(trigger.low)) * 100 <= plan.stop:
+            with account.lock:
+                account.seen.add(plan.key)
+            return None
+        result = MicroPullbackPattern().evaluate(inputs)
+        if (not result.detected or not result.session_valid or result.non_entry_signal
+                or result.setup_family_id != "MICRO_PULLBACK"
+                or "continuation_confirmed" not in result.setup_quality_tags
+                or "volume_confirmed" not in result.setup_quality_tags
+                or Decimal(str(result.trigger_level)) * 100 != plan.trigger
+                or Decimal(str(result.stop_level)) * 100 != plan.stop):
+            return None
+        return account.confirm(plan, plan.stock, now, quote.ask, True, "MICRO_PULLBACK_CLOSE")
+
+    def prepare(self, stock, *, now, expires, limit, size):
+        from src.setup_engine.setup_families.micro_pullback import MicroPullbackPattern
+
+        sources = self.selection.sources(stock)
+        if not sources or not positive(now, expires, limit, size) or expires <= now:
+            return None
+        inputs = self._inputs(stock, now)
+        if inputs is None:
+            return None
         result = MicroPullbackPattern().evaluate_readiness(inputs)
         if not result.detected:
             return None
@@ -270,6 +328,63 @@ class ActiveTrading:
             return 0
         return min(plan.size, result.max_simulated_quantity)
 
+    def save_and_disconnect(self, path):
+        """Atomically export a SIM replay. The caller retains the expected digest separately."""
+        with self.lock:
+            if self.disconnected or any(t.frozen or (t.exiting and not t.closed)
+                                        for t in self.trades.values()):
+                raise ValueError("unreconciled SIM account")
+            rows = []
+            for t in self.trades.values():
+                row = asdict(t)
+                row["plan"]["sources"] = sorted(t.plan.sources)
+                rows.append(row)
+            payload = dict(version="ross-sim-1", cash=self.cash, trades=rows,
+                           seen=sorted(self.seen),
+                           reasons=[[key, sorted(values)] for key, values in self.reasons.items()])
+            data = json.dumps(payload, allow_nan=False, sort_keys=True).encode()
+            path = Path(path)
+            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                try:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                except BaseException:
+                    stream.close()
+                    temporary.unlink(missing_ok=True)
+                    raise
+            try:
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            self.disconnected = True
+            self.armed.clear()
+            return sha256(data).hexdigest()
+
+    @classmethod
+    def restore(cls, selection, risk, path, expected_digest, snapshots):
+        """Read only a pinned SIM export and require an independent full snapshot."""
+        data = Path(path).read_bytes()
+        if sha256(data).hexdigest() != expected_digest:
+            raise ValueError("SIM checkpoint changed")
+        payload = json.loads(data)
+        if payload["version"] != "ross-sim-1":
+            raise ValueError("unknown SIM checkpoint")
+        trades = {}
+        for row in payload["trades"]:
+            plan = row.pop("plan")
+            plan["stock"] = CandidateIdentity(**plan["stock"])
+            plan["sources"] = frozenset(plan["sources"])
+            plan = Plan(**plan)
+            row["fills"] = {k: tuple(v) for k, v in row["fills"].items()}
+            if plan.key in trades or not resolved(plan.stock):
+                raise ValueError("invalid SIM checkpoint contract")
+            trades[plan.key] = Trade(plan, **row)
+        seen = {tuple(key) for key in payload["seen"]}
+        reasons = {tuple(key): set(v) for key, v in payload["reasons"]}
+        return cls.resume_owned(selection, risk, (payload["cash"], trades, seen, reasons), snapshots)
+
     def disconnect(self):
         """Transfer a detached in-memory SIM checkpoint. Never carry arming across restart."""
         with self.lock:
@@ -287,7 +402,12 @@ class ActiveTrading:
         for key, t in active.items():
             expected = Snapshot(t.plan.stock, t.owned, t.pending, t.owned,
                                 t.plan.stop, t.fills)
-            if (t.frozen or t.exiting or t.covered != t.owned or key != t.plan.key
+            snapshot = snapshots[key]
+            if (type(snapshot) is not Snapshot or not resolved(snapshot.stock)
+                    or any(type(n) is not int for n in
+                           (snapshot.owned, snapshot.pending, snapshot.covered, snapshot.stop))
+                    or any(type(n) is not int for row in snapshot.executions.values() for n in row)
+                    or t.frozen or t.exiting or t.covered != t.owned or key != t.plan.key
                     or key not in seen or expected != snapshots[key]):
                 raise ValueError("unreconciled SIM trade")
         restored = cls(selection, cash, risk)
@@ -316,13 +436,16 @@ class ActiveTrading:
         with self.lock:
             if self.disconnected:
                 raise RuntimeError("disconnected SIM account")
-            if stock != plan.stock or not resolved(stock):
+            if stock != plan.stock or not resolved(stock) or not resolved(plan.stock):
                 return None
             key = plan.key
             self.reasons.setdefault(key, set()).add(reason)
             if key in self.seen:
                 return None
-            if not (positive(price, now, plan.size, plan.stop, plan.trigger, plan.limit)
+            if not (positive(price, now, plan.size, plan.stop, plan.trigger, plan.limit,
+                             plan.created, plan.expires)
+                    and isinstance(plan.occurrence, str) and plan.occurrence.strip()
+                    and type(plan.confidence) in (float, int) and 0 <= plan.confidence <= 1
                     and plan.created <= now < plan.expires
                     and plan.stop < price <= plan.limit and plan.stop < plan.trigger <= plan.limit):
                 self.seen.add(key)
@@ -352,7 +475,10 @@ class ActiveTrading:
             if self.disconnected:
                 raise RuntimeError("disconnected SIM account")
             t = self.trades[key]
-            if t.plan.stock != stock:
+            if not resolved(stock) or t.plan.stock != stock:
+                return False
+            if not isinstance(execution, str) or not execution.strip():
+                t.frozen = True
                 return False
             row = (quantity, price, fee)
             old = t.fills.get(execution)
@@ -386,7 +512,7 @@ class ActiveTrading:
             if self.disconnected:
                 raise RuntimeError("disconnected SIM account")
             t = self.trades[key]
-            if stock != t.plan.stock:
+            if not resolved(stock) or stock != t.plan.stock:
                 return False
             t.frozen = True
             if (verified is not True or any(type(n) is not int for n in (owned, pending, covered))
@@ -397,6 +523,27 @@ class ActiveTrading:
             t.closed = not (owned or pending)
             t.frozen = False
             return True
+
+    def protection_rejected(self, key, snapshot):
+        """Freeze entry. Return a SIM exit quantity only after pending buys are gone."""
+        with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
+            t = self.trades[key]
+            self.stop_new_entries(t.plan.stock)
+            if t.exiting or t.closed:
+                return 0
+            t.frozen = True
+            if (not t.owned or type(snapshot) is not Snapshot
+                    or not resolved(snapshot.stock) or snapshot.stock != t.plan.stock
+                    or any(type(n) is not int for n in
+                           (snapshot.owned, snapshot.pending, snapshot.covered, snapshot.stop))
+                    or snapshot.pending or snapshot.covered or snapshot.owned != t.owned
+                    or snapshot.stop != t.plan.stop or snapshot.executions != t.fills):
+                return 0
+            t.cancelled = True
+            t.exiting = True
+            return t.owned
 
     def exit_and_end(self, key):
         with self.lock:
