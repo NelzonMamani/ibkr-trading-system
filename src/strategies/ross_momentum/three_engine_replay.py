@@ -3,6 +3,7 @@
 All money is integer cents. The caller supplies already ranked candidates,
 contract resolution, historical inputs, a replay clock and a SIM risk decision.
 """
+from copy import deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal
 from threading import RLock
@@ -143,6 +144,16 @@ class Trade:
         return sum(q * price + fee for q, price, fee in self.fills.values())
 
 
+@dataclass(frozen=True)
+class Snapshot:
+    stock: CandidateIdentity
+    owned: int
+    pending: int
+    covered: int
+    stop: int
+    executions: dict
+
+
 class ActiveTrading:
     """Single SIM account. Keep every accepted request reserved until reconciled."""
 
@@ -155,6 +166,31 @@ class ActiveTrading:
         self.trades = {}
         self.reasons = {}
         self.seen = set()
+        self.disconnected = False
+
+    def disconnect(self):
+        """Transfer a detached in-memory SIM checkpoint. Never carry arming across restart."""
+        with self.lock:
+            self.disconnected = True
+            self.armed.clear()
+            return deepcopy((self.cash, self.trades, self.seen, self.reasons))
+
+    @classmethod
+    def resume_owned(cls, selection, risk, checkpoint, snapshots):
+        """Compare every outstanding SIM root before exposing a new account instance."""
+        cash, trades, seen, reasons = deepcopy(checkpoint)
+        active = {k: t for k, t in trades.items() if not t.closed}
+        if set(active) != set(snapshots):
+            raise ValueError("unmatched SIM orders")
+        for key, t in active.items():
+            expected = Snapshot(t.plan.stock, t.owned, t.pending, t.owned,
+                                t.plan.stop, t.fills)
+            if (t.frozen or t.exiting or t.covered != t.owned or key != t.plan.key
+                    or key not in seen or expected != snapshots[key]):
+                raise ValueError("unreconciled SIM trade")
+        restored = cls(selection, cash, risk)
+        restored.trades, restored.seen, restored.reasons = trades, seen, reasons
+        return restored
 
     @property
     def available(self):
@@ -163,6 +199,8 @@ class ActiveTrading:
 
     def start_trading(self, stock):
         with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
             if not resolved(stock):
                 raise ValueError("unresolved instrument")
             self.armed.add(stock)
@@ -174,6 +212,8 @@ class ActiveTrading:
 
     def confirm(self, plan, stock, now, price, volume_ok, reason, *, direct=False):
         with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
             if stock != plan.stock or not resolved(stock):
                 return None
             key = plan.key
@@ -207,12 +247,17 @@ class ActiveTrading:
 
     def fill(self, key, stock, execution, quantity, price, fee=0, *, correction=False):
         with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
             t = self.trades[key]
             if t.plan.stock != stock:
                 return False
             row = (quantity, price, fee)
             old = t.fills.get(execution)
             if old == row:
+                return False
+            if any(execution in other.fills for other in self.trades.values() if other is not t):
+                t.frozen = True
                 return False
             if (t.closed or not execution or (old is not None) != correction
                     or type(quantity) is not int or not quantity or not positive(price)
@@ -236,6 +281,8 @@ class ActiveTrading:
     def reconcile(self, key, stock, owned, pending, covered, *, verified):
         """Require an independent SIM snapshot, including confirmed cancellations."""
         with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
             t = self.trades[key]
             if stock != t.plan.stock:
                 return False
@@ -251,6 +298,8 @@ class ActiveTrading:
 
     def exit_and_end(self, key):
         with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
             t = self.trades[key]
             self.stop_new_entries(t.plan.stock)
             if t.pending or t.closed or t.exiting or t.frozen:

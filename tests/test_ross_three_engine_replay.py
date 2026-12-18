@@ -7,7 +7,7 @@ import unittest
 from src.market_data.candidate_identity import CandidateIdentity
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.ross_momentum.three_engine_replay import (
-    ActiveTrading, Plan, Selection, SetupMonitor,
+    ActiveTrading, Plan, Selection, SetupMonitor, Snapshot,
 )
 
 
@@ -140,3 +140,29 @@ class Replay(unittest.TestCase):
         self.assertEqual(a.trades[k].pending, 69)
         self.assertTrue(a.reconcile(k, X, 31, 0, 31, verified=True))
         self.assertEqual(a.exit_and_end(k), 31)
+
+    def test_disconnect_resume_covered_partial(self):
+        s = Selection()
+        a = account(s)
+        p = Plan(X, "direct", frozenset(), NOW, NOW + 5, 330, 324, 332, 100)
+        k = a.buy_and_manage(p, NOW, 331)
+        a.fill(k, X, "a", 30, 331)
+        a.reconcile(k, X, 30, 70, 30, verified=True)
+        checkpoint = a.disconnect()
+        with self.assertRaises(RuntimeError):
+            a.fill(k, X, "b", 70, 331)
+        fills = {"a": (30, 331, 0)}
+        good = Snapshot(X, 30, 70, 30, 324, fills)
+        for snapshot in ({}, {k: good, "external": good},
+                         {k: Snapshot(Y, 30, 70, 30, 324, fills)},
+                         {k: Snapshot(X, 30, 70, 0, 324, fills)},
+                         {k: Snapshot(X, 30, 70, 30, 323, fills)},
+                         {k: Snapshot(X, 30, 70, 30, 324, {})}):
+            with self.assertRaises(ValueError):
+                ActiveTrading.resume_owned(s, a.risk, checkpoint, snapshot)
+        b = ActiveTrading.resume_owned(s, a.risk, checkpoint, {k: good})
+        self.assertFalse(b.armed)
+        self.assertFalse(b.fill(k, X, "a", 30, 331))
+        self.assertEqual(b.available, 6830)
+        self.assertTrue(b.fill(k, X, "b", 70, 331))
+        self.assertEqual(b.trades[k].owned, 100)
