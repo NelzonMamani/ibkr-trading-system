@@ -410,7 +410,13 @@ def test_observer_replay_freezes_bars_and_batches_callbacks(tmp_path, monkeypatc
     import json
     from io import BytesIO
     from zipfile import ZipFile
-    from tools.ross_p01_observer_replay import history_bars, replay
+    from pathlib import Path
+    from runpy import run_path
+
+    # A previously imported tools package can shadow the repository CLI.
+    script = Path(__file__).resolve().parents[1] / "tools" / "ross_p01_observer_replay.py"
+    namespace = run_path(str(script))
+    history_bars, replay = namespace["history_bars"], namespace["replay"]
 
     configured_risk(monkeypatch)
     rows, contexts = [], []
