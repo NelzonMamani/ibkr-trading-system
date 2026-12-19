@@ -1543,7 +1543,13 @@ try:
     native_deny_code = getattr(getattr(startup_guard, '_deny_native_transfer', None), '__code__', None)
     previous_profile = sys.getprofile()
     previous_thread_profile = threading.getprofile()
+    recovery_returns = []
     def observe_native_denial(frame, event, arg):
+        # Keep only source locations, never account data or exception text.
+        if (event == 'return' and frame.f_globals.get('__name__') == 'src.execution.execution_engine'
+                and (frame.f_code.co_name.startswith('_paper_native_restart')
+                     or frame.f_code.co_name == 'finalize_native_startup_recovery')):
+            recovery_returns.append((frame.f_code.co_name, frame.f_lineno))
         if event == 'call' and frame.f_code is native_deny_code:
             report['native_curl_denials'].append(dict(thread_id=threading.get_ident()))
         if previous_profile is not None:
@@ -2756,7 +2762,7 @@ try:
                 or len(roots) != 1 or not isinstance(steps,list) or len(steps) != 2
                 or engine._native_quarantined or not engine.startup_recovery_complete()):
             raise ForbiddenExternalIO(
-                'RECOVERED_STOP_REPLAY_PRECONDITION:'
+                'RECOVERED_STOP_REPLAY_PRECONDITION:' + repr(recovery_returns[-6:])
                 + json.dumps(report['recovered_stop_precondition'], sort_keys=True))
         root_id, root = roots[0]
         children = [(key,row) for key,row in engine._native_orders.items()
