@@ -2369,7 +2369,8 @@ class CoreOrchestrator:
                 or self._paper_release is not None):
             raise RuntimeError("Ross replay requires a dedicated P01 SIM orchestrator")
 
-    def configure_ross_sim(self, *, cash_cents, history, next_frame, setup_workers=1, native_client=None):
+    def configure_ross_sim(self, *, cash_cents, history, next_frame, setup_workers=1, native_client=None,
+                           recovery=None):
         """Dedicated SIM replay. Parallel preparation requires thread-safe, read-only history."""
         from src.strategies.ross_momentum.three_engine_replay import RossSimSession
 
@@ -2382,6 +2383,8 @@ class CoreOrchestrator:
                                  entry_guard=self._ross_sim_entry_guard, setup_workers=setup_workers,
                                  native_client=native_client)
         session.account.trading_day_for = self.daily_risk_governor.trading_day_for
+        if recovery is not None:
+            session.restore_checkpoint(**recovery)
         self._ross_sim_next_frame = next_frame
         self._ross_sim_session = session
         return session
@@ -2420,6 +2423,7 @@ class CoreOrchestrator:
             "focus": [s.key for s in session.selection.focus],
             "prepared": [p.key for p in session.pending.values()],
             "native_receipts": session.native_client is not None,
+            "exit_recovery_only": session.account.recovery_only,
             "sim_exits": [{"key": key, "phase": trade.exit_phase, "attempt": trade.exit_attempt,
                            "revision": trade.exit_revision, "owned": trade.owned,
                            "sell_quantity": session.exit_quantities.get(key, 0)}

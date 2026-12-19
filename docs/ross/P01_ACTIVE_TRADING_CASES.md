@@ -36,7 +36,7 @@ The history callback can append a LevelSet and an optional structure context dic
 - ORB, Key Level Break, ABCD, Cup Handle, Momentum Reclaim, Premarket High Break, Opening Drive, Flat Top Breakout, Ascending Triangle, Pennant, Range Break, HOD Break, EMA Pullback, VWAP Pullback, Three Bar Pullback, Stair Step and Second Pullback use their existing trigger evaluators and the policy's execution timeframe. Require FIRED, a completed close above the level, higher volume than the preceding execution candle, an intact stop and exact cent prices.
 - Gap and Go and its Gap Continuation alias share the offline PMH measurement. Require the fixed completed PRE reference through the New York open, contiguous 10s history from the previous bar, a first confirmed cross and an on-grid stop. The detector's generic level alone cannot authorize entry.
 - Halt Resume lacks authoritative tape. Gap Fill and Parabolic Exhaustion are context or risk signals. Opening Fakeout and Failed ORB Fakeout are short signals. None authorizes a long SIM entry.
-- The route tests start at detector output for most families. They do not establish natural market frequency, profitability or full live execution.
+- The SIM matrix covers 22 canonical long entries and two aliases from synthetic candles through risk approval and refusal. Selection facts and account configuration are controlled. Separate trigger tests isolate each execution owner. They do not establish natural market frequency, profitability or full live execution.
 
 ## Staged SIM exits
 
@@ -44,4 +44,14 @@ For an owned trade use request_exit or the frame's exit_requests, keyed by the o
 
 Feed one verified ExitReceipt per trade per frame through exit_receipts. Include the attempt, monotonically increasing reconciliation revision, matching execution ledger and position snapshot, all working sell quantities and replacement state. A CLEAR receipt may release only the net quantity left after pending buys and competing sells are gone. Inspect session.exit_quantities and the SIM cycle trace. These quantities are never transmitted.
 
-After REJECTED or CANCELLED, a later CLEAR revision and explicit membership in retry_keys are both required for the single permitted retry. A second rejection stays frozen for review. A disconnect, timeout, old revision, changed reason, ambiguous fill or missing acknowledgement never authorizes a replacement. Active unreconciled exits cannot be exported for automatic restart. Broker-side order identity, restart reconciliation and real stop replacement remain separate validation work.
+After REJECTED or CANCELLED, a later CLEAR revision and explicit membership in retry_keys are both required for the single permitted retry. A second rejection stays frozen for review. A disconnect, timeout, old revision, changed reason, ambiguous fill or missing acknowledgement never authorizes a replacement. Broker-side order identity, automatic crash recovery and real stop replacement remain separate validation work.
+
+## Pending exits across a planned SIM restart
+
+After a decision frame, call `session.account.save_and_disconnect(path)`. Keep its returned digest separately. Use the same cash configuration on a fresh dedicated SIM orchestrator and pass `recovery=dict(path=path, digest=digest, snapshots=snapshots)` to `configure_ross_sim`. The host must supply the latest checkpoint and independent evidence for every outstanding trade. This is an explicit handoff. There is no continuous journal or broker lookup.
+
+- For ordinary positions supply the matching protected Snapshot. For a staged exit supply ExitRecovery(receipt, observed_at, executions) keyed by the original plan key. The receipt contains the complete ledger. The extra mapping contains only newly witnessed execution IDs, each mapped to a pair of order role (ENTRY, STOP or EXIT) and aware execution time.
+- Require a newer observation and reconciliation revision, matching attempt, exact prior fills, reconciled quantities and no ambiguous stop replacement. A working sell cannot be resubmitted on restart. A confirmed rejection still consumes its attempt. The original single-retry ceiling survives subsequent restarts.
+- A restored pending-exit session processes exit receipts only. Arming is cleared. No quantity is issued during restore. New entries remain disabled even after flat because the complete risk service state is external to the checkpoint. Inspect missing or conflicting evidence independently.
+
+See [interview lessons](P01_HYPER_SCALPING_LESSONS.md) for proposed discipline metrics and a multi-signal replay.

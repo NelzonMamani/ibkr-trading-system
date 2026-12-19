@@ -328,7 +328,7 @@ class SetupMonitor:
             bid, ask = row.get("bid"), row.get("ask")
             if all(type(v) in (float, int) and isfinite(v) and v > 0 for v in (bid, ask)) and bid <= ask:
                 _, rvol, float_millions = self.selection.risk_facts[stock]
-                liquidity = LiquidityContext(spread=ask - bid, rvol=rvol, float_millions=float_millions)
+                liquidity = LiquidityContext(spread=float(Decimal(str(ask)) - Decimal(str(bid))), rvol=rvol, float_millions=float_millions)
         inputs = self.load_inputs(stock, ("1m", "10s", "5m"), liquidity)
         if (inputs is None or inputs.candidate_identity != stock or inputs.symbol != stock.symbol
                 or not inputs.candles or inputs.observed_at_utc > clock
@@ -524,6 +524,15 @@ class ExitReceipt:
     verified: bool = False
 
 
+@dataclass(frozen=True)
+class ExitRecovery:
+    """Fresh independent inventory, including any executions observed during downtime."""
+    receipt: ExitReceipt
+    observed_at: datetime
+    # Each additional execution needs an authoritative time and order role.
+    executions: dict = field(default_factory=dict)
+
+
 class ActiveTrading:
     """Single SIM account. Keep every accepted request reserved until reconciled."""
 
@@ -545,6 +554,7 @@ class ActiveTrading:
         self.entry_asks = None
         self.native_checks = {}
         self.require_exit_receipts = False
+        self.recovery_only = False
         self.trading_day_for = None
 
     def closed_outcomes(self, now):
@@ -567,6 +577,9 @@ class ActiveTrading:
 
     def _grant(self, plan, price, now, direct):
         """Use RiskEngine's execution-blocked assessment for the current SIM session."""
+        if self.recovery_only:
+            self.risk_reasons[plan.key] = ("ROSS_SIM_RECOVERY_ONLY",)
+            return 0
         if self.entry_asks is not None and (self.frame_epoch != now or self.entry_asks.get(plan.stock) != price):
             self.risk_reasons[plan.key] = ("ROSS_SIM_QUOTE_MISMATCH",)
             return 0
@@ -625,15 +638,24 @@ class ActiveTrading:
     def save_and_disconnect(self, path):
         """Atomically export a SIM replay. The caller retains the expected digest separately."""
         with self.lock:
-            if self.disconnected or any(t.frozen or (t.exiting and not t.closed)
-                                        for t in self.trades.values()):
+            if self.disconnected or any(
+                    (t.frozen or (t.exiting and not t.closed)) and not (
+                        t.frozen and t.exiting and not t.closed and
+                        t.exit_phase in {"DRAIN", "WORKING", "RACE", "REVIEW"})
+                    for t in self.trades.values()):
                 raise ValueError("unreconciled SIM account")
+            if (self.decision_at is None and self.frame_epoch is None
+                    and any(t.exit_phase for t in self.trades.values())):
+                raise ValueError("pending exit checkpoint requires a decision clock")
             rows = []
             for t in self.trades.values():
                 row = asdict(t)
                 row["plan"]["sources"] = sorted(t.plan.sources)
                 rows.append(row)
-            payload = dict(version="ross-sim-1", cash=self.cash, trades=rows,
+            payload = dict(version="ross-sim-2", cash=self.cash, trades=rows,
+                           clock=self.decision_at.isoformat() if self.decision_at else None,
+                           frame_epoch=self.frame_epoch, risk_tick=self.risk_tick,
+                           recovery_only=self.recovery_only, require_receipts=self.require_exit_receipts,
                            seen=sorted(self.seen),
                            reasons=[[key, sorted(values)] for key, values in self.reasons.items()])
             data = json.dumps(payload, allow_nan=False, sort_keys=True).encode()
@@ -663,7 +685,7 @@ class ActiveTrading:
         if sha256(data).hexdigest() != expected_digest:
             raise ValueError("SIM checkpoint changed")
         payload = json.loads(data)
-        if payload["version"] != "ross-sim-1":
+        if payload["version"] not in {"ross-sim-1", "ross-sim-2"}:
             raise ValueError("unknown SIM checkpoint")
         trades = {}
         for row in payload["trades"]:
@@ -677,7 +699,15 @@ class ActiveTrading:
             trades[plan.key] = Trade(plan, **row)
         seen = {tuple(key) for key in payload["seen"]}
         reasons = {tuple(key): set(v) for key, v in payload["reasons"]}
-        return cls.resume_owned(selection, risk, (payload["cash"], trades, seen, reasons), snapshots)
+        clock = _utc(payload["clock"]) if payload.get("clock") else None
+        if clock is None and payload.get("frame_epoch") is not None:
+            clock = datetime.fromtimestamp(payload["frame_epoch"], timezone.utc)
+        restored = cls.resume_owned(selection, risk, (payload["cash"], trades, seen, reasons),
+                                    snapshots, previous_clock=clock)
+        restored.risk_tick = payload.get("risk_tick", 0)
+        restored.require_exit_receipts |= payload.get("require_receipts", False)
+        restored.recovery_only |= payload.get("recovery_only", False)
+        return restored
 
     def disconnect(self):
         """Transfer a detached in-memory SIM checkpoint. Never carry arming across restart."""
@@ -687,13 +717,25 @@ class ActiveTrading:
             return deepcopy((self.cash, self.trades, self.seen, self.reasons))
 
     @classmethod
-    def resume_owned(cls, selection, risk, checkpoint, snapshots):
+    def resume_owned(cls, selection, risk, checkpoint, snapshots, *, previous_clock=None):
         """Compare every outstanding SIM root before exposing a new account instance."""
         cash, trades, seen, reasons = deepcopy(checkpoint)
         active = {k: t for k, t in trades.items() if not t.closed}
         if set(active) != set(snapshots):
             raise ValueError("unmatched SIM orders")
+        restored = cls(selection, cash, risk)
+        restored.trades, restored.seen, restored.reasons = trades, seen, reasons
+        restored.decision_at = previous_clock
+        if previous_clock:
+            restored.frame_epoch = int(previous_clock.timestamp())
+        pending = []
         for key, t in active.items():
+            if t.exit_phase:
+                if (previous_clock is None or key != t.plan.key or key not in seen
+                        or type(snapshots[key]) is not ExitRecovery):
+                    raise ValueError("pending exit requires a fresh recovery receipt")
+                pending.append((key, snapshots[key]))
+                continue
             expected = Snapshot(t.plan.stock, t.owned, t.pending, t.owned,
                                 t.plan.stop, t.fills)
             snapshot = snapshots[key]
@@ -704,9 +746,64 @@ class ActiveTrading:
                     or t.frozen or t.exiting or t.covered != t.owned or key != t.plan.key
                     or key not in seen or expected != snapshots[key]):
                 raise ValueError("unreconciled SIM trade")
-        restored = cls(selection, cash, risk)
-        restored.trades, restored.seen, restored.reasons = trades, seen, reasons
+        if pending:
+            restored.recovery_only = restored.require_exit_receipts = True
+            # Reconciliation order is independent of the order entries were opened.
+            for key, update in sorted(pending, key=lambda item: _utc(item[1].observed_at)):
+                restored._recover_exit(key, update, previous_clock)
         return restored
+
+    def _recover_exit(self, key, update, previous_clock):
+        """Consume a fresh receipt once. Recovery cannot issue or repeat a sell."""
+        t = self.trades[key]
+        r = update.receipt
+        observed = _utc(update.observed_at)
+        floor = previous_clock or datetime.fromtimestamp(t.plan.created, timezone.utc)
+        if (not t.frozen or not t.exiting or t.exit_phase not in {"DRAIN", "WORKING", "REVIEW", "RACE"}
+                or observed <= floor or type(r) is not ExitReceipt or r.key != key
+                or not positive(r.revision) or r.revision <= t.exit_revision
+                or type(r.attempt) is not int or r.attempt != t.exit_attempt or r.verified is not True
+                or r.replace_pending is not False or type(r.snapshot) is not Snapshot
+                or r.status not in {"WORKING", "CLEAR", "FILLED", "CANCELLED", "REJECTED"}):
+            raise ValueError("stale or ambiguous exit recovery")
+        x = r.snapshot
+        if (x.stock != t.plan.stock or not resolved(x.stock) or x.stop != t.plan.stop
+                or any(type(v) is not int or v < 0 for v in
+                       (x.owned, x.pending, x.covered, x.stop, r.working_stop, r.working_exit))
+                or r.working_stop != x.covered or r.working_stop + r.working_exit > x.owned
+                or (r.working_exit and (not r.attempt or r.status != "WORKING"))
+                or (r.status == "WORKING" and (not r.working_exit or t.exit_phase == "REVIEW"))
+                or (r.status == "CLEAR" and t.exit_phase in {"WORKING", "RACE"})
+                or (r.status == "FILLED" and x.owned)
+                or type(x.executions) is not dict or type(update.executions) is not dict
+                or any(type(row) is not tuple or len(row) != 3 or any(type(v) is not int for v in row)
+                       for row in x.executions.values())
+                or any(x.executions.get(e) != v for e, v in t.fills.items())
+                or any(type(event) is not tuple or len(event) != 2 for event in update.executions.values())
+                or set(x.executions) - set(t.fills) != set(update.executions)):
+            raise ValueError("exit recovery evidence mismatch")
+        for execution, (role, stamp) in sorted(update.executions.items(), key=lambda item: _utc(item[1][1])):
+            stamp = _utc(stamp)
+            qty, price, fee = x.executions[execution]
+            if (not floor <= stamp <= observed or role not in {"ENTRY", "STOP", "EXIT"}
+                    or (role == "ENTRY") != (qty > 0) or (role == "EXIT" and not t.exit_attempt)
+                    or not self.fill(key, x.stock, execution, qty, price, fee, _stop=role == "STOP")):
+                raise ValueError("unverified execution during exit recovery")
+            floor = stamp
+        if t.owned != x.owned or x.pending not in (0, t.pending):
+            raise ValueError("unmatched position during exit recovery")
+        t.exit_revision, t.covered, t.cancelled = r.revision, x.covered, not x.pending
+        if r.status in {"CANCELLED", "REJECTED"} and t.exit_attempt:
+            t.exit_phase = "REVIEW"
+        if not (x.owned or x.pending):
+            if r.status == "CLEAR" or not t.fills:
+                raise ValueError("flat exit lacks terminal evidence")
+            t.exit_phase = ""
+            self.frame_epoch = int(floor.timestamp())
+            self.reconcile(key, x.stock, 0, 0, 0, verified=True)
+        self.decision_at = max(observed, self.decision_at or observed)
+        self.frame_epoch = int(self.decision_at.timestamp())
+        self.reasons[key].add("RECOVERED_" + r.status)
 
     @property
     def available(self):
@@ -1045,6 +1142,23 @@ class RossSimSession:
         self.rejected = {}
         self.last_decisions = {}
 
+    def restore_checkpoint(self, path, digest, snapshots):
+        """Install only into a fresh session and rebind its current risk services."""
+        old = self.account
+        if self.now or old.trades or old.armed or old.disconnected:
+            raise ValueError("restore requires a fresh SIM session")
+        restored = ActiveTrading.restore(self.selection, old.risk, path, digest, snapshots)
+        if restored.cash != old.cash:
+            raise ValueError("SIM cash configuration changed")
+        restored.trading_day_for = old.trading_day_for
+        restored.entry_guard = old.entry_guard
+        restored.entry_asks = {}
+        restored.require_exit_receipts |= old.require_exit_receipts
+        self.account = restored
+        self.decision_at = restored.decision_at
+        self.now = restored.frame_epoch or 0
+        old.disconnected = True
+
     def _prepare_setups(self, frame, clock):
         # Snapshot membership once. Workers only read this copy and closed
         # history. Risk, cash, reservations and all mutations stay serialized.
@@ -1117,6 +1231,10 @@ class RossSimSession:
                     receipt.key, receipt, retry=receipt.key in frame.retry_keys)
                 if quantity:
                     self.exit_quantities[receipt.key] = quantity
+            if self.account.recovery_only:
+                # No new risk assessment until the complete entry budget can be restored.
+                self.rejected = {}
+                return ()
             ranked, manual = tuple(frame.ranked_rows), tuple(frame.manual_rows)
             self.rejected = self.selection.scan(
                 ranked, frame.thresholds, sim_clock=clock, manual_rows=manual,

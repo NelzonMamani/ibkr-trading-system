@@ -1,6 +1,7 @@
 """Offline P01 tests. Trigger fixtures start at the detector output boundary."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -14,7 +15,7 @@ from src.strategies.ross_momentum.patterns.pattern_inputs import (
 from src.strategies.ross_momentum.patterns.pattern_types import Direction, PatternFamily, PatternResult
 from src.strategies.ross_momentum.sim_family_triggers import ALIASES, CLOSED_BAR, CONTEXT, TRIGGERS
 from src.strategies.ross_momentum.three_engine_replay import (
-    ActiveTrading, ExitReceipt, Plan, Selection, SetupMonitor, Snapshot,
+    ActiveTrading, ExitReceipt, ExitRecovery, Plan, Selection, SetupMonitor, Snapshot,
 )
 
 X = CandidateIdentity("XYZ", con_id=42, currency="USD")
@@ -192,3 +193,134 @@ def test_oversell_conflict_cannot_be_cleared_by_retry():
     assert not a.settle_exit(k, receipt(a, k, 2, "REJECTED"))
     assert not a.settle_exit(k, receipt(a, k, 3), retry=True)
     assert a.trades[k].exit_phase == "CONFLICT"
+
+
+def checkpoint(tmp_path, working=True):
+    a, k = account()
+    a.frame_epoch, a.decision_at = NOW, CLOCK
+    assert a.request_exit(k, "target")
+    if working:
+        assert a.settle_exit(k, receipt(a, k, 1)) == 100
+    path = tmp_path / "pending.json"
+    return a, k, path, a.save_and_disconnect(path)
+
+
+def recover(path, digest, snapshots):
+    return ActiveTrading.restore(Selection(), lambda p, *args: p.size, path, digest, snapshots)
+
+
+def test_restart_partial_exit_preserves_working_and_retry_budget(tmp_path):
+    a, k, path, digest = checkpoint(tmp_path)
+    r = receipt(a, k, 2, "WORKING", working=60)
+    x = replace(r.snapshot, owned=60, executions={**r.snapshot.executions, "part": (-40, 350, 1)})
+    update = ExitRecovery(replace(r, snapshot=x), CLOCK + timedelta(seconds=3),
+                          {"part": ("EXIT", CLOCK + timedelta(seconds=2))})
+    b = recover(path, digest, {k: update})
+    assert b.recovery_only and not b.armed and b.trades[k].owned == 60
+    assert not b.settle_exit(k, update.receipt)
+    assert not b.settle_exit(k, receipt(b, k, 3, "REJECTED"))
+    digest = b.save_and_disconnect(path)
+    review = ExitRecovery(receipt(b, k, 4, "REJECTED"), CLOCK + timedelta(seconds=5), {})
+    c = recover(path, digest, {k: review})
+    assert not c.settle_exit(k, receipt(c, k, 5))
+    assert c.settle_exit(k, receipt(c, k, 6), retry=True) == 60
+    digest = c.save_and_disconnect(path)
+    failed = ExitRecovery(receipt(c, k, 7, "REJECTED"), CLOCK + timedelta(seconds=7), {})
+    d = recover(path, digest, {k: failed})
+    assert not d.settle_exit(k, receipt(d, k, 8), retry=True)
+
+
+def test_restart_during_stop_cancel(tmp_path):
+    a, k, path, digest = checkpoint(tmp_path, False)
+    r = receipt(a, k, 1, covered=100)
+    b = recover(path, digest, {k: ExitRecovery(r, CLOCK + timedelta(seconds=1), {})})
+    assert not b.settle_exit(k, receipt(b, k, 2, covered=100))
+    assert b.settle_exit(k, receipt(b, k, 3)) == 100
+
+
+def test_restart_stop_won_during_downtime(tmp_path):
+    a, k, path, digest = checkpoint(tmp_path)
+    r = receipt(a, k, 2, "CANCELLED")
+    x = replace(r.snapshot, owned=0, executions={**r.snapshot.executions, "stop": (-100, 319, 1)})
+    update = ExitRecovery(replace(r, snapshot=x), CLOCK + timedelta(seconds=3),
+                          {"stop": ("STOP", CLOCK + timedelta(seconds=1))})
+    b = recover(path, digest, {k: update})
+    assert b.trades[k].closed and b.closed_outcomes(NOW + 3)[0]["net_realized_pnl"] == Decimal("-12.01")
+    assert not b.settle_exit(k, receipt(b, k, 3), retry=True)
+
+
+def test_restart_fail_closed(tmp_path):
+    a, k, path, digest = checkpoint(tmp_path)
+    r = receipt(a, k, 2, "WORKING", working=100)
+    u = ExitRecovery(r, CLOCK + timedelta(seconds=1), {})
+    for bad in ({}, {k: r.snapshot}, {k: u, "unknown": u}, {k: replace(u, observed_at=CLOCK)},
+                {k: replace(u, executions={"ghost": ("EXIT", CLOCK)})}):
+        with pytest.raises(ValueError):
+            recover(path, digest, bad)
+    for changes in (dict(attempt=0), dict(revision=1), dict(verified=False), dict(replace_pending=True),
+                    dict(working_stop=1), dict(status="CLEAR", working_exit=0),
+                    dict(snapshot=replace(r.snapshot, executions={"entry": (100, 330, 0)}))):
+        with pytest.raises(ValueError):
+            recover(path, digest, {k: replace(u, receipt=replace(r, **changes))})
+
+
+def test_pending_exit_new_process(tmp_path):
+    import subprocess
+    import sys
+
+    _, _, path, digest = checkpoint(tmp_path)
+    program = """
+import sys
+from types import SimpleNamespace
+from datetime import datetime, timezone
+from src.market_data.candidate_identity import CandidateIdentity
+from src.strategies.ross_momentum.three_engine_replay import (
+    ExitReceipt, ExitRecovery, Plan, RossSimFrame, RossSimSession, Snapshot,
+)
+
+def forbidden(*args, **kwargs):
+    raise AssertionError("new entry processing after restart")
+
+stock = CandidateIdentity("XYZ", con_id=42, currency="USD")
+now = int(datetime(2026, 12, 18, 14, 40, tzinfo=timezone.utc).timestamp())
+key = Plan(stock, "one", frozenset(), now, now+20, 330, 320, 335, 100).key
+snap = Snapshot(stock, 100, 0, 0, 320, {"entry": (100, 331, 0)})
+working = ExitReceipt(key, 1, 2, snap, 100, 0, False, "WORKING", True)
+seen = datetime.fromtimestamp(now+1, timezone.utc)
+risk = SimpleNamespace(assess_simulated_trade_intent=forbidden)
+session = RossSimSession(cash=40000, history=forbidden, risk=risk, entry_guard=forbidden)
+session.restore_checkpoint(sys.argv[1], sys.argv[2], {key: ExitRecovery(working, seen, {})})
+assert session.account.risk is risk and session.now == now+1
+assert not session.account.armed and not session.exit_quantities
+for i, status in enumerate(("CLEAR", "REJECTED", "CLEAR", "CLEAR"), 3):
+    receipt = ExitReceipt(key, 1, i, snap, 0, 0, False, status, True)
+    frame = RossSimFrame(now+i, (), None, {}, {}, exit_receipts=(receipt,), retry_keys=frozenset({key}))
+    assert session.advance(frame) == ()
+    assert session.exit_quantities == ({key: 100} if i == 5 else {})
+"""
+    subprocess.run([sys.executable, "-c", program, str(path), digest], check=True, timeout=30)
+
+
+def test_restart_two_workers_reconcile_in_receipt_order(tmp_path):
+    a, first = account()
+    y = CandidateIdentity("ABC", con_id=43, currency="USD")
+    second = a.buy_and_manage(replace(a.trades[first].plan, stock=y, size=10), NOW, 331)
+    assert a.fill(second, y, "second", 10, 331)
+    assert a.reconcile(second, y, 10, 0, 10, verified=True)
+    a.decision_at = CLOCK
+    updates = {}
+    for k, delay in ((first, 4), (second, 2)):
+        t = a.trades[k]
+        assert a.request_exit(k, "target")
+        execution = "stop-" + t.plan.stock.symbol
+        x = Snapshot(t.plan.stock, 0, 0, 0, 320, {**t.fills, execution: (-t.owned, 319, 0)})
+        r = ExitReceipt(k, 0, 1, x, 0, 0, False, "FILLED", True)
+        seen = CLOCK + timedelta(seconds=delay)
+        updates[k] = ExitRecovery(r, seen, {execution: ("STOP", seen)})
+    path = tmp_path / "multi.json"
+    digest = a.save_and_disconnect(path)
+    with pytest.raises(ValueError):
+        recover(path, digest, {first: updates[first]})
+    b = recover(path, digest, updates)
+    assert [row["symbol"] for row in b.closed_outcomes(NOW+4)] == ["ABC", "XYZ"]
+    assert b.frame_epoch == NOW + 4
