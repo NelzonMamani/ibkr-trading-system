@@ -96,7 +96,7 @@ def replay_window(archive, stats):
             source = records.setdefault(stock, {})
             source[kind] = event
             receipt = source.get("quote")
-            if kind == "minute":
+            if kind == "minute" and not receipt:
                 continue
             if receipt:
                 row = dict(symbol=stock.symbol, con_id=stock.con_id, session=phase(clock),
@@ -116,7 +116,9 @@ def replay_window(archive, stats):
                     raise AssertionError("uncalibrated archive acquired selection authority")
             if not {"minute", "ten_second"} <= source.keys():
                 continue
-            if kind == "quote" and not quote:
+            # A minute callback can complete the pair after the quote and
+            # ten-second history. Recheck freshness at that later instant.
+            if kind in ("quote", "minute") and not quote:
                 continue
             batch[stock] = (row if receipt else None, receipt, quote)
         if not batch:
