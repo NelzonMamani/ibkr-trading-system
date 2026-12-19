@@ -2420,6 +2420,10 @@ class CoreOrchestrator:
             "focus": [s.key for s in session.selection.focus],
             "prepared": [p.key for p in session.pending.values()],
             "native_receipts": session.native_client is not None,
+            "sim_exits": [{"key": key, "phase": trade.exit_phase, "attempt": trade.exit_attempt,
+                           "revision": trade.exit_revision, "owned": trade.owned,
+                           "sell_quantity": session.exit_quantities.get(key, 0)}
+                          for key, trade in session.account.trades.items() if trade.exit_phase],
             "detected_setups": {stock.key: [r.setup_family_id or r.setup_id for r in results if r.detected]
                                 for stock, results in session.observations.items()},
             "accepted": list(accepted),

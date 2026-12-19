@@ -254,13 +254,16 @@ class SetupMonitor:
     @classmethod
     def from_history(cls, selection, history):
         """Load both timeframes by contract even when the automatic list is empty."""
-        def load(stock, frames):
+        def load(stock, frames, liquidity=None):
             from src.strategies.ross_momentum.patterns.pattern_inputs import (
-                build_authoritative_pattern_inputs,
+                LevelSet, build_authoritative_pattern_inputs,
             )
 
             try:
-                identity, session, observed, bars = history(stock, frames)
+                identity, session, observed, bars, *extra = history(stock, frames)
+                if extra and (len(extra) > 2 or type(extra[0]) is not LevelSet
+                              or (len(extra) == 2 and not isinstance(extra[1], dict))):
+                    return None
             except (TimeoutError, ConnectionError) as exc:
                 raise HistoryUnavailable(stock.key) from exc
             if (identity != stock or not resolved(identity) or not session
@@ -269,7 +272,8 @@ class SetupMonitor:
                 return None
             inputs = build_authoritative_pattern_inputs(
                 symbol=stock.symbol, candidate_identity=identity, session_label=session,
-                timeframe_candles=bars, now=observed,
+                timeframe_candles=bars, now=observed, levels=extra[0] if extra else None,
+                liquidity_context=liquidity, news_context=deepcopy(extra[1]) if len(extra) == 2 else None,
             )
             if "5m" in frames:
                 return inputs
@@ -311,13 +315,21 @@ class SetupMonitor:
                     return None
         return inputs
 
-    def recognize(self, stock, clock):
+    def recognize(self, stock, clock, row=None):
         """Evaluate the canonical registry on completed session bars, independent of arming."""
         from src.strategies.ross_momentum.patterns.pattern_registry import RossPatternRegistry
 
         if not self.selection.sources(stock):
             return ()
-        inputs = self.load_inputs(stock, ("1m", "10s", "5m"))
+        from src.strategies.ross_momentum.patterns.pattern_inputs import LiquidityContext
+
+        liquidity = None
+        if row and stock in self.selection.risk_facts:
+            bid, ask = row.get("bid"), row.get("ask")
+            if all(type(v) in (float, int) and isfinite(v) and v > 0 for v in (bid, ask)) and bid <= ask:
+                _, rvol, float_millions = self.selection.risk_facts[stock]
+                liquidity = LiquidityContext(spread=ask - bid, rvol=rvol, float_millions=float_millions)
+        inputs = self.load_inputs(stock, ("1m", "10s", "5m"), liquidity)
         if (inputs is None or inputs.candidate_identity != stock or inputs.symbol != stock.symbol
                 or not inputs.candles or inputs.observed_at_utc > clock
                 or int(inputs.observed_at_utc.timestamp()) != int(clock.timestamp())):
@@ -344,40 +356,57 @@ class SetupMonitor:
         from src.strategies.ross_momentum.patterns.setup_fidelity import (
             is_tradeable_entry_candidate, setup_policy_key, setup_quality_disposition,
         )
+        from src.strategies.ross_momentum.sim_family_triggers import (
+            ALIASES, CLOSED_BAR, TRIGGERS, execution_confirmation,
+        )
         family, expires, limit, size = terms
-        if (not observation or family not in ("FIRST_PULLBACK", "BULL_FLAG", "CONSOLIDATION_BREAKOUT")
+        family = ALIASES.get(family, family)
+        if (not observation or family not in CLOSED_BAR | TRIGGERS.keys() | {"GAP_GO"}
                 or not positive(expires, limit, size) or expires <= now):
             return None
         inputs, results = observation
-        bar = inputs.candles[-1]
-        matches = [r for r in results if r.setup_family_id == family and r.detected]
+        matches = [(i, r) for i, r in enumerate(results)
+                   if ALIASES.get(r.setup_family_id, r.setup_family_id) == family and r.detected]
         if len(matches) != 1:
             return None
-        result = matches[0]
+        index, result = matches[0]
         policy = setup_policy_key(result.setup_id, result)
-        # Consolidation owns its own completed-source and volume checks and
-        # has no separate policy row. Respect any explicit policy if added.
-        if family == "CONSOLIDATION_BREAKOUT" and policy not in inputs.setup_quality:
-            if (result.setup_id != "P_CONSOLIDATION_BREAK"
-                    or result.setup_metadata.get("breakout_volume_confirmed") is not True):
-                return None
-        elif setup_quality_disposition(inputs, policy) not in {"IGNORE", "WARN"}:
+        quality = setup_quality_disposition(inputs, policy)
+        if policy in inputs.setup_quality and quality not in {"IGNORE", "WARN"}:
             return None
-        if (not result.session_valid or result.non_entry_signal or set(result.risk_flags) - {"PR4_INPUT_WARN"}
+        if family == "CONSOLIDATION_BREAKOUT" and (
+                result.setup_id != "P_CONSOLIDATION_BREAK"
+                or (result.setup_metadata or {}).get("breakout_volume_confirmed") is not True):
+            return None
+        advisory = {"PR4_INPUT_WARN"}
+        if family == "GAP_GO":
+            advisory.add("LOW_FLOAT")
+        if (not result.session_valid or result.non_entry_signal or set(result.risk_flags) - advisory
                 or any(r.detected and (r.signal_class == "RISK_OFF" or "RISK_OFF" in r.risk_flags) for r in results)
                 or (family == "CONSOLIDATION_BREAKOUT" and "volume_confirmed" not in result.setup_quality_tags)
                 or not is_tradeable_entry_candidate(result, policy_key=policy)[0]
                 or (family == "BULL_FLAG" and "breakout_volume_confirmed" not in result.setup_quality_tags)
-                or not all(type(v) in (int, float) and isfinite(v) and v > 0
-                           for v in (result.trigger_level, result.stop_level))):
+                or type(result.trigger_level) not in (int, float)
+                or not isfinite(result.trigger_level) or result.trigger_level <= 0):
             return None
-        trigger, stop = (Decimal(str(v)) * 100 for v in (result.trigger_level, result.stop_level))
+        if family in CLOSED_BAR:
+            candles, stop_price, timeframe = inputs.candles, result.stop_level, inputs.timeframe
+        else:
+            confirmed = execution_confirmation(inputs, family, result, index, quality)
+            if not confirmed:
+                return None
+            candles, stop_price = confirmed
+            timeframe = inputs.execution_refinement_timeframe
+        if type(stop_price) not in (int, float) or not isfinite(stop_price) or stop_price <= 0:
+            return None
+        bar = candles[-1]
+        trigger, stop = (Decimal(str(v)) * 100 for v in (result.trigger_level, stop_price))
         if (not stop < trigger <= limit or trigger != int(trigger) or stop != int(stop)
-                or bar.low <= result.stop_level or bar.close <= result.trigger_level
-                or len(inputs.candles) < 2 or bar.volume <= inputs.candles[-2].volume):
+                or bar.low <= stop_price or bar.close <= result.trigger_level
+                or len(candles) < 2 or bar.volume <= candles[-2].volume):
             return None
         anchor = bar.timestamp.astimezone(timezone.utc)
-        return Plan(stock, f"{family}:{inputs.timeframe}:{anchor}", self.selection.sources(stock),
+        return Plan(stock, f"{family}:{timeframe}:{anchor}", self.selection.sources(stock),
                     now, expires, int(trigger), int(stop), limit, size, result.confidence, family)
 
     def confirm_bar(self, account, plan, *, now, quote, decision_at=None):
@@ -452,6 +481,9 @@ class Trade:
     closed: bool = False
     closed_epoch: int | None = None
     close_sequence: int = 0
+    exit_phase: str = ""
+    exit_attempt: int = 0
+    exit_revision: int = 0
 
     @property
     def owned(self):
@@ -478,6 +510,20 @@ class Snapshot:
     executions: dict
 
 
+@dataclass(frozen=True)
+class ExitReceipt:
+    """Independent SIM inventory and open orders at one reconciliation revision."""
+    key: tuple
+    attempt: int
+    revision: int
+    snapshot: Snapshot
+    working_exit: int
+    working_stop: int
+    replace_pending: bool
+    status: str
+    verified: bool = False
+
+
 class ActiveTrading:
     """Single SIM account. Keep every accepted request reserved until reconciled."""
 
@@ -498,6 +544,7 @@ class ActiveTrading:
         self.decision_at = None
         self.entry_asks = None
         self.native_checks = {}
+        self.require_exit_receipts = False
         self.trading_day_for = None
 
     def closed_outcomes(self, now):
@@ -717,7 +764,7 @@ class ActiveTrading:
             self.stop_new_entries(plan.stock)
             return self.confirm(plan, plan.stock, now, price, False, "direct", direct=True)
 
-    def fill(self, key, stock, execution, quantity, price, fee=0, *, correction=False):
+    def fill(self, key, stock, execution, quantity, price, fee=0, *, correction=False, _stop=False):
         with self.lock:
             if self.disconnected:
                 raise RuntimeError("disconnected SIM account")
@@ -726,6 +773,8 @@ class ActiveTrading:
                 return False
             if not isinstance(execution, str) or not execution.strip():
                 t.frozen = True
+                if t.exit_phase:
+                    t.exit_phase = "CONFLICT"
                 return False
             row = (quantity, price, fee)
             old = t.fills.get(execution)
@@ -733,22 +782,34 @@ class ActiveTrading:
                 return False
             if any(execution in other.fills for other in self.trades.values() if other is not t):
                 t.frozen = True
+                if t.exit_phase:
+                    t.exit_phase = "CONFLICT"
                 return False
             if (t.closed or not execution or (old is not None) != correction
                     or type(quantity) is not int or not quantity or not positive(price)
                     or type(fee) is not int or fee < 0
                     or (quantity > 0 and (price > t.plan.limit or (t.cancelled and not old)))
                     or (quantity < 0 and not t.exiting)
+                    or (quantity < 0 and t.exit_phase and not _stop
+                        and not t.exit_attempt)
                     or (old and old[0] * quantity < 0)):
                 t.frozen = True
+                if t.exit_phase:
+                    t.exit_phase = "CONFLICT"
                 return False
             proposed = dict(t.fills)
             proposed[execution] = row
             if (sum(max(0, q) for q, _, _ in proposed.values()) > t.grant
                     or sum(q for q, _, _ in proposed.values()) < 0):
                 t.frozen = True
+                if t.exit_phase:
+                    t.exit_phase = "CONFLICT"
                 return False
             t.fills = proposed
+            if t.exit_phase:
+                t.frozen = True
+                if t.exit_phase == "REVIEW":
+                    t.exit_phase = "RACE"
             if correction or t.owned != t.covered:
                 t.frozen = True
             return True
@@ -762,7 +823,7 @@ class ActiveTrading:
             if not resolved(stock) or stock != t.plan.stock:
                 return False
             t.frozen = True
-            if (verified is not True or any(type(n) is not int for n in (owned, pending, covered))
+            if (t.exit_phase or verified is not True or any(type(n) is not int for n in (owned, pending, covered))
                     or owned != t.owned or pending not in (0, t.pending) or covered != owned):
                 return False
             t.covered = covered
@@ -815,7 +876,107 @@ class ActiveTrading:
                     or snapshot.stop != t.plan.stop or snapshot.executions != t.fills):
                 return 0
             t.cancelled = True
+            if self.require_exit_receipts:
+                self.request_exit(key, "PROTECTION_REJECTED")
+                return 0
             t.exiting = True
+            return t.owned
+
+    def request_exit(self, key, reason):
+        """Disarm and request cancellation. This never authorizes an immediate sell."""
+        with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
+            t = self.trades[key]
+            if (t.closed or t.exiting or not t.owned or not isinstance(reason, str)
+                    or not reason.strip()):
+                return False
+            self.stop_new_entries(t.plan.stock)
+            self.reasons[key].add("EXIT_REQUESTED:" + reason)
+            t.exiting = t.frozen = True
+            t.exit_phase = "DRAIN"
+            return True
+
+    def stop_fill(self, key, stock, execution, quantity, price, fee=0):
+        """Record a protective execution even when the cancellation acknowledgement races it."""
+        with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
+            t = self.trades[key]
+            if not resolved(stock) or stock != t.plan.stock or not positive(quantity):
+                return False
+            if not isinstance(execution, str) or not execution.strip():
+                t.frozen = True
+                return False
+            if t.fills.get(execution) == (-quantity, price, fee):
+                return False
+            if not t.exiting:
+                if t.closed or not t.owned:
+                    t.frozen = True
+                    return False
+                self.request_exit(key, "PROTECTIVE_STOP")
+            applied = self.fill(key, stock, execution, -quantity, price, fee, _stop=True)
+            # A concurrent working sell must be accounted for before another action.
+            if not t.closed:
+                t.frozen = True
+                if not applied or t.exit_phase == "CONFLICT":
+                    t.exit_phase = "CONFLICT"
+                else:
+                    t.exit_phase = "DRAIN" if not t.exit_attempt else "RACE"
+            return applied
+
+    def settle_exit(self, key, receipt, *, retry=False):
+        """Return one SIM sell quantity only after all competing orders are terminal."""
+        with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
+            t = self.trades[key]
+            if (t.exit_phase not in {"WORKING", "RACE", "REVIEW", "DRAIN"}
+                    or t.closed or type(receipt) is not ExitReceipt
+                    or receipt.key != key or receipt.verified is not True
+                    or not positive(receipt.revision) or receipt.revision <= t.exit_revision
+                    or type(receipt.attempt) is not int or receipt.attempt != t.exit_attempt
+                    or type(receipt.working_exit) is not int or receipt.working_exit < 0
+                    or type(receipt.working_stop) is not int or receipt.working_stop < 0):
+                return 0
+            # Once a higher verified revision has been seen, a previously
+            # queued CLEAR cannot override even a conflicting newer snapshot.
+            t.exit_revision = receipt.revision
+            if receipt.replace_pending is not False or receipt.working_stop:
+                return 0
+            x = receipt.snapshot
+            if (type(x) is not Snapshot or not resolved(x.stock) or x.stock != t.plan.stock
+                    or type(x.executions) is not dict or x.executions != t.fills or x.stop != t.plan.stop
+                    or any(type(v) is not int for row in x.executions.values() for v in row)
+                    or any(type(v) is not int or v < 0 for v in (x.owned, x.pending, x.covered, x.stop))
+                    or x.owned != t.owned or x.pending not in (0, t.pending)):
+                return 0
+            t.covered = x.covered
+            if not x.pending:
+                t.cancelled = True
+            if x.pending or x.covered or receipt.working_exit:
+                return 0
+            if receipt.status not in ("CLEAR", "CANCELLED", "REJECTED", "FILLED"):
+                return 0
+            if not t.owned:
+                if t.exit_attempt and receipt.status == "CLEAR":
+                    return 0
+                t.exit_phase = ""
+                self.reconcile(key, x.stock, 0, 0, 0, verified=True)
+                return 0
+            if t.exit_phase in {"WORKING", "RACE"}:
+                if receipt.status in {"REJECTED", "CANCELLED"}:
+                    t.exit_phase = "REVIEW"
+                    self.reasons[key].add("EXIT_" + receipt.status)
+                return 0
+            if receipt.status != "CLEAR" or t.exit_attempt >= 2:
+                return 0
+            if t.exit_phase == "REVIEW" and retry is not True:
+                return 0
+            if t.exit_phase == "DRAIN" and retry is not False:
+                return 0
+            t.exit_attempt += 1
+            t.exit_phase = "WORKING"
             return t.owned
 
     def exit_and_end(self, key):
@@ -824,6 +985,9 @@ class ActiveTrading:
                 raise RuntimeError("disconnected SIM account")
             t = self.trades[key]
             self.stop_new_entries(t.plan.stock)
+            if self.require_exit_receipts:
+                self.request_exit(key, "END")
+                return 0
             if t.pending or t.closed or t.exiting or t.frozen:
                 return 0
             t.exiting = True
@@ -846,6 +1010,10 @@ class RossSimFrame:
     first_complete: dict = field(default_factory=dict)
     # Contract -> (family, expiry, limit cents, quantity) or None for recognition only.
     family_terms: dict = field(default_factory=dict)
+    # Scope exit controls by trade key, independent of scanner membership.
+    exit_requests: dict = field(default_factory=dict)
+    exit_receipts: tuple = ()
+    retry_keys: frozenset = frozenset()
 
 
 class RossSimSession:
@@ -867,9 +1035,11 @@ class RossSimSession:
         self.monitor = SetupMonitor.from_history(self.selection, history)
         self.account = ActiveTrading(self.selection, cash, risk)
         self.account.entry_guard = entry_guard
+        self.account.require_exit_receipts = native_client is not None
         self.account.entry_asks = {}
         self.pending = {}
         self.observations = {}
+        self.exit_quantities = {}
         self.now = 0
         self.decision_at = None
         self.rejected = {}
@@ -927,6 +1097,26 @@ class RossSimSession:
             self.now = frame.now
             self.decision_at = self.account.decision_at = clock
             self.account.frame_epoch = frame.now
+            self.exit_quantities.clear()
+            for key, reason in frame.exit_requests.items():
+                self.account.request_exit(key, reason)
+            # A contradictory batch must never release the first sell just
+            # because its CLEAR was ordered before a working-stop update.
+            groups = {}
+            for receipt in frame.exit_receipts:
+                groups.setdefault(receipt.key, []).append(receipt)
+            for key, updates in groups.items():
+                if len(updates) != 1:
+                    t = self.account.trades[key]
+                    revisions = [u.revision for u in updates if positive(u.revision)]
+                    t.exit_revision = max([t.exit_revision, *revisions])
+                    self.account.reasons[key].add("EXIT_CONFLICTING_RECEIPTS")
+                    continue
+                receipt, = updates
+                quantity = self.account.settle_exit(
+                    receipt.key, receipt, retry=receipt.key in frame.retry_keys)
+                if quantity:
+                    self.exit_quantities[receipt.key] = quantity
             ranked, manual = tuple(frame.ranked_rows), tuple(frame.manual_rows)
             self.rejected = self.selection.scan(
                 ranked, frame.thresholds, sim_clock=clock, manual_rows=manual,
@@ -977,11 +1167,12 @@ class RossSimSession:
                 self.account.entry_asks[stock] = quote.ask
             # Read warnings before any pending entry is allowed to consume the quote.
             candidates = {}
+            context_rows = dict(chain(ranked, manual))
             for stock in frame.family_terms:
                 if not self.selection.sources(stock):
                     continue
                 try:
-                    observed = self.monitor.recognize(stock, clock)
+                    observed = self.monitor.recognize(stock, clock, context_rows.get(stock))
                 except HistoryUnavailable:
                     observed = None
                 if observed:
@@ -1023,12 +1214,19 @@ class RossSimSession:
                         or any(k[0] == stock.key for k in self.last_decisions)
                         or any(t.plan.stock == stock and not t.closed for t in self.account.trades.values())):
                     continue
-                plan = self.monitor.confirmed_family(stock, observed, terms, frame.now)
-                if plan is not None and plan.key not in self.account.seen:
+                # Insertion order is the host's preference. Never switch to
+                # a second setup after a risk veto on the same observation.
+                choices = ([(name, *values) for name, values in terms.items()]
+                           if isinstance(terms, dict) else [terms])
+                for choice in choices:
+                    plan = self.monitor.confirmed_family(stock, observed, choice, frame.now)
+                    if plan is None or plan.key in self.account.seen:
+                        continue
                     key = self.account.confirm(plan, stock, frame.now, quotes[stock].ask, True, plan.family)
                     if key is not None:
                         accepted.append(key)
                     if plan.key in self.account.seen:
                         self.last_decisions[plan.key] = self.account.risk_reasons.get(plan.key, ())
+                    break
             self._prepare_setups(frame, clock)
             return tuple(accepted)

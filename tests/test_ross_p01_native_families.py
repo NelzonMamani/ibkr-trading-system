@@ -37,7 +37,7 @@ def history_for(family, volume=1500):
     return history
 
 
-@pytest.mark.parametrize("family", ["FIRST_PULLBACK", "BULL_FLAG", "CONSOLIDATION_BREAKOUT"])
+@pytest.mark.parametrize("family", ["FIRST_PULLBACK", "BULL_FLAG", "CONSOLIDATION_BREAKOUT", "FLAT_TOP_BREAKOUT"])
 def test_registry_to_risk_once(monkeypatch, family):
     from src.strategies.ross_momentum.three_engine_replay import ReplayQuote
     from src.risk import risk_engine as risk
@@ -77,7 +77,7 @@ def test_registry_to_risk_once(monkeypatch, family):
     session = RossSimSession(cash=40000, history=history_for(family),
                              risk=NS(assess_simulated_trade_intent=assess), entry_guard=lambda *a: None)
     session.account.start_trading(X)
-    row = dict(ask=3.31, quote_timestamp_utc=stamp(NOW), quote_timestamp_source="LAST_TRADE")
+    row = dict(bid=3.29, ask=3.31, quote_timestamp_utc=stamp(NOW), quote_timestamp_source="LAST_TRADE")
     quote = ReplayQuote(X, 331, stamp(NOW), stamp(NOW), "LAST_TRADE")
     frame = RossSimFrame(NOW, ((X, row),), None, {X: quote}, {},
                          family_terms={X: (family, NOW + 10, 332, 100)})
