@@ -2803,7 +2803,7 @@ try:
             client.execDetails(-1,contract,execution)
             status = raw['status']
             client.orderStatus(stop_native,status['status'],status['filled'],
-                status['remaining'],status['avgFillPrice'],0,entry_native,
+                status['remaining'],status['avgFillPrice'],status['permId'],entry_native,
                 status['avgFillPrice'],raw['execution']['clientId'],'',0.)
             engine.collect_relationship_updates(
                 result_processor=lambda result:
