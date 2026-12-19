@@ -1051,10 +1051,15 @@ class ActiveTrading:
             if self.disconnected:
                 raise RuntimeError("disconnected SIM account")
             t = self.trades[key]
-            if not resolved(stock) or stock != t.plan.stock or not positive(quantity):
+            if not resolved(stock) or stock != t.plan.stock:
                 return False
-            if not isinstance(execution, str) or not execution.strip():
+            if (not positive(quantity, price) or type(fee) is not int or fee < 0
+                    or not isinstance(execution, str) or not execution.strip()):
+                self.stop_new_entries(stock)
                 t.frozen = True
+                if not t.closed:
+                    t.exiting = True
+                    t.exit_phase = "CONFLICT"
                 return False
             if t.fills.get(execution) == (-quantity, price, fee):
                 return False
@@ -1090,6 +1095,11 @@ class ActiveTrading:
             # Once a higher verified revision has been seen, a previously
             # queued CLEAR cannot override even a conflicting newer snapshot.
             t.exit_revision = receipt.revision
+            # A later working sell supersedes a rejection even if the stop
+            # replacement or inventory evidence is not yet reconciled.
+            if receipt.working_exit or receipt.status == "WORKING":
+                t.exit_phase = "RACE" if t.exit_attempt else "CONFLICT"
+                return 0
             if receipt.replace_pending is not False or receipt.working_stop:
                 return 0
             x = receipt.snapshot
