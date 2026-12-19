@@ -2359,7 +2359,89 @@ class CoreOrchestrator:
         except Exception as exc:
             return self._handle_fault(exc)
 
+    def _require_ross_sim_mode(self):
+        if (self.run_mode != RunMode.SIM
+                or self.runtime_mode_manager.resolved_mode != RunMode.SIM
+                or RunMode(get_config("RUN_MODE_EFFECTIVE")) != RunMode.SIM
+                or self.selected_strategy_key != "ross_momentum"
+                or self.primary_strategy_key != "ross_momentum"
+                or self._enabled_strategy_keys() != ["ross_momentum"]
+                or self._paper_release is not None):
+            raise RuntimeError("Ross replay requires a dedicated P01 SIM orchestrator")
+
+    def configure_ross_sim(self, *, cash_cents, history, next_frame, setup_workers=1, native_client=None,
+                           recovery=None):
+        """Dedicated SIM replay. Parallel preparation requires thread-safe, read-only history."""
+        from src.strategies.ross_momentum.three_engine_replay import RossSimSession
+
+        self._require_ross_sim_mode()
+        if (getattr(self, "_ross_sim_session", None) is not None
+                or getattr(self, "_current_cycle_id", None)
+                or self.trade_registry.snapshot() or not callable(next_frame)):
+            raise RuntimeError("a fresh SIM orchestrator and frame source are required")
+        session = RossSimSession(cash=cash_cents, history=history, risk=self.risk_engine,
+                                 entry_guard=self._ross_sim_entry_guard, setup_workers=setup_workers,
+                                 native_client=native_client)
+        session.account.trading_day_for = self.daily_risk_governor.trading_day_for
+        if recovery is not None:
+            session.restore_checkpoint(**recovery)
+        self._ross_sim_next_frame = next_frame
+        self._ross_sim_session = session
+        return session
+
+    def _ross_sim_entry_guard(self, plan, now):
+        self._require_ross_sim_mode()
+        session = self._ross_sim_session
+        if session.now != now or session.account.risk is not self.risk_engine:
+            return "SIM_CONTEXT_CHANGED"
+        if self._stop_requested_at_boundary("ROSS_SIM_ENTRY"):
+            return "STOP_REQUESTED"
+        if self.trade_registry.snapshot() or self.trade_management_engine.snapshot_positions():
+            return "SIM_EXTERNAL_EXPOSURE"
+        if not self._startup_recovery_complete_for_arbitration():
+            return "STARTUP_RECOVERY"
+        clock = session.decision_at
+        if not self._autonomous_recovery_allows_new_entries(cycle_started_at=clock):
+            return "AUTONOMOUS_RECOVERY"
+        if not self._daily_risk_allows_new_entries(cycle_started_at=clock):
+            return "DAILY_RISK"
+        if plan.stock not in session.selection.risk_facts:
+            return "ROSS_RISK_EVIDENCE_MISSING"
+        return None
+
+    def _run_ross_sim_cycle(self, session):
+        self._require_ross_sim_mode()
+        self._current_cycle_id = str(uuid4())
+        frame = self._ross_sim_next_frame()
+        if frame is None:
+            return False
+        accepted = session.advance(frame)
+        self._trace_event("ROSS_SIM_CYCLE", {
+            "observed_at": frame.now,
+            "decision_at_utc": session.decision_at.isoformat(),
+            "watch": [s.key for s in session.selection.watch],
+            "focus": [s.key for s in session.selection.focus],
+            "prepared": [p.key for p in session.pending.values()],
+            "native_receipts": session.native_client is not None,
+            "exit_recovery_only": session.account.recovery_only,
+            "sim_exits": [{"key": key, "phase": trade.exit_phase, "attempt": trade.exit_attempt,
+                           "revision": trade.exit_revision, "owned": trade.owned,
+                           "sell_quantity": session.exit_quantities.get(key, 0)}
+                          for key, trade in session.account.trades.items() if trade.exit_phase],
+            "detected_setups": {stock.key: [r.setup_family_id or r.setup_id for r in results if r.detected]
+                                for stock, results in session.observations.items()},
+            "accepted": list(accepted),
+            "rejected": session.rejected,
+            "risk_decisions": [{"key": key, "reasons": codes}
+                               for key, codes in session.last_decisions.items()],
+            "available_cents": session.account.available,
+        })
+        return True
+
     def _run_once_inner(self) -> bool:
+        session = getattr(self, "_ross_sim_session", None)
+        if session is not None:
+            return self._run_ross_sim_cycle(session)
         print("[INFO] Starting orchestrator cycle (teaching-only).")
         reset_pipeline_trace_cycle()
         self._current_cycle_id = str(uuid4())
@@ -2644,14 +2726,20 @@ class CoreOrchestrator:
                 print(f"[DAILY_RISK][NATIVE_FEE_NO_NET] root={root_id} reason={exc}")
 
     def _daily_risk_allows_new_entries(self, *, cycle_started_at: datetime) -> bool:
-        self._refresh_native_roundtrip_fees()
-        self._refresh_required_native_valuations()
+        session = getattr(self, "_ross_sim_session", None) if self.run_mode == RunMode.SIM else None
+        replay = {}
+        if session is None:
+            self._refresh_native_roundtrip_fees()
+            self._refresh_required_native_valuations()
+        else:
+            replay["sim_closes"] = session.account.closed_outcomes(session.now)
         # Acquisition may consume time. Retain the cycle's audit identity, but
         # assess current valuation age against the actual post-acquisition clock.
         decision = self.daily_risk_governor.evaluate(
             run_mode=self.run_mode.value,
             recovery_complete=self._startup_recovery_complete_for_arbitration(),
-            now=datetime.now(timezone.utc),
+            now=cycle_started_at if session is not None else datetime.now(timezone.utc),
+            **replay,
             is_new_entry=True,
             event_collector=self.event_collector,
             storage_engine=self.storage_engine,

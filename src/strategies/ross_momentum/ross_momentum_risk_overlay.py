@@ -39,6 +39,30 @@ class RossMomentumRiskOverlay:
         self.cooldown_ticks = int(get_config("ROSS_RISK_COOLDOWN_TICKS"))
         self.max_attempts_per_symbol = int(get_config("ROSS_RISK_MAX_ATTEMPTS_PER_SYMBOL"))
 
+    def sim_checkpoint(self):
+        """Called under the dedicated SIM account lock, including rejected attempts."""
+        return dict(policy=[self.min_gap, self.max_gap, self.float_ceiling, self.rvol_floor,
+                            self.confidence_floor, self.cooldown_ticks, self.max_attempts_per_symbol],
+                    counts=dict(self._attempt_counts), ticks=dict(self._last_attempt_tick))
+
+    def restore_sim_checkpoint(self, state, tick):
+        """Install validated counters into a fresh service without replaying intents."""
+        if self._attempt_counts or self._last_attempt_tick:
+            raise ValueError("Ross SIM risk service already used")
+        if (type(state) is not dict or set(state) != {"policy", "counts", "ticks"}
+                or state["policy"] != self.sim_checkpoint()["policy"]
+                or type(tick) is not int or tick < 0):
+            raise ValueError("Ross SIM risk policy or clock mismatch")
+        counts, ticks = state["counts"], state["ticks"]
+        if (type(counts) is not dict or type(ticks) is not dict
+                or not ticks.keys() <= counts.keys()
+                or any(not isinstance(symbol, str) or not symbol.strip()
+                       or type(n) is not int or not 1 <= n <= self.max_attempts_per_symbol
+                       for symbol, n in counts.items())
+                or any(type(n) is not int or not 0 <= n <= tick for n in ticks.values())):
+            raise ValueError("inconsistent Ross SIM attempt history")
+        self._attempt_counts, self._last_attempt_tick = dict(counts), dict(ticks)
+
     def evaluate(
         self,
         trade_intent: TradeIntent,

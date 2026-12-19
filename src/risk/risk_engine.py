@@ -665,7 +665,12 @@ class RiskEngine:
         assessed = self._evaluate_trade_intent(
             trade_intent, simulation_time=assessed_at, simulation_exposure=exposure,
         )
-        return SimulationRiskAssessment(assessed.allowed, assessed.max_position_size, tuple(assessed.risk_reasons))
+        reasons = tuple(assessed.risk_reasons)
+        if (not assessed.allowed and not reasons
+                and trade_intent.strategy_name in self._ross_strategy_names
+                and assessed.reason_code):
+            reasons = (assessed.reason_code,)
+        return SimulationRiskAssessment(assessed.allowed, assessed.max_position_size, reasons)
 
     def _evaluate_trade_intent(
         self,
