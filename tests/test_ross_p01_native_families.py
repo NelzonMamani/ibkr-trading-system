@@ -406,7 +406,8 @@ def test_recovery_rejects_policy_drift_and_bad_counters(monkeypatch):
     assert not service.ross_overlay.sim_checkpoint()["counts"]
 
 
-def test_observer_replay_freezes_bars_and_batches_callbacks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("minute_delay", [0, 1, 3])
+def test_observer_replay_freezes_bars_and_batches_callbacks(tmp_path, monkeypatch, minute_delay):
     import json
     from io import BytesIO
     from zipfile import ZipFile
@@ -435,6 +436,8 @@ def test_observer_replay_freezes_bars_and_batches_callbacks(tmp_path, monkeypatc
                                        ohlc=[3.29, 3.32, 3.28, 3.31], volume="1000")
                                   for i in range(35, -1, -1)])
             assert history_bars(context, width, stamp(NOW+width))[-1].timestamp == stamp(NOW-width)
+            if kind == "minute":
+                context["ended_utc"] = stamp(NOW + minute_delay).isoformat()
             contexts.append(context)
     data = BytesIO()
     with ZipFile(data, "w") as inner:
@@ -445,6 +448,7 @@ def test_observer_replay_freezes_bars_and_batches_callbacks(tmp_path, monkeypatc
     with ZipFile(path, "w") as daily:
         daily.writestr("window.zip", data.getvalue())
     result = replay(path)
-    assert result["joined"] == {"CURRENT_QUOTE": 2}
+    expected = 2 if minute_delay <= 2 else 0
+    assert result["joined"] == ({"CURRENT_QUOTE": expected} if expected else {})
     assert result["scanner"] == {"DROP_FLOAT_UNKNOWN": 2}
-    assert sum(result["entry_blocks"].values()) == 2
+    assert sum(result["entry_blocks"].values()) == expected
