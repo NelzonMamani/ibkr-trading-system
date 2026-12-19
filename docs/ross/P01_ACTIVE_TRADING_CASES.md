@@ -52,6 +52,19 @@ After a decision frame, call `session.account.save_and_disconnect(path)`. Keep i
 
 - For ordinary positions supply the matching protected Snapshot. For a staged exit supply ExitRecovery(receipt, observed_at, executions) keyed by the original plan key. The receipt contains the complete ledger. The extra mapping contains only newly witnessed execution IDs, each mapped to a pair of order role (ENTRY, STOP or EXIT) and aware execution time.
 - Require a newer observation and reconciliation revision, matching attempt, exact prior fills, reconciled quantities and no ambiguous stop replacement. A working sell cannot be resubmitted on restart. A confirmed rejection still consumes its attempt. The original single-retry ceiling survives subsequent restarts.
-- A restored pending-exit session processes exit receipts only. Arming is cleared. No quantity is issued during restore. New entries remain disabled even after flat because the complete risk service state is external to the checkpoint. Inspect missing or conflicting evidence independently.
+- A version 3 SIM checkpoint includes Ross attempt counts (including rejected attempts), cooldown ticks and overlay parameters. Restore into a fresh RiskEngine. A changed overlay, malformed counters or an already-used overlay fails restoration. A prior stop request, circuit breaker or kill switch keeps this replay exit-only. Older files without counters cannot enable new entries on the real service.
+- Pending exits keep entry processing disabled until reconciled. Settlement cannot open another position on that frame. Re-arm explicitly and supply new evidence. The dedicated orchestrator re-evaluates startup, external positions, recovery authority, daily outcomes and current risk policy at entry. The daily governor reconstructs SIM loss and trade metrics from confirmed terminal outcomes including fees. External broker, storage and provider state remain the host's responsibility.
 
 See [interview lessons](P01_HYPER_SCALPING_LESSONS.md) for proposed discipline metrics and a multi-signal replay.
+
+## Observer archive verification
+
+Run `python -m tools.ross_p01_observer_replay PATH_TO_DAILY_REVIEW.zip` from the repository root in an offline SIM environment. The last line is aggregate JSON. The tool consumes nested V3 and V3.1 windows in memory. It skips interrupted windows and uses the first complete receipt only where one was actually recorded. A bar must have closed by history request time. Historical bars are never forward-filled.
+
+Each quote is tested individually against the strict scanner gates. This cannot reconstruct a complete simultaneous ranking. Independent diagnostic watches use the manual observation path. The replay runs the registry and checks the same ActiveTrading admission guard used before sizing. It cannot arm, fabricate a plan, assign missing authority or dispatch an order.
+
+On the supplied 18 December 2026 review, ten windows completed. Three were excluded for 10197, 1100 and low disk space. Across 2,302 first-complete callbacks, 245 passed quote checks at freeze, 2,045 were stale and 12 failed chronology. The scanner rejected all 245 on unknown float. Another 3,558 snapshot rows lacked first-complete evidence.
+
+Of 258 contract observations with paired history, 108 lacked current completed bars and 112 contained nonpositive volume. The registry evaluated 38, of which four had a current quote. Detections included ABCD (7), Three-Bar Pullback (8), Momentum Reclaim (4), Micro Pullback (1) and Parabolic Exhaustion (3, risk only). Counts are observations and can overlap. All 258 admission checks blocked. Zero natural entries reached sizing or fill management.
+
+For the next observation, capture verified float and issuer catalyst, calibrated volume and prior sessions, and a synchronized completed-bar stream before the quote arrives. Preserve the original trade and callback clocks. Do not loosen the two-second freshness limit.

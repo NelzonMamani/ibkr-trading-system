@@ -574,7 +574,7 @@ def test_three_engine_scan_keeps_manual_watch_and_separates_focus():
 
 
 @pytest.mark.parametrize("gate", ["allow", "startup", "recovery", "daily", "risk", "external", "manual", "services", "breaker", "mismatch", "callback"])
-def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
+def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate, tmp_path):
     from src.core import orchestrator as core
     from src.risk.risk_engine import SimulationRiskAssessment
     from src.strategies.common.candles.candle_types import Candle
@@ -727,6 +727,34 @@ def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate):
             assert session.account.reconcile(key, stock, 0, 0, 0, verified=True)
             assert not owner._daily_risk_allows_new_entries(cycle_started_at=stamp(current))
             assert owner.daily_risk_governor.last_decision.realized_pnl == -1.10
+        # Restart with fresh services. Neither a latched breaker nor the realized
+        # loss can disappear when the old service objects are discarded.
+        path = tmp_path / "account.json"
+        digest = session.account.save_and_disconnect(path)
+        fresh = object.__new__(CoreOrchestrator)
+        fresh._current_cycle_id = None
+        for name in ("run_mode", "runtime_mode_manager", "selected_strategy_key", "primary_strategy_key",
+                     "_enabled_strategy_keys", "_paper_release", "_stop_requested_at_boundary",
+                     "_trace_event", "_trace_halt", "trade_management_engine", "execution_engine",
+                     "trade_lifecycle_engine", "storage_engine"):
+            setattr(fresh, name, getattr(owner, name))
+        fresh.risk_engine = risk.RiskEngine()
+        fresh.trade_registry = fresh.risk_engine.trade_registry
+        fresh.event_collector = fresh.risk_engine.event_collector
+        fresh.stop_controller = fresh.risk_engine.stop_controller
+        fresh.daily_risk_governor = DailyRiskGovernor()
+        fresh.autonomous_recovery_authority = AutonomousRecoveryAuthority()
+        resumed = fresh.configure_ross_sim(cash_cents=40000, history=history, next_frame=feed,
+                                         recovery=dict(path=path, digest=digest, snapshots={}))
+        assert not resumed.account.armed and resumed.account.risk_tick == 2
+        assert resumed.account.risk is fresh.risk_engine
+        if gate == "breaker":
+            assert resumed.account.recovery_only
+        else:
+            assert not resumed.account.recovery_only
+            assert not fresh._daily_risk_allows_new_entries(cycle_started_at=stamp(current))
+            assert fresh.daily_risk_governor.last_decision.realized_pnl == -1.10
+            assert fresh._daily_risk_allows_new_entries(cycle_started_at=stamp(current + 86400))
         return
     if gate == "mismatch":
         assert session.rejected[stock.key] == "ROSS_SIM_QUOTE_MISMATCH"

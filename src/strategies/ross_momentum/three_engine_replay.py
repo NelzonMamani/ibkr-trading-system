@@ -555,6 +555,7 @@ class ActiveTrading:
         self.native_checks = {}
         self.require_exit_receipts = False
         self.recovery_only = False
+        self.resume_after_exits = False
         self.trading_day_for = None
 
     def closed_outcomes(self, now):
@@ -575,18 +576,28 @@ class ActiveTrading:
                 ))
             return tuple(results)
 
+    def entry_block(self, stock, now, price):
+        """Inspect SIM admission without creating a plan or spending an attempt."""
+        with self.lock:
+            if self.disconnected or self.recovery_only:
+                return "ROSS_SIM_RECOVERY_ONLY"
+            if self.entry_asks is not None:
+                if not positive(price) or self.frame_epoch != now or self.entry_asks.get(stock) != price:
+                    return "ROSS_SIM_QUOTE_MISMATCH"
+                if stock not in self.selection.risk_facts:
+                    return "ROSS_RISK_EVIDENCE_MISSING"
+            check = self.native_checks.get(stock)
+            if check is not None and not check():
+                return "ROSS_NATIVE_RECEIPT_EXPIRED"
+            return None
+
     def _grant(self, plan, price, now, direct):
         """Use RiskEngine's execution-blocked assessment for the current SIM session."""
-        if self.recovery_only:
-            self.risk_reasons[plan.key] = ("ROSS_SIM_RECOVERY_ONLY",)
-            return 0
-        if self.entry_asks is not None and (self.frame_epoch != now or self.entry_asks.get(plan.stock) != price):
-            self.risk_reasons[plan.key] = ("ROSS_SIM_QUOTE_MISMATCH",)
+        reason = self.entry_block(plan.stock, now, price)
+        if reason:
+            self.risk_reasons[plan.key] = (reason,)
             return 0
         check = self.native_checks.get(plan.stock)
-        if check is not None and not check():
-            self.risk_reasons[plan.key] = ("ROSS_NATIVE_RECEIPT_EXPIRED",)
-            return 0
         if self.entry_guard is not None:
             reason = self.entry_guard(plan, now)
             if reason:
@@ -635,6 +646,32 @@ class ActiveTrading:
             return 0
         return min(plan.size, result.max_simulated_quantity)
 
+    def _risk_checkpoint(self, *, saving=True):
+        from src.risk.risk_engine import RiskEngine
+
+        if not isinstance(self.risk, RiskEngine):
+            return None
+        controller = self.risk.stop_controller
+        blocked = (self.risk.kill_switch.active or controller.is_breaker_tripped()
+                   or controller.is_stop_requested()
+                   or (saving and self.recovery_only and not self.resume_after_exits))
+        return dict(overlay=self.risk.ross_overlay.sim_checkpoint(), blocked=bool(blocked))
+
+    def _recover_risk(self, state):
+        from src.risk.risk_engine import RiskEngine
+
+        if state is None:
+            # Legacy evidence cannot establish the remaining attempt budget.
+            self.recovery_only |= isinstance(self.risk, RiskEngine)
+            return
+        if (not isinstance(self.risk, RiskEngine) or type(state) is not dict
+                or set(state) != {"overlay", "blocked"} or type(state["blocked"]) is not bool):
+            raise ValueError("incompatible Ross SIM risk service")
+        blocked = state["blocked"] or self._risk_checkpoint(saving=False)["blocked"]
+        self.risk.ross_overlay.restore_sim_checkpoint(state["overlay"], self.risk_tick)
+        self.recovery_only = blocked or any(t.exit_phase for t in self.trades.values())
+        self.resume_after_exits = self.recovery_only and not blocked
+
     def save_and_disconnect(self, path):
         """Atomically export a SIM replay. The caller retains the expected digest separately."""
         with self.lock:
@@ -652,7 +689,8 @@ class ActiveTrading:
                 row = asdict(t)
                 row["plan"]["sources"] = sorted(t.plan.sources)
                 rows.append(row)
-            payload = dict(version="ross-sim-2", cash=self.cash, trades=rows,
+            payload = dict(version="ross-sim-3", cash=self.cash, trades=rows,
+                           risk_state=self._risk_checkpoint(),
                            clock=self.decision_at.isoformat() if self.decision_at else None,
                            frame_epoch=self.frame_epoch, risk_tick=self.risk_tick,
                            recovery_only=self.recovery_only, require_receipts=self.require_exit_receipts,
@@ -679,14 +717,16 @@ class ActiveTrading:
             return sha256(data).hexdigest()
 
     @classmethod
-    def restore(cls, selection, risk, path, expected_digest, snapshots):
+    def restore(cls, selection, risk, path, expected_digest, snapshots, *, expected_cash=None):
         """Read only a pinned SIM export and require an independent full snapshot."""
         data = Path(path).read_bytes()
         if sha256(data).hexdigest() != expected_digest:
             raise ValueError("SIM checkpoint changed")
         payload = json.loads(data)
-        if payload["version"] not in {"ross-sim-1", "ross-sim-2"}:
+        if payload["version"] not in {"ross-sim-1", "ross-sim-2", "ross-sim-3"}:
             raise ValueError("unknown SIM checkpoint")
+        if expected_cash is not None and payload["cash"] != expected_cash:
+            raise ValueError("SIM cash configuration changed")
         trades = {}
         for row in payload["trades"]:
             plan = row.pop("plan")
@@ -702,24 +742,31 @@ class ActiveTrading:
         clock = _utc(payload["clock"]) if payload.get("clock") else None
         if clock is None and payload.get("frame_epoch") is not None:
             clock = datetime.fromtimestamp(payload["frame_epoch"], timezone.utc)
-        restored = cls.resume_owned(selection, risk, (payload["cash"], trades, seen, reasons),
-                                    snapshots, previous_clock=clock)
-        restored.risk_tick = payload.get("risk_tick", 0)
-        restored.require_exit_receipts |= payload.get("require_receipts", False)
-        restored.recovery_only |= payload.get("recovery_only", False)
-        return restored
+        return cls.resume_owned(selection, risk, (payload["cash"], trades, seen, reasons, dict(
+            clock=clock, tick=payload.get("risk_tick", 0), state=payload.get("risk_state"),
+            receipts=payload.get("require_receipts", False), restricted=payload.get("recovery_only", False)
+        )), snapshots)
 
     def disconnect(self):
-        """Transfer a detached in-memory SIM checkpoint. Never carry arming across restart."""
+        """Transfer a detached SIM checkpoint without carrying arming across restart."""
         with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
+            clock = self.decision_at
+            if clock is None and self.frame_epoch is not None:
+                clock = datetime.fromtimestamp(self.frame_epoch, timezone.utc)
+            metadata = dict(clock=clock, tick=self.risk_tick, state=self._risk_checkpoint(),
+                            receipts=self.require_exit_receipts, restricted=self.recovery_only)
             self.disconnected = True
             self.armed.clear()
-            return deepcopy((self.cash, self.trades, self.seen, self.reasons))
+            return deepcopy((self.cash, self.trades, self.seen, self.reasons, metadata))
 
     @classmethod
-    def resume_owned(cls, selection, risk, checkpoint, snapshots, *, previous_clock=None):
+    def resume_owned(cls, selection, risk, checkpoint, snapshots):
         """Compare every outstanding SIM root before exposing a new account instance."""
-        cash, trades, seen, reasons = deepcopy(checkpoint)
+        cash, trades, seen, reasons, *extra = deepcopy(checkpoint)
+        metadata = extra[0] if extra else {}
+        previous_clock = metadata.get("clock")
         active = {k: t for k, t in trades.items() if not t.closed}
         if set(active) != set(snapshots):
             raise ValueError("unmatched SIM orders")
@@ -751,6 +798,10 @@ class ActiveTrading:
             # Reconciliation order is independent of the order entries were opened.
             for key, update in sorted(pending, key=lambda item: _utc(item[1].observed_at)):
                 restored._recover_exit(key, update, previous_clock)
+        restored.risk_tick = metadata.get("tick", 0)
+        restored.require_exit_receipts |= metadata.get("receipts", False)
+        restored.recovery_only |= metadata.get("restricted", False)
+        restored._recover_risk(metadata.get("state"))
         return restored
 
     def _recover_exit(self, key, update, previous_clock):
@@ -1147,9 +1198,7 @@ class RossSimSession:
         old = self.account
         if self.now or old.trades or old.armed or old.disconnected:
             raise ValueError("restore requires a fresh SIM session")
-        restored = ActiveTrading.restore(self.selection, old.risk, path, digest, snapshots)
-        if restored.cash != old.cash:
-            raise ValueError("SIM cash configuration changed")
+        restored = ActiveTrading.restore(self.selection, old.risk, path, digest, snapshots, expected_cash=old.cash)
         restored.trading_day_for = old.trading_day_for
         restored.entry_guard = old.entry_guard
         restored.entry_asks = {}
@@ -1232,7 +1281,11 @@ class RossSimSession:
                 if quantity:
                     self.exit_quantities[receipt.key] = quantity
             if self.account.recovery_only:
-                # No new risk assessment until the complete entry budget can be restored.
+                # The settlement frame itself cannot also open a new position.
+                if (self.account.resume_after_exits
+                        and not any(t.exit_phase or t.frozen for t in self.account.trades.values())):
+                    self.account.resume_after_exits = self.account.recovery_only = False
+                    self.account.armed.clear()
                 self.rejected = {}
                 return ()
             ranked, manual = tuple(frame.ranked_rows), tuple(frame.manual_rows)

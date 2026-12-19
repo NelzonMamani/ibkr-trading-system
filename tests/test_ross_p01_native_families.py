@@ -101,10 +101,7 @@ def measured_history(family):
     return lambda stock, frames: (stock, "RTH_OPEN", stamp(NOW+10), bars, levels, dict(trend_up=True, macd=.1))
 
 
-@pytest.mark.parametrize("family", sorted(ORIGINAL | set(FAMILIES) | {"MICRO_PULLBACK"}))
-@pytest.mark.parametrize("eligible", [True, False])
-def test_registry_to_risk_once(monkeypatch, family, eligible):
-    from src.strategies.ross_momentum.three_engine_replay import ReplayQuote
+def configured_risk(monkeypatch):
     from src.risk import risk_engine as risk
     from src.strategies.ross_momentum import ross_momentum_risk_overlay as overlay
 
@@ -129,7 +126,14 @@ def test_registry_to_risk_once(monkeypatch, family, eligible):
     monkeypatch.setattr(risk, "get_config_max_position_pct", lambda: .1)
     monkeypatch.setattr(risk, "get_risk_profile_name", lambda: "MICRO")
     monkeypatch.delenv("LIFECYCLE_MANUAL_KILL_SWITCH", raising=False)
-    engine = risk.RiskEngine()
+    return risk.RiskEngine
+
+
+@pytest.mark.parametrize("family", sorted(ORIGINAL | set(FAMILIES) | {"MICRO_PULLBACK"}))
+@pytest.mark.parametrize("eligible", [True, False])
+def test_registry_to_risk_once(monkeypatch, family, eligible):
+    from src.strategies.ross_momentum.three_engine_replay import ReplayQuote
+    engine = configured_risk(monkeypatch)()
 
     calls = []
 
@@ -319,3 +323,122 @@ def test_cancel_race_requires_updated_execution_and_protection_evidence():
     assert a.fill(key, stock, "exit-rest", -400, 310)
     assert a.reconcile(key, stock, 0, 0, 0, verified=True)
     assert a.closed_outcomes(NOW)[0]["net_realized_pnl"] == 604
+
+
+@pytest.mark.parametrize("disk", [True, False])
+def test_real_service_attempts_and_cooldown_survive_restart(monkeypatch, tmp_path, disk):
+    from src.models.risk_decision import ROSS_BLOCK_LOW_RVOL, ROSS_BLOCK_COOLDOWN_ACTIVE, ROSS_BLOCK_MAX_ATTEMPTS
+
+    factory = configured_risk(monkeypatch)
+    a = ActiveTrading(Selection(), 40000, factory())
+    a.decision_at, a.risk_tick = stamp(NOW), 10
+
+    def assess(account, name, rvol):
+        account.selection.risk_facts[X] = (18., rvol, 8.)
+        plan = Plan(X, name, frozenset(), NOW, NOW+60, 330, 324, 332, 1, .9)
+        key = account.buy_and_manage(plan, NOW, 331)
+        return key, account.risk_reasons[plan.key]
+
+    assert ROSS_BLOCK_LOW_RVOL in assess(a, "failed", 4.)[1]
+    key, _ = assess(a, "allowed", 6.)
+    assert key
+    assert a.entry_terminal(key, Snapshot(X, 0, 0, 0, 324, {}), status="REJECTED", verified=True)
+    if disk:
+        path = tmp_path / "risk.json"
+        digest = a.save_and_disconnect(path)
+        b = ActiveTrading.restore(Selection(), factory(), path, digest, {})
+    else:
+        b = ActiveTrading.resume_owned(Selection(), factory(), a.disconnect(), {})
+    assert not b.recovery_only and not b.armed and b.risk_tick == 10
+    b.risk_tick += 1
+    assert ROSS_BLOCK_COOLDOWN_ACTIVE in assess(b, "early", 6.)[1]
+    b.risk_tick += 1
+    assert ROSS_BLOCK_LOW_RVOL in assess(b, "third", 4.)[1]
+    assert ROSS_BLOCK_MAX_ATTEMPTS in assess(b, "over", 6.)[1]
+
+
+def test_real_service_exit_recovery_and_latched_blocks(monkeypatch, tmp_path):
+    from src.strategies.ross_momentum.three_engine_replay import ExitRecovery, ExitReceipt
+
+    factory = configured_risk(monkeypatch)
+    for blocked in (False, True):
+        a = ActiveTrading(Selection(), 40000, factory())
+        a.selection.risk_facts[X] = (18., 6., 8.)
+        a.decision_at, a.risk_tick = stamp(NOW), 10
+        plan = Plan(X, "initial", frozenset(), NOW, NOW+60, 330, 324, 332, 1, .9)
+        key = a.buy_and_manage(plan, NOW, 331)
+        assert a.fill(key, X, "buy", 1, 331)
+        assert a.reconcile(key, X, 1, 0, 1, verified=True)
+        assert a.request_exit(key, "stop")
+        if blocked:
+            a.risk.kill_switch.activate("manual")
+        path = tmp_path / "pending.json"
+        digest = a.save_and_disconnect(path)
+        x = Snapshot(X, 1, 0, 1, 324, {"buy": (1, 331, 0)})
+        r = ExitReceipt(key, 0, 1, x, 0, 1, False, "CLEAR", True)
+        session = RossSimSession(cash=40000, history=history_for("BULL_FLAG"), risk=factory(),
+                                 entry_guard=lambda *args: None)
+        session.restore_checkpoint(path, digest, {key: ExitRecovery(r, stamp(NOW+1))})
+        b = session.account
+        assert b.recovery_only and not b.armed
+        assert b.stop_fill(key, X, "stop", 1, 320, 1)
+        flat = Snapshot(X, 0, 0, 0, 324, dict(b.trades[key].fills))
+        done = ExitReceipt(key, 0, 2, flat, 0, 0, False, "FILLED", True)
+        assert not session.advance(RossSimFrame(NOW+2, (), None, {}, {}, exit_receipts=(done,)))
+        assert b.recovery_only is blocked and not b.armed
+        assert b.closed_outcomes(NOW+2)[0]["net_realized_pnl"] * 100 == -12
+        assert b.risk.ross_overlay.sim_checkpoint()["counts"] == {"XYZ": 1}
+
+
+def test_recovery_rejects_policy_drift_and_bad_counters(monkeypatch):
+    factory = configured_risk(monkeypatch)
+    a = ActiveTrading(Selection(), 40000, factory())
+    a.risk_tick = 2
+    checkpoint = a.disconnect()
+    service = factory()
+    service.ross_overlay.cooldown_ticks += 1
+    with pytest.raises(ValueError, match="policy"):
+        ActiveTrading.resume_owned(Selection(), service, checkpoint, {})
+    service = factory()
+    checkpoint[-1]["state"]["overlay"].update(counts={"XYZ": 1}, ticks={"XYZ": 3})
+    with pytest.raises(ValueError, match="attempt"):
+        ActiveTrading.resume_owned(Selection(), service, checkpoint, {})
+    assert not service.ross_overlay.sim_checkpoint()["counts"]
+
+
+def test_observer_replay_freezes_bars_and_batches_callbacks(tmp_path, monkeypatch):
+    import json
+    from io import BytesIO
+    from zipfile import ZipFile
+    from tools.ross_p01_observer_replay import history_bars, replay
+
+    configured_risk(monkeypatch)
+    rows, contexts = [], []
+    for con_id, symbol in ((42, "XYZ"), (43, "ABC")):
+        identity = dict(symbol=symbol, con_id=con_id, request_id=con_id)
+        receipt = dict(**identity, requested_utc=stamp(NOW-1).isoformat(),
+                       frozen_utc=stamp(NOW).isoformat(), ask=3.31, bid=3.30, last=3.31,
+                       market_data_type=1, raw_volume="99999", last_trade_epoch=str(NOW))
+        for key in ("bid", "ask", "last", "market_data_type", "raw_volume", "last_trade_epoch"):
+            receipt[key+"_received_utc"] = receipt["frozen_utc"]
+        rows.append(json.dumps(dict(**identity, first_complete=receipt)))
+        for kind, width in (("minute", 60), ("ten_second", 10)):
+            context = dict(**identity, kind=kind, state="COMPLETE", what="TRADES",
+                           requested_utc=stamp(NOW).isoformat(), ended_utc=stamp(NOW).isoformat(),
+                           items=[dict(date=str(NOW-i*width), received_utc=stamp(NOW).isoformat(),
+                                       ohlc=[3.29, 3.32, 3.28, 3.31], volume="1000")
+                                  for i in range(35, -1, -1)])
+            assert history_bars(context, width, stamp(NOW+width))[-1].timestamp == stamp(NOW-width)
+            contexts.append(context)
+    data = BytesIO()
+    with ZipFile(data, "w") as inner:
+        inner.writestr("observation.json", '{"status":"SAMPLED"}')
+        inner.writestr("context.json", json.dumps(contexts))
+        inner.writestr("snapshots.jsonl", "\n".join(rows))
+    path = tmp_path / "review.zip"
+    with ZipFile(path, "w") as daily:
+        daily.writestr("window.zip", data.getvalue())
+    result = replay(path)
+    assert result["joined"] == {"CURRENT_QUOTE": 2}
+    assert result["scanner"] == {"DROP_FLOAT_UNKNOWN": 2}
+    assert sum(result["entry_blocks"].values()) == 2
