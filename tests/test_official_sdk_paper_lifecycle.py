@@ -411,6 +411,16 @@ def _seed_official_pmh_protected_restart(
         candidate="PMH", release=False):
     facts = _ordinary_facts(
         reassessment, monkeypatch, tmp_path, release=release, candidate=candidate)
+    # Model the same broker-assigned permanent ID at initial acknowledgement,
+    # account inventory, execution and duplicate replay. Never infer it on restart.
+    if candidate == "ABCD" and release:
+        perm_id = 540_000_123
+        facts["paper_initial_stop_perm_id"] = perm_id
+        for step in facts["paper_cycle_steps"][3:]:
+            execution, = step["executions"]
+            assert execution["leg"] == "stop"
+            execution["execution"]["permId"] = perm_id
+            execution["status"]["permId"] = perm_id
     # Stop the existing tape at its protected repeat, before the stop fills.
     recovered_stop_steps = deepcopy(facts["paper_cycle_steps"][3:])
     facts.pop("observe_pristine_paper_loss_feedback")
@@ -442,6 +452,9 @@ def _seed_official_pmh_protected_restart(
                   positions=[position], open_orders=[inventory], cycles=2, config=facts["config"],
                   restart_connect_on_demand=True)
     if candidate == "ABCD" and release:
+        retained = original["cycles"][-1]["native"]["orders"]
+        assert retained[f"{root}:stop:{stop['native_id']}"]["broker_perm_id"] == perm_id
+        inventory["order"]["permId"] = perm_id
         inputs["recovered_stop_steps"] = recovered_stop_steps
     return original, root, inputs
 
@@ -499,7 +512,7 @@ def test_official_sdk_abcd_exact_protected_restart_restores_all_owners(
 
 
 @pytest.mark.parametrize("case", (
-    "quantity", "con_id", "account", "account_order", "retained_child_account",
+    "quantity", "con_id", "account", "account_order", "stop_perm_id", "retained_child_account",
     "retained_child_strategy", "retained_child_notional", "retained_child_attempt",
 ))
 def test_official_sdk_abcd_restart_mismatch_remains_quarantined(
@@ -511,7 +524,9 @@ def test_official_sdk_abcd_restart_mismatch_remains_quarantined(
         candidate="ABCD", release=True,
     )
     inputs.pop("recovered_stop_steps")
-    if case == "quantity":
+    if case == "stop_perm_id":
+        inputs["open_orders"][0]["order"]["permId"] += 1
+    elif case == "quantity":
         inputs["positions"][0]["position"] = 2
     elif case == "con_id":
         inputs["positions"][0]["con_id"] += 1
