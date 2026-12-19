@@ -324,3 +324,25 @@ def test_restart_two_workers_reconcile_in_receipt_order(tmp_path):
     b = recover(path, digest, updates)
     assert [row["symbol"] for row in b.closed_outcomes(NOW+4)] == ["ABC", "XYZ"]
     assert b.frame_epoch == NOW + 4
+
+
+def test_working_exit_after_rejection_invalidates_retry_even_during_stop_replace():
+    a, k = account()
+    assert a.request_exit(k, "target")
+    assert a.settle_exit(k, receipt(a, k, 1)) == 100
+    assert not a.settle_exit(k, receipt(a, k, 2, "REJECTED"))
+    working = receipt(a, k, 4, "WORKING", working=100)
+    assert not a.settle_exit(k, replace(working, replace_pending=True))
+    assert not a.settle_exit(k, receipt(a, k, 3), retry=True)
+    assert not a.settle_exit(k, receipt(a, k, 5), retry=True)
+    assert a.stop_fill(k, X, "protect", 35, 318)
+    assert not a.settle_exit(k, receipt(a, k, 6, "CANCELLED"))
+    assert a.settle_exit(k, receipt(a, k, 7), retry=True) == 65
+
+
+def test_unidentified_stop_execution_quarantines_staged_exit():
+    a, k = account()
+    assert a.request_exit(k, "target")
+    assert not a.stop_fill(k, X, "", 40, 318)
+    assert not a.settle_exit(k, receipt(a, k, 1))
+    assert a.trades[k].exit_phase == "CONFLICT" and a.trades[k].frozen
