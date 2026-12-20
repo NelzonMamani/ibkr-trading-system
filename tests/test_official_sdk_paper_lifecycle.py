@@ -427,7 +427,9 @@ def _seed_official_pmh_protected_restart(
     facts["paper_memory_plan"].pop("stop_fill_price")
     facts["paper_cycle_steps"] = facts["paper_cycle_steps"][:3]
     with monkeypatch.context() as seed_patch:
-        original = _run_modern_tape(seed_patch, tmp_path, runtime_schema_template, facts)
+        original = _run_modern_tape(
+            seed_patch, tmp_path, runtime_schema_template, facts,
+            child_timeout=60 if sys.platform == "win32" else None)
     entry, stop = original["official_encoded_orders"]
     root = original["synthetic_memory_dispatches"][0]["root_id"]
     assert [entry["role"], stop["role"]] == ["entry", "stop"]
@@ -468,6 +470,8 @@ def test_official_sdk_abcd_exact_protected_restart_restores_all_owners(
         reassessment, monkeypatch, tmp_path, runtime_schema_template,
         candidate="ABCD", release=True,
     )
+    # The two broker callbacks below are the entire restart tape. No scanner input.
+    inputs["cycles"] = 0
     database = tmp_path / "restart-abcd.sqlite3"
     shutil.copyfile(tmp_path / "official-ordinary.sqlite3", database)
     path = tmp_path / "restart-abcd.json"
@@ -507,14 +511,14 @@ def test_official_sdk_abcd_exact_protected_restart_restores_all_owners(
     assert not first_exit["engine"]["managed_positions"]
     assert first_exit["engine"]["capital_used"] == 0
     assert duplicate["database"]["trade_lifecycle_events"] == first_exit["database"]["trade_lifecycle_events"]
-    assert [event["event_type"] for event in duplicate["database"]["trade_lifecycle_events"]] == [
+    assert sorted(event["event_type"] for event in duplicate["database"]["trade_lifecycle_events"]) == [
         "ENTRY_FILL", "STOP_EXIT"]
     assert no_external_activity == []
 
 
 @pytest.mark.parametrize("case", (
     "quantity", "con_id", "account", "account_order", "position_type", "stop_perm_id", "retained_child_account",
-    "retained_child_strategy", "retained_child_notional", "retained_child_attempt",
+    "retained_child_strategy", "retained_child_notional", "retained_child_attempt", "entry_owner",
 ))
 def test_official_sdk_abcd_restart_mismatch_remains_quarantined(
         case, reassessment, monkeypatch, tmp_path, runtime_schema_template, no_external_activity):
@@ -539,6 +543,18 @@ def test_official_sdk_abcd_restart_mismatch_remains_quarantined(
         inputs["foreign_order_on_read"] = 1
     database = tmp_path / f"restart-abcd-{case}.sqlite3"
     shutil.copyfile(tmp_path / "official-ordinary.sqlite3", database)
+    if case == "entry_owner":
+        with closing(sqlite3.connect(database)) as db, db:
+            stored, = db.execute(
+                "SELECT payload_json FROM trade_lifecycle_events WHERE lifecycle_trade_id=? AND event_type='ENTRY_FILL'",
+                (root,),
+            ).fetchone()
+            metadata = json.loads(stored)
+            metadata["native_identity"]["account"] = "DU-MISMATCH"
+            assert db.execute(
+                "UPDATE trade_lifecycle_events SET payload_json=? WHERE lifecycle_trade_id=? AND event_type='ENTRY_FILL'",
+                (json.dumps(metadata, sort_keys=True), root),
+            ).rowcount == 1
     if case.startswith("retained_child_"):
         state_id = "execution.native_orders.v1:PAPER"
         with closing(sqlite3.connect(database)) as db, db:

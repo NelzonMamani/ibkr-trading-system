@@ -1792,6 +1792,8 @@ class ExecutionEngine:
                     or set(self._native_orders) != {recovery["root_id"], recovery["child_id"]}
                     or len(trade_management_engine.snapshot_positions()) != 1):
                 raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+            self._trade_lifecycle_engine.bind_recovered_paper_abcd_entry(
+                root_id, current["root"], current["child"])
             self._native_quarantined = False
             self._failsafe_block_new_entries = False
             return True

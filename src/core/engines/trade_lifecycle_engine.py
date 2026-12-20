@@ -165,6 +165,7 @@ class TradeLifecycleEngine:
         # Inspection provenance only: recovered snapshot marks are not fresh
         # observations acquired by this process.
         self._recovered_accounting_trade_ids: set[str] = set()
+        self._recovered_paper_stops: dict[str, tuple[str, str, int]] = {}
         # Explicit synthetic opt-in only; historical observation remains UNKNOWN.
         self._p02_local_authority = None
         self._p02_local_revision = 0
@@ -1929,6 +1930,41 @@ class TradeLifecycleEngine:
             raise ValueError("NATIVE_LIFECYCLE_TIME_UNSCOPED")
         return parsed.astimezone(timezone.utc)
 
+    def bind_recovered_paper_abcd_entry(self, root_id: str, root: dict, child: dict) -> None:
+        """Last step after both broker snapshots agree. Never synthesize an entry."""
+        durable = self._persistence.fetch_committed_lifecycle_accounting(run_mode="PAPER")
+        view = self._committed_accounting_from_reader(run_mode="PAPER", reader=lambda **_: durable)
+        if (not view["available"] or root_id not in view["verified_historical_roots"]
+                or view["open_roots"] != [root_id] or root_id not in self._recovered_accounting_trade_ids
+                or root["mode"] != "PAPER" or root["request"]["setup_family_id"] != "ABCD"
+                or child["mode"] != "PAPER" or child["protection_parent_order_id"] != root_id
+                or child["request"]["order_type"] != "STP" or child.get("canonical_feedback")):
+            raise ValueError("RECOVERED_PAPER_ENTRY_SCOPE_CONFLICT")
+        trade = self._trades[root_id]
+        frame, = root["canonical_feedback"]
+        entry, = (LifecycleEvent(**row) for row in view["events"] if row["lifecycle_trade_id"] == root_id)
+        snapshot, = (row for row in durable["trades"] if row["lifecycle_trade_id"] == root_id)
+        original, = (row for row in durable["events"] if row["event_id"] == entry.event_id)
+        owner = dict(root_order_id=root_id, account=root["account"], symbol=root["symbol"], side="LONG",
+                     strategy=root["request"]["strategy_name"], native_order_id=str(root["broker_order_id"]),
+                     client_id=root["native_client_id"], connection_epoch=root["native_connection_epoch"],
+                     con_id=root["security_id"])
+        if (not snapshot["run_id"] or snapshot["run_id"] != original["run_id"]
+                or entry.event_type != "ENTRY_FILL" or entry.quantity != 1
+                or entry.metadata["native_identity"] != owner or self._native_identity(frame["identity"]) != owner
+                or frame["state"] != "COMPLETE" or frame["accounting_complete"] is not True
+                or frame["event_type"] != "ENTRY_FILL" or frame["applied_execution_ids"] != [entry.execution_id]
+                or trade.source_execution_ids != {entry.execution_id} or trade.quantity_open != 1
+                or trade.quantity_closed != 0 or trade.entry_avg_price != entry.price
+                or trade.stop_price != entry.metadata["original_stop_price"]
+                or entry.event_id in self._event_ids_seen or root_id in self._recovered_paper_stops):
+            raise ValueError("RECOVERED_PAPER_ENTRY_IDENTITY_CONFLICT")
+        self._recovered_paper_stops[root_id] = (
+            snapshot["run_id"], str(child["broker_order_id"]), child["broker_perm_id"])
+        self._events.append(entry)
+        self._native_committed_event_ids.add(entry.event_id)
+        self._event_ids_seen.add(entry.event_id)
+
     def _apply_native_event(self, event: LifecycleEvent, *, strategy_name: str | None,
                             stop_price: float | None, native_identity: dict[str, Any] | None,
                             expected_quantity: int | None) -> LifecycleTrade:
@@ -1937,6 +1973,11 @@ class TradeLifecycleEngine:
         try:
             self.require_native_feedback(feedback_id, native_identity)
             binding = self._native_feedback[feedback_id]["identity"]
+            restored = self._recovered_paper_stops.get(binding["root_order_id"])
+            if restored and (event.event_type != "STOP_EXIT" or event.quantity != 1
+                    or binding["native_order_id"] != restored[1] or metadata.get("broker_perm_id") != restored[2]
+                    or metadata.get("exit_leg") != "STOP"):
+                raise ValueError("RECOVERED_PAPER_STOP_IDENTITY_CONFLICT")
             if not isinstance(event.metadata, dict):
                 raise ValueError("NATIVE_LIFECYCLE_METADATA_INVALID")
             if (event.lifecycle_trade_id != binding["root_order_id"] or event.symbol != binding["symbol"]
@@ -2078,7 +2119,7 @@ class TradeLifecycleEngine:
             self._native_valuation_unavailable[binding["root_order_id"]] = "NATIVE_VALUATION_FINANCIAL_BASIS_CHANGED"
             event_payload = {**asdict(owned), "payload_json": json.dumps(owned.metadata, sort_keys=True, allow_nan=False)}
             receipt = persist(self._trade_snapshot_payload(trade), event_payload, expected_trade=expected_snapshot,
-                financial_only=True)
+                financial_only=True, **({"recovered_paper_run_id": restored[0]} if restored else {}))
             if not isinstance(receipt, dict) or receipt.get("completed") is not True or receipt.get("event_id") != owned.event_id:
                 raise RuntimeError("NATIVE_LIFECYCLE_PERSISTENCE_UNCONFIRMED")
             self._events.append(owned)

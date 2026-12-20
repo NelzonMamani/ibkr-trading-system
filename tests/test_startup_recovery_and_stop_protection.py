@@ -2824,8 +2824,15 @@ try:
                 index=index, engine=engine_snapshot(engine), database=snapshot))
         final_events = report['recovered_stop_cycles'][-1]['database'].get(
             'trade_lifecycle_events', [])
-        if (len(final_events) != len(before_events) + 1
-                or final_events[-1].get('event_type') != 'STOP_EXIT'):
+        exits = [row for row in final_events if row['event_type'] == 'STOP_EXIT']
+        if (len(before_events) != 1 or before_events[0]['event_type'] != 'ENTRY_FILL'
+                or before_events[0] not in final_events or len(final_events) != 2
+                or report['recovered_stop_cycles'][0]['database']['trade_lifecycle_events'] != final_events
+                or len(exits) != 1 or exits[0]['lifecycle_trade_id'] != root_id
+                or exits[0]['symbol'] != root['symbol'] or exits[0]['quantity'] != 1
+                or exits[0]['run_id'] != before_events[0]['run_id']
+                or str(exits[0]['order_id']) != str(stop_native)
+                or exits[0]['execution_id'] != steps[0]['executions'][0]['execution']['execId']):
             raise ForbiddenExternalIO('RECOVERED_STOP_REPLAY_NOT_IDEMPOTENT')
         report['events'] = plain(core.event_collector.snapshot_all())
         report['registry'] = plain(core.trade_registry.snapshot())
