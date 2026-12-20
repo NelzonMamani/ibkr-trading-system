@@ -1,4 +1,4 @@
-"""Offline P01 Observer V3/V3.1/V3.2/V3.3 daily review. Never arm or submit an order."""
+"""Offline P01 Observer V3/V3.1/V3.2/V3.3/V3.4 daily review. Never arm or submit an order."""
 from collections import Counter
 from datetime import datetime, timezone
 from io import BytesIO
@@ -58,7 +58,7 @@ def thresholds():
 
 
 def display_volume_matches(metadata, row, receipt, item, contexts):
-    """Recheck the V3.3 comparison and recompute the ratio. Never grant order authority."""
+    """Recheck the V3.3/V3.4 comparison and recompute the ratio. Never grant order authority."""
     from decimal import Decimal
     from hashlib import sha256
     from src.ibkr.volume_calibration import validate_paper_volume_calibration
@@ -87,6 +87,15 @@ def display_volume_matches(metadata, row, receipt, item, contexts):
                 or receipt["market_data_type"] != 1 or item.get("quote_valid") is not True
                 or not 0 <= frozen.timestamp() - int(receipt["last_trade_epoch"]) <= 2):
             return False
+        if metadata["observer_version"] == "3.4":
+            volume_time = timestamp(receipt["raw_volume_received_utc"])
+            if (not int(receipt["last_trade_epoch"]) <= volume_time.timestamp() <= frozen.timestamp()
+                    or not timestamp(receipt["requested_utc"]) <= volume_time
+                    or row["security_type"] != "STK" or row["currency"] != "USD"
+                    or not timestamp(metadata["capture_start_utc"]) <= timestamp(daily["requested_utc"]) <= timestamp(daily["ended_utc"])
+                    or any(not timestamp(daily["requested_utc"]) <= timestamp(b["received_utc"]) <= timestamp(daily["ended_utc"])
+                           for b in daily["items"])):
+                return False
         bars = {bar["date"]: Decimal(bar["volume"]) for bar in daily["items"]}
         shares = Decimal(receipt["raw_volume"])
         if (len(bars) != len(daily["items"]) or any(not (0 < v < 10**18 and v == int(v))
@@ -96,6 +105,78 @@ def display_volume_matches(metadata, row, receipt, item, contexts):
         return (shares == item["volume"] and total == item["total_shares"]
                 and float(shares * 20 / total) == item["rvol_20d"])
     except (KeyError, ValueError, RuntimeError, TypeError, ArithmeticError, OverflowError):
+        return False
+
+
+def corroborated_context(metadata, receipt, item, contexts):
+    """Recheck archived issuer, article and share estimates at the frozen quote."""
+    import hashlib
+    import re
+    from decimal import Decimal
+    from html import unescape
+
+    try:
+        at = timestamp(receipt["frozen_utc"])
+        start = timestamp(metadata["capture_start_utc"])
+        key = receipt["symbol"], receipt["con_id"]
+
+        def same(row):
+            return (row["symbol"], row["con_id"]) == key
+
+        def records(kind):
+            record, = [r for r in contexts if r["request_id"] == item["receipt_ids"][kind]]
+            a, b = timestamp(record["requested_utc"]), timestamp(record["ended_utc"])
+            if (not same(record) or record["kind"] != kind or record["state"] != "COMPLETE"
+                    or not start <= a <= b <= at
+                    or any(not a <= timestamp(x["received_utc"]) <= b for x in record["items"])):
+                raise ValueError("unbound context")
+            return record["items"]
+
+        floats = [r for r in metadata["float_receipts"] if same(r) and r.get("shares")
+                  and timestamp(r["received_utc"]) <= at]
+        if len(floats) != 2 or {x["provider"] for x in floats} != {"FINVIZ", "STOCKANALYSIS"}:
+            return False
+        shares = []
+        for row in floats:
+            match = re.fullmatch(r"([0-9]+(?:[.][0-9]+)?)\s*([KMB]?)", row["display"].replace(",", ""))
+            if (not match or not re.fullmatch("[0-9a-f]{64}", row["page_sha256"])
+                    or not start <= timestamp(row["requested_utc"]) <= timestamp(row["received_utc"])):
+                return False
+            value = Decimal(match[1]) * {"": 1, "K": 1000, "M": 1000000, "B": 1000000000}[match[2]]
+            if not 0 < value == row["shares"] or type(row["shares"]) is not int:
+                return False
+            shares.append(row["shares"])
+        if (max(shares) * 100 > min(shares) * 102 or max(shares) != item["float_shares"]
+                or min(shares) <= 20000000 < max(shares)):
+            return False
+
+        issuer, = records("issuer")
+        def normalize(value):
+            return " ".join(re.findall("[A-Z0-9]+", unescape(value).upper()))
+
+        name = normalize(re.sub(r"\b(incorporated|inc|corp|corporation|limited|ltd|plc|class [ab]|common stock)\b",
+                                " ", issuer["name"], flags=re.I))
+        if len(name) < 4 or issuer["name"] != item["catalyst"]["issuer"]:
+            return False
+        articles = set()
+        for news in records("news"):
+            title = normalize(news["headline"])
+            if " " + name + " " not in " " + title + " ":
+                continue
+            pub = datetime.fromisoformat(news["published_raw"])
+            times = [pub] if pub.utcoffset() is not None else [
+                pub.replace(tzinfo=z) for z in (timezone.utc, ZoneInfo("America/New_York"))]
+            if any(p > timestamp(news["received_utc"]) or (at-p).total_seconds() > 86400 for p in times):
+                continue
+            if (not news["provider"] or not re.fullmatch("[0-9a-f]{64}", news["article_sha256"])
+                    or hashlib.sha256(news["headline"].encode()).hexdigest() != news["headline_sha256"]
+                    or re.search(r"\b(OFFERING|DILUTION|WARRANTS?|BANKRUPTCY|RESALE|AT THE MARKET|CONVERTIBLE|REVERSE SPLIT)\b", title)):
+                return False
+            if re.search(r"\b(FDA APPROVES|FDA APPROVAL|AWARDED|WINS CONTRACT|RECEIVES APPROVAL|REPORTS .*RESULTS|ANNOUNCES .*AGREEMENT|POSITIVE .*RESULTS)\b", title):
+                articles.add(news["article_sha256"])
+        ids = item["catalyst"]["article_ids"]
+        return bool(ids) and set(ids) <= articles
+    except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
         return False
 
 
@@ -114,6 +195,8 @@ def replay_window(archive, stats):
     # V3.2 classifications are diagnostic observations only. Bind each to
     # exactly one frozen callback, never to a subsequent tick or another symbol.
     evidence = {}
+    reviewed = set()
+    seen_requests = set()
     counts = stats.setdefault("observer_evidence", Counter())
     if "p01_evidence.jsonl" in archive.namelist():
         for item in map(json.loads, archive.read("p01_evidence.jsonl").splitlines()):
@@ -130,18 +213,29 @@ def replay_window(archive, stats):
             stats["quotes"]["SCOPE_MISMATCH"] += 1
             continue
         key = tuple(receipt[k] for k in ("symbol", "con_id", "request_id", "frozen_utc"))
+        if metadata.get("observer_version") == "3.4":
+            if receipt["request_id"] in seen_requests:
+                raise ValueError("duplicate observer quote request")
+            seen_requests.add(receipt["request_id"])
         item = evidence.pop(key, None)
         if item is not None:
             counts["MATCHED"] += 1
             counts["FLOAT_" + item["float_status"]] += 1
             counts["CATALYST_" + item["catalyst"]["status"]] += 1
-            if (metadata.get("observer_version") == "3.3" and item["rvol_status"] == "VERIFIED"
+            if (metadata.get("observer_version") in ("3.3", "3.4") and item["rvol_status"] == "VERIFIED"
                     and not display_volume_matches(metadata, row, receipt, item, contexts)):
                 item["rvol_status"] = "COMPARISON_REJECTED"
             counts["RVOL_" + item["rvol_status"]] += 1
             if (item.get("quote_valid") is True and item["float_status"] == "CORROBORATED"
                     and item["catalyst"]["status"] == "ISSUER_EVENT" and item["rvol_status"] == "VERIFIED"):
-                counts["REVIEW_CANDIDATE"] += 1
+                if metadata.get("observer_version") == "3.4":
+                    if (item.get("volume_status") == "TWS_CALIBRATED" and item.get("review_ready") is True
+                            and corroborated_context(metadata, receipt, item, contexts)):
+                        reviewed.add(key)
+                    else:
+                        counts["CONTEXT_REJECTED"] += 1
+                elif "observer_version" not in metadata or metadata["observer_version"] in ("3.2", "3.3"):
+                    counts["REVIEW_CANDIDATE"] += 1
         events.append((timestamp(receipt["frozen_utc"]), "quote", receipt))
     if evidence:
         counts["UNMATCHED"] += len(evidence)
@@ -178,7 +272,15 @@ def replay_window(archive, stats):
                     row.update(quote_timestamp_utc=quote.market_timestamp, quote_timestamp_source=quote.source)
             else:
                 quote = None
+            verified = bool(quote and (stock.symbol, stock.con_id, receipt["request_id"],
+                                       receipt["frozen_utc"]) in reviewed)
+            if verified:
+                # Bind the volume callback for the SIM receipt check, without granting Focus.
+                row["volume_evidence"] = dict(request_id=receipt["request_id"], raw_value=receipt["raw_volume"],
+                    received_at_utc=receipt["raw_volume_received_utc"], market_timestamp_utc=quote.market_timestamp)
             if kind == "quote":
+                if verified:
+                    counts["REVIEW_CANDIDATE"] += 1
                 result = session.selection.scan(((stock, row),), gates, sim_clock=clock)
                 stats["scanner"][result.get(stock.key, "WATCH")] += 1
                 if session.selection.focus or session.selection.risk_facts:
@@ -189,20 +291,20 @@ def replay_window(archive, stats):
             # ten-second history. Recheck freshness at that later instant.
             if kind in ("quote", "minute") and not quote:
                 continue
-            batch[stock] = (row if receipt else None, receipt, quote)
+            batch[stock] = (row if receipt else None, receipt, quote, verified)
         if not batch:
             continue
         # Simultaneous callbacks share one decision clock and one account.
         for stock in batch:
             session.selection.pin(stock.symbol, lambda _: [stock], stock.con_id)
-        ranked = tuple((stock, row) for stock, (row, _, _) in batch.items() if row)
-        frozen = {stock: receipt for stock, (_, receipt, _) in batch.items() if receipt}
+        ranked = tuple((stock, row) for stock, (row, _, _, _) in batch.items() if row)
+        frozen = {stock: receipt for stock, (_, receipt, _, _) in batch.items() if receipt}
         frame = RossSimFrame(int(clock.timestamp()), ranked, gates, {}, {}, decision_at=clock,
                              family_terms=dict.fromkeys(batch), first_complete=frozen)
         accepted = session.advance(frame)
         if accepted or session.account.trades or session.account.entry_asks:
             raise AssertionError("diagnostic data reached entry")
-        for stock, (_, _, quote) in batch.items():
+        for stock, (_, _, quote, verified) in batch.items():
             block = session.account.entry_block(stock, frame.now, quote.ask if quote else None)
             if not block:
                 raise AssertionError("missing active trading guard")
@@ -210,8 +312,12 @@ def replay_window(archive, stats):
             if stock in session.observations:
                 stats["history"]["REGISTRY_EVALUATED"] += 1
                 stats["joined"]["CURRENT_QUOTE" if quote else "NO_CURRENT_QUOTE"] += 1
+                if verified:
+                    stats["joined"]["REVIEWED_REGISTRY_ENTRY_BLOCKED"] += 1
                 for signal in session.observations[stock]:
                     if signal.detected:
+                        if verified:
+                            stats["joined"]["REVIEWED_SIGNAL_ENTRY_BLOCKED"] += 1
                         stats["signals"][signal.setup_family_id or signal.setup_id] += 1
             else:
                 bars = history(stock, ())[3]
