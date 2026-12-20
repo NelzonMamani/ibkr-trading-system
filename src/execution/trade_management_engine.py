@@ -1051,6 +1051,69 @@ class TradeManagementEngine:
 
         return intents
 
+    def bind_recovered_native_position(
+        self,
+        *,
+        symbol: str,
+        quantity: int,
+        entry_price: float,
+        entry_timestamp: str,
+        strategy_name: str,
+        setup_family: str,
+        stop_loss_price: float,
+        take_profit_price: float | None,
+        target_model: str | None,
+        reference_order_id: str,
+        execution_ids: tuple[str, ...],
+    ) -> PositionState:
+        """Bind one already-accounted standalone position after exact broker recovery."""
+        normalized = str(symbol or "").upper()
+        opened_at = datetime.fromisoformat(entry_timestamp)
+        identifiers = tuple(execution_ids)
+        if (not normalized or type(quantity) is not int or quantity != 1
+                or not math.isfinite(float(entry_price)) or float(entry_price) <= 0
+                or not math.isfinite(float(stop_loss_price))
+                or not 0 < float(stop_loss_price) < float(entry_price)
+                or opened_at.tzinfo is None or opened_at.utcoffset() is None
+                or not isinstance(strategy_name, str) or "ROSS" not in strategy_name.upper()
+                or setup_family != "ABCD"
+                or not isinstance(reference_order_id, str) or not reference_order_id
+                or any(not isinstance(item, str) or not item for item in identifiers)
+                or len(identifiers) != len(set(identifiers))
+                or self._positions or self._pending_exit or self._relationship_plans
+                or self._parents or self._seen_exec_ids.intersection(identifiers)):
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        position = PositionState(
+            symbol=normalized,
+            entry_price=float(entry_price),
+            quantity=quantity,
+            entry_timestamp=opened_at,
+            highest_price_seen=float(entry_price),
+            lowest_price_seen=float(entry_price),
+            current_price=float(entry_price),
+            unrealized_pnl=0.0,
+            holding_time_seconds=max(
+                0, int((datetime.now(timezone.utc) - opened_at).total_seconds())),
+            strategy_name=strategy_name,
+            setup_family=setup_family,
+            entry_reason="STARTUP_NATIVE_RECONCILIATION",
+            stop_loss_price=float(stop_loss_price),
+            break_even_price=float(entry_price),
+            last_trail_price=float(stop_loss_price),
+            first_target_price=(
+                float(take_profit_price) if take_profit_price is not None else None),
+            second_target_price=None,
+            target_type=(
+                "SELECTED_PRICE" if take_profit_price is not None else "DESCRIPTIVE_ONLY"),
+            exit_stage="NONE",
+            reference_order_id=reference_order_id,
+            partial_taken=False,
+            target_model=target_model,
+        )
+        self._positions[normalized] = position
+        self._seen_exec_ids.update(identifiers)
+        return position
+
     def snapshot_positions(self) -> dict[str, PositionState]:
         return dict(self._positions)
 

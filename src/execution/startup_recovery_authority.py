@@ -45,6 +45,10 @@ class StartupRecoveryAuthority:
         trade_registry: ActiveTradeRegistry,
         trade_lifecycle_engine: Any | None = None,
         clean_start_check=None,
+        broker_positions_snapshot: list[Any] | None = None,
+        broker_orders_snapshot: list[Any] | None = None,
+        allow_protection_repair: bool = True,
+        position_hints: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         self.run_mode = str(run_mode or "SIM").upper()
         self.provider = provider
@@ -52,6 +56,10 @@ class StartupRecoveryAuthority:
         self.trade_registry = trade_registry
         self.trade_lifecycle_engine = trade_lifecycle_engine
         self.clean_start_check = clean_start_check
+        self.broker_positions_snapshot = broker_positions_snapshot
+        self.broker_orders_snapshot = broker_orders_snapshot
+        self.allow_protection_repair = bool(allow_protection_repair)
+        self.position_hints = dict(position_hints or {})
         self.state = RecoveryState.RECOVERY_PENDING
         self.result = StartupRecoveryResult(state=self.state, reason="RECOVERY_NOT_RUN")
 
@@ -150,6 +158,7 @@ class StartupRecoveryAuthority:
             positions,
             broker_orders,
             lifecycle_trades=lifecycle_trades,
+            allow_repair=self.allow_protection_repair,
         )
 
         broker_orders_after_recovery = broker_orders
@@ -168,7 +177,7 @@ class StartupRecoveryAuthority:
 
         protection_summary = self.post_fill_lifecycle.reconcile_orders(
             broker_orders_after_recovery,
-            repair=True,
+            repair=self.allow_protection_repair,
         )
         stop_findings = len(protection_summary.get("stop_recovery", []) or [])
         target_count = int(startup_summary.get("target_reconstructed", 0) or 0)
@@ -232,6 +241,8 @@ class StartupRecoveryAuthority:
         return []
 
     def _load_broker_positions(self) -> dict[str, Any]:
+        if self.broker_positions_snapshot is not None:
+            return {"ok": True, "positions": list(self.broker_positions_snapshot)}
         if self.provider is None:
             return {"ok": True, "positions": []}
         try:
@@ -241,6 +252,8 @@ class StartupRecoveryAuthority:
             return {"ok": False, "positions": [], "error": str(exc)}
 
     def _load_broker_orders(self) -> dict[str, Any]:
+        if self.broker_orders_snapshot is not None:
+            return {"ok": True, "orders": list(self.broker_orders_snapshot)}
         if self.provider is None:
             return {"ok": True, "orders": []}
         try:
@@ -264,24 +277,35 @@ class StartupRecoveryAuthority:
             if not symbol or quantity <= 0:
                 continue
             lifecycle = lifecycle_by_symbol.get(symbol)
-            trader_type = str(getattr(position, "trader_type", "RECOVERY") or "RECOVERY")
+            hint = self.position_hints.get(symbol, {})
+            trader_type = str(
+                getattr(position, "trader_type", None)
+                or hint.get("trader_type")
+                or "RECOVERY"
+            )
             if self.trade_registry.get_trade(symbol, trader_type) is not None:
                 continue
             stop_loss_price = self._position_stop(position)
+            if stop_loss_price is None:
+                stop_loss_price = hint.get("stop_loss_price")
             if stop_loss_price is None and lifecycle is not None:
                 stop_loss_price = getattr(lifecycle, "stop_price", None)
             if stop_loss_price is None:
                 continue
             entry_price = self._position_entry_price(position)
+            if entry_price is None:
+                entry_price = hint.get("entry_price")
             if entry_price is None and lifecycle is not None:
                 entry_price = getattr(lifecycle, "entry_avg_price", None)
             strategy_name = (
                 getattr(position, "strategy_name", None)
+                or hint.get("strategy_name")
                 or (getattr(lifecycle, "strategy_name", None) if lifecycle is not None else None)
                 or "RECOVERY"
             )
             target_price = (
                 getattr(position, "take_profit_price", None)
+                or hint.get("take_profit_price")
                 or (getattr(lifecycle, "target_price", None) if lifecycle is not None else None)
             )
             recovered_trade = ActiveTrade(

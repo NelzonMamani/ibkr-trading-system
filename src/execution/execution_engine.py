@@ -1047,6 +1047,279 @@ class ExecutionEngine:
                 self._mark_capital_recovery_failed("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
             raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
 
+    @staticmethod
+    def _native_restart_read(row, name, default=None):
+        if isinstance(row, dict):
+            return row.get(name, default)
+        return getattr(row, name, default)
+
+    def _paper_native_restart_snapshot(self) -> dict:
+        """Validate one exact supervised ABCD position and its working stop."""
+        state = self._native_state
+        if (self.run_mode != RunMode.PAPER or not self.paper_entry_capital_required
+                or not isinstance(state, dict) or state.get("version") != 1
+                or state.get("mode") != "PAPER" or not isinstance(state.get("orders"), dict)):
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        retained = state["orders"]
+        roots = [(key, row) for key, row in retained.items()
+                 if isinstance(row, dict) and row.get("protection_parent_order_id") is None]
+        if len(retained) != 2 or len(roots) != 1:
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        root_id, root = roots[0]
+        children = [(key, row) for key, row in retained.items()
+                    if isinstance(row, dict) and row.get("protection_parent_order_id") == root_id]
+        if len(children) != 1:
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        child_id, child = children[0]
+        request = root.get("request")
+        stop_request = child.get("request")
+        forbidden = ("quarantine", "cached_update_in_progress", "owner_effect_pending",
+                     "lifecycle_application_rejected", "unresolved_update", "pending_initial_stop_identity")
+        standalone_child_forbidden = (
+            "action", "owner_effect_version", "close_role", "unit_profit_exit",
+            "unit_amendment", "unit_close_coverage_confirmed", "unit_connection_epoch",
+            "unit_client_id", "unit_initial_protection_profile", "pmh_failure_exit",
+            "pmh_management_expired", "stop_price_revision", "shutdown_cancel_sent",
+        )
+        feedback = [item for row in (root, child) for item in row.get("canonical_feedback", [])]
+        try:
+            stop = Decimal(str(request["stop_loss_price"]))
+            limit = Decimal(str(request["limit_price"]))
+            root_native_raw = root["broker_order_id"]
+            child_native_raw = child["broker_order_id"]
+            if isinstance(root_native_raw, bool) or isinstance(child_native_raw, bool):
+                raise ValueError("boolean native order identity")
+            root_native = int(root_native_raw)
+            child_native = int(child_native_raw)
+            scope = (root["native_client_id"], root["native_connection_epoch"],
+                     root["native_account_scope_generation"])
+            perm_id = child["broker_perm_id"]
+            con_id = root["security_id"]
+            child_notional = Decimal(str(child["notional"]))
+            expected_stop_request = asdict(BrokerOrderRequest(
+                client_order_id=child_id,
+                symbol=root["symbol"],
+                direction="SELL",
+                quantity=1,
+                order_type="STP",
+                trader_type=request.get("trader_type"),
+                strategy_name=request.get("strategy_name"),
+                setup_family_id=request.get("setup_family_id"),
+                trigger_id=request.get("trigger_id"),
+                target_model=request.get("target_model"),
+            ))
+            valid = (
+                type(root_id) is str and bool(root_id) and root_id == request["client_order_id"]
+                and type(child_id) is str and bool(child_id) and child_id == stop_request["client_order_id"]
+                and request["setup_family_id"] == "ABCD"
+                and request.get("relationship_context") is None
+                and request["strategy_name"] in {"RossMomentumStrategyV1", "ross_momentum"}
+                and request["quantity"] == 1 and type(request["quantity"]) is int
+                and request["order_type"] == "LMT" and request.get("take_profit_price") is None
+                and stop.is_finite() and limit.is_finite() and Decimal(0) < stop < limit
+                and root.get("mode") == "PAPER" and root.get("side") in {"LONG", "BUY"}
+                and root.get("symbol") == str(request["symbol"]).upper()
+                and root.get("requested") == root.get("filled") == 1
+                and root.get("terminal") is True and str(root.get("status")).upper() == "FILLED"
+                and root_native > 0 and child_native > 0 and root_native != child_native
+                and type(con_id) is int and con_id > 0
+                and type(root.get("account")) is str and bool(root["account"])
+                and all(type(value) is int and value >= 0 for value in scope) and scope[0] > 0
+                and child.get("account") == root["account"]
+                and child.get("mode") == root["mode"] == "PAPER"
+                and child.get("symbol") == root["symbol"] and child.get("side") == "SELL"
+                and all(child.get(key, root[key]) == root[key] for key in (
+                    "native_client_id", "native_connection_epoch",
+                    "native_account_scope_generation") if key in child)
+                and child.get("security_id", con_id) == con_id
+                and stop_request == expected_stop_request
+                and not isinstance(child["notional"], bool)
+                and child_notional.is_finite() and child_notional == 0
+                and not any(key in child for key in standalone_child_forbidden)
+                and child.get("requested") == 1 and child.get("filled") == 0
+                and child.get("terminal") is False
+                and str(child.get("status")).upper() in {"SUBMITTED", "PRESUBMITTED"}
+                and child.get("protection_trade_id") == root_id
+                and child.get("decision_id") == root.get("decision_id")
+                and type(perm_id) is int and 0 < perm_id < 2**63 - 1
+                and not any(key in row for row in (root, child) for key in forbidden)
+                and all(isinstance(item, dict) and item.get("state") == "COMPLETE"
+                        and item.get("accounting_complete") is True for item in feedback)
+            )
+        except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
+            valid = False
+        if not valid:
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+
+        client = self._native_callback_client()
+        if (client is None or getattr(client, "client_id", None) != scope[0]
+                or getattr(client, "_position_connection_epoch", None) != scope[1]):
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        positions_result = client.position_snapshot()
+        completed_at = getattr(positions_result, "completed_at", None)
+        try:
+            snapshot_age = (datetime.now(timezone.utc) - completed_at).total_seconds()
+            current_scope = client.account_capital_scope(root["account"])
+            position_snapshot_valid = (
+                getattr(positions_result, "status", None) == "COMPLETE"
+                and getattr(positions_result, "account", None) == root["account"]
+                and getattr(positions_result, "scope_identity", None) == scope
+                and current_scope == scope
+                and completed_at.tzinfo is not None
+                and completed_at.utcoffset() is not None
+                and 0 <= snapshot_age <= get_ibkr_snapshot_max_age_seconds()
+            )
+        except (AttributeError, TypeError, ValueError):
+            position_snapshot_valid = False
+        if not position_snapshot_valid:
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        positions = [row for row in list(getattr(positions_result, "rows", ()) or ())
+                     if Decimal(str(self._native_restart_read(row, "position", 0))) != 0]
+        if len(positions) != 1:
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        position = positions[0]
+        contract = self._native_restart_read(position, "contract")
+        try:
+            position_valid = (
+                self._native_restart_read(position, "account") == root["account"]
+                and self._native_restart_read(position, "symbol") == root["symbol"]
+                and Decimal(str(self._native_restart_read(position, "position"))) == Decimal(1)
+                and getattr(contract, "conId", None) == con_id
+                and getattr(contract, "symbol", None) == root["symbol"]
+                and getattr(contract, "secType", None) == "STK"
+            )
+        except (InvalidOperation, TypeError, ValueError):
+            position_valid = False
+        if not position_valid:
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+
+        broker_orders = list(self._provider.get_open_orders(
+            require_complete=True, expected_client=client))
+        if len(broker_orders) != 1:
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        try:
+            account_orders = self._paper_release.observe_account_orders(client)
+            account_rows = tuple(account_orders.rows)
+        except (AttributeError, TypeError, ValueError):
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED") from None
+        if len(account_rows) != 1:
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        account_order = account_rows[0]
+        observed = broker_orders[0]
+        metadata = self._native_restart_read(observed, "metadata", {}) or {}
+        try:
+            order_valid = (
+                self._native_restart_read(observed, "order_id") == str(child_native)
+                and self._native_restart_read(observed, "symbol") == root["symbol"]
+                and str(self._native_restart_read(observed, "status", "")).upper()
+                    in {"SUBMITTED", "PRESUBMITTED"}
+                and str(self._native_restart_read(observed, "order_type", "")).upper() == "STP"
+                and str(self._native_restart_read(observed, "parent_order_id")) == str(root_native)
+                and metadata.get("side") == "SELL"
+                and type(metadata.get("quantity")) is int
+                and type(metadata.get("native_quantity")) is int
+                and metadata.get("quantity") == metadata.get("native_quantity") == 1
+                and Decimal(str(metadata.get("stop_price"))) == stop
+                and metadata.get("trade_id") == root_id
+                and metadata.get("order_ref") == "PROTECT|" + root_id
+                and type(metadata.get("con_id")) is int and metadata.get("con_id") == con_id
+                and type(metadata.get("perm_id")) is int and metadata.get("perm_id") == perm_id
+                and metadata.get("account") == root["account"]
+                and type(metadata.get("client_id")) is int and metadata.get("client_id") == scope[0]
+            )
+        except (InvalidOperation, TypeError, ValueError):
+            order_valid = False
+        if not order_valid:
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        try:
+            account_order_valid = (
+                account_order.account == root["account"]
+                and account_order.order_id == child_native
+                and account_order.client_id == scope[0]
+                and account_order.perm_id == perm_id
+                and account_order.con_id == con_id
+                and account_order.symbol == root["symbol"]
+                and account_order.parent_id == root_native
+                and account_order.order_ref == "PROTECT|" + root_id
+                and account_order.action.upper() == "SELL"
+                and account_order.order_type.upper() == "STP"
+                and account_order.status.upper() in {"SUBMITTED", "PRESUBMITTED"}
+                and Decimal(str(account_order.total_quantity)) == Decimal(1)
+                and Decimal(str(account_order.stop_price)) == stop
+            )
+        except (AttributeError, InvalidOperation, TypeError, ValueError):
+            account_order_valid = False
+        if not account_order_valid:
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        fingerprint = (
+            root_id, child_id, root["account"], root["symbol"], con_id, scope,
+            str(root_native), str(child_native), str(stop), perm_id,
+            request["strategy_name"], request.get("trader_type"),
+            request["setup_family_id"], request.get("trigger_id"),
+            request.get("target_model"),
+            account_order.account, account_order.order_id, account_order.client_id,
+            account_order.perm_id, account_order.con_id, account_order.symbol,
+            account_order.parent_id, account_order.order_ref,
+            account_order.action.upper(), account_order.order_type.upper(),
+            account_order.status.upper(), str(account_order.total_quantity),
+            str(account_order.stop_price),
+        )
+        return {
+            "root_id": root_id, "child_id": child_id, "root": root, "child": child,
+            "positions": positions, "orders": broker_orders, "scope": scope,
+            "account": root["account"], "completed_at": positions_result.completed_at,
+            "fingerprint": fingerprint,
+        }
+
+    def _restore_paper_native_restart(self, recovery: dict) -> None:
+        root_id, child_id = recovery["root_id"], recovery["child_id"]
+        root, child = recovery["root"], recovery["child"]
+        canonical = list(self._trade_lifecycle_engine.get_open_lifecycle_trades()
+                         if self._trade_lifecycle_engine is not None else [])
+        life = self.post_fill_lifecycle.get_trade(root_id)
+        try:
+            accounting = canonical[0]
+            request = root["request"]
+            stop = Decimal(str(request["stop_loss_price"]))
+            entry = Decimal(str(accounting.entry_avg_price))
+            valid = (
+                len(canonical) == 1 and accounting.lifecycle_trade_id == root_id
+                and accounting.symbol == root["symbol"] and accounting.quantity_open == 1
+                and accounting.quantity_closed == 0 and accounting.status in {"OPEN", "PARTIALLY_CLOSED"}
+                and entry.is_finite() and entry > 0
+                and Decimal(str(accounting.stop_price)) == stop
+                and accounting.strategy_name == request["strategy_name"]
+                and set(accounting.source_order_ids) == {str(root["broker_order_id"])}
+                and life is not None and life.trade_id == root_id
+                and life.symbol == root["symbol"] and life.filled_qty == 1
+                and life.exited_qty == 0 and life.target is None and life.stop is not None
+                and str(life.stop.broker_order_id) == str(child["broker_order_id"])
+                and Decimal(str(life.stop.trigger_price)) == stop
+                and life.stop.quantity == 1
+            )
+        except (AttributeError, IndexError, InvalidOperation, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+        life.stop.entry_order_id = str(root["broker_order_id"])
+        life.stop.entry_intent_id = root_id
+        life.stop.lifecycle_trade_id = root_id
+        life.stop.strategy_owner = root["request"]["strategy_name"]
+        life.preserve_selected_protection = True
+        life.selected_stop_price = float(root["request"]["stop_loss_price"])
+        self._native_orders = deepcopy(self._native_state["orders"])
+        self.bind_native_order_scope(
+            account=recovery["account"], client=self._native_callback_client(),
+            as_of=recovery["completed_at"], scope_identity=recovery["scope"])
+        self.position_records[root_id] = {
+            "trade_id": root_id, "symbol": root["symbol"], "direction": root["side"],
+            "order_type": root["request"]["order_type"],
+            "strategy_name": root["request"]["strategy_name"], "filled_qty": 1,
+            "remaining_qty": 0, "entry_price": float(accounting.entry_avg_price),
+            "timestamp": time.time(), "lifecycle": {"success": True, "recovered": True},
+        }
+
+
     def _native_callback_client(self):
         manager = getattr(self._provider.broker, "connection_manager", None)
         client = getattr(manager, "existing_client", None)
@@ -1317,7 +1590,7 @@ class ExecutionEngine:
                 if (str(exc) != "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED"
                         or not self._native_quarantined or self.startup_recovery_complete()):
                     raise
-                return  # Existing loader latched RECOVERY_FAILED; never reset it.
+                return  # Final native recovery waits for TradeManagementEngine ownership.
         release = getattr(self, "_paper_release", None)
 
         def check_clean_start():
@@ -1360,6 +1633,175 @@ class ExecutionEngine:
             f"provider={provider_name} state={result.state.value} "
             f"open_positions={result.positions_count} open_orders={result.orders_count}"
         )
+
+    def _paper_native_restart_financial_snapshot(self) -> dict:
+        capital_names = (
+            "_reservations", "_used_exposure_by_symbol", "_used_exposure_by_strategy",
+            "_recovered_trade_ids", "recovery_failed", "recovery_failure_reason",
+        )
+        allocation_names = (
+            "_reservations", "_used_exposure_by_strategy",
+            "_open_positions_by_strategy", "_daily_trade_count_by_strategy",
+        )
+        return {
+            "capital": {
+                name: deepcopy(getattr(self.capital_authority, name))
+                for name in capital_names
+            },
+            "allocation": {
+                name: deepcopy(getattr(self.strategy_allocation_authority, name))
+                for name in allocation_names
+            },
+            "daily_state": deepcopy(self.daily_risk_governor.state),
+            "daily_decision": deepcopy(self.daily_risk_governor.last_decision),
+        }
+
+    def _restore_paper_native_restart_financial_snapshot(self, snapshot: dict | None) -> None:
+        if snapshot is None:
+            return
+        for name, value in snapshot["capital"].items():
+            setattr(self.capital_authority, name, value)
+        for name, value in snapshot["allocation"].items():
+            setattr(self.strategy_allocation_authority, name, value)
+        self.daily_risk_governor.state = snapshot["daily_state"]
+        self.daily_risk_governor.last_decision = snapshot["daily_decision"]
+
+    def _rollback_paper_native_restart(
+            self, trade_management_engine, root_id: str | None, financial_snapshot: dict | None,
+            seen_exec_ids_snapshot: set[str] | None = None) -> None:
+        """Remove only transient restart bindings; durable lifecycle facts remain."""
+        self._native_quarantined = True
+        self._failsafe_block_new_entries = True
+        self._native_orders = {}
+        if root_id:
+            self.position_records.pop(root_id, None)
+        self._native_scope = None
+        self._native_position_scope_identity = None
+        self._relationship_open_orders = []
+        self._relationship_orders_asof = None
+        getattr(trade_management_engine, "_positions", {}).clear()
+        getattr(trade_management_engine, "_pending_exit", {}).clear()
+        getattr(trade_management_engine, "_relationship_plans", {}).clear()
+        getattr(trade_management_engine, "_parents", {}).clear()
+        seen_exec_ids = getattr(trade_management_engine, "_seen_exec_ids", set())
+        seen_exec_ids.clear()
+        seen_exec_ids.update(seen_exec_ids_snapshot or ())
+        getattr(self.trade_registry, "_active_trades", []).clear()
+        getattr(self.post_fill_lifecycle, "_trades", {}).clear()
+        getattr(self.post_fill_lifecycle, "_active_trade_ids", set()).clear()
+        getattr(self.post_fill_lifecycle, "_active_position_qty_by_symbol", {}).clear()
+        getattr(self.post_fill_lifecycle, "_pending_exit_requests", {}).clear()
+        self.post_fill_lifecycle.set_startup_recovery_complete(False)
+        self._restore_paper_native_restart_financial_snapshot(financial_snapshot)
+
+    def finalize_native_startup_recovery(self, trade_management_engine) -> bool:
+        """Complete one exact PAPER restart while quarantine remains latched."""
+        if self.startup_recovery_block_reason() != "NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED":
+            return False
+        if (self.run_mode != RunMode.PAPER
+                or getattr(self, "relationship_manager", None) is not trade_management_engine):
+            return False
+        root_id = None
+        financial_snapshot = None
+        seen_exec_ids_snapshot = set(getattr(trade_management_engine, "_seen_exec_ids", set()))
+        try:
+            if (not self._native_quarantined or self._native_orders or self.position_records
+                    or self.trade_registry.snapshot()
+                    or trade_management_engine.snapshot_positions()
+                    or getattr(trade_management_engine, "_pending_exit", {})
+                    or getattr(trade_management_engine, "_relationship_plans", {})
+                    or getattr(trade_management_engine, "_parents", {})
+                    or seen_exec_ids_snapshot
+                    or getattr(self.post_fill_lifecycle, "_trades", {})
+                    or getattr(self.post_fill_lifecycle, "_active_trade_ids", set())
+                    or getattr(self.post_fill_lifecycle, "_active_position_qty_by_symbol", {})
+                    or getattr(self.post_fill_lifecycle, "_pending_exit_requests", {})):
+                raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+            broker = self.broker
+            if broker is None or not callable(getattr(broker, "ensure_connection", None)):
+                raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+            broker.ensure_connection()
+            recovery = self._paper_native_restart_snapshot()
+            financial_snapshot = self._paper_native_restart_financial_snapshot()
+            root_id = recovery["root_id"]
+            root = recovery["root"]
+            request = root["request"]
+            hints = {
+                root["symbol"]: {
+                    "trader_type": request["trader_type"],
+                    "strategy_name": request["strategy_name"],
+                    "stop_loss_price": request["stop_loss_price"],
+                    "take_profit_price": request.get("take_profit_price"),
+                }
+            }
+            authority = StartupRecoveryAuthority(
+                run_mode=self.run_mode.value,
+                provider=self._provider,
+                post_fill_lifecycle=self.post_fill_lifecycle,
+                trade_registry=self.trade_registry,
+                trade_lifecycle_engine=self._trade_lifecycle_engine,
+                broker_positions_snapshot=recovery["positions"],
+                broker_orders_snapshot=recovery["orders"],
+                allow_protection_repair=False,
+                position_hints=hints,
+            )
+            result = authority.run()
+            if result.state != RecoveryState.RECOVERY_COMPLETE:
+                raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+            current = self._paper_native_restart_snapshot()
+            if current["fingerprint"] != recovery["fingerprint"]:
+                raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+            canonical, = self._trade_lifecycle_engine.get_open_lifecycle_trades()
+            bound = trade_management_engine.bind_recovered_native_position(
+                symbol=root["symbol"],
+                quantity=canonical.quantity_open,
+                entry_price=canonical.entry_avg_price,
+                entry_timestamp=canonical.opened_at,
+                strategy_name=request["strategy_name"],
+                setup_family=request["setup_family_id"],
+                stop_loss_price=request["stop_loss_price"],
+                take_profit_price=request.get("take_profit_price"),
+                target_model=request.get("target_model"),
+                reference_order_id=root_id,
+                execution_ids=tuple(canonical.source_execution_ids),
+            )
+            if bound.reference_order_id != root_id:
+                raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+            self._restore_paper_native_restart(current)
+            recovered_trade = self.trade_registry.get_trade(
+                root["symbol"], request["trader_type"])
+            if (recovered_trade is None or recovered_trade.quantity != 1
+                    or recovered_trade.strategy_name != request["strategy_name"]):
+                raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+            self.startup_recovery_state = result.state
+            self.startup_recovery_result = result
+            self.post_fill_lifecycle.set_startup_recovery_complete(True)
+            self._recover_capital_state()
+            if not self.startup_recovery_complete():
+                raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+            self.daily_risk_governor.recover(
+                run_mode=self.run_mode.value,
+                recovery_complete=True,
+                event_collector=self.event_collector,
+                storage_engine=self._storage_engine,
+                trade_lifecycle_engine=self._trade_lifecycle_engine,
+                provider=self._provider,
+            )
+            if (not self.startup_recovery_complete()
+                    or self._native_feedback_blocks_new_entries()
+                    or set(self._native_orders) != {recovery["root_id"], recovery["child_id"]}
+                    or len(trade_management_engine.snapshot_positions()) != 1):
+                raise RuntimeError("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+            self._trade_lifecycle_engine.bind_recovered_paper_abcd_entry(
+                root_id, current["root"], current["child"])
+            self._native_quarantined = False
+            self._failsafe_block_new_entries = False
+            return True
+        except Exception:
+            self._rollback_paper_native_restart(
+                trade_management_engine, root_id, financial_snapshot, seen_exec_ids_snapshot)
+            self._mark_capital_recovery_failed("NATIVE_ORDER_RESTART_RECONCILIATION_REQUIRED")
+            return False
 
     def startup_recovery_complete(self) -> bool:
         return self.startup_recovery_state == RecoveryState.RECOVERY_COMPLETE

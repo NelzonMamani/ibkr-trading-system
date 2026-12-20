@@ -387,18 +387,28 @@ class StorageEngine:
 
     def persist_native_lifecycle_feedback(self, trade: dict[str, Any], event: dict[str, Any],
                                           *, expected_trade: dict[str, Any] | None,
-                                          financial_only: bool = False) -> dict[str, Any]:
+                                          financial_only: bool = False,
+                                          recovered_paper_run_id: str | None = None) -> dict[str, Any]:
         """Strict canonical pair only; native/Core/protection effects are separate."""
         if not self.enabled or self.backend != "sqlite" or self._store is None:
             raise RuntimeError("NATIVE_LIFECYCLE_STORAGE_UNAVAILABLE")
+        owner_run = self.run_id
+        if recovered_paper_run_id is not None:
+            # SQLite compares this original run and the full financial preimage atomically.
+            if (get_run_mode().value != "PAPER" or not recovered_paper_run_id or not financial_only
+                    or event["event_type"] != "STOP_EXIT" or event["quantity"] != 1
+                    or not expected_trade or expected_trade["quantity_open"] != 1
+                    or trade["quantity_open"] != 0 or trade["quantity_closed"] != 1):
+                raise ValueError("RECOVERED_PAPER_STOP_STORAGE_CONFLICT")
+            owner_run = recovered_paper_run_id
         snapshot = dict(trade)
         record = dict(event)
-        snapshot.update(run_id=self.run_id)
+        snapshot.update(run_id=owner_run)
         snapshot.setdefault("created_at", now_iso())
         snapshot.setdefault("updated_at", now_iso())
-        record.update(run_id=self.run_id)
+        record.update(run_id=owner_run)
         record.setdefault("created_at", now_iso())
-        prior = dict(expected_trade, run_id=self.run_id) if expected_trade is not None else None
+        prior = dict(expected_trade, run_id=owner_run) if expected_trade is not None else None
         return self._store.persist_native_lifecycle_feedback(snapshot, record, expected_trade=prior,
             financial_only=financial_only)
 

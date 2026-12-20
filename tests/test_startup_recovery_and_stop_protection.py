@@ -612,6 +612,10 @@ def engine_snapshot(engine):
         'capital_recovery_failed': engine.capital_authority.recovery_failed,
         'capital_reservations': engine.capital_authority.active_reservations,
         'allocation_reservations': engine.strategy_allocation_authority.active_reservations,
+        'allocation_used_by_strategy': engine.strategy_allocation_authority._used_exposure_by_strategy,
+        'allocation_open_positions': engine.strategy_allocation_authority._open_positions_by_strategy,
+        'daily_risk_state': engine.daily_risk_governor.state,
+        'daily_risk_decision': engine.daily_risk_governor.last_decision,
         'capital_scope': engine.capital_authority.capital_scope,
         'capital_writer_present': engine.capital_authority._capital_writer is not None,
         'canonical_trades': {key: engine._trade_lifecycle_engine.get_trade(key)
@@ -621,6 +625,8 @@ def engine_snapshot(engine):
         'registry': engine.trade_registry.snapshot(),
         'managed_positions': (engine.relationship_manager.snapshot_positions()
             if getattr(engine, 'relationship_manager', None) is not None else {}),
+        'seen_exec_ids': sorted(getattr(
+            getattr(engine, 'relationship_manager', None), '_seen_exec_ids', set())),
     })
 
 def native_shutdown_snapshot(core, provided_positions, provided_orders):
@@ -1537,7 +1543,13 @@ try:
     native_deny_code = getattr(getattr(startup_guard, '_deny_native_transfer', None), '__code__', None)
     previous_profile = sys.getprofile()
     previous_thread_profile = threading.getprofile()
+    recovery_returns = []
     def observe_native_denial(frame, event, arg):
+        # Keep only source locations, never account data or exception text.
+        if (event == 'return' and frame.f_globals.get('__name__') == 'src.execution.execution_engine'
+                and (frame.f_code.co_name.startswith('_paper_native_restart')
+                     or frame.f_code.co_name == 'finalize_native_startup_recovery')):
+            recovery_returns.append((frame.f_code.co_name, frame.f_lineno))
         if event == 'call' and frame.f_code is native_deny_code:
             report['native_curl_denials'].append(dict(thread_id=threading.get_ident()))
         if previous_profile is not None:
@@ -1560,7 +1572,7 @@ try:
     from src.adapters.brokers.ibkr import ibkr_connection_manager as connection_module
     from src.core.managers import connection_manager as core_connection_module
     from src.brokers import ibkr_live_broker as broker_module
-    from src.core import orchestrator as core_module
+    from src.core import orchestrator as core_module, paper_release
     from src.execution import execution_engine as execution_module
     from src.execution import position_truth, post_fill_lifecycle_engine
     from src.ibkr.position_snapshot import BrokerPositionResult
@@ -1598,10 +1610,10 @@ try:
                 return cls.fromtimestamp(observed.timestamp(), tz=tz)
         # The clock is an external fact, not an admission/recovery outcome.
         for module in (core_module, execution_module, position_truth,
-                       post_fill_lifecycle_engine, broker_module, scanner_runner,
+                       post_fill_lifecycle_engine, broker_module, paper_release, scanner_runner,
                        pattern_trace):
             module.datetime = Clock
-        if facts.get('inspect_committed_accounting'):
+        if facts.get('inspect_committed_accounting') or facts.get('recovered_stop_steps'):
             # Narrow economic-day input for the real constructor's governor
             # recovery; no global wall/monotonic clock or result is replaced.
             from src.core import daily_risk_governor as daily_risk_module
@@ -1722,7 +1734,8 @@ try:
         from src.adapters.brokers.ibkr import open_order_observer
 
         client.host = '127.0.0.1'
-        if observe_pristine_cycle:
+        if observe_pristine_cycle or facts.get('now'):
+            # Client 72 must timestamp its independent result on the same tape clock as PaperRelease.
             open_order_observer.datetime = Clock
         report['account_order_reads'] = []
 
@@ -1742,6 +1755,17 @@ try:
                 if code != OUT.REQ_ALL_OPEN_ORDERS:
                     raise ForbiddenExternalIO('UNSUPPLIED_DEDICATED_ORDER_REQUEST')
                 report['account_order_reads'].append(int(code))
+                for raw in facts.get('open_orders', []):
+                    contract = Contract()
+                    for key, value in raw.get('contract', {}).items():
+                        setattr(contract, key, value)
+                    order = Order()
+                    for key, value in raw.get('order', {}).items():
+                        setattr(order, key, value)
+                    state = OrderState()
+                    for key, value in raw.get('orderState', {}).items():
+                        setattr(state, key, value)
+                    observer.openOrder(raw['orderId'], contract, order, state)
                 if len(report['account_order_reads']) == facts.get('foreign_order_on_read'):
                     contract = Contract()
                     contract.symbol, contract.conId, contract.secType = 'TESTA', 71001, 'STK'
@@ -1758,6 +1782,16 @@ try:
         open_order_observer.AccountOpenOrderObserver.connect = connect_observer
         open_order_observer.AccountOpenOrderObserver.disconnect = lambda observer: observer.reset()
     positions = [NS(**row) for row in facts.get('positions', [])]
+    # The restart tape supplies a flat position. Mirror positionMulti's
+    # Contract from the position itself, never from the retained stop.
+    if facts.get('restart_connect_on_demand'):
+        for position in positions:
+            if hasattr(position, 'con_id') and not hasattr(position, 'contract'):
+                position.contract = Contract()
+                position.contract.conId = position.con_id
+                position.contract.symbol = position.symbol
+                position.contract.secType = getattr(position, 'secType', '')
+                position.contract.currency = getattr(position, 'currency', '')
     def native_inventory(rows):
         result = []
         for row in rows:
@@ -1786,7 +1820,8 @@ try:
     if not facts.get('observe_pristine_paper_cycle'):
         client.positions = position_rows
         client.position_snapshot = lambda **kw: BrokerPositionResult(
-            tuple(position_rows()), current_external_facts.get('position_status', 'COMPLETE'), account, observed)
+            tuple(position_rows()), current_external_facts.get('position_status', 'COMPLETE'),
+            account, observed, client.account_capital_scope(account))
     if not facts.get('observe_pristine_native_scanner'):
         client.openOrders = open_orders
     active_cycle = [None]
@@ -2010,6 +2045,24 @@ try:
     manager._client = client
     manager._connected_client_id = client_id
     manager._connection_generation = int(facts.get('epoch', 0))
+    report['restart_connection_bootstrap_calls'] = 0
+    if facts.get('restart_connect_on_demand') is True:
+        manager._client = None
+        manager._connected_client_id = None
+        report['restart_connection_checks'] = 0
+        def ensure_restart_connection():
+            report['restart_connection_checks'] += 1
+            # Broker snapshot reads also ensure connectivity. Only a disconnected
+            # manager can bootstrap, and a second disconnect must stay visible.
+            if manager._client is not None or manager._connected_client_id is not None:
+                if manager._client is not client or manager._connected_client_id != client_id:
+                    raise ForbiddenExternalIO('RESTART_CLIENT_REPLACED')
+                return client
+            report['restart_connection_bootstrap_calls'] += 1
+            manager._client = client
+            manager._connected_client_id = client_id
+            return client
+        manager.ensure_connected = ensure_restart_connection
     report['initial_external_scope'] = plain(dict(account=client._managed_accounts[0],
         client_id=client.client_id, epoch=client._position_connection_epoch))
     def shared_manager(**kwargs):
@@ -2456,6 +2509,27 @@ try:
     record_phase('CORE_CONSTRUCTION')
     # Invoke the ordinary constructor, including every actual startup owner.
     # If construction fails, process exit closes otherwise unreachable handles.
+    if facts.get('force_native_restart_late_failure') is True:
+        original_feedback_gate = execution_module.ExecutionEngine._native_feedback_blocks_new_entries
+        original_restart_finalize = execution_module.ExecutionEngine.finalize_native_startup_recovery
+        def force_restart_feedback_block(owner):
+            result = original_feedback_gate(owner)
+            return True if owner.startup_recovery_complete() else result
+        def capture_restart_financial_baseline(owner, trade_management_engine):
+            report['native_restart_financial_baseline'] = plain(dict(
+                daily_risk_state=owner.daily_risk_governor.state,
+                daily_risk_decision=owner.daily_risk_governor.last_decision,
+            ))
+            return original_restart_finalize(owner, trade_management_engine)
+        execution_module.ExecutionEngine._native_feedback_blocks_new_entries = force_restart_feedback_block
+        execution_module.ExecutionEngine.finalize_native_startup_recovery = capture_restart_financial_baseline
+    if facts.get('seed_unrelated_restart_exec_id') is True:
+        from src.execution.trade_management_engine import TradeManagementEngine
+        original_restore_relationship_state = TradeManagementEngine.restore_relationship_state
+        def restore_with_unrelated_execution(owner):
+            original_restore_relationship_state(owner)
+            owner._seen_exec_ids.add('unrelated-restart-execution')
+        TradeManagementEngine.restore_relationship_state = restore_with_unrelated_execution
     try:
         report['constructor_count'] += 1
         core = core_module.CoreOrchestrator()
@@ -2686,6 +2760,88 @@ try:
                     scenario_report['cycle_indices'].append(run_actual_cycle(scenario['name'], index))
             active_scenario[0] = None
         active_cycle[0] = None
+        report['events'] = plain(core.event_collector.snapshot_all())
+        report['registry'] = plain(core.trade_registry.snapshot())
+    if report['constructor_complete'] and facts.get('recovered_stop_steps') is not None:
+        steps = facts['recovered_stop_steps']
+        engine = core.execution_engine
+        roots = [(key,row) for key,row in engine._native_orders.items()
+                 if row.get('protection_parent_order_id') is None]
+        report['recovered_stop_precondition'] = dict(
+            observe_pristine_cycle=observe_pristine_cycle,
+            run_mode=core.run_mode.value,
+            root_count=len(roots),
+            steps_list=isinstance(steps,list),
+            step_count=(len(steps) if isinstance(steps,list) else None),
+            native_quarantined=engine._native_quarantined,
+            startup_recovery_complete=engine.startup_recovery_complete(),
+            native_order_ids=sorted(engine._native_orders),
+        )
+        if (observe_pristine_cycle or core.run_mode.value != 'PAPER'
+                or len(roots) != 1 or not isinstance(steps,list) or len(steps) != 2
+                or engine._native_quarantined or not engine.startup_recovery_complete()):
+            raise ForbiddenExternalIO(
+                'RECOVERED_STOP_REPLAY_PRECONDITION:' + repr(recovery_returns[-6:])
+                + json.dumps(report['recovered_stop_precondition'], sort_keys=True))
+        root_id, root = roots[0]
+        children = [(key,row) for key,row in engine._native_orders.items()
+                    if row.get('protection_parent_order_id') == root_id]
+        if len(children) != 1:
+            raise ForbiddenExternalIO('RECOVERED_STOP_REPLAY_CHILD')
+        child_id, child = children[0]
+        entry_native = int(root['broker_order_id'])
+        stop_native = int(child['broker_order_id'])
+        before_events = database_snapshot().get('trade_lifecycle_events', [])
+        report['recovered_stop_cycles'] = []
+        from decimal import Decimal
+        from ibapi.contract import Contract
+        from ibapi.execution import Execution
+        for index, step in enumerate(steps):
+            executions = step.get('executions', [])
+            if (len(executions) != 1 or executions[0].get('leg') != 'stop'
+                    or step.get('positions') or step.get('open_orders')):
+                raise ForbiddenExternalIO('RECOVERED_STOP_REPLAY_FACTS')
+            raw = executions[0]
+            observed = datetime.fromisoformat(step['now'])
+            if (observed.tzinfo is None or raw['contract'].get('conId') != root['security_id']
+                    or raw['contract'].get('symbol') != root['symbol']
+                    or raw['execution'].get('clientId') != root['native_client_id']
+                    or Decimal(str(raw['execution'].get('shares'))) != Decimal(1)
+                    or Decimal(str(raw['execution'].get('cumQty'))) != Decimal(1)):
+                raise ForbiddenExternalIO('RECOVERED_STOP_REPLAY_IDENTITY')
+            positions = []
+            orders = []
+            client._open_orders_snapshot = {}
+            contract = Contract()
+            for name,value in raw['contract'].items():
+                setattr(contract,name,value)
+            execution = Execution()
+            for name,value in raw['execution'].items():
+                setattr(execution,name,Decimal(str(value)) if name in {'shares','cumQty'} else value)
+            execution.orderId = stop_native
+            client.execDetails(-1,contract,execution)
+            status = raw['status']
+            client.orderStatus(stop_native,status['status'],status['filled'],
+                status['remaining'],status['avgFillPrice'],status['permId'],entry_native,
+                status['avgFillPrice'],raw['execution']['clientId'],'',0.)
+            engine.collect_relationship_updates(
+                result_processor=lambda result:
+                    core._apply_execution_results_to_trade_management([result]))
+            snapshot = database_snapshot()
+            report['recovered_stop_cycles'].append(dict(
+                index=index, engine=engine_snapshot(engine), database=snapshot))
+        final_events = report['recovered_stop_cycles'][-1]['database'].get(
+            'trade_lifecycle_events', [])
+        exits = [row for row in final_events if row['event_type'] == 'STOP_EXIT']
+        if (len(before_events) != 1 or before_events[0]['event_type'] != 'ENTRY_FILL'
+                or before_events[0] not in final_events or len(final_events) != 2
+                or report['recovered_stop_cycles'][0]['database']['trade_lifecycle_events'] != final_events
+                or len(exits) != 1 or exits[0]['lifecycle_trade_id'] != root_id
+                or exits[0]['symbol'] != root['symbol'] or exits[0]['quantity'] != 1
+                or exits[0]['run_id'] != before_events[0]['run_id']
+                or str(exits[0]['order_id']) != str(stop_native)
+                or exits[0]['execution_id'] != steps[0]['executions'][0]['execution']['execId']):
+            raise ForbiddenExternalIO('RECOVERED_STOP_REPLAY_NOT_IDEMPOTENT')
         report['events'] = plain(core.event_collector.snapshot_all())
         report['registry'] = plain(core.trade_registry.snapshot())
     report['database_after_cycle'] = database_snapshot()
