@@ -6,8 +6,11 @@ from zoneinfo import ZoneInfo
 from src.market_data.candidate_identity import CandidateIdentity
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.ross_momentum.three_engine_replay import (
-    ActiveTrading, ExitFill, ExitReceipt, Plan, Selection, SetupMonitor, Snapshot,
+    Plan, Selection, SetupMonitor,
 )
+
+from src.strategies.ross_momentum.observation_management import manage as simulate
+from src.strategies.ross_momentum.observation_selection import select
 
 UTC = timezone.utc
 
@@ -112,8 +115,12 @@ def trigger_event(stock, family, setup_id, timeframe, anchor, trigger, stop):
                 bar_close_utc=close.isoformat(), trigger_cents=trigger, stop_cents=stop)
 
 
-def trigger_rows(audit, report):
+def trigger_rows(audit, report, emitted=None):
     for event in report["triggers"]:
+        if emitted is not None:
+            if event["event_id"] in emitted:
+                continue
+            emitted.add(event["event_id"])
         yield dict(audit, source=audit["lane"], lane="E2_TRIGGER", state="TRIGGERED", **event)
 
 
@@ -161,7 +168,7 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
             rows[-1]["event_id"] = event["event_id"]
             if ask:
                 plan = monitor.confirmed_family(stock, observation, (family, epoch+10, ask, 1), epoch)
-                if plan:
+                if plan and ask > plan.trigger:
                     plans.append(plan)
         except (TypeError, ArithmeticError, KeyError, ValueError, IndexError) as error:
             rows[-1]["trigger_error"] = type(error).__name__
@@ -171,6 +178,17 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
             trigger, stop, anchor = micro
             events.append(trigger_event(stock, "MICRO_PULLBACK", "P_MICRO_PULLBACK", "10s",
                                         anchor, trigger, stop))
+            # Prior readiness is reconstructed only from bars already closed
+            # before the continuation. No historical-only route supplies an ask.
+            veto = any(r.detected and (r.signal_class == "RISK_OFF" or "RISK_OFF" in r.risk_flags)
+                       for r in observation[1])
+            events[-1]["handoff"] = ("RISK_OFF" if veto else "CHART_ONLY" if not (facts and quote and ask)
+                                      else "ASK_NOT_ABOVE_TRIGGER" if ask <= trigger else "SIM_CANDIDATE")
+            if events[-1]["handoff"] == "SIM_CANDIDATE":
+                prior = frames["10s"][-2].timestamp.astimezone(UTC)
+                plans.append(Plan(stock, f"MICRO_PULLBACK:{prior}", selection.sources(stock),
+                                  int(anchor.timestamp()), int(anchor.timestamp())+20,
+                                  trigger, stop, ask, 1, family="MICRO_PULLBACK"))
     except (TypeError, ArithmeticError, KeyError, ValueError, IndexError) as error:
         rows.append(dict(id="P_MICRO_PULLBACK", trigger_error=type(error).__name__))
     context = observation[0].liquidity_context
@@ -193,61 +211,7 @@ def usable(row, direct=False):
     bid, ask = [Decimal(str(q[k])) * 100 for k in ("bid", "ask")]
     if not 1 < bid <= ask or any(x != int(x) for x in (bid, ask)):
         return None
-    return at, int(bid), int(ask), dict(q, rank=row.get("rank"))
-
-
-def simulate(stock, quotes, plan=None):
-    """Separate one-share fixture per experiment. Prices in cents, no commissions."""
-    at, _, ask, q = quotes[0]
-    epoch = int(at.timestamp())
-    selection = Selection()
-    selection.refresh([stock])
-    account = ActiveTrading(selection, ask, lambda *_: 1)
-    account.frame_epoch = epoch
-    direct = plan is None
-    if direct:
-        plan = Plan(stock, "observer-manual", frozenset(), epoch, epoch+10, ask,
-                    max(1, ask-max(1, ask//100)), ask, 1, family="MANUAL")
-        key = account.buy_and_manage(plan, epoch, ask)
-    else:
-        account.start_trading(stock)
-        key = account.confirm(plan, stock, epoch, ask, True, "observer-confirmed")
-    if not key:
-        return dict(state="ENTRY_BLOCKED")
-    if not (account.fill(key, stock, "entry", 1, ask)
-            and account.reconcile(key, stock, 1, 0, 1, verified=True)):
-        raise ValueError("SIM protection failed")
-    result = dict(state="OPEN_NO_OBSERVED_EXIT", family=plan.family, entry_id=q["request_id"],
-                  entry_utc=at.isoformat(), ask_cents=ask, stop_cents=plan.stop, shares=1)
-    for later, bid, _, sample in quotes[1:]:
-        if later <= at or stamp(sample["bid_received_utc"]) <= at or int(sample["last_trade_epoch"]) <= at.timestamp():
-            continue
-        stopped = bid <= plan.stop
-        if not stopped and (later-at).total_seconds() < 120:
-            continue
-        account.frame_epoch = int(later.timestamp())
-        trade = account.trades[key]
-
-        def receipt(status, revision):
-            snap = Snapshot(stock, trade.owned, 0, 0, plan.stop, dict(trade.fills))
-            return ExitReceipt(key, trade.exit_attempt, revision, snap, 0, 0, False, status, True)
-
-        if stopped:
-            applied = account.stop_fill(key, stock, "protective", 1, bid)
-        else:
-            applied = (account.request_exit(key, "TEST_TIMEOUT")
-                       and account.settle_exit(key, receipt("CLEAR", 1)) == 1
-                       and account.apply_exit_fill(ExitFill(key, stock, "timeout", 1, bid, 1)))
-        if not applied:
-            raise ValueError("SIM sell failed")
-        account.settle_exit(key, receipt("FILLED", 2))
-        if not trade.closed or trade.owned or account.available != bid:
-            raise ValueError("SIM flat check failed")
-        result.update(state="FLAT", exit_reason="SAMPLED_STOP" if stopped else "TEST_TIMEOUT",
-                      exit_utc=later.isoformat(), exit_id=sample["request_id"], bid_cents=bid,
-                      gross_cents=bid-ask)
-        break
-    return result
+    return at, int(bid), int(ask), dict(q, rank=row.get("rank"), receipt_kind="complete")
 
 
 def historical_sweep(stock, pairs, base, start):
@@ -294,26 +258,45 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
             contracts[r["symbol"], r["con_id"]][0].append(r)
     for row in quotes:
         contracts[row["symbol"], row["con_id"]][1].append(row)
-    facts = {(e["symbol"], e["con_id"], e["request_id"]): e for e in evidence}
+    facts = {}
+    for e in evidence:
+        key = e["symbol"], e["con_id"], e["request_id"]
+        # Never promote an ambiguous evidence join by last-write-wins.
+        facts[key] = e if key not in facts else {}
     for (symbol, cid), (history, samples) in contracts.items():
         stock = CandidateIdentity(symbol, con_id=cid, currency="USD")
         base = dict(symbol=symbol, con_id=cid, manual_symbol=symbol in pins,
                     execution_allowed=False, risk_service="FIXED_ONE_SHARE_FIXTURE")
         good, direct = [], []
         for row in samples:
+            # Validate independently. A malformed direct receipt must not hide a
+            # complete stop observation, nor can a direct tick qualify selection.
             try:
-                first = usable(row, direct=True)
-                if first:
-                    direct.append(first)
                 value = usable(row)
-                if value:
-                    good.append(value)
-            except (ValueError, KeyError, TypeError, ArithmeticError):
-                continue
+            except (ValueError, KeyError, TypeError, ArithmeticError, OSError):
+                value = None
+            if value:
+                good.append(value)
+            try:
+                first = usable(row, direct=True) if row.get("direct_quote") else None
+            except (ValueError, KeyError, TypeError, ArithmeticError, OSError):
+                first = None
+            # A subscription request can freeze a direct tick before the
+            # complete volume receipt. A later price can independently hit a stop.
+            if first and (not value or first[0] != value[0]):
+                first[3]["receipt_kind"] = "direct"
+                direct.append(first)
+            if value:
+                direct.append(value)
         good.sort(key=lambda x: x[0])
         direct.sort(key=lambda x: x[0])
         if not (history or symbol in pins or any(
                 type(x.get("rank")) is int and 1 <= x["rank"] <= 5 for x in samples)):
+            # E1 still accounts for ranked contracts outside the chart sample.
+            for at, _, _, q in good:
+                entry = facts.get((symbol, cid, q["request_id"]), {})
+                yield dict(base, lane="E1_SELECTION", decision_utc=at.isoformat(),
+                           request_id=q["request_id"], rank=q.get("rank"), **select(q, entry, context, previous_day, at))
             continue
         try:
             yield dict(base, lane="E3_DIRECT_SIM", **(simulate(stock, direct) if direct else
@@ -326,9 +309,15 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                     and stamp(r["requested_utc"]) <= stamp(fast["requested_utc"])]
             if slow:
                 pairs.append(dict(minute=max(slow, key=lambda r: r["requested_utc"]), ten_second=fast))
+        # Overlapping history requests can see the same closed bar. Retain all
+        # review receipts, but report one independent trigger per source and bar.
+        historical_events, symbol_events = set(), set()
         if pairs and capture_start:
             try:
-                yield from historical_sweep(stock, pairs, base, stamp(capture_start))
+                for result in historical_sweep(stock, pairs, base, stamp(capture_start)):
+                    if result["lane"] == "E2_TRIGGER":
+                        historical_events.add(result["event_id"])
+                    yield result
             except Exception as error:
                 yield dict(base, lane="E2_COVERAGE", state="INCOMPLETE", issue=type(error).__name__)
         if not pairs:
@@ -340,7 +329,7 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
             try:
                 report, _ = review(stock, pair, at)
                 yield dict(audit, state="EVALUATED", **report)
-                yield from trigger_rows(audit, report)
+                yield from trigger_rows(audit, report, symbol_events)
             except Exception as exc:
                 yield dict(audit, state="HISTORY_OR_REGISTRY_BLOCK", issue=str(exc)[:140])
                 # Retrospective pattern study only. Never feed it to sequential decisions.
@@ -354,7 +343,7 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                     yield dict(audit, lane="E2_HISTORICAL_ONLY", state="EVALUATED",
                                chart_utc=anchor.isoformat(), **report)
                     yield from trigger_rows(dict(audit, lane="E2_HISTORICAL_ONLY",
-                                                 chart_utc=anchor.isoformat()), report)
+                                                 chart_utc=anchor.isoformat()), report, historical_events)
                 except Exception as error:
                     yield dict(audit, lane="E2_HISTORICAL_ONLY", state="BLOCKED", issue=str(error)[:140])
         if not good:
@@ -365,31 +354,12 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                          request_id=q["request_id"])
             e = facts.get((symbol, cid, q["request_id"]), {})
             try:
-                if type(q["rank"]) is not int or not 1 <= q["rank"] <= 50:
-                    yield dict(audit, state="OUTSIDE_SCANNER")
+                decision = select(q, e, context, previous_day, at)
+                yield dict(audit, lane="E1_SELECTION", rank=q.get("rank"), **decision)
+                if decision["state"] != "SELECTED":
+                    yield dict(audit, **decision)
                     continue
-                if (e.get("review_ready") is not True or e.get("quote_valid") is not True
-                        or e.get("frozen_utc") != q["frozen_utc"]
-                        or e.get("volume_status") != "TWS_CALIBRATED"
-                        or e.get("float_status") != "CORROBORATED"
-                        or e.get("catalyst", {}).get("status") != "ISSUER_EVENT"
-                        or e.get("rvol_status") != "VERIFIED"):
-                    yield dict(audit, state="SELECTION_EVIDENCE_MISSING")
-                    continue
-                close, = [b["ohlc"][3] for r in context if r["kind"] == "daily"
-                          and r["request_id"] == e["receipt_ids"]["daily"]
-                          and (r["symbol"], r["con_id"]) == (symbol,cid)
-                          and r["state"] == "COMPLETE" and stamp(r["ended_utc"]) <= at
-                          for b in r["items"] if b["date"] == previous_day]
-                gain = (Decimal(str(q["last"])) / Decimal(str(close))-1)*100
-                ny = at.astimezone(ZoneInfo("America/New_York"))
-                minimum = 100000 if ny.hour*60+ny.minute < 570 else 1000000
-                audit.update(gain_pct=float(gain), volume=e["volume"], rvol=e["rvol_20d"],
-                             float_shares=e["float_shares"])
-                if not (1 <= q["last"] <= 20 and gain >= 10 and e["volume"] >= minimum
-                        and e["rvol_20d"] >= 5 and 0 < e["float_shares"] <= 20000000):
-                    yield dict(audit, state="SELECTION_THRESHOLDS")
-                    continue
+                audit.update({k: decision[k] for k in ("gain_pct","volume","rvol","float_shares")})
                 ready = [p for p in pairs if all(stamp(r["ended_utc"]) <= at for r in p.values())]
                 if not ready:
                     yield dict(audit, state="NO_PRIOR_HISTORY")
@@ -397,13 +367,20 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                 pair = max(ready, key=lambda p: stamp(p["ten_second"]["requested_utc"]))
                 audit["history_ids"] = [r["request_id"] for r in pair.values()]
                 report, plans = review(stock, pair, at, ask,
-                                       (float(gain), e["rvol_20d"], e["float_shares"]/1e6), quote=q)
-                yield dict(audit, state="CONFIRMED" if plans else "NO_CONFIRMED_TRIGGER", **report)
+                                       (decision["gain_pct"], decision["rvol"], decision["float_shares"]/1e6), quote=q)
+                vetoed = {e["event_id"] for e in report["triggers"] if e.get("handoff") == "RISK_OFF"}
+                seen.update(vetoed)
+                state = "CONFIRMED" if plans else "RISK_OFF" if vetoed else "NO_CONFIRMED_TRIGGER"
+                yield dict(audit, state=state, **report)
                 yield from trigger_rows(audit, report)
                 ids = {e["family"]: e["event_id"] for e in report["triggers"]}
                 for plan in plans:
-                    if plan.key not in seen:
-                        seen.add(plan.key)
-                        yield dict(audit, lane="SEQUENTIAL_SIM", event_id=ids[plan.family], **simulate(stock, good[i:], plan))
+                    if ids[plan.family] not in seen:
+                        seen.add(ids[plan.family])
+                        # Once admitted, protection does not wait for another
+                        # volume receipt or a second pass through selection.
+                        path = [good[i]] + [x for x in direct if x[0] > at]
+                        yield dict(audit, lane="SEQUENTIAL_SIM", event_id=ids[plan.family],
+                                   **simulate(stock, path, plan))
             except Exception as exc:
                 yield dict(audit, state="BLOCKED", issue=str(exc)[:140])

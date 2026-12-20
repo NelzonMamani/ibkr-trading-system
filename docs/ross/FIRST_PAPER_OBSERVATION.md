@@ -2,7 +2,7 @@
 
 ## Keep the evidence separate
 
-The v4 observer collects market data with the read-only client. After disconnect v4.2 distributes contracts across two isolated replay processes, each running detectors sequentially. The packaged replay uses the P01 registry, SetupMonitor, Selection and ActiveTrading with the quote-independent confirmation check, a minimal configuration with optional heuristics off, a trace object without network services, and one-share fixture sizing. No runtime RiskEngine, account, order submission or broker fill authority exists in that process.
+The v4 observer collects market data with the read-only client. After disconnect v4.3 distributes contracts across two isolated replay processes, each running detectors sequentially. The packaged replay uses the P01 registry, SetupMonitor, Selection and ActiveTrading with the quote-independent confirmation check, a minimal configuration with optional heuristics off, a trace object without network services, and one-share fixture sizing. No runtime RiskEngine, account, order submission or broker fill authority exists in that process.
 
 | Experiment | Input | What a result establishes |
 |---|---|---|
@@ -16,6 +16,16 @@ The v4 observer collects market data with the read-only client. After disconnect
 | SEQUENTIAL_SIM | Confirmed family with an eligible ask | Isolated simulated outcome per occurrence and family. |
 
 One-share experiments reuse observations across families. Do not sum them as portfolio returns. A manual stop is set at approximately one percent below ask for this test. Sequential tests retain the pattern stop. An observed bid through the stop takes priority over the first observed bid after 120 seconds. No intervening fills are inferred. A remaining position is marked open. No commissions, slippage model or broker order acknowledgements. A short history, missing levels, inactive placeholders, zero-volume gaps and incomplete snapshots can prevent confirmation.
+
+## Parallel development and sequential replay
+
+The selection module consumes a frozen quote and its contract-specific evidence. It returns a diagnostic decision and individual pillar statuses. Only SELECTED can feed sequential recognition. Independent chart recognition uses the pinned stock without this dependency. A chart trigger survives a risk-off veto, while the sequential micro pullback test requires prior readiness, matching trigger and stop, no risk-off veto and an ask above the trigger.
+
+The management module accepts a resolved stock and time-ordered usable quotes. A supplied plan selects the sequential path. Direct tests have no plan and cannot claim a trigger ID. Once admitted, a position can be managed using fresh prices even if later volume evidence is absent. A duplicate selection receipt cannot authorize admission.
+
+The experimental software trail activates after the sampled bid gains the initial risk, measured from the entry ask to the original stop. It follows the highest bid one initial risk behind. It cannot move down. The original stop stays in place and a managed sell reconciles cancellation first. No broker modification occurs. Observed bids can gap through either level.
+
+Use engine1_selection.csv for pillar decisions and engine3_management.csv for all independent and linked outcomes. Join sequential rows to the trigger CSV by event ID. Do not join a direct experiment to an unrelated signal on the same stock.
 
 ## Reading the trigger report
 

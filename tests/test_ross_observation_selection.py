@@ -1,0 +1,91 @@
+"""Independent point-in-time P01 observer fixtures."""
+from datetime import datetime, timezone
+import json
+from unittest import TestCase
+
+from src.strategies.ross_momentum.observation_selection import select
+
+
+class SelectionTest(TestCase):
+    def setUp(self):
+        self.at = datetime(2026, 12, 21, 14, 30, tzinfo=timezone.utc)
+        self.quote = dict(symbol="XYZ", con_id=42, request_id=5, frozen_utc=self.at.isoformat(),
+                          rank=50, last=11)
+        self.facts = dict(self.quote, quote_valid=True, review_ready=True, receipt_ids={"daily": 7},
+                          catalyst={"status":"ISSUER_EVENT"}, volume_status="TWS_CALIBRATED",
+                          volume=1000000, float_status="CORROBORATED", float_shares=20000000,
+                          rvol_status="VERIFIED", rvol_20d=5)
+        self.daily = dict(kind="daily", symbol="XYZ", con_id=42, request_id=7, state="COMPLETE",
+                          ended_utc=self.at.isoformat(), items=[dict(date="20261218", ohlc=[10]*4)])
+
+    def evaluate(self):
+        result = select(self.quote, self.facts, [self.daily], "20261218", self.at)
+        json.dumps(result, allow_nan=False)
+        return result
+
+    def test_inclusive_boundaries_and_pre_volume(self):
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+        self.facts["volume"] = 100000
+        self.assertEqual(self.evaluate()["state"], "SELECTION_THRESHOLDS")
+        self.at = self.at.replace(minute=29)
+        self.daily["ended_utc"] = self.quote["frozen_utc"] = self.facts["frozen_utc"] = self.at.isoformat()
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+
+    def test_missing_and_failed_pillars_are_reported_together(self):
+        self.facts.update(catalyst={"status":"UNKNOWN"}, rvol_20d=4.99, float_shares=20000001)
+        self.quote["last"] = 10.99
+        row = self.evaluate()
+        self.assertEqual(row["state"], "SELECTION_EVIDENCE_MISSING")
+        self.assertEqual(row["pillars"]["catalyst"]["status"], "UNKNOWN")
+        self.assertEqual(row["pillars"]["price"]["status"], "PASS")
+        self.assertTrue(all(row["pillars"][name]["status"]=="FAIL"
+                            for name in ("float_shares","gain_pct","rvol")))
+        self.facts["catalyst"]["status"] = "VETO"
+        self.assertIn("CATALYST_VETO", self.evaluate()["reasons"])
+
+    def test_stale_mismatched_and_nonfinite_inputs_are_blocked(self):
+        for changes in (dict(request_id=6), dict(con_id=43), dict(frozen_utc="bad"),
+                        dict(float_shares=True), dict(volume=float("inf")), dict(rvol_20d=float("nan"))):
+            original = self.facts.copy()
+            self.facts.update(changes)
+            self.assertEqual(self.evaluate()["state"], "SELECTION_EVIDENCE_MISSING")
+            self.facts = original
+
+    def test_duplicate_or_future_close_rejected(self):
+        self.daily["items"] *= 2
+        self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])
+        self.daily["items"].pop()
+        self.daily["ended_utc"] = self.at.replace(second=1).isoformat()
+        self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_unranked_pin_preserves_pillar_details(self):
+        self.quote["rank"] = None
+        row = self.evaluate()
+        self.assertEqual(row["state"], "OUTSIDE_SCANNER")
+        self.assertEqual(row["gain_pct"], 10)
+        self.assertTrue(all(p["status"]=="PASS" for p in row["pillars"].values()))
+
+    def test_verified_rvol_checks_exact_total_when_available(self):
+        volume = 10**16
+        self.facts.update(volume=volume, total_shares=4 * volume)
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+        self.facts["total_shares"] += 1
+        self.assertEqual(volume * 20 / self.facts["total_shares"], 5.0)
+        self.assertIn("RVOL_BELOW_5", self.evaluate()["reasons"])
+        for invalid in (True, None, 0, -1, 4 * volume + 10000):
+            self.facts["total_shares"] = invalid
+            self.assertIn("RVOL_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_close_requires_unambiguous_receipt_and_valid_ohlc(self):
+        conflict = dict(self.daily, symbol="OTHER", con_id=43)
+        row = select(self.quote, self.facts, [self.daily, conflict], "20261218", self.at)
+        self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", row["reasons"])
+        for bad in ([10, 9, 8, 10], [10, 12, 11, 10], [10, float("nan"), 8, 10]):
+            self.daily["items"][0]["ohlc"] = bad
+            self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_same_day_future_and_weekend_bars_are_not_previous_closes(self):
+        for day in ("20261221", "20261222", "20261220", "malformed"):
+            self.daily["items"][0]["date"] = day
+            row = select(self.quote, self.facts, [self.daily], day, self.at)
+            self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", row["reasons"])
