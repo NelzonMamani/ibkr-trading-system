@@ -1,0 +1,29 @@
+# First supervised Ross P01 PAPER trade
+
+## Keep the evidence separate
+
+The v4 observer collects market data with the read-only client. After disconnect it runs the replay in a separate single-threaded process. Use one process per capture to isolate detector caches. The packaged replay uses the P01 registry, SetupMonitor, Selection and ActiveTrading from 3e289e8a, a minimal configuration with optional heuristics off, a trace object without network services, and one-share fixture sizing. No runtime RiskEngine, account, order submission or broker fill authority exists in that process.
+
+| Experiment | Input | What a result establishes |
+|---|---|---|
+| E1 | Top gainers and point-in-time pillar evidence | Candidate selection diagnostics. Check p01_evidence.jsonl and shadow.jsonl. |
+| E2_SYMBOL | Resolved symbol and closed chart history | Pattern results independent of pillars. No entry permission. |
+| E2_HISTORICAL_ONLY | Late history cut back to a common chart time | Retrospective pattern study only. |
+| E3_DIRECT_SIM | First fresh cent quote on an observed test stock | Direct one-share simulation without a setup. |
+| E1_E2_E3_SHADOW | Ranked stock, reviewed evidence and synchronized chart | Strict experimental filter and registry confirmation, independent of production focus. |
+| SEQUENTIAL_SIM | Confirmed family with an eligible ask | Isolated simulated outcome per occurrence and family. |
+
+One-share experiments reuse observations across families. Do not sum them as portfolio returns. A manual stop is set at approximately one percent below ask for this test. Sequential tests retain the pattern stop. An observed bid through the stop takes priority over the first observed bid after 120 seconds. No intervening fills are inferred. A remaining position is marked open. No commissions, slippage model or broker order acknowledgements. A short history, missing levels, inactive placeholders, zero-volume gaps and incomplete snapshots can prevent confirmation.
+
+## Eight acceptance checks
+
+1. Verify the integrated commit and relevant tests. Record the exact revision used.
+2. Verify native market data, matching contract and session, share units and daily RVOL. Observer calibration belongs to the observer connection only.
+3. Verify production selection with current float, news, restrictions and ranking. A corroborated public estimate and a headline screen still need production validation.
+4. Observe a natural standalone ABCD trigger. Keep the chart, timing and trigger provenance. A fixture or manually pinned symbol cannot substitute for production selection.
+5. Trace that intent through the actual PAPER risk and release checks. Retain any rejection reason. No replay output authorizes an order.
+6. Before entry, verify PAPER identity, exclusive control, positions, orders, settled cash, current calendar and private broker-confirmed fee ceiling. Keep the receipt outside source control. Stop the observer before a separate supervised PAPER session.
+7. Verify one-share submission, acknowledgement, actual fill and broker-confirmed protective coverage under supervision. Treat an uncertain result as unresolved.
+8. Reconcile executions, fees, remaining orders, final position and P&L against the broker. Never act on external holdings.
+
+For 21 December 2026 the repository's RTH_OPEN window runs from 14:30 until 15:30 UK, exclusive of the end. Check current exchange notices before a release. No calendar or account setting is applied by the observer.

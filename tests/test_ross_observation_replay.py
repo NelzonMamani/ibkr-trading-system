@@ -1,0 +1,114 @@
+"""Synthetic receipts only. No TWS session or execution authority."""
+from datetime import datetime, timezone
+from unittest import TestCase
+from src.strategies.ross_momentum.observation_replay import chart, experiments
+
+NOW = int(datetime(2026, 12, 21, 14, 40, tzinfo=timezone.utc).timestamp())
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
+
+def sample(i, seconds, price, rank=1):
+    t = NOW + seconds
+    q = dict(symbol="XYZ", con_id=42, request_id=i, rank=rank, bid=price, ask=3.32,
+             last=3.31, market_data_type=1, last_trade_epoch=str(t), frozen_utc=iso(t),
+             last_trade_epoch_received_utc=iso(t), bid_received_utc=iso(t), ask_received_utc=iso(t))
+    return dict(q, first_complete=q)
+
+
+def pair():
+    result = []
+    for i, (kind, seconds) in enumerate((("minute", 60), ("ten_second", 10)), 51):
+        bars = [(3., 3.05, 2.98, 3.02)] * 21
+        bars += [(3., 3.08, 2.98, 3.05), (3.05, 3.2, 3.05, 3.19), (3.19, 3.30, 3.18, 3.29)]
+        bars += [(3.29, 3.30, 3.28, 3.29)] * 5 + [(3.29, 3.32, 3.29, 3.31)]
+        items = [dict(date=str(NOW-j*seconds), ohlc=b, volume=1500 if j == 1 else 1000,
+                      received_utc=iso(NOW)) for j, b in zip(range(30, 0, -1), bars)]
+        result.append(dict(kind=kind, symbol="XYZ", con_id=42, request_id=i, state="COMPLETE",
+                           items=items, requested_utc=iso(NOW), ended_utc=iso(NOW)))
+    return result
+
+
+class ReplayTest(TestCase):
+    def test_symbol_only_without_quotes_or_pillars(self):
+        rows = list(experiments([], pair(), [], "20261218", ("XYZ",)))
+        review, = [r for r in rows if r["lane"] == "E2_SYMBOL"]
+        self.assertEqual(review["state"], "EVALUATED")
+        self.assertTrue(any(p["detected"] and p["family"] == "BULL_FLAG" for p in review["patterns"]))
+        self.assertFalse(any(r["lane"] == "SEQUENTIAL_SIM" for r in rows))
+
+    def test_outside_scanner_direct_stop_timeout_and_open(self):
+        for age, bid, expected in ((1, 3.20, "SAMPLED_STOP"), (121, 3.31, "TEST_TIMEOUT"),
+                                   (0, 3.20, None)):
+            q = [sample(1, 0, 3.31, None), sample(2, age, bid, None)]
+            rows = list(experiments(q, [], [], "20261218", ("XYZ",)))
+            self.assertEqual(rows[0].get("exit_reason"), expected)
+            self.assertEqual(rows[0]["state"], "FLAT" if expected else "OPEN_NO_OBSERVED_EXIT")
+            self.assertFalse(any(r["execution_allowed"] for r in rows))
+
+    def test_no_future_or_partial_history(self):
+        slow, fast = pair()
+        fast["items"].append(dict(fast["items"][0], date=str(NOW)))
+        records = dict(minute=slow, ten_second=fast)
+        at = datetime.fromtimestamp(NOW, timezone.utc)
+        self.assertEqual(len(chart(records, at)["10s"]), 30)
+        slow["ended_utc"] = iso(NOW+1)
+        with self.assertRaises(ValueError):
+            chart(records, at)
+
+    def test_shadow_through_confirmed_setup_and_close(self):
+        daily = dict(kind="daily", symbol="XYZ", con_id=42, request_id=55, state="COMPLETE",
+                     ended_utc=iso(NOW), items=[dict(date="20261218", ohlc=[3, 3, 3, 3])])
+        e = dict(symbol="XYZ", con_id=42, request_id=1, review_ready=True, volume_status="TWS_CALIBRATED",
+                 float_status="CORROBORATED", catalyst={"status":"ISSUER_EVENT"}, rvol_status="VERIFIED", quote_valid=True,
+                 frozen_utc=iso(NOW), receipt_ids={"daily":55}, volume=1000000, rvol_20d=6,
+                 float_shares=8000000)
+        quotes = [sample(1, 0, 3.31), sample(2, 5, 3.2)]
+        rows = list(experiments(quotes, pair()+[daily], [e], "20261218"))
+        self.assertTrue(any(r["lane"] == "SEQUENTIAL_SIM" and r["state"] == "FLAT"
+                            and r["family"] == "BULL_FLAG" for r in rows), [r["state"] for r in rows])
+        e["rvol_20d"] = 4.99
+        self.assertFalse(any(r["lane"] == "SEQUENTIAL_SIM"
+                             for r in experiments(quotes, pair()+[daily], [e], "20261218")))
+
+    def test_abcd_confirmation_then_one_share_stop(self):
+        slow, fast = pair()
+        closes = (317, 310, 300, 311, 320, 329, 326, 322, 319, 323, 328)
+        structure = [(c-1, c+1, c-2, c, 1500 if i<6 else 500) for i,c in enumerate(closes)]
+        structure.append((329,333,328,332,1600))
+        execution = [(328,330,326,329,1000), (330,336,330,335,4500)]
+        for rec, tail, count, step, offset in ((slow,structure,35,60,0), (fast,execution,90,10,10)):
+            rec["requested_utc"] = rec["ended_utc"] = iso(NOW+10)
+            bars = [(325,327,323,325,1000)] * (count-len(tail)) + tail
+            rec["items"] = [dict(date=str(NOW+offset-i*step), ohlc=[n/100 for n in bar[:4]],
+                                 received_utc=iso(NOW+10), volume=bar[4])
+                            for i,bar in zip(range(count,0,-1),bars)]
+        daily = dict(kind="daily",symbol="XYZ",con_id=42,request_id=55,state="COMPLETE",
+                     ended_utc=iso(NOW),items=[dict(date="20261218",ohlc=[3,3,3,3])])
+        e = dict(symbol="XYZ",con_id=42,request_id=1,review_ready=True, volume_status="TWS_CALIBRATED",
+                 float_status="CORROBORATED", catalyst={"status":"ISSUER_EVENT"}, rvol_status="VERIFIED",quote_valid=True,
+                 frozen_utc=iso(NOW+10),receipt_ids={"daily":55},volume=1000000,rvol_20d=6,
+                 float_shares=8000000)
+        q = sample(1,10,3.34)
+        q["first_complete"].update(ask=3.36,last=3.35)
+        rows = list(experiments([q,sample(2,20,3.1)],[slow,fast,daily],[e],"20261218"))
+        abc, = [r for r in rows if r["lane"]=="SEQUENTIAL_SIM" and r["family"]=="ABCD"]
+        self.assertEqual((abc["state"],abc["shares"],abc["gross_cents"]),("FLAT",1,-26))
+
+    def test_direct_quote_independent_of_volume_and_stale_data(self):
+        q = sample(1, 0, 3.31, None)
+        q["direct_quote"] = q.pop("first_complete")
+        rows = list(experiments([q], [], [], "20261218", ("XYZ",)))
+        self.assertEqual(rows[0]["state"],"OPEN_NO_OBSERVED_EXIT")
+        q["direct_quote"]["bid_received_utc"] = iso(NOW-3)
+        rows = list(experiments([q], [], [], "20261218", ("XYZ",)))
+        self.assertEqual(rows[0]["state"],"NO_FRESH_CENT_QUOTE")
+
+    def test_late_history_is_historical_only(self):
+        slow, fast = pair()
+        fast["ended_utc"] = iso(NOW+12)
+        rows = list(experiments([], [slow,fast], [], "20261218"))
+        self.assertTrue(any(r["lane"]=="E2_HISTORICAL_ONLY" and r["state"]=="EVALUATED" for r in rows))
+        self.assertFalse(any(r["lane"]=="SEQUENTIAL_SIM" for r in rows))
