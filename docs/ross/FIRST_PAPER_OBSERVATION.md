@@ -2,18 +2,26 @@
 
 ## Keep the evidence separate
 
-The v4 observer collects market data with the read-only client. After disconnect it runs the replay in a separate single-threaded process. Use one process per capture to isolate detector caches. The packaged replay uses the P01 registry, SetupMonitor, Selection and ActiveTrading from 3e289e8a, a minimal configuration with optional heuristics off, a trace object without network services, and one-share fixture sizing. No runtime RiskEngine, account, order submission or broker fill authority exists in that process.
+The v4 observer collects market data with the read-only client. After disconnect v4.2 distributes contracts across two isolated replay processes, each running detectors sequentially. The packaged replay uses the P01 registry, SetupMonitor, Selection and ActiveTrading with the quote-independent confirmation check, a minimal configuration with optional heuristics off, a trace object without network services, and one-share fixture sizing. No runtime RiskEngine, account, order submission or broker fill authority exists in that process.
 
 | Experiment | Input | What a result establishes |
 |---|---|---|
 | E1 | Top gainers and point-in-time pillar evidence | Candidate selection diagnostics. Check p01_evidence.jsonl and shadow.jsonl. |
 | E2_SYMBOL | Resolved symbol and closed chart history | Pattern results independent of pillars. No entry permission. |
 | E2_HISTORICAL_ONLY | Late history cut back to a common chart time | Retrospective pattern study only. |
+| E2_TRIGGER | Completed confirmation | Event with stable contract, family, timeframe and closing bar identity. A quote is optional. |
+| E2_COVERAGE | Available pairs in the slot | Count of evaluated ten-second closes and failed attempts. |
 | E3_DIRECT_SIM | First fresh cent quote on an observed test stock | Direct one-share simulation without a setup. |
 | E1_E2_E3_SHADOW | Ranked stock, reviewed evidence and synchronized chart | Strict experimental filter and registry confirmation, independent of production focus. |
 | SEQUENTIAL_SIM | Confirmed family with an eligible ask | Isolated simulated outcome per occurrence and family. |
 
 One-share experiments reuse observations across families. Do not sum them as portfolio returns. A manual stop is set at approximately one percent below ask for this test. Sequential tests retain the pattern stop. An observed bid through the stop takes priority over the first observed bid after 120 seconds. No intervening fills are inferred. A remaining position is marked open. No commissions, slippage model or broker order acknowledgements. A short history, missing levels, inactive placeholders, zero-volume gaps and incomplete snapshots can prevent confirmation.
+
+## Reading the trigger report
+
+Open engine2_triggers.csv in each sample or the daily review. Each row names the setup, UK closing time, trigger, stop, source and linked simulated outcome. Prices are in cents. Use engine2_triggers.jsonl to inspect the individual source records and engine2_summary.json for coverage. Direct simulations never establish a trigger. No linked simulation means the sequential test did not produce an outcome for that occurrence.
+
+The historical sweep examines available synchronized closed bars within each observation. It may recover an event that disappeared before the latest chart arrived. It never submits these events for sequential simulation. The micro pullback study requires prior readiness and a subsequent completed continuation with matching levels. Its chart events alone cannot authorize entries. Data gaps, delayed responses, missing levels, inactive families and unsampled time can prevent confirmation.
 
 ## Eight acceptance checks
 
