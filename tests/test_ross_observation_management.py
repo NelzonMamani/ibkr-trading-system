@@ -61,3 +61,27 @@ class ManagementTest(TestCase):
             plan = Plan(contract, "signal", frozenset({"automatic"}), NOW, NOW+10,
                         trigger, 975, 1005, 1, family="ABCD")
             self.assertEqual(manage(STOCK,[quote(0,999)],plan)["state"],"ENTRY_BLOCKED")
+
+    def test_entry_spread_cannot_already_breach_the_stop(self):
+        plan = Plan(STOCK, "signal", frozenset({"automatic"}), NOW, NOW+10,
+                    998, 975, 1005, 1, family="ABCD")
+        for setup, stop in ((None, 990), (plan, 975)):
+            for bid in (stop-1, stop, stop+1):
+                at, _, ask, receipt = quote(0, 999)
+                with self.subTest(stop=stop, bid=bid):
+                    result = manage(STOCK, [(at, bid, ask, receipt)], setup)
+                    if bid <= stop:
+                        self.assertEqual(result["state"], "ENTRY_BLOCKED")
+                        self.assertEqual(result["issue"], "INVALID_ENTRY_PROTECTION")
+                    else:
+                        self.assertEqual(result["state"], "OPEN_NO_OBSERVED_EXIT")
+
+    def test_corrupt_price_or_malformed_sample_cannot_trigger_exit(self):
+        bad = quote(1, 975)
+        bad[3].update(bid=10.01, ask=10.02)
+        self.assertEqual(manage(STOCK, [bad])["state"], "ENTRY_BLOCKED")
+        self.assertEqual(manage(STOCK, [None])["state"], "ENTRY_BLOCKED")
+        valid = quote(3, 988)
+        valid[3].update(bid=9.88, ask=9.89)
+        result = manage(STOCK, [quote(0, 999), bad, (), valid])
+        self.assertEqual((result["exit_id"], result["gross_cents"]), (4, -12))

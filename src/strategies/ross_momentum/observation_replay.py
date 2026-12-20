@@ -115,8 +115,12 @@ def trigger_event(stock, family, setup_id, timeframe, anchor, trigger, stop):
                 bar_close_utc=close.isoformat(), trigger_cents=trigger, stop_cents=stop)
 
 
-def trigger_rows(audit, report):
+def trigger_rows(audit, report, emitted=None):
     for event in report["triggers"]:
+        if emitted is not None:
+            if event["event_id"] in emitted:
+                continue
+            emitted.add(event["event_id"])
         yield dict(audit, source=audit["lane"], lane="E2_TRIGGER", state="TRIGGERED", **event)
 
 
@@ -265,15 +269,20 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                     execution_allowed=False, risk_service="FIXED_ONE_SHARE_FIXTURE")
         good, direct = [], []
         for row in samples:
+            # Validate independently. A malformed direct receipt must not hide a
+            # complete stop observation, nor can a direct tick qualify selection.
             try:
-                first = usable(row, direct=True)
-                if first:
-                    direct.append(first)
                 value = usable(row)
-                if value:
-                    good.append(value)
-            except (ValueError, KeyError, TypeError, ArithmeticError):
-                continue
+            except (ValueError, KeyError, TypeError, ArithmeticError, OSError):
+                value = None
+            if value:
+                good.append(value)
+            try:
+                first = usable(row, direct=True) if row.get("direct_quote") else None
+            except (ValueError, KeyError, TypeError, ArithmeticError, OSError):
+                first = None
+            if first or value:
+                direct.append(first or value)
         good.sort(key=lambda x: x[0])
         direct.sort(key=lambda x: x[0])
         if not (history or symbol in pins or any(
@@ -295,9 +304,15 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                     and stamp(r["requested_utc"]) <= stamp(fast["requested_utc"])]
             if slow:
                 pairs.append(dict(minute=max(slow, key=lambda r: r["requested_utc"]), ten_second=fast))
+        # Overlapping history requests can see the same closed bar. Retain all
+        # review receipts, but report one independent trigger per source and bar.
+        historical_events, symbol_events = set(), set()
         if pairs and capture_start:
             try:
-                yield from historical_sweep(stock, pairs, base, stamp(capture_start))
+                for result in historical_sweep(stock, pairs, base, stamp(capture_start)):
+                    if result["lane"] == "E2_TRIGGER":
+                        historical_events.add(result["event_id"])
+                    yield result
             except Exception as error:
                 yield dict(base, lane="E2_COVERAGE", state="INCOMPLETE", issue=type(error).__name__)
         if not pairs:
@@ -309,7 +324,7 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
             try:
                 report, _ = review(stock, pair, at)
                 yield dict(audit, state="EVALUATED", **report)
-                yield from trigger_rows(audit, report)
+                yield from trigger_rows(audit, report, symbol_events)
             except Exception as exc:
                 yield dict(audit, state="HISTORY_OR_REGISTRY_BLOCK", issue=str(exc)[:140])
                 # Retrospective pattern study only. Never feed it to sequential decisions.
@@ -323,7 +338,7 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                     yield dict(audit, lane="E2_HISTORICAL_ONLY", state="EVALUATED",
                                chart_utc=anchor.isoformat(), **report)
                     yield from trigger_rows(dict(audit, lane="E2_HISTORICAL_ONLY",
-                                                 chart_utc=anchor.isoformat()), report)
+                                                 chart_utc=anchor.isoformat()), report, historical_events)
                 except Exception as error:
                     yield dict(audit, lane="E2_HISTORICAL_ONLY", state="BLOCKED", issue=str(error)[:140])
         if not good:

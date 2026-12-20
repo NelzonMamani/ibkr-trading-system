@@ -61,7 +61,7 @@ def trigger_files(results):
         if lane == "E2_COVERAGE":
             coverage.append(row)
         if lane == "SEQUENTIAL_SIM" and key:
-            outcomes[key] = row
+            outcomes.setdefault(key, []).append(row)
         if lane in ("E2_SYMBOL", "E2_HISTORICAL_ONLY", "E1_E2_E3_SHADOW"):
             for pattern in row.get("patterns", ()):
                 if pattern.get("detected"):
@@ -78,13 +78,28 @@ def trigger_files(results):
     writer = csv.writer(output)
     writer.writerow(columns)
     families = Counter()
-    historical_only = 0
+    historical_only = linked = conflicts = 0
     for key, group in sorted(events.items(), key=lambda x: x[1][0].get("bar_close_utc", "")):
         sources = sorted({r["source"] for r in group})
         historical_only += sources == ["E2_HISTORICAL_ONLY"]
         event = min(group, key=lambda r: (r["source"] == "E2_HISTORICAL_ONLY", r["decision_utc"]))
         families[event["family"]] += 1
-        sim = outcomes.get(key, {})
+        candidates = outcomes.get(key, [])
+        sim = {}
+        if candidates:
+            # Repeated identical receipts are harmless. Never let a second,
+            # contradictory result overwrite a trade or attach another stock.
+            candidate = candidates[0]
+            if (any(row != candidate for row in candidates)
+                    or any(row.get(field, event[field]) != event[field]
+                           for row in [candidate, *group]
+                           for field in ("symbol", "con_id", "family"))
+                    or "E1_E2_E3_SHADOW" not in sources):
+                conflicts += 1
+                sim = {"state": "LINK_CONFLICT"}
+            else:
+                linked += 1
+                sim = candidate
         detail = dict(event, source=" | ".join(sources), sim_state=sim.get("state", "NO_LINKED_SIM"),
                       bar_close_uk=uk(event["bar_close_utc"]), decision_uk=uk(event["decision_utc"]))
         for field in ("ask_cents", "bid_cents", "gross_cents"):
@@ -92,7 +107,8 @@ def trigger_files(results):
         writer.writerow([cell(detail.get(k)) for k in columns])
 
     summary = dict(coverage=coverage, trigger_count=len(events), historical_only_count=historical_only,
-                   triggered_by_family=dict(families), linked_sim_count=len(events.keys() & outcomes.keys()),
+                   triggered_by_family=dict(families), linked_sim_count=linked,
+                   link_conflict_count=conflicts, unmatched_sim_count=len(outcomes.keys() - events.keys()),
                    detected_contract_patterns=len(detections), trigger_source_rows=len(raw),
                    status="TRIGGERS_CAPTURED" if events else "NO_CAPTURED_TRIGGERS" if counts else "NO_REPLAY_ROWS",
                    replay_counts={f"{lane} / {state}": n for (lane, state), n in counts.items()},

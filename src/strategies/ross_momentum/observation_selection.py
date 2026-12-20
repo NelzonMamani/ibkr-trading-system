@@ -22,12 +22,20 @@ def _time(value):
 def _previous_close(context, identity, daily_id, previous_day, at):
     if type(daily_id) is not int or daily_id <= 0:
         return None
-    matches = [r for r in context if isinstance(r, dict) and r.get("kind") == "daily"
-               and type(r.get("request_id")) is int and r["request_id"] == daily_id
-               and (r.get("symbol"), r.get("con_id")) == identity]
-    if len(matches) != 1 or matches[0].get("state") != "COMPLETE":
+    try:
+        day = datetime.strptime(previous_day, "%Y%m%d").date()
+    except (ValueError, TypeError):
+        return None
+    if day.strftime("%Y%m%d") != previous_day or day.weekday() >= 5 or day >= at.astimezone(ZoneInfo("America/New_York")).date():
+        return None
+    matches = [r for r in context if isinstance(r, dict) and r.get("request_id") == daily_id]
+    if len(matches) != 1:
         return None
     receipt = matches[0]
+    if (receipt.get("kind") != "daily" or receipt.get("state") != "COMPLETE"
+            or type(receipt.get("request_id")) is not int or type(receipt.get("con_id")) is not int
+            or (receipt.get("symbol"), receipt.get("con_id")) != identity):
+        return None
     end = _time(receipt.get("ended_utc"))
     start = _time(receipt.get("requested_utc")) if "requested_utc" in receipt else None
     if end is None or end > at or ("requested_utc" in receipt and (start is None or start > end)):
@@ -46,8 +54,10 @@ def _previous_close(context, identity, daily_id, previous_day, at):
     values = bar.get("ohlc")
     if not isinstance(values, (list, tuple)) or len(values) != 4:
         return None
-    close = _number(values[3])
-    return close if close is not None and close > 0 else None
+    if any(_number(v) is None or v <= 0 for v in values):
+        return None
+    opening, high, low, close = values
+    return close if low <= min(opening, close) <= max(opening, close) <= high else None
 
 
 def select(q, e, context, previous_day, at):
@@ -101,8 +111,17 @@ def select(q, e, context, previous_day, at):
     record("volume", volume, calibrated and type(volume) is int, volume is not None and volume >= minimum,
            "VOLUME_UNVERIFIED", f"VOLUME_BELOW_{minimum}")
     rvol = _number(e.get("rvol_20d"))
-    record("rvol", rvol, calibrated and e.get("rvol_status") == "VERIFIED",
-           rvol is not None and rvol >= 5, "RVOL_UNVERIFIED", "RVOL_BELOW_5")
+    verified = calibrated and e.get("rvol_status") == "VERIFIED"
+    passes = rvol is not None and rvol >= 5
+    # V5 supplies the exact 20-session denominator. A rounded ratio can cross 5x.
+    # Older diagnostic archives only carried the verified ratio.
+    if "total_shares" in e:
+        total = e["total_shares"]
+        verified = (verified and type(total) is int and 0 < total < 20 * 10**18
+                    and type(volume) is int and 0 < volume < 10**18
+                    and rvol == volume * 20 / total)
+        passes = verified and volume * 20 >= 5 * total
+    record("rvol", rvol, verified, passes, "RVOL_UNVERIFIED", "RVOL_BELOW_5")
     shares = _number(e.get("float_shares"))
     record("float_shares", shares, e.get("float_status") == "CORROBORATED",
            shares is not None and 0 < shares <= 20000000, "FLOAT_UNVERIFIED", "FLOAT_OUTSIDE_LIMIT")

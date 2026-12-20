@@ -1,5 +1,6 @@
 """Isolated one-share P01 experiments. No broker or runtime order authority."""
 from datetime import datetime
+from decimal import Decimal
 
 from src.strategies.ross_momentum.three_engine_replay import (
     ActiveTrading, ExitFill, ExitReceipt, Plan, Selection, Snapshot,
@@ -8,12 +9,16 @@ from src.strategies.ross_momentum.three_engine_replay import (
 
 def _bound(stock, quote):
     """Check contract and receipt clock on normalized observer tuples."""
-    at, bid, ask, sample = quote
     try:
+        at, bid, ask, sample = quote
         return (
             (sample["symbol"], sample["con_id"]) == (stock.symbol, stock.con_id)
+            and type(sample["con_id"]) is int
             and type(sample["request_id"]) is int
             and type(bid) is int and type(ask) is int and 1 < bid <= ask
+            and (("bid" not in sample and "ask" not in sample)
+                 or (Decimal(str(sample["bid"])) == Decimal(bid).scaleb(-2)
+                     and Decimal(str(sample["ask"])) == Decimal(ask).scaleb(-2)))
             and at.utcoffset() is not None
             and datetime.fromisoformat(sample["frozen_utc"]) == at
             and 0 <= at.timestamp() - int(sample["last_trade_epoch"]) <= 2
@@ -57,7 +62,7 @@ def manage(stock, quotes, plan=None):
     """
     if not quotes or not _bound(stock, quotes[0]):
         return dict(state="ENTRY_BLOCKED")
-    at, _, ask, q = quotes[0]
+    at, bid, ask, q = quotes[0]
     epoch = int(at.timestamp())
     direct = plan is None
     if direct:
@@ -66,6 +71,10 @@ def manage(stock, quotes, plan=None):
     if (plan.stock != stock or plan.size != 1 or type(plan.limit) is not int
             or plan.limit < ask):
         return dict(state="ENTRY_BLOCKED")
+    # Exits are valued at the bid. Do not open an experiment with a stop
+    # already breached by the entry spread and then wait for a later bid.
+    if type(plan.stop) is not int or plan.stop <= 0 or bid <= plan.stop:
+        return dict(state="ENTRY_BLOCKED", issue="INVALID_ENTRY_PROTECTION")
     selection = Selection()
     selection.refresh([stock])
     account = ActiveTrading(selection, plan.limit, lambda *_: 1)

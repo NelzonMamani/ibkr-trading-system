@@ -103,6 +103,24 @@ class ReplayTest(TestCase):
         self.assertTrue(any(r["lane"]=="E2_TRIGGER" and r["event_id"]==abc["event_id"] for r in rows))
         self.assertEqual((abc["state"],abc["shares"],abc["gross_cents"]),("FLAT",1,-26))
 
+    def test_bad_direct_receipt_preserves_complete_stop_for_both_paths(self):
+        daily = dict(kind="daily", symbol="XYZ", con_id=42, request_id=55, state="COMPLETE",
+                     ended_utc=iso(NOW), items=[dict(date="20261218", ohlc=[3, 3, 3, 3])])
+        facts = dict(symbol="XYZ", con_id=42, request_id=1, review_ready=True,
+                     volume_status="TWS_CALIBRATED", float_status="CORROBORATED",
+                     catalyst={"status":"ISSUER_EVENT"}, rvol_status="VERIFIED", quote_valid=True,
+                     frozen_utc=iso(NOW), receipt_ids={"daily":55}, volume=1000000, rvol_20d=6,
+                     float_shares=8000000)
+        stop = sample(2, 5, 3.20)
+        for bad in (dict(stop["first_complete"], bid_received_utc=iso(NOW)), {"bid": 3.20}):
+            with self.subTest(bad=bad):
+                quotes = [sample(1, 0, 3.31), dict(stop, direct_quote=bad)]
+                rows = list(experiments(quotes, pair()+[daily], [facts], "20261218"))
+                for lane, family in (("E3_DIRECT_SIM", "MANUAL"), ("SEQUENTIAL_SIM", "BULL_FLAG")):
+                    trade, = [r for r in rows if r["lane"] == lane and r.get("family") == family]
+                    self.assertEqual((trade["state"], trade["exit_id"], trade["exit_reason"]),
+                                     ("FLAT", 2, "SAMPLED_STOP"))
+
     def test_direct_quote_independent_of_volume_and_stale_data(self):
         q = sample(1, 0, 3.31, None)
         q["direct_quote"] = q.pop("first_complete")
@@ -138,6 +156,13 @@ class ReplayTest(TestCase):
         self.assertFalse(any(r["execution_allowed"] for r in events))
         self.assertEqual(sum(r["source"]=="E2_HISTORICAL_ONLY" for r in events), 1)
         self.assertFalse(any(r["lane"]=="SEQUENTIAL_SIM" for r in rows))
+
+        self.assertEqual(sum(r["source"]=="E2_SYMBOL" for r in events), 1)
+        fast["ended_utc"] = iso(NOW+12)
+        delayed = list(experiments([], [slow, fast], [], "20261218", capture_start=iso(NOW-20)))
+        matches = [r for r in delayed if r["lane"] == "E2_TRIGGER"
+                   and r["event_id"] == events[0]["event_id"]]
+        self.assertEqual([r["source"] for r in matches], ["E2_HISTORICAL_ONLY"])
 
     def test_replay_finds_earlier_breakout_after_later_reversal(self):
         slow, fast = pair()

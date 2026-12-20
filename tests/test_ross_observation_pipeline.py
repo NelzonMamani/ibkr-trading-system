@@ -130,3 +130,18 @@ class ObservationPipelineTest(TestCase):
         abc, = [t for t in trades if t["family"]=="ABCD"]
         self.assertTrue(any(e["event_id"]==abc["event_id"] for e in events))
         self.assertTrue(any(t["experiment"]=="E3_DIRECT_SIM" and not t["event_id"] for t in trades))
+
+    def test_conflicting_sim_receipts_never_replace_a_trade(self):
+        import csv
+        import json
+        from src.strategies.ross_momentum.observation_reports import trigger_files
+        rows = self.replay([self.evidence])
+        trade = next(r for r in rows if r["lane"] == "SEQUENTIAL_SIM" and r["family"] == "ABCD")
+        event = next(r for r in rows if r["lane"] == "E2_TRIGGER"
+                     and r["source"] == "E1_E2_E3_SHADOW" and r["event_id"] == trade["event_id"])
+        for receipts in ([dict(trade, symbol="OTHER")], [trade, dict(trade, gross_cents=123456)]):
+            report = trigger_files("\n".join(map(json.dumps, [event, *receipts])))
+            row, = csv.DictReader(report["engine2_triggers.csv"].splitlines())
+            self.assertEqual((row["sim_state"], row["gross_cents"]), ("LINK_CONFLICT", ""))
+            summary = json.loads(report["engine2_summary.json"])
+            self.assertEqual((summary["linked_sim_count"], summary["link_conflict_count"]), (0, 1))

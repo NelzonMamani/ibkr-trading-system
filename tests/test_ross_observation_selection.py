@@ -64,3 +64,28 @@ class SelectionTest(TestCase):
         self.assertEqual(row["state"], "OUTSIDE_SCANNER")
         self.assertEqual(row["gain_pct"], 10)
         self.assertTrue(all(p["status"]=="PASS" for p in row["pillars"].values()))
+
+    def test_verified_rvol_checks_exact_total_when_available(self):
+        volume = 10**16
+        self.facts.update(volume=volume, total_shares=4 * volume)
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+        self.facts["total_shares"] += 1
+        self.assertEqual(volume * 20 / self.facts["total_shares"], 5.0)
+        self.assertIn("RVOL_BELOW_5", self.evaluate()["reasons"])
+        for invalid in (True, None, 0, -1, 4 * volume + 10000):
+            self.facts["total_shares"] = invalid
+            self.assertIn("RVOL_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_close_requires_unambiguous_receipt_and_valid_ohlc(self):
+        conflict = dict(self.daily, symbol="OTHER", con_id=43)
+        row = select(self.quote, self.facts, [self.daily, conflict], "20261218", self.at)
+        self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", row["reasons"])
+        for bad in ([10, 9, 8, 10], [10, 12, 11, 10], [10, float("nan"), 8, 10]):
+            self.daily["items"][0]["ohlc"] = bad
+            self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_same_day_future_and_weekend_bars_are_not_previous_closes(self):
+        for day in ("20261221", "20261222", "20261220", "malformed"):
+            self.daily["items"][0]["date"] = day
+            row = select(self.quote, self.facts, [self.daily], day, self.at)
+            self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", row["reasons"])
