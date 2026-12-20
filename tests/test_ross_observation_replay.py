@@ -66,9 +66,14 @@ class ReplayTest(TestCase):
                  frozen_utc=iso(NOW), receipt_ids={"daily":55}, volume=1000000, rvol_20d=6,
                  float_shares=8000000)
         quotes = [sample(1, 0, 3.31), sample(2, 5, 3.2)]
+        # Native receipts have no scanner rank. Never edit the original receipt.
+        quotes[0]["first_complete"].pop("rank")
         rows = list(experiments(quotes, pair()+[daily], [e], "20261218"))
         self.assertTrue(any(r["lane"] == "SEQUENTIAL_SIM" and r["state"] == "FLAT"
                             and r["family"] == "BULL_FLAG" for r in rows), [r["state"] for r in rows])
+        self.assertNotIn("rank", quotes[0]["first_complete"])
+        result, = [r for r in rows if r["state"] == "CONFIRMED"]
+        self.assertEqual(result["liquidity"], dict(spread=0.01, rvol=6, float_millions=8))
         e["rvol_20d"] = 4.99
         self.assertFalse(any(r["lane"] == "SEQUENTIAL_SIM"
                              for r in experiments(quotes, pair()+[daily], [e], "20261218")))
@@ -112,3 +117,10 @@ class ReplayTest(TestCase):
         rows = list(experiments([], [slow,fast], [], "20261218"))
         self.assertTrue(any(r["lane"]=="E2_HISTORICAL_ONLY" and r["state"]=="EVALUATED" for r in rows))
         self.assertFalse(any(r["lane"]=="SEQUENTIAL_SIM" for r in rows))
+
+    def test_nested_rank_cannot_promote_unranked_or_invalid_sample(self):
+        for rank in (None, True, 1.5, 0, 51):
+            q = sample(1, 0, 3.31)
+            q["rank"] = rank
+            rows = list(experiments([q], [], [], "20261218", ("XYZ",)))
+            self.assertEqual(rows[-1]["state"], "OUTSIDE_SCANNER")

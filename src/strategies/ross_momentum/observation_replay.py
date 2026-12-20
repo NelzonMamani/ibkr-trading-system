@@ -57,7 +57,7 @@ def chart(records, at, cutoff=None):
     return frames
 
 
-def review(stock, records, at, ask=None, facts=None, replay_bars=None):
+def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=None):
     if any((r["symbol"], r["con_id"]) != (stock.symbol, stock.con_id) for r in records.values()):
         raise ValueError("contract mismatch")
     frames = replay_bars or chart(records, at)
@@ -78,7 +78,7 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None):
     saved = pattern_orb._ORB_RANGE_LOCK
     try:
         pattern_orb._ORB_RANGE_LOCK = {}
-        observation = monitor.recognize(stock, at)
+        observation = monitor.recognize(stock, at, quote)
     finally:
         pattern_orb._ORB_RANGE_LOCK = saved
     if not observation:
@@ -93,7 +93,9 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None):
             plan = monitor.confirmed_family(stock, observation, (r.setup_family_id, epoch+10, ask, 1), epoch)
             if plan:
                 plans.append(plan)
-    return dict(phase=phase, bars={k: len(v) for k, v in frames.items()}, patterns=rows), plans
+    context = observation[0].liquidity_context
+    liquidity = dict(spread=context.spread, rvol=context.rvol, float_millions=context.float_millions)
+    return dict(phase=phase, liquidity=liquidity, bars={k: len(v) for k, v in frames.items()}, patterns=rows), plans
 
 
 def usable(row, direct=False):
@@ -111,7 +113,7 @@ def usable(row, direct=False):
     bid, ask = [Decimal(str(q[k])) * 100 for k in ("bid", "ask")]
     if not 1 < bid <= ask or any(x != int(x) for x in (bid, ask)):
         return None
-    return at, int(bid), int(ask), q
+    return at, int(bid), int(ask), dict(q, rank=row.get("rank"))
 
 
 def simulate(stock, quotes, plan=None):
@@ -196,7 +198,7 @@ def experiments(quotes, context, evidence, previous_day, pins=()):
                 continue
         good.sort(key=lambda x: x[0])
         direct.sort(key=lambda x: x[0])
-        if not (history or symbol in pins or any(1 <= (x.get("rank") or 99) <= 5 for x in samples)):
+        if not (history or symbol in pins or any(type(x.get("rank")) is int and 1 <= x["rank"] <= 5 for x in samples)):
             continue
         try:
             yield dict(base, lane="E3_DIRECT_SIM", **(simulate(stock, direct) if direct else
@@ -240,7 +242,7 @@ def experiments(quotes, context, evidence, previous_day, pins=()):
                          request_id=q["request_id"])
             e = facts.get((symbol, cid, q["request_id"]), {})
             try:
-                if not 1 <= (q.get("rank") or 99) <= 50:
+                if type(q["rank"]) is not int or not 1 <= q["rank"] <= 50:
                     yield dict(audit, state="OUTSIDE_SCANNER")
                     continue
                 if (e.get("review_ready") is not True or e.get("quote_valid") is not True
@@ -272,7 +274,7 @@ def experiments(quotes, context, evidence, previous_day, pins=()):
                 pair = max(ready, key=lambda p: stamp(p["ten_second"]["requested_utc"]))
                 audit["history_ids"] = [r["request_id"] for r in pair.values()]
                 report, plans = review(stock, pair, at, ask,
-                                       (float(gain), e["rvol_20d"], e["float_shares"]/1e6))
+                                       (float(gain), e["rvol_20d"], e["float_shares"]/1e6), quote=q)
                 yield dict(audit, state="CONFIRMED" if plans else "NO_CONFIRMED_TRIGGER", **report)
                 for plan in plans:
                     if plan.key not in seen:
