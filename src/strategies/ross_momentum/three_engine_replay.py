@@ -277,20 +277,16 @@ class SetupMonitor:
             )
             if "5m" in frames:
                 return inputs
-            return cls._micro_inputs(inputs)
+            quality = inputs.setup_quality.get("MICRO_PULLBACK")
+            if not quality or quality["action"] in {"BLOCK", "DEGRADE"}:
+                return None
+            # Preserve the builder's session EMA and provenance. The readiness
+            # detector consumes the refinement bars even during a 1m phase.
+            return replace(inputs, timeframe="10s", candles=inputs.timeframe_candles.get("10s", []))
         return cls(selection, load)
 
-    @staticmethod
-    def _micro_inputs(inputs):
-        quality = inputs.setup_quality.get("MICRO_PULLBACK")
-        if not quality or quality["action"] in {"BLOCK", "DEGRADE"}:
-            return None
-        # Preserve the session EMA and provenance while selecting refinement bars.
-        return replace(inputs, timeframe="10s", candles=inputs.timeframe_candles.get("10s", []))
-
-    def _inputs(self, stock, now, decision_at=None, *, registry_inputs=None):
-        inputs = (self.load_inputs(stock, ("1m", "10s")) if registry_inputs is None
-                  else self._micro_inputs(registry_inputs))
+    def _inputs(self, stock, now, decision_at=None):
+        inputs = self.load_inputs(stock, ("1m", "10s"))
         if inputs is None:
             return None
         flags = [flag for flag in inputs.data_quality_flags
@@ -413,7 +409,7 @@ class SetupMonitor:
         return Plan(stock, f"{family}:{timeframe}:{anchor}", self.selection.sources(stock),
                     now, expires, int(trigger), int(stop), limit, size, result.confidence, family)
 
-    def confirm_bar(self, account, plan, *, now, quote, decision_at=None, registry_inputs=None):
+    def confirm_bar(self, account, plan, *, now, quote, decision_at=None):
         """Use the next completed 10s continuation and current SIM ask, both in this replay."""
         from src.setup_engine.setup_families.micro_pullback import MicroPullbackPattern
 
@@ -431,7 +427,7 @@ class SetupMonitor:
                 or snapshot_acquisition_rejection(quote.received, quote.market_timestamp, now=clock)
                 or _entry_age_rejection(_utc(quote.market_timestamp), clock)):
             return None
-        inputs = self._inputs(plan.stock, now, clock, registry_inputs=registry_inputs)
+        inputs = self._inputs(plan.stock, now, clock)
         if inputs is None or len(inputs.candles) < 6:
             return None
         anchor = inputs.candles[-2].timestamp.astimezone(timezone.utc)
@@ -1447,27 +1443,6 @@ class RossSimSession:
         self.now = restored.frame_epoch or 0
         old.disconnected = True
 
-    def _setup_results(self, evaluate, jobs):
-        """Read independent histories concurrently, then commit in input order."""
-        if self.setup_workers == 1 or len(jobs) < 2:
-            return list(map(evaluate, jobs))
-        with ThreadPoolExecutor(max_workers=self.setup_workers, thread_name_prefix="ross-sim") as pool:
-            return list(pool.map(evaluate, jobs))
-
-    def _review_setups(self, review, clock, context_rows):
-        jobs = [stock for stock in review if self.selection.sources(stock)]
-        monitor = self.monitor
-        if self.setup_workers > 1 and len(jobs) > 1:
-            monitor = SetupMonitor(deepcopy(self.selection), self.monitor.load_inputs)
-
-        def recognize(stock):
-            try:
-                return stock, monitor.recognize(stock, clock, context_rows.get(stock))
-            except HistoryUnavailable:
-                return stock, None
-
-        return self._setup_results(recognize, jobs)
-
     def _prepare_setups(self, frame, clock):
         # Snapshot membership once. Workers only read this copy and closed
         # history. Risk, cash, reservations and all mutations stay serialized.
@@ -1477,8 +1452,7 @@ class RossSimSession:
         selected = deepcopy(self.selection)
         monitor = SetupMonitor(selected, self.monitor.load_inputs)
         jobs = [(stock, terms) for stock, terms in frame.preparations.items()
-                if stock not in self.pending and stock.key not in busy and selected.sources(stock)
-                and self.rejected.get(stock.key) != "ROSS_SIM_RISK_OFF"]
+                if stock not in self.pending and stock.key not in busy and selected.sources(stock)]
 
         def prepare(job):
             stock, (expires, limit, size) = job
@@ -1488,7 +1462,11 @@ class RossSimSession:
             except HistoryUnavailable:
                 return None, "ROSS_SIM_HISTORY_UNAVAILABLE"
 
-        results = self._setup_results(prepare, jobs)
+        if self.setup_workers == 1 or len(jobs) < 2:
+            results = list(map(prepare, jobs))
+        else:
+            with ThreadPoolExecutor(max_workers=self.setup_workers, thread_name_prefix="ross-sim") as pool:
+                results = list(pool.map(prepare, jobs))
         for (stock, _), (plan, reason) in zip(jobs, results):
             if reason:
                 self.rejected[stock.key] = reason
@@ -1507,6 +1485,24 @@ class RossSimSession:
             if (int(clock.timestamp()) != frame.now
                     or (self.decision_at is not None and clock <= self.decision_at)):
                 raise ValueError("expected a newer Ross SIM frame")
+            # Bind the entire exit batch before consuming its clock or issuing
+            # any sell. A corrected batch must replay every factual fill.
+            requests = tuple(frame.exit_requests.items())
+            fills = tuple(frame.exit_fills)
+            groups = {}
+            try:
+                for key, _ in requests:
+                    if key not in self.account.trades:
+                        raise ValueError("unbound SIM exit request")
+                for event in fills:
+                    if type(event) is not ExitFill or event.key not in self.account.trades:
+                        raise ValueError("unbound SIM exit execution")
+                for receipt in frame.exit_receipts:
+                    if type(receipt) is not ExitReceipt or receipt.key not in self.account.trades:
+                        raise ValueError("unbound SIM exit receipt")
+                    groups.setdefault(receipt.key, []).append(receipt)
+            except TypeError as exc:
+                raise ValueError("invalid SIM exit binding") from exc
             self.account.entry_asks.clear()
             self.account.native_checks.clear()
             self.observations.clear()
@@ -1518,16 +1514,13 @@ class RossSimSession:
             self.decision_at = self.account.decision_at = clock
             self.account.frame_epoch = frame.now
             self.exit_quantities.clear()
-            for key, reason in frame.exit_requests.items():
+            for key, reason in requests:
                 self.account.request_exit(key, reason)
             # A stop can win the cancel race even after a symbol leaves Focus.
-            for event in frame.exit_fills:
+            for event in fills:
                 self.account.apply_exit_fill(event)
             # A contradictory batch must never release the first sell just
             # because its CLEAR was ordered before a working-stop update.
-            groups = {}
-            for receipt in frame.exit_receipts:
-                groups.setdefault(receipt.key, []).append(receipt)
             for key, updates in groups.items():
                 if len(updates) != 1:
                     t = self.account.trades[key]
@@ -1616,14 +1609,13 @@ class RossSimSession:
             # Read warnings before any pending entry is allowed to consume the quote.
             candidates = {}
             context_rows = dict(chain(ranked, manual))
-            # A pending micro trigger needs the registry even when the host
-            # supplies no new family terms. Evaluate once per contract.
-            review = dict.fromkeys(frame.family_terms)
-            for stock, plan in self.pending.items():
-                if (frame.now < plan.expires
-                        and self.selection.sources(stock) & plan.sources):
-                    review[stock] = None
-            for stock, observed in self._review_setups(review, clock, context_rows):
+            for stock in frame.family_terms:
+                if not self.selection.sources(stock):
+                    continue
+                try:
+                    observed = self.monitor.recognize(stock, clock, context_rows.get(stock))
+                except HistoryUnavailable:
+                    observed = None
                 if observed:
                     self.observations[stock] = observed[1]
                 if not observed:
@@ -1631,11 +1623,6 @@ class RossSimSession:
                 elif any(r.detected and (r.signal_class == "RISK_OFF" or "RISK_OFF" in r.risk_flags)
                          for r in observed[1]):
                     reason = "ROSS_SIM_RISK_OFF"
-                    invalidated = self.pending.pop(stock, None)
-                    if invalidated is not None:
-                        self.account.seen.add(invalidated.key)
-                        self.account.reasons.setdefault(invalidated.key, set()).add(reason)
-                        self.last_decisions[invalidated.key] = (reason,)
                 else:
                     candidates[stock] = observed
                     continue
@@ -1652,8 +1639,7 @@ class RossSimSession:
                 if quote is not None:
                     try:
                         key = self.monitor.confirm_bar(
-                            self.account, plan, now=frame.now, quote=quote, decision_at=clock,
-                            registry_inputs=candidates[stock][0])
+                            self.account, plan, now=frame.now, quote=quote, decision_at=clock)
                     except HistoryUnavailable:
                         self.rejected[stock.key] = "ROSS_SIM_HISTORY_UNAVAILABLE"
                         continue
@@ -1663,7 +1649,7 @@ class RossSimSession:
                     self.last_decisions[plan.key] = self.account.risk_reasons.get(plan.key, ())
                     del self.pending[stock]
             for stock, observed in candidates.items():
-                terms = frame.family_terms.get(stock)
+                terms = frame.family_terms[stock]
                 if (terms is None or stock not in quotes or stock in self.pending
                         or stock not in self.account.armed
                         or any(k[0] == stock.key for k in self.last_decisions)

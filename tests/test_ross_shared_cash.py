@@ -137,3 +137,45 @@ class SharedCashTests(TestCase):
         self.assertFalse(a.settle_exit(k, ExitReceipt(k, 0, 1, good, 0, 0, False, "CLEAR", True)))
         self.assertEqual(a.settle_exit(k, ExitReceipt(k, 0, 3, good, 0, 0, False, "CLEAR", True)), 15)
         self.assertEqual((a.trades[other].pending, a.available), (30, 5520))
+
+    def test_unbound_exit_batch_can_be_corrected_at_same_clock(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from src.strategies.ross_momentum.three_engine_replay import (
+            ExitFill, RossSimFrame, RossSimSession,
+        )
+
+        a = self.account
+        x, y = self.stocks[:2]
+        k, other = self.enter(x), self.enter(y)
+        for key, stock in ((k, x), (other, y)):
+            self.assertTrue(a.fill(key, stock, stock.symbol, 30, 99))
+            self.assertTrue(a.reconcile(key, stock, 30, 0, 30, verified=True))
+        session = RossSimSession(cash=10000, history=lambda *_: None, entry_guard=None,
+                                 risk=SimpleNamespace(assess_simulated_trade_intent=lambda *_: None))
+        session.account = a
+        a.entry_asks = {}
+        a.recovery_only = True
+        stop = ExitFill(other, y, "stop", 30, 94, 0)
+        clear = ExitReceipt(k, 0, 1, Snapshot(x, 30, 0, 0, 95, {x.symbol: (30, 99, 0)}),
+                            0, 0, False, "CLEAR", True)
+        stale = ExitReceipt(("missing",), 0, 1, clear.snapshot, 0, 0, False, "CLEAR", True)
+
+        def frame(receipts):
+            return RossSimFrame(102, (), None, {}, {}, exit_requests={k: "manual"},
+                                exit_fills=(stop,), exit_receipts=receipts)
+
+        valid = frame((clear,))
+        for invalid in (frame((clear, stale)),
+                        replace(valid, exit_requests={k: "manual", stale.key: "manual"}),
+                        replace(valid, exit_fills=(stop, replace(stop, key=stale.key)))):
+            with self.assertRaises(ValueError):
+                session.advance(invalid)
+            self.assertEqual((session.now, session.exit_quantities, a.trades[k].exit_phase), (0, {}, ""))
+            self.assertEqual(a.trades[other].owned, 30)
+        self.assertFalse(session.advance(valid))
+        self.assertEqual(session.exit_quantities, {k: 30})
+        self.assertEqual(a.trades[other].owned, 0)
+        self.assertFalse(session.advance(replace(valid, now=103)))
+        self.assertEqual(session.exit_quantities, {})
+        self.assertEqual(a.trades[other].exit_phase, "DRAIN")
