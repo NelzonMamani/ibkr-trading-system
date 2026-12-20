@@ -475,7 +475,7 @@ def test_active_cap_is_atomic_across_processes(tmp_path):
     owner = HistoricalPacingOwner(path)
     for index in range(49):
         assert owner.acquire_active(
-            f"seed-{index}", deadline=time.monotonic() + 10.0,
+            f"seed-{index}", deadline=time.monotonic() + 60.0,
         ) is None
 
     gate = tmp_path / "gate"
@@ -487,7 +487,7 @@ path, gate, token = sys.argv[1:]
 while not Path(gate).exists():
     time.sleep(.001)
 reason = HistoricalPacingOwner(Path(path)).acquire_active(
-    token, deadline=time.monotonic() + 5.0)
+    token, deadline=time.monotonic() + 60.0)
 print(reason or 'ACQUIRED', flush=True)
 """
     environment = dict(os.environ)
@@ -502,7 +502,18 @@ print(reason or 'ACQUIRED', flush=True)
     assert all(process.returncode == 0 for process in processes), results
     outcomes = [stdout.strip() for stdout, _stderr in results]
     assert outcomes.count("ACQUIRED") == 1
-    assert outcomes.count("ATTEMPT_CAPACITY") == 1
+    # BEGIN IMMEDIATE waits at most 50 ms. A contending writer can fail
+    # closed before reading the active count, particularly on Windows.
+    winner = outcomes.index("ACQUIRED")
+    assert outcomes[1 - winner] in {"ATTEMPT_CAPACITY", "PACING_STATE_UNAVAILABLE"}, results
+    # Once both processes have exited, require the exact rejection and prove
+    # the losing token never entered the ledger. Leases outlive communicate().
+    assert HistoricalPacingOwner(path).acquire_active(
+        f"child-{1 - winner}", deadline=time.monotonic() + 5.0,
+    ) == "ATTEMPT_CAPACITY"
+    with sqlite3.connect(path) as connection:
+        tokens = {row[0] for row in connection.execute("SELECT token FROM historical_active")}
+    assert tokens == {f"seed-{index}" for index in range(49)} | {f"child-{winner}"}
 
 
 def test_release_is_durable_across_owner_instances(tmp_path):
