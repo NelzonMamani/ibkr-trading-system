@@ -357,16 +357,29 @@ class SetupMonitor:
 
     def confirmed_family(self, stock, observation, terms, now):
         """Only detectors with their own completed breakout can use this SIM route."""
+        family, expires, limit, size = terms
+        if not positive(expires, limit, size) or expires <= now:
+            return None
+        signal = self.confirmed_signal(observation, family)
+        if signal is None:
+            return None
+        family, timeframe, anchor, trigger, stop, result = signal
+        if trigger > limit:
+            return None
+        return Plan(stock, f"{family}:{timeframe}:{anchor}", self.selection.sources(stock),
+                    now, expires, int(trigger), int(stop), limit, size, result.confidence, family)
+
+    @staticmethod
+    def confirmed_signal(observation, family):
+        """Evaluate the completed pattern independently of quote, sizing and SIM admission."""
         from src.strategies.ross_momentum.patterns.setup_fidelity import (
             is_tradeable_entry_candidate, setup_policy_key, setup_quality_disposition,
         )
         from src.strategies.ross_momentum.sim_family_triggers import (
             ALIASES, CLOSED_BAR, TRIGGERS, execution_confirmation,
         )
-        family, expires, limit, size = terms
         family = ALIASES.get(family, family)
-        if (not observation or family not in CLOSED_BAR | TRIGGERS.keys() | {"GAP_GO"}
-                or not positive(expires, limit, size) or expires <= now):
+        if (not observation or family not in CLOSED_BAR | TRIGGERS.keys() | {"GAP_GO"}):
             return None
         inputs, results = observation
         matches = [(i, r) for i, r in enumerate(results)
@@ -405,13 +418,12 @@ class SetupMonitor:
             return None
         bar = candles[-1]
         trigger, stop = (Decimal(str(v)) * 100 for v in (result.trigger_level, stop_price))
-        if (not stop < trigger <= limit or trigger != int(trigger) or stop != int(stop)
+        if (not stop < trigger or trigger != int(trigger) or stop != int(stop)
                 or bar.low <= stop_price or bar.close <= result.trigger_level
                 or len(candles) < 2 or bar.volume <= candles[-2].volume):
             return None
         anchor = bar.timestamp.astimezone(timezone.utc)
-        return Plan(stock, f"{family}:{timeframe}:{anchor}", self.selection.sources(stock),
-                    now, expires, int(trigger), int(stop), limit, size, result.confidence, family)
+        return family, timeframe, anchor, int(trigger), int(stop), result
 
     def confirm_bar(self, account, plan, *, now, quote, decision_at=None, registry_inputs=None):
         """Use the next completed 10s continuation and current SIM ask, both in this replay."""

@@ -1,0 +1,81 @@
+def trigger_files(results):
+    """Render a slot's confirmed events. SIM outcomes never create triggers."""
+    import calendar
+    import csv
+    import io
+    import json
+    from collections import Counter
+    from datetime import datetime, timedelta, timezone
+
+    def uk(value):
+        if not value:
+            return ""
+        t = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if t.utcoffset() is None:
+            return ""
+        t = t.astimezone(timezone.utc)
+
+        def change(month):
+            end = t.replace(month=month, day=calendar.monthrange(t.year, month)[1],
+                            hour=1, minute=0, second=0, microsecond=0)
+            return end - timedelta(days=(end.weekday()+1) % 7)
+
+        offset = int(change(3) <= t < change(10))
+        return t.astimezone(timezone(timedelta(hours=offset))).isoformat(timespec="seconds")
+
+    def cell(value):
+        if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+            return "'" + value
+        return value
+
+    events, outcomes, raw = {}, {}, []
+    counts, detections = Counter(), set()
+    coverage = []
+    for line in results.splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        lane, state, key = row.get("lane"), row.get("state"), row.get("event_id")
+        counts[(lane, state)] += 1
+        if lane == "E2_COVERAGE":
+            coverage.append(row)
+        if lane == "SEQUENTIAL_SIM" and key:
+            outcomes[key] = row
+        if lane in ("E2_SYMBOL", "E2_HISTORICAL_ONLY", "E1_E2_E3_SHADOW"):
+            for pattern in row.get("patterns", ()):
+                if pattern.get("detected"):
+                    detections.add((row.get("con_id"), pattern.get("id"), pattern.get("family")))
+        if lane != "E2_TRIGGER" or state != "TRIGGERED" or not key:
+            continue
+        raw.append(line + "\n")
+        events.setdefault(key, []).append(row)
+
+    columns = ("bar_close_uk", "symbol", "family", "setup_id", "timeframe", "trigger_cents",
+               "stop_cents", "source", "decision_uk", "sim_state", "ask_cents", "bid_cents",
+               "gross_cents", "event_id", "con_id", "bar_close_utc", "decision_utc")
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(columns)
+    families = Counter()
+    historical_only = 0
+    for key, group in sorted(events.items(), key=lambda x: x[1][0].get("bar_close_utc", "")):
+        sources = sorted({r["source"] for r in group})
+        historical_only += sources == ["E2_HISTORICAL_ONLY"]
+        event = min(group, key=lambda r: (r["source"] == "E2_HISTORICAL_ONLY", r["decision_utc"]))
+        families[event["family"]] += 1
+        sim = outcomes.get(key, {})
+        detail = dict(event, source=" | ".join(sources), sim_state=sim.get("state", "NO_LINKED_SIM"),
+                      bar_close_uk=uk(event["bar_close_utc"]), decision_uk=uk(event["decision_utc"]))
+        for field in ("ask_cents", "bid_cents", "gross_cents"):
+            detail[field] = sim.get(field)
+        writer.writerow([cell(detail.get(k)) for k in columns])
+
+    summary = dict(coverage=coverage, trigger_count=len(events), historical_only_count=historical_only,
+                   triggered_by_family=dict(families), linked_sim_count=len(events.keys() & outcomes.keys()),
+                   detected_contract_patterns=len(detections), trigger_source_rows=len(raw),
+                   status="TRIGGERS_CAPTURED" if events else "NO_CAPTURED_TRIGGERS" if counts else "NO_REPLAY_ROWS",
+                   replay_counts={f"{lane} / {state}": n for (lane, state), n in counts.items()},
+                   execution_allowed=False)
+    return {"engine2_triggers.csv": output.getvalue(),
+            "engine2_triggers.jsonl": "".join(raw),
+            "engine2_summary.json": json.dumps(summary, sort_keys=True, indent=2) + "\n"}

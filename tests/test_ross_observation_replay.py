@@ -100,6 +100,7 @@ class ReplayTest(TestCase):
         q["first_complete"].update(ask=3.36,last=3.35)
         rows = list(experiments([q,sample(2,20,3.1)],[slow,fast,daily],[e],"20261218"))
         abc, = [r for r in rows if r["lane"]=="SEQUENTIAL_SIM" and r["family"]=="ABCD"]
+        self.assertTrue(any(r["lane"]=="E2_TRIGGER" and r["event_id"]==abc["event_id"] for r in rows))
         self.assertEqual((abc["state"],abc["shares"],abc["gross_cents"]),("FLAT",1,-26))
 
     def test_direct_quote_independent_of_volume_and_stale_data(self):
@@ -124,3 +125,72 @@ class ReplayTest(TestCase):
             q["rank"] = rank
             rows = list(experiments([q], [], [], "20261218", ("XYZ",)))
             self.assertEqual(rows[-1]["state"], "OUTSIDE_SCANNER")
+
+    def test_trigger_without_quotes_survives_overlap(self):
+        slow, fast = pair()
+        rows = list(experiments([], [slow, fast, dict(fast, request_id=57)], [], "20261218",
+                                capture_start=iso(NOW-20)))
+        events = [r for r in rows if r["lane"]=="E2_TRIGGER" and r["family"]=="BULL_FLAG"]
+        self.assertTrue(events)
+        self.assertEqual(len({r["event_id"] for r in events}), 1)
+        self.assertEqual(events[0]["trigger_cents"], 330)
+        self.assertEqual(events[0]["bar_close_utc"], iso(NOW))
+        self.assertFalse(any(r["execution_allowed"] for r in events))
+        self.assertEqual(sum(r["source"]=="E2_HISTORICAL_ONLY" for r in events), 1)
+        self.assertFalse(any(r["lane"]=="SEQUENTIAL_SIM" for r in rows))
+
+    def test_replay_finds_earlier_breakout_after_later_reversal(self):
+        slow, fast = pair()
+        for rec, step in ((slow,60),(fast,10)):
+            rec["requested_utc"] = rec["ended_utc"] = iso(NOW+60)
+            for b in rec["items"]:
+                b["received_utc"] = iso(NOW+60)
+            for t in range(NOW,NOW+60,step):
+                rec["items"].append(dict(date=str(t), ohlc=(3.31,3.31,2.97,3.0),
+                                         volume=100, received_utc=iso(NOW+60)))
+        rows = list(experiments([], [slow,fast], [], "20261218", capture_start=iso(NOW-10)))
+        signals = [r for r in rows if r["lane"]=="E2_TRIGGER" and r["family"]=="BULL_FLAG"]
+        self.assertEqual([r["bar_close_utc"] for r in signals], [iso(NOW)])
+        self.assertEqual(signals[0]["source"],"E2_HISTORICAL_ONLY")
+        self.assertEqual(signals[0]["decision_utc"],iso(NOW+60))
+        self.assertFalse(any(r["lane"]=="SEQUENTIAL_SIM" for r in rows))
+
+    def test_micro_needs_prior_readiness_and_next_bar_volume(self):
+        slow, fast = pair()
+        slow["items"][-1].update(ohlc=(3.,3.30,3.,3.29),volume=6000)
+        for rec in (slow,fast):
+            rec["requested_utc"] = rec["ended_utc"] = iso(NOW+10)
+            for b in rec["items"]:
+                b["received_utc"] = iso(NOW+10)
+        data = [(3.,3.08,2.98,3.05), (3.05,3.2,3.05,3.19), (3.19,3.30,3.18,3.29),
+                (3.29,3.30,3.24,3.26), (3.27,3.28,3.25,3.26), (3.26,3.32,3.25,3.31)]
+        for bar, ohlc in zip(slow["items"][-6:-1],data[:5]):
+            bar["ohlc"] = ohlc
+        for bar in slow["items"][:-6]:
+            bar["ohlc"] = (3.,3.05,2.98,3.02)
+        fast["items"] = [dict(date=str(NOW-50+10*i),ohlc=b,received_utc=iso(NOW+10),
+                              volume=[1000,1000,1000,1000,900,2000][i]) for i,b in enumerate(data)]
+        def events():
+            return [r for r in experiments([], [slow,fast], [], "20261218")
+                    if r["lane"]=="E2_TRIGGER" and r["family"]=="MICRO_PULLBACK"]
+        self.assertEqual([(x["trigger_cents"],x["stop_cents"]) for x in events()], [(330,324)])
+        fast["items"][-1]["volume"] = 100
+        self.assertFalse(events())
+
+    def test_trigger_report_links_only_matching_occurrences(self):
+        import csv
+        import json
+        from src.strategies.ross_momentum.observation_reports import trigger_files
+
+        rows = list(experiments([], pair(), [], "20261218", capture_start=iso(NOW-10)))
+        event = next(r for r in rows if r["lane"]=="E2_TRIGGER" and r["family"]=="BULL_FLAG")
+        def render(records):
+            return trigger_files("".join(json.dumps(r)+"\n" for r in records))
+        direct = dict(lane="E3_DIRECT_SIM", state="FLAT", event_id=event["event_id"])
+        unlinked = render([event,direct])
+        self.assertEqual(json.loads(unlinked["engine2_summary.json"])["linked_sim_count"],0)
+        linked = render([event,dict(event,source="E1_E2_E3_SHADOW"),dict(direct,lane="SEQUENTIAL_SIM")])
+        row, = csv.DictReader(linked["engine2_triggers.csv"].splitlines())
+        self.assertEqual((row["sim_state"],row["family"]), ("FLAT","BULL_FLAG"))
+        self.assertEqual(len(linked["engine2_triggers.jsonl"].splitlines()),2)
+        self.assertEqual(json.loads(render([])["engine2_summary.json"])["trigger_count"],0)
