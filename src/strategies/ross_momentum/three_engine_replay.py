@@ -484,6 +484,8 @@ class Trade:
     exit_phase: str = ""
     exit_attempt: int = 0
     exit_revision: int = 0
+    # Execution ID -> protective stop (0) or issued sell attempt (1 or 2).
+    exit_origins: dict[str, int] = field(default_factory=dict)
 
     @property
     def owned(self):
@@ -541,7 +543,8 @@ class ExitRecovery:
     """Fresh independent inventory, including any executions observed during downtime."""
     receipt: ExitReceipt
     observed_at: datetime
-    # Each additional execution needs an authoritative time and order role.
+    # (role, timestamp) or (EXIT, timestamp, issued attempt). After a retry
+    # the broker inventory alone cannot identify which sell executed.
     executions: dict = field(default_factory=dict)
 
 
@@ -789,6 +792,12 @@ class ActiveTrading:
             restored.frame_epoch = int(previous_clock.timestamp())
         pending = []
         for key, t in active.items():
+            if (type(t.exit_origins) is not dict or type(t.exit_attempt) is not int
+                    or not 0 <= t.exit_attempt <= 2
+                    or any(type(origin) is not int or not 0 <= origin <= t.exit_attempt
+                           or execution not in t.fills or t.fills[execution][0] >= 0
+                           for execution, origin in t.exit_origins.items())):
+                raise ValueError("invalid SIM exit origin")
             if t.exit_phase:
                 if (previous_clock is None or key != t.plan.key or key not in seen
                         or type(snapshots[key]) is not ExitRecovery):
@@ -842,15 +851,21 @@ class ActiveTrading:
                 or any(type(row) is not tuple or len(row) != 3 or any(type(v) is not int for v in row)
                        for row in x.executions.values())
                 or any(x.executions.get(e) != v for e, v in t.fills.items())
-                or any(type(event) is not tuple or len(event) != 2 for event in update.executions.values())
+                or any(type(event) is not tuple or len(event) not in (2, 3) for event in update.executions.values())
                 or set(x.executions) - set(t.fills) != set(update.executions)):
             raise ValueError("exit recovery evidence mismatch")
-        for execution, (role, stamp) in sorted(update.executions.items(), key=lambda item: _utc(item[1][1])):
+        for execution, event in sorted(update.executions.items(), key=lambda item: _utc(item[1][1])):
+            role, stamp = event[:2]
             stamp = _utc(stamp)
+            attempt = event[2] if len(event) == 3 else None
+            if ((len(event) == 3 and (role != "EXIT" or type(attempt) is not int
+                                      or not 1 <= attempt <= t.exit_attempt))
+                    or (role == "EXIT" and t.exit_attempt > 1 and attempt is None)):
+                raise ValueError("ambiguous recovered sell attempt")
             qty, price, fee = x.executions[execution]
             if (not floor <= stamp <= observed or role not in {"ENTRY", "STOP", "EXIT"}
                     or (role == "ENTRY") != (qty > 0) or (role == "EXIT" and not t.exit_attempt)
-                    or not self.fill(key, x.stock, execution, qty, price, fee, _stop=role == "STOP")):
+                    or not self.fill(key, x.stock, execution, qty, price, fee, _stop=role == "STOP", _attempt=attempt)):
                 raise ValueError("unverified execution during exit recovery")
             floor = stamp
         if t.owned != x.owned or x.pending not in (0, t.pending):
@@ -924,7 +939,7 @@ class ActiveTrading:
             self.stop_new_entries(plan.stock)
             return self.confirm(plan, plan.stock, now, price, False, "direct", direct=True)
 
-    def fill(self, key, stock, execution, quantity, price, fee=0, *, correction=False, _stop=False):
+    def fill(self, key, stock, execution, quantity, price, fee=0, *, correction=False, _stop=False, _attempt=None):
         with self.lock:
             if self.disconnected:
                 raise RuntimeError("disconnected SIM account")
@@ -938,6 +953,21 @@ class ActiveTrading:
                 return False
             row = (quantity, price, fee)
             old = t.fills.get(execution)
+            origin = 0 if _stop else _attempt
+            if not _stop and origin is None and t.exit_attempt == 1:
+                origin = 1
+            if (type(quantity) is int and quantity < 0 and (t.exit_attempt or _stop or _attempt is not None)
+                    and (type(origin) is not int or not (0 if _stop else 1) <= origin <= t.exit_attempt
+                         or (old is not None and t.exit_origins.get(execution) != origin))):
+                # Even an identical quantity, price and fee cannot move an
+                # execution to another order. Legacy unbound sells need review.
+                self.stop_new_entries(stock)
+                t.frozen = True
+                if not t.closed:
+                    t.exiting = True
+                    t.exit_phase = "CONFLICT"
+                self.reasons[key].add("EXIT_ORIGIN_CONFLICT")
+                return False
             if old == row:
                 return False
             if any(execution in other.fills for other in self.trades.values() if other is not t):
@@ -966,6 +996,8 @@ class ActiveTrading:
                     t.exit_phase = "CONFLICT"
                 return False
             t.fills = proposed
+            if quantity < 0 and (_stop or t.exit_attempt):
+                t.exit_origins[execution] = origin
             if t.exit_phase:
                 t.frozen = True
                 if t.exit_phase == "REVIEW":
@@ -1074,7 +1106,7 @@ class ActiveTrading:
                     t.exit_phase = "CONFLICT"
                 return False
             if t.fills.get(execution) == (-quantity, price, fee):
-                return False
+                return self.fill(key, stock, execution, -quantity, price, fee, _stop=True)
             if not t.exiting:
                 if t.closed or not t.owned:
                     t.frozen = True
@@ -1114,7 +1146,7 @@ class ActiveTrading:
                 return self.stop_fill(event.key, event.stock, event.execution,
                                       event.quantity, event.price, event.fee)
             applied = self.fill(event.key, event.stock, event.execution,
-                                -event.quantity, event.price, event.fee)
+                                -event.quantity, event.price, event.fee, _attempt=event.attempt)
             if applied and event.attempt < t.exit_attempt and t.exit_phase != "CONFLICT":
                 t.exit_phase = "RACE"
             return applied
