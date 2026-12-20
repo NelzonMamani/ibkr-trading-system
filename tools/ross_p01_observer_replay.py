@@ -1,4 +1,4 @@
-"""Offline P01 Observer V3/V3.1/V3.2 daily review. Never arm or submit an order."""
+"""Offline P01 Observer V3/V3.1/V3.2/V3.3 daily review. Never arm or submit an order."""
 from collections import Counter
 from datetime import datetime, timezone
 from io import BytesIO
@@ -57,13 +57,57 @@ def thresholds():
         allow_ssr=False, allow_unknown_float=False, run_mode="SIM", ross_daily_volume=True)
 
 
+def display_volume_matches(metadata, row, receipt, item, contexts):
+    """Recheck the V3.3 comparison and recompute the ratio. Never grant order authority."""
+    from decimal import Decimal
+    from hashlib import sha256
+    from src.ibkr.volume_calibration import validate_paper_volume_calibration
+
+    try:
+        frozen = timestamp(receipt["frozen_utc"])
+        cal = metadata["calibrations"][str(receipt["con_id"])]
+        record = cal["record"]
+        digest = sha256(json.dumps(record, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        scope = validate_paper_volume_calibration(record, now=frozen)
+        dates = metadata["prior_sessions"]
+        daily, = [r for r in contexts if r["request_id"] == item["receipt_ids"]["daily"]]
+        if (not (digest == item["calibration_id"] == cal["id"])
+                or not (timestamp(metadata["capture_start_utc"]) <= timestamp(cal["available_utc"]) <= frozen)
+                or not (scope["connection_epoch"] == metadata["connection_epoch"] == item["connection_epoch"])
+                or scope["client_id"] != 71 or scope["server_version"] != metadata["server_version"]
+                or scope["primary_exchange"] != row["primary_exchange"]
+                or not (daily["con_id"] == scope["con_id"] == receipt["con_id"])
+                or not (daily["symbol"] == scope["symbol"] == receipt["symbol"])
+                or daily["state"] != "COMPLETE" or daily["kind"] != "daily"
+                or daily["duration"] != "35 D" or daily["use_rth"] != 1 or daily["format_date"] != 1
+                or daily["what"] != "TRADES" or daily["bar_size"] != "1 day"
+                or timestamp(daily["ended_utc"]) > frozen
+                or dates != item["selected_dates"] or len(set(dates)) != 20 or len(dates) != 20
+                or row.get("feed_conflict") or row.get("broker_error")
+                or receipt["market_data_type"] != 1 or item.get("quote_valid") is not True
+                or not 0 <= frozen.timestamp() - int(receipt["last_trade_epoch"]) <= 2):
+            return False
+        bars = {bar["date"]: Decimal(bar["volume"]) for bar in daily["items"]}
+        shares = Decimal(receipt["raw_volume"])
+        if (len(bars) != len(daily["items"]) or any(not (0 < v < 10**18 and v == int(v))
+                for v in [shares, *(bars[d] for d in dates)])):
+            return False
+        total = sum(bars[d] for d in dates)
+        return (shares == item["volume"] and total == item["total_shares"]
+                and float(shares * 20 / total) == item["rvol_20d"])
+    except (KeyError, ValueError, RuntimeError, TypeError, ArithmeticError, OverflowError):
+        return False
+
+
 def replay_window(archive, stats):
-    status = json.loads(archive.read("observation.json"))["status"]
+    metadata = json.loads(archive.read("observation.json"))
+    status = metadata["status"]
     stats["windows"][status] += 1
     if status != "SAMPLED":
         return
     events = []
-    for context in json.loads(archive.read("context.json")):
+    contexts = json.loads(archive.read("context.json"))
+    for context in contexts:
         if (context.get("state") == "COMPLETE" and context.get("what") == "TRADES"
                 and context["kind"] in ("minute", "ten_second")):
             events.append((timestamp(context["ended_utc"]), context["kind"], context))
@@ -91,6 +135,9 @@ def replay_window(archive, stats):
             counts["MATCHED"] += 1
             counts["FLOAT_" + item["float_status"]] += 1
             counts["CATALYST_" + item["catalyst"]["status"]] += 1
+            if (metadata.get("observer_version") == "3.3" and item["rvol_status"] == "VERIFIED"
+                    and not display_volume_matches(metadata, row, receipt, item, contexts)):
+                item["rvol_status"] = "COMPARISON_REJECTED"
             counts["RVOL_" + item["rvol_status"]] += 1
             if (item.get("quote_valid") is True and item["float_status"] == "CORROBORATED"
                     and item["catalyst"]["status"] == "ISSUER_EVENT" and item["rvol_status"] == "VERIFIED"):
