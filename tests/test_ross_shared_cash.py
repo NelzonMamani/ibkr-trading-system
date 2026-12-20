@@ -115,3 +115,25 @@ class SharedCashTests(TestCase):
         self.assertFalse(a.settle_exit(k, done))
         self.assertTrue(a.trades[k].closed)
         self.assertEqual(a.available, 10007)
+
+    def test_ambiguous_exit_keeps_partial_buy_reserved_and_accepts_late_fill(self):
+        a = self.account
+        x, y = self.stocks[:2]
+        k, other = self.enter(x), self.enter(y)
+        self.assertTrue(a.fill(k, x, "part", 10, 99))
+        self.assertTrue(a.reconcile(k, x, 10, 20, 10, verified=True))
+        self.assertTrue(a.request_exit(k, "manual"))
+        t = a.trades[k]
+        for rev, status, covered in ((1, "UNKNOWN", 0), (2, "CLEAR", 10)):
+            # Snapshot claims cancellation but status or working stop disagrees.
+            snap = Snapshot(x, 10, 0, covered, 95, dict(t.fills))
+            update = ExitReceipt(k, 0, rev, snap, 0, 0, False, status, True)
+            self.assertFalse(a.settle_exit(k, update))
+            self.assertEqual((t.pending, t.covered, a.available), (20, 10, 4010))
+            self.assertEqual(t.exit_revision, rev)
+        self.assertTrue(a.fill(k, x, "late", 5, 98))
+        self.assertEqual((t.owned, t.pending, a.available), (15, 15, 4020))
+        good = Snapshot(x, 15, 0, 0, 95, dict(t.fills))
+        self.assertFalse(a.settle_exit(k, ExitReceipt(k, 0, 1, good, 0, 0, False, "CLEAR", True)))
+        self.assertEqual(a.settle_exit(k, ExitReceipt(k, 0, 3, good, 0, 0, False, "CLEAR", True)), 15)
+        self.assertEqual((a.trades[other].pending, a.available), (30, 5520))

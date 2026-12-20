@@ -1208,16 +1208,15 @@ class ActiveTrading:
                     or any(type(v) is not int or v < 0 for v in (x.owned, x.pending, x.covered, x.stop))
                     or x.owned != t.owned or x.pending not in (0, t.pending)):
                 return 0
+            # The revision fences delayed messages, but contradictory evidence
+            # must not release pending buy cash or discard protection.
+            if (receipt.status not in ("CLEAR", "CANCELLED", "REJECTED", "FILLED")
+                    or x.pending or x.covered != receipt.working_stop
+                    or (t.exit_attempt and receipt.status == "CLEAR" and not t.owned)):
+                return 0
             t.covered = x.covered
-            if not x.pending:
-                t.cancelled = True
-            if x.pending or x.covered or receipt.working_exit:
-                return 0
-            if receipt.status not in ("CLEAR", "CANCELLED", "REJECTED", "FILLED"):
-                return 0
+            t.cancelled = True
             if not t.owned:
-                if t.exit_attempt and receipt.status == "CLEAR":
-                    return 0
                 t.exit_phase = ""
                 self.reconcile(key, x.stock, 0, 0, 0, verified=True)
                 return 0
