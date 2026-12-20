@@ -1,4 +1,4 @@
-"""Offline P01 Observer V3/V3.1 daily review. Never arm or submit an order."""
+"""Offline P01 Observer V3/V3.1/V3.2 daily review. Never arm or submit an order."""
 from collections import Counter
 from datetime import datetime, timezone
 from io import BytesIO
@@ -67,6 +67,16 @@ def replay_window(archive, stats):
         if (context.get("state") == "COMPLETE" and context.get("what") == "TRADES"
                 and context["kind"] in ("minute", "ten_second")):
             events.append((timestamp(context["ended_utc"]), context["kind"], context))
+    # V3.2 classifications are diagnostic observations only. Bind each to
+    # exactly one frozen callback, never to a subsequent tick or another symbol.
+    evidence = {}
+    counts = stats.setdefault("observer_evidence", Counter())
+    if "p01_evidence.jsonl" in archive.namelist():
+        for item in map(json.loads, archive.read("p01_evidence.jsonl").splitlines()):
+            key = tuple(item[k] for k in ("symbol", "con_id", "request_id", "frozen_utc"))
+            if key in evidence or item.get("execution_allowed") is not False:
+                raise ValueError("duplicate or unsafe observer evidence")
+            evidence[key] = item
     for row in map(json.loads, archive.read("snapshots.jsonl").splitlines()):
         receipt = row.get("first_complete")
         if not receipt:
@@ -75,7 +85,19 @@ def replay_window(archive, stats):
         if any(row[k] != receipt[k] for k in ("symbol", "con_id", "request_id")):
             stats["quotes"]["SCOPE_MISMATCH"] += 1
             continue
+        key = tuple(receipt[k] for k in ("symbol", "con_id", "request_id", "frozen_utc"))
+        item = evidence.pop(key, None)
+        if item is not None:
+            counts["MATCHED"] += 1
+            counts["FLOAT_" + item["float_status"]] += 1
+            counts["CATALYST_" + item["catalyst"]["status"]] += 1
+            counts["RVOL_" + item["rvol_status"]] += 1
+            if (item.get("quote_valid") is True and item["float_status"] == "CORROBORATED"
+                    and item["catalyst"]["status"] == "ISSUER_EVENT" and item["rvol_status"] == "VERIFIED"):
+                counts["REVIEW_CANDIDATE"] += 1
         events.append((timestamp(receipt["frozen_utc"]), "quote", receipt))
+    if evidence:
+        counts["UNMATCHED"] += len(evidence)
 
     records = {}
     gates = thresholds()
