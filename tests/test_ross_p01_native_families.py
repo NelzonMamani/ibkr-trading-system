@@ -159,7 +159,10 @@ def test_registry_to_risk_once(monkeypatch, family, eligible):
         data["10s"][-1] = Candle(3.27, 3.28, 3.25, 3.26, 900, stamp(NOW - 10))
         data["1m"][-1] = Candle(3., 3.30, 3., 3.29, 6000, stamp(NOW - 60))
 
+        history_reads = []
+
         def history(stock, frames):
+            history_reads.append((now, frames))
             return stock, "RTH_OPEN", stamp(now), data
     else:
         history = history_for(family) if family in ORIGINAL else measured_history(family)
@@ -181,6 +184,10 @@ def test_registry_to_risk_once(monkeypatch, family, eligible):
         data["10s"].append(Candle(3.26, 3.32, 3.25, 3.31, 2000, stamp(NOW)))
         now += 10
     accepted = session.advance(frame())
+    if micro:
+        # Confirmation must reuse the same registry bars as the risk-off checks.
+        assert [frames for at, frames in history_reads if at == now] == [("1m", "10s", "5m")]
+        assert session.observations[X]
     canonical = ALIASES.get(family, family)
     assert calls == [canonical]
     if eligible:
