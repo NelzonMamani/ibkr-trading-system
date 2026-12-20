@@ -517,3 +517,45 @@ def test_native_evidence_prefetch_and_contract_validation(monkeypatch):
     _, denied = session._native_evidence_row(stock, row, batch, clock)
     assert not denied["catalyst_present"] and not denied["catalyst_summary"]
     assert denied["execution_eligible"] is False
+
+
+def test_real_risk_restart_preserves_other_contract_and_pending_cash(monkeypatch, tmp_path):
+    from src.strategies.ross_momentum.three_engine_replay import ExitRecovery, ExitReceipt
+
+    factory = configured_risk(monkeypatch)
+    y = CandidateIdentity("ABC", con_id=43, currency="USD")
+    a = ActiveTrading(Selection(), 40000, factory())
+    a.decision_at, a.risk_tick = stamp(NOW), 10
+
+    def enter(stock):
+        a.selection.risk_facts[stock] = (18., 6., 8.)
+        plan = Plan(stock, "first", frozenset(), NOW, NOW + 60, 330, 324, 332, 1, .9)
+        return a.buy_and_manage(plan, NOW, 331)
+
+    first, other = enter(X), enter(y)
+    assert first and other
+    assert a.fill(first, X, "buy", 1, 331)
+    assert a.reconcile(first, X, 1, 0, 1, verified=True)
+    assert a.request_exit(first, "stop")
+    assert a.available == 39337
+    path = tmp_path / "two-contracts.json"
+    digest = a.save_and_disconnect(path)
+    protected = Snapshot(X, 1, 0, 1, 324, {"buy": (1, 331, 0)})
+    receipt = ExitReceipt(first, 0, 1, protected, 0, 1, False, "CLEAR", True)
+    pending = Snapshot(y, 0, 1, 0, 324, {})
+    recovery = {other: pending, first: ExitRecovery(receipt, stamp(NOW+1))}
+    session = RossSimSession(cash=40000, history=history_for("BULL_FLAG"),
+                             risk=factory(), entry_guard=lambda *args: None)
+    session.restore_checkpoint(path, digest, recovery)
+    b = session.account
+    assert b.recovery_only and b.available == 39337 and not b.armed
+    assert b.stop_fill(first, X, "stop", 1, 320, 1)
+    assert b.available == 39336
+    flat = Snapshot(X, 0, 0, 0, 324, dict(b.trades[first].fills))
+    done = ExitReceipt(first, 0, 2, flat, 0, 0, False, "FILLED", True)
+    assert not session.advance(RossSimFrame(NOW+2, (), None, {}, {}, exit_receipts=(done,)))
+    assert not b.recovery_only and not b.armed
+    assert b.trades[other].pending == 1 and b.available == 39656
+    assert b.risk.ross_overlay.sim_checkpoint()["counts"] == {"XYZ": 1, "ABC": 1}
+    assert b.entry_terminal(other, Snapshot(y, 0, 0, 0, 324, {}), status="REJECTED", verified=True)
+    assert b.available == 39988 and len(b.closed_outcomes(NOW+2)) == 1
