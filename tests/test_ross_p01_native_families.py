@@ -290,6 +290,9 @@ def test_native_reader_freezes_once_and_rejects_scope_loss(monkeypatch):
     risk = NS(assess_simulated_trade_intent=lambda *a: pytest.fail("no order expected"))
     session = RossSimSession(cash=40000, history=history_for("FIRST_PULLBACK"), risk=risk,
                              entry_guard=lambda *args: None, native_client=ib)
+    # Isolate native quote ownership. Evidence acquisition is exercised separately.
+    monkeypatch.setattr(session, "_native_evidence_row", lambda stock, raw, batch, clock:
+                        (stock, dict(raw, catalyst_expiry=datetime.max.replace(tzinfo=timezone.utc))))
     clock = datetime.now(timezone.utc)
     session.advance(RossSimFrame(int(clock.timestamp()), ((X, row),), None, {}, {}, decision_at=clock))
     assert session.account.entry_asks == {X: 331}
@@ -452,3 +455,53 @@ def test_observer_replay_freezes_bars_and_batches_callbacks(tmp_path, monkeypatc
     assert result["joined"] == ({"CURRENT_QUOTE": expected} if expected else {})
     assert result["scanner"] == {"DROP_FLOAT_UNKNOWN": 2}
     assert sum(result["entry_blocks"].values()) == expected
+
+
+def test_native_evidence_prefetch_and_contract_validation(monkeypatch):
+    from datetime import timedelta
+    from ross_rvol_test_support import strict_rvol_receipts
+    from src.scanner import scanner_runner as scanner
+    from src.strategies.ross_momentum.policy import catalyst_lifecycle as catalysts
+
+    scanner_provider = NS(source_name="IBKR", set_adv20_lookback_days=lambda n: calls.append(n))
+    calls = []
+    floats = NS(provider_yahoo=lambda symbol: (None, "NO_DATA"),
+                provider_finviz=lambda symbol: (8200000, "OK"))
+    stock = X
+    ib = NS(client_id=71, _position_connection_epoch=9, first_complete_snapshot=lambda *a: None)
+    session = RossSimSession(cash=40000, history=lambda *a: None, native_client=ib,
+                             risk=NS(assess_simulated_trade_intent=lambda *a: None),
+                             entry_guard=lambda *a: None)
+    monkeypatch.setattr(scanner, "_news_symbol_metadata_for_contexts", lambda rows: {})
+    monkeypatch.setattr(scanner, "_enrich_news_context", lambda *a, **kw: (
+        {stock.symbol: {"catalyst_evidence": {"symbol": stock.symbol}}}, None))
+    issuer = dict(symbol=stock.symbol, con_id=stock.con_id)
+    assert session.prepare_native_evidence([(stock, issuer)], float_provider=floats,
+                                           scanner_provider=scanner_provider) == (stock,)
+    assert calls == [35]
+    batch = session._native_batch
+    clock = batch[stock][2]
+    evidence, basis = strict_rvol_receipts(symbol=stock.symbol, con_id=stock.con_id, shares=6000000,
+        average=1000000, request_id=17, observed_at=clock, connection_epoch=9)
+    row = dict(**issuer, halted=False, ssr=False, volume=6000000, volume_evidence=evidence,
+               quote_request_id=17, avg_volume_20d=1000000, average_daily_volume_window_days=20,
+               adv20_volume_basis=basis, catalyst_summary="untrusted", float_shares=1)
+    decision = dict(qualified=True, evidence_ids=["article"], dilution_veto=False,
+                    valid_until_utc=(clock + timedelta(seconds=60)).isoformat())
+    monkeypatch.setattr(catalysts, "revalidate_handoff", lambda symbol, handoff: decision)
+    _, accepted = session._native_evidence_row(stock, row, batch, clock)
+    assert not session.evidence_blocks[stock]
+    assert (accepted["float_shares"], accepted["float_source"], accepted["rvol_20d"]) == (8200000, "FINVIZ", 6)
+    assert accepted["qualifying_evidence_ids"] == ("article",)
+    assert row["float_shares"] == 1
+    for changed in (dict(row, quote_request_id=18), dict(row, halted=None),
+                    dict(row, adv20_volume_basis=dict(basis, sample_count=19))):
+        assert session._native_evidence_row(stock, changed, batch, clock)[1]["execution_eligible"] is False
+    for wrong in ({}, {stock: (stock, (71, 10), *batch[stock][2:])},
+                  {stock: (stock, (71, 9), clock + timedelta(seconds=1), *batch[stock][3:])}):
+        _, denied = session._native_evidence_row(stock, row, wrong, clock)
+        assert denied["execution_eligible"] is False and denied["float_shares"] is None
+    decision["dilution_veto"] = True
+    _, denied = session._native_evidence_row(stock, row, batch, clock)
+    assert not denied["catalyst_present"] and not denied["catalyst_summary"]
+    assert denied["execution_eligible"] is False
