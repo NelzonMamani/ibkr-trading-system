@@ -1781,6 +1781,16 @@ try:
         open_order_observer.AccountOpenOrderObserver.connect = connect_observer
         open_order_observer.AccountOpenOrderObserver.disconnect = lambda observer: observer.reset()
     positions = [NS(**row) for row in facts.get('positions', [])]
+    # The restart tape supplies a flat position. Mirror positionMulti's
+    # Contract from the position itself, never from the retained stop.
+    if facts.get('restart_connect_on_demand'):
+        for position in positions:
+            if hasattr(position, 'con_id') and not hasattr(position, 'contract'):
+                position.contract = Contract()
+                position.contract.conId = position.con_id
+                position.contract.symbol = position.symbol
+                position.contract.secType = getattr(position, 'secType', '')
+                position.contract.currency = getattr(position, 'currency', '')
     def native_inventory(rows):
         result = []
         for row in rows:
