@@ -531,10 +531,11 @@ def test_release_is_durable_across_owner_instances(tmp_path):
 
 def test_failed_release_remains_charged_until_lease_expiry(tmp_path):
     path = tmp_path / "failed-release.sqlite3"
-    trusted_ledger(path, time.time())
-    owner = HistoricalPacingOwner(path)
-    deadline = time.monotonic() + 10.0
-    assert owner.acquire_active("unreleased", deadline=deadline) is None
+    # Keep the real SQLite lock but separate lease time from disk latency.
+    wall, monotonic = [500.0], [20.0]
+    trusted_ledger(path, wall[0])
+    owner = HistoricalPacingOwner(path, clock=lambda: wall[0], monotonic=lambda: monotonic[0])
+    assert owner.acquire_active("unreleased", deadline=30.0) is None
 
     blocker = sqlite3.connect(path, isolation_level=None)
     blocker.execute("BEGIN IMMEDIATE")
@@ -545,5 +546,10 @@ def test_failed_release_remains_charged_until_lease_expiry(tmp_path):
         blocker.close()
 
     for index in range(49):
-        assert owner.acquire_active(f"other-{index}", deadline=deadline) is None
-    assert owner.acquire_active("unsafe-reopen", deadline=deadline) == "ATTEMPT_CAPACITY"
+        assert owner.acquire_active(f"other-{index}", deadline=40.0) is None
+    assert owner.acquire_active("unsafe-reopen", deadline=40.0) == "ATTEMPT_CAPACITY"
+    wall[0], monotonic[0] = 509.99, 29.99
+    assert owner.acquire_active("still-blocked", deadline=40.0) == "ATTEMPT_CAPACITY"
+    wall[0], monotonic[0] = 510.0, 30.0
+    assert owner.acquire_active("after-expiry", deadline=40.0) is None
+    assert owner.acquire_active("only-one-slot", deadline=40.0) == "ATTEMPT_CAPACITY"
