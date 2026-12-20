@@ -501,6 +501,14 @@ class Trade:
     def cost(self):
         return sum(q * price + fee for q, price, fee in self.fills.values())
 
+    @property
+    def cash_committed(self):
+        """Reserve unfilled buys at the limit, and hold proceeds until verified flat."""
+        if self.closed and not self.frozen:
+            return self.cost
+        debits = sum(max(0, q) * price + fee for q, price, fee in self.fills.values())
+        return debits + self.pending * self.plan.limit
+
 
 @dataclass(frozen=True)
 class Snapshot:
@@ -886,7 +894,7 @@ class ActiveTrading:
     @property
     def available(self):
         with self.lock:
-            return self.cash - sum(t.cost + t.pending * t.plan.limit for t in self.trades.values())
+            return self.cash - sum(t.cash_committed for t in self.trades.values())
 
     def start_trading(self, stock):
         with self.lock:
@@ -925,11 +933,17 @@ class ActiveTrading:
             if not direct and (stock not in self.armed or
                                not plan.sources & self.selection.sources(stock)):
                 return None
-            if any(t.frozen or (not t.closed and t.plan.stock.key == stock.key)
-                   for t in self.trades.values()):
+            if any(t.frozen for t in self.trades.values()):
+                self.risk_reasons[key] = ("ROSS_SIM_RECONCILIATION_REQUIRED",)
+                return None
+            if any(not t.closed and t.plan.stock.key == stock.key for t in self.trades.values()):
+                self.risk_reasons[key] = ("ROSS_SIM_CONTRACT_BUSY",)
                 return None
             grant = self._grant(plan, price, now, direct)
-            if not positive(grant) or grant > plan.size or grant * plan.limit > self.available:
+            if not positive(grant) or grant > plan.size:
+                return None
+            if grant * plan.limit > self.available:
+                self.risk_reasons[key] = (*self.risk_reasons.get(key, ()), "ROSS_SIM_INSUFFICIENT_CASH")
                 return None
             self.trades[key] = Trade(plan, grant)
             return key
