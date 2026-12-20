@@ -58,7 +58,7 @@ def thresholds():
 
 
 def display_volume_matches(metadata, row, receipt, item, contexts):
-    """Recheck the V3.3 comparison and recompute the ratio. Never grant order authority."""
+    """Recheck the V3.3/V3.4 comparison and recompute the ratio. Never grant order authority."""
     from decimal import Decimal
     from hashlib import sha256
     from src.ibkr.volume_calibration import validate_paper_volume_calibration
@@ -196,6 +196,7 @@ def replay_window(archive, stats):
     # exactly one frozen callback, never to a subsequent tick or another symbol.
     evidence = {}
     reviewed = set()
+    seen_requests = set()
     counts = stats.setdefault("observer_evidence", Counter())
     if "p01_evidence.jsonl" in archive.namelist():
         for item in map(json.loads, archive.read("p01_evidence.jsonl").splitlines()):
@@ -212,6 +213,10 @@ def replay_window(archive, stats):
             stats["quotes"]["SCOPE_MISMATCH"] += 1
             continue
         key = tuple(receipt[k] for k in ("symbol", "con_id", "request_id", "frozen_utc"))
+        if metadata.get("observer_version") == "3.4":
+            if receipt["request_id"] in seen_requests:
+                raise ValueError("duplicate observer quote request")
+            seen_requests.add(receipt["request_id"])
         item = evidence.pop(key, None)
         if item is not None:
             counts["MATCHED"] += 1
@@ -229,7 +234,7 @@ def replay_window(archive, stats):
                         reviewed.add(key)
                     else:
                         counts["CONTEXT_REJECTED"] += 1
-                elif metadata.get("observer_version") in ("3.2", "3.3"):
+                elif "observer_version" not in metadata or metadata["observer_version"] in ("3.2", "3.3"):
                     counts["REVIEW_CANDIDATE"] += 1
         events.append((timestamp(receipt["frozen_utc"]), "quote", receipt))
     if evidence:
