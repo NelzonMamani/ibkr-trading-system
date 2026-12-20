@@ -511,6 +511,18 @@ class Snapshot:
 
 
 @dataclass(frozen=True)
+class ExitFill:
+    """One SIM sell execution. Attempt zero identifies the protective stop."""
+    key: tuple
+    stock: CandidateIdentity
+    execution: str
+    quantity: int
+    price: int
+    attempt: int
+    fee: int = 0
+
+
+@dataclass(frozen=True)
 class ExitReceipt:
     """Independent SIM inventory and open orders at one reconciliation revision."""
     key: tuple
@@ -1078,6 +1090,35 @@ class ActiveTrading:
                     t.exit_phase = "DRAIN" if not t.exit_attempt else "RACE"
             return applied
 
+    def apply_exit_fill(self, event):
+        """Apply a factual sell before processing cancellation or retry authority."""
+        with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
+            if type(event) is not ExitFill or event.key not in self.trades:
+                raise ValueError("unbound SIM exit execution")
+            t = self.trades[event.key]
+            if (not resolved(event.stock) or event.stock != t.plan.stock
+                    or type(event.attempt) is not int or not 0 <= event.attempt <= t.exit_attempt
+                    or not positive(event.quantity, event.price)
+                    or type(event.fee) is not int or event.fee < 0
+                    or not isinstance(event.execution, str) or not event.execution.strip()):
+                self.stop_new_entries(t.plan.stock)
+                t.frozen = True
+                if not t.closed:
+                    t.exiting = True
+                    t.exit_phase = "CONFLICT"
+                self.reasons[event.key].add("EXIT_EXECUTION_CONFLICT")
+                return False
+            if not event.attempt:
+                return self.stop_fill(event.key, event.stock, event.execution,
+                                      event.quantity, event.price, event.fee)
+            applied = self.fill(event.key, event.stock, event.execution,
+                                -event.quantity, event.price, event.fee)
+            if applied and event.attempt < t.exit_attempt and t.exit_phase != "CONFLICT":
+                t.exit_phase = "RACE"
+            return applied
+
     def settle_exit(self, key, receipt, *, retry=False):
         """Return one SIM sell quantity only after all competing orders are terminal."""
         with self.lock:
@@ -1087,17 +1128,25 @@ class ActiveTrading:
             if (t.exit_phase not in {"WORKING", "RACE", "REVIEW", "DRAIN"}
                     or t.closed or type(receipt) is not ExitReceipt
                     or receipt.key != key or receipt.verified is not True
-                    or not positive(receipt.revision) or receipt.revision <= t.exit_revision
+                    or not positive(receipt.revision) or receipt.revision < t.exit_revision
                     or type(receipt.attempt) is not int or receipt.attempt != t.exit_attempt
                     or type(receipt.working_exit) is not int or receipt.working_exit < 0
                     or type(receipt.working_stop) is not int or receipt.working_stop < 0):
+                return 0
+            if receipt.revision == t.exit_revision:
+                # A replay cannot grant another sell. A conflicting report of
+                # activity at the rejection revision invalidates retry authority.
+                if (t.exit_phase == "REVIEW" and
+                        (receipt.working_exit or receipt.status in ("WORKING", "FILLED"))):
+                    t.exit_phase = "RACE"
                 return 0
             # Once a higher verified revision has been seen, a previously
             # queued CLEAR cannot override even a conflicting newer snapshot.
             t.exit_revision = receipt.revision
             # A later working sell supersedes a rejection even if the stop
             # replacement or inventory evidence is not yet reconciled.
-            if receipt.working_exit or receipt.status == "WORKING":
+            if (receipt.working_exit or receipt.status == "WORKING"
+                    or (receipt.status == "FILLED" and t.owned)):
                 t.exit_phase = "RACE" if t.exit_attempt else "CONFLICT"
                 return 0
             if receipt.replace_pending is not False or receipt.working_stop:
@@ -1172,6 +1221,7 @@ class RossSimFrame:
     exit_requests: dict = field(default_factory=dict)
     exit_receipts: tuple = ()
     retry_keys: frozenset = frozenset()
+    exit_fills: tuple = ()
 
 
 class RossSimSession:
@@ -1403,6 +1453,9 @@ class RossSimSession:
             self.exit_quantities.clear()
             for key, reason in frame.exit_requests.items():
                 self.account.request_exit(key, reason)
+            # A stop can win the cancel race even after a symbol leaves Focus.
+            for event in frame.exit_fills:
+                self.account.apply_exit_fill(event)
             # A contradictory batch must never release the first sell just
             # because its CLEAR was ordered before a working-stop update.
             groups = {}
@@ -1412,6 +1465,13 @@ class RossSimSession:
                 if len(updates) != 1:
                     t = self.account.trades[key]
                     revisions = [u.revision for u in updates if positive(u.revision)]
+                    # A mixed batch cannot certify cancellation. Do not let the
+                    # next CLEAR reuse a rejection preceding a possible live sell.
+                    if (t.exit_phase in {"DRAIN", "WORKING", "REVIEW", "RACE"}
+                            and any(positive(u.revision) and u.revision >= t.exit_revision
+                                    and (u.working_exit or u.status in ("WORKING", "FILLED"))
+                                    for u in updates)):
+                        t.exit_phase = "RACE" if t.exit_attempt else "CONFLICT"
                     t.exit_revision = max([t.exit_revision, *revisions])
                     self.account.reasons[key].add("EXIT_CONFLICTING_RECEIPTS")
                     continue
