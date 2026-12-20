@@ -447,10 +447,22 @@ def test_observer_replay_freezes_bars_and_batches_callbacks(tmp_path, monkeypatc
         inner.writestr("observation.json", '{"status":"SAMPLED"}')
         inner.writestr("context.json", json.dumps(contexts))
         inner.writestr("snapshots.jsonl", "\n".join(rows))
+        if minute_delay:
+            first = json.loads(rows[0])["first_complete"]
+            sample = dict(first, execution_allowed=False, float_status="CORROBORATED",
+                          catalyst={"status": "ISSUER_EVENT"}, rvol_status="VERIFIED", quote_valid=True)
+            inner.writestr("p01_evidence.jsonl", json.dumps(sample) + "\n" +
+                           json.dumps(dict(sample, request_id=999)))
     path = tmp_path / "review.zip"
     with ZipFile(path, "w") as daily:
         daily.writestr("window.zip", data.getvalue())
     result = replay(path)
+    if minute_delay:
+        assert result["observer_evidence"]["MATCHED"] == 1
+        assert result["observer_evidence"]["UNMATCHED"] == 1
+        assert result["observer_evidence"]["REVIEW_CANDIDATE"] == 1
+    else:
+        assert not result["observer_evidence"]
     expected = 2 if minute_delay <= 2 else 0
     assert result["joined"] == ({"CURRENT_QUOTE": expected} if expected else {})
     assert result["scanner"] == {"DROP_FLOAT_UNKNOWN": 2}
