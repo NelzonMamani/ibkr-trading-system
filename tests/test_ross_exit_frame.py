@@ -89,3 +89,70 @@ class ExitFrameTests(TestCase):
         self.assertFalse(self.step(self.receipt(3, "FILLED")))
         self.assertFalse(self.step(self.receipt(4), retry=True))
         self.assertEqual(self.t.owned, 100)
+
+    def test_stop_cannot_claim_an_existing_sell(self):
+        self.assertEqual(self.step(self.receipt(1)), 100)
+        sell = ExitFill(self.key, self.stock, "part", 20, 325, 1)
+        self.assertFalse(self.step(fills=(sell, replace(sell, attempt=0))))
+        self.assertEqual(self.t.owned, 80)
+        self.assertEqual(self.t.exit_phase, "CONFLICT")
+        self.assertFalse(self.step(self.receipt(2, "CANCELLED")))
+        self.assertFalse(self.step(self.receipt(3), retry=True))
+
+    def test_retry_cannot_relabel_partial_after_disk_restart(self):
+        from datetime import timedelta
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from src.strategies.ross_momentum.three_engine_replay import ExitRecovery, Selection
+
+        self.assertEqual(self.step(self.receipt(1)), 100)
+        sell = ExitFill(self.key, self.stock, "partial", 30, 325, 1)
+        self.assertFalse(self.step(fills=(sell,)))
+        self.assertFalse(self.step(self.receipt(2, "REJECTED")))
+        self.assertEqual(self.step(self.receipt(3), retry=True), 70)
+        working = self.receipt(4, "WORKING", working=70)
+        seen = self.a.decision_at + timedelta(seconds=1)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "pending.json"
+            digest = self.a.save_and_disconnect(path)
+            restored = ActiveTrading.restore(Selection(), self.a.risk, path, digest,
+                                            {self.key: ExitRecovery(working, seen)})
+        t = restored.trades[self.key]
+        self.assertFalse(restored.apply_exit_fill(sell))
+        self.assertEqual(t.exit_phase, "WORKING")
+        self.assertFalse(restored.apply_exit_fill(replace(sell, attempt=2)))
+        self.assertEqual(t.exit_phase, "CONFLICT")
+        self.assertEqual(t.owned, 70)
+
+    def test_recovery_must_identify_attempt_after_retry(self):
+        from datetime import timedelta
+        from src.strategies.ross_momentum.three_engine_replay import ExitRecovery, Selection
+
+        self.assertEqual(self.step(self.receipt(1)), 100)
+        self.assertFalse(self.step(self.receipt(2, "REJECTED")))
+        self.assertEqual(self.step(self.receipt(3), retry=True), 100)
+        r = self.receipt(4, "WORKING", working=75)
+        snap = replace(r.snapshot, owned=75, executions={**r.snapshot.executions, "part": (-25, 326, 0)})
+        seen = self.a.decision_at + timedelta(seconds=1)
+        checkpoint = self.a.disconnect()
+
+        def resume(event):
+            update = ExitRecovery(replace(r, snapshot=snap), seen, {"part": event})
+            return ActiveTrading.resume_owned(Selection(), self.a.risk, checkpoint, {self.key: update})
+
+        for invalid in (("EXIT", seen), ("EXIT", seen, True), ("EXIT", seen, 3), ("STOP", seen, 1)):
+            with self.assertRaises(ValueError):
+                resume(invalid)
+        restored = resume(("EXIT", seen, 2))
+        self.assertEqual(restored.trades[self.key].exit_origins, {"part": 2})
+        self.assertEqual(restored.trades[self.key].owned, 75)
+        self.assertFalse(restored.apply_exit_fill(ExitFill(self.key, self.stock, "part", 25, 326, 2)))
+        self.assertEqual(restored.trades[self.key].exit_phase, "WORKING")
+
+    def test_unscoped_sell_after_retry_needs_review(self):
+        self.assertEqual(self.step(self.receipt(1)), 100)
+        self.assertFalse(self.step(self.receipt(2, "REJECTED")))
+        self.assertEqual(self.step(self.receipt(3), retry=True), 100)
+        self.assertFalse(self.a.fill(self.key, self.stock, "ambiguous", -10, 323))
+        self.assertEqual(self.t.exit_phase, "CONFLICT")
+        self.assertEqual(self.t.owned, 100)
