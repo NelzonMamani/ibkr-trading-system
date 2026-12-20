@@ -1434,6 +1434,27 @@ class RossSimSession:
         self.now = restored.frame_epoch or 0
         old.disconnected = True
 
+    def _setup_results(self, evaluate, jobs):
+        """Read independent histories concurrently, then commit in input order."""
+        if self.setup_workers == 1 or len(jobs) < 2:
+            return list(map(evaluate, jobs))
+        with ThreadPoolExecutor(max_workers=self.setup_workers, thread_name_prefix="ross-sim") as pool:
+            return list(pool.map(evaluate, jobs))
+
+    def _review_setups(self, review, clock, context_rows):
+        jobs = [stock for stock in review if self.selection.sources(stock)]
+        monitor = self.monitor
+        if self.setup_workers > 1 and len(jobs) > 1:
+            monitor = SetupMonitor(deepcopy(self.selection), self.monitor.load_inputs)
+
+        def recognize(stock):
+            try:
+                return stock, monitor.recognize(stock, clock, context_rows.get(stock))
+            except HistoryUnavailable:
+                return stock, None
+
+        return self._setup_results(recognize, jobs)
+
     def _prepare_setups(self, frame, clock):
         # Snapshot membership once. Workers only read this copy and closed
         # history. Risk, cash, reservations and all mutations stay serialized.
@@ -1454,11 +1475,7 @@ class RossSimSession:
             except HistoryUnavailable:
                 return None, "ROSS_SIM_HISTORY_UNAVAILABLE"
 
-        if self.setup_workers == 1 or len(jobs) < 2:
-            results = list(map(prepare, jobs))
-        else:
-            with ThreadPoolExecutor(max_workers=self.setup_workers, thread_name_prefix="ross-sim") as pool:
-                results = list(pool.map(prepare, jobs))
+        results = self._setup_results(prepare, jobs)
         for (stock, _), (plan, reason) in zip(jobs, results):
             if reason:
                 self.rejected[stock.key] = reason
@@ -1593,13 +1610,7 @@ class RossSimSession:
                 if (frame.now < plan.expires
                         and self.selection.sources(stock) & plan.sources):
                     review[stock] = None
-            for stock in review:
-                if not self.selection.sources(stock):
-                    continue
-                try:
-                    observed = self.monitor.recognize(stock, clock, context_rows.get(stock))
-                except HistoryUnavailable:
-                    observed = None
+            for stock, observed in self._review_setups(review, clock, context_rows):
                 if observed:
                     self.observations[stock] = observed[1]
                 if not observed:
