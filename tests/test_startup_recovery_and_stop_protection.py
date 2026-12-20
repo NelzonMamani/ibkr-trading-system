@@ -1613,7 +1613,7 @@ try:
                        post_fill_lifecycle_engine, broker_module, paper_release, scanner_runner,
                        pattern_trace):
             module.datetime = Clock
-        if facts.get('inspect_committed_accounting'):
+        if facts.get('inspect_committed_accounting') or facts.get('recovered_stop_steps'):
             # Narrow economic-day input for the real constructor's governor
             # recovery; no global wall/monotonic clock or result is replaced.
             from src.core import daily_risk_governor as daily_risk_module
@@ -1734,7 +1734,8 @@ try:
         from src.adapters.brokers.ibkr import open_order_observer
 
         client.host = '127.0.0.1'
-        if observe_pristine_cycle:
+        if observe_pristine_cycle or facts.get('now'):
+            # Client 72 must timestamp its independent result on the same tape clock as PaperRelease.
             open_order_observer.datetime = Clock
         report['account_order_reads'] = []
 
