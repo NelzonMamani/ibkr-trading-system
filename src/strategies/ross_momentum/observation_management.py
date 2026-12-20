@@ -98,18 +98,21 @@ def manage(stock, quotes, plan=None):
                   entry_utc=at.isoformat(), ask_cents=ask, stop_cents=active, shares=1,
                   initial_risk_cents=risk, active_stop_cents=active, stop_events=events)
     previous = at
-    seen = {q["request_id"]}
+    def receipt_key(sample):
+        return sample["request_id"], sample.get("receipt_kind") == "direct"
+
+    seen = {receipt_key(q)}
     for quote in quotes[1:]:
         if not _bound(stock, quote):
             continue
         later, bid, _, sample = quote
         request = sample["request_id"]
-        if (request in seen or later <= previous
+        if (receipt_key(sample) in seen or later <= previous
                 or datetime.fromisoformat(sample["bid_received_utc"]) <= previous
                 or int(sample["last_trade_epoch"]) <= at.timestamp()):
             continue
         previous = later
-        seen.add(request)
+        seen.add(receipt_key(sample))
         if bid <= plan.stop:
             reason = "SAMPLED_STOP"
         elif bid <= active:

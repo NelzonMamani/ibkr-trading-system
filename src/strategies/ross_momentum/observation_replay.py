@@ -211,7 +211,7 @@ def usable(row, direct=False):
     bid, ask = [Decimal(str(q[k])) * 100 for k in ("bid", "ask")]
     if not 1 < bid <= ask or any(x != int(x) for x in (bid, ask)):
         return None
-    return at, int(bid), int(ask), dict(q, rank=row.get("rank"))
+    return at, int(bid), int(ask), dict(q, rank=row.get("rank"), receipt_kind="complete")
 
 
 def historical_sweep(stock, pairs, base, start):
@@ -281,8 +281,13 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                 first = usable(row, direct=True) if row.get("direct_quote") else None
             except (ValueError, KeyError, TypeError, ArithmeticError, OSError):
                 first = None
-            if first or value:
-                direct.append(first or value)
+            # A subscription request can freeze a direct tick before the
+            # complete volume receipt. A later price can independently hit a stop.
+            if first and (not value or first[0] != value[0]):
+                first[3]["receipt_kind"] = "direct"
+                direct.append(first)
+            if value:
+                direct.append(value)
         good.sort(key=lambda x: x[0])
         direct.sort(key=lambda x: x[0])
         if not (history or symbol in pins or any(
@@ -374,8 +379,7 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                         seen.add(ids[plan.family])
                         # Once admitted, protection does not wait for another
                         # volume receipt or a second pass through selection.
-                        path = [good[i]] + [x for x in direct if x[0] > at
-                                           and x[3]["request_id"] != q["request_id"]]
+                        path = [good[i]] + [x for x in direct if x[0] > at]
                         yield dict(audit, lane="SEQUENTIAL_SIM", event_id=ids[plan.family],
                                    **simulate(stock, path, plan))
             except Exception as exc:

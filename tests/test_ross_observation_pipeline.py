@@ -145,3 +145,12 @@ class ObservationPipelineTest(TestCase):
             self.assertEqual((row["sim_state"], row["gross_cents"]), ("LINK_CONFLICT", ""))
             summary = json.loads(report["engine2_summary.json"])
             self.assertEqual((summary["linked_sim_count"], summary["link_conflict_count"]), (0, 1))
+
+    def test_complete_bid_after_direct_receipt_can_stop_both_paths(self):
+        self.quotes[1]["direct_quote"] = quote(2, 15, 3.34, 3.36)["first_complete"]
+        rows = self.replay([self.evidence])
+        for lane, family in (("SEQUENTIAL_SIM", "ABCD"), ("E3_DIRECT_SIM", "MANUAL")):
+            trade, = [r for r in rows if r["lane"] == lane and r["family"] == family]
+            self.assertEqual((trade["state"], trade["exit_reason"], trade["bid_cents"]),
+                             ("FLAT", "SAMPLED_STOP", 310))
+            self.assertEqual(trade["exit_utc"], stamp(20))
