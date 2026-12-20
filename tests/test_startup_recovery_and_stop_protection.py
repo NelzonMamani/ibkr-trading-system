@@ -2049,7 +2049,15 @@ try:
     if facts.get('restart_connect_on_demand') is True:
         manager._client = None
         manager._connected_client_id = None
+        report['restart_connection_checks'] = 0
         def ensure_restart_connection():
+            report['restart_connection_checks'] += 1
+            # Broker snapshot reads also ensure connectivity. Only a disconnected
+            # manager can bootstrap, and a second disconnect must stay visible.
+            if manager._client is not None or manager._connected_client_id is not None:
+                if manager._client is not client or manager._connected_client_id != client_id:
+                    raise ForbiddenExternalIO('RESTART_CLIENT_REPLACED')
+                return client
             report['restart_connection_bootstrap_calls'] += 1
             manager._client = client
             manager._connected_client_id = client_id
