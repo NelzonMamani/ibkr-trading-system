@@ -450,6 +450,38 @@ def test_matching_missing_identity_fields_never_bind(
                       "ROSS_RVOL_ADV20_IDENTITY_MISMATCH"}
 
 
+@pytest.mark.parametrize("session", ["PRE", "RTH_OPEN"])
+@pytest.mark.parametrize(
+    ("identity_changes", "eligible"),
+    [
+        ({}, True),
+        ({"con_id": None}, False),
+        ({"con_id": 123.0}, False),
+        ({"con_id_is_synthetic": True}, False),
+        ({"symbol": None}, False),
+    ],
+)
+def test_strict_focus_binds_volume_to_candidate_identity(session, identity_changes, eligible):
+    from ross_rvol_test_support import strict_rvol_receipts
+
+    row = _context(session=session)
+    observed = datetime.now(timezone.utc)
+    evidence, basis = strict_rvol_receipts(
+        symbol="ROSSX", con_id=123, shares=2_000_000, average=400_000,
+        request_id=17, observed_at=observed,
+    )
+    row.update(volume=2_000_000, premarket_volume=2_000_000, avg_volume_20d=400_000,
+               volume_evidence=evidence, adv20_volume_basis=basis,
+               quote_timestamp_utc=observed.isoformat(), quote_timestamp_source="LAST_TRADE")
+    row.update(identity_changes)
+    thresholds = replace(_thresholds(), require_catalyst=True, require_bid_ask=True)
+    assert _evaluate_focus_gates(row, thresholds) == (None if eligible else "DROP_MISSING_RVOL")
+    assert row["rvol_20d"] == (5.0 if eligible else None)
+    assert row["rvol_20d_reason"] == (None if eligible else "ROSS_VOLUME_SCOPE_MISMATCH")
+    if session == "PRE":
+        assert _forced_premarket_focus_eligible(row, thresholds, session_label=session) is eligible
+
+
 def test_same_day_future_history_completion_is_rejected() -> None:
     evidence, basis = _evidence(), _basis()
     basis["completed_at_utc"] = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
@@ -522,3 +554,255 @@ def test_watch_fifteen_can_compete_but_only_five_daily_leaders_reach_focus() -> 
     focus = [row for row in watch if _evaluate_focus_gates(row, thresholds) is None]
     assert [row["symbol"] for row in focus] == [f"R{index:02d}" for index in range(5)]
     assert all("intent" not in row and "order" not in row for row in watch)
+
+
+def test_three_engine_scan_keeps_manual_watch_and_separates_focus():
+    from src.strategies.ross_momentum.three_engine_replay import Selection
+
+    s = Selection()
+    stock = CandidateIdentity("ROSSX", con_id=123, currency="USD")
+    other = CandidateIdentity("ROSSX", con_id=999, currency="USD")
+    s.pin("ROSSX", lambda _: [other])
+    s.scan([(stock, _context(daily=6.0))], _thresholds())
+    assert s.focus == (stock,)
+    assert s.sources(other) == {"manual"}
+    dropped = s.scan([(stock, _context(daily=2.49))], _thresholds())
+    assert dropped[stock.key] == "DROP_RVOL_FOCUS"
+    assert s.watch == (stock,) and not s.focus
+    assert s.scan([(other, _context())], _thresholds()) == {other.key: "CONTRACT_MISMATCH"}
+    assert not s.watch and s.sources(other) == {"manual"}
+
+
+@pytest.mark.parametrize("gate", ["allow", "startup", "recovery", "daily", "risk", "external", "manual", "services", "breaker", "mismatch", "callback"])
+def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate, tmp_path):
+    from src.core import orchestrator as core
+    from src.risk.risk_engine import SimulationRiskAssessment
+    from src.strategies.common.candles.candle_types import Candle
+    from src.strategies.ross_momentum.three_engine_replay import ReplayQuote, RossSimFrame
+
+    stock = CandidateIdentity("ROSSX", con_id=123, currency="USD")
+    now = int(datetime(2026, 12, 18, 14, 40, tzinfo=timezone.utc).timestamp())
+
+    def stamp(t):
+        return datetime.fromtimestamp(t, timezone.utc)
+
+    def history(identity, frames):
+        assert identity == stock and frames == ("1m", "10s")
+        bars = [Candle(o, h, low, c, 1000, stamp(now - 50 + 10 * i))
+                for i, (o, h, low, c) in enumerate([
+                    (3., 3.08, 3., 3.05), (3.05, 3.2, 3.05, 3.19),
+                    (3.19, 3.30, 3.18, 3.29), (3.29, 3.30, 3.24, 3.26),
+                    (3.27, 3.28, 3.25, 3.26)])]
+        if current > now:
+            bars.append(Candle(3.26, 3.32, 3.25, 3.31, 2000, stamp(now)))
+        minutes = [Candle(3., 3.05, 2.98, 3.02, 5000, stamp(now - n * 60))
+                   for n in range(25, 0, -1)]
+        return stock, "RTH_OPEN", stamp(current), {"10s": bars, "1m": minutes}
+
+    current = now
+
+    def feed():
+        from ross_rvol_test_support import strict_rvol_receipts
+        row = _context(daily=6.0)
+        evidence, basis = strict_rvol_receipts(
+            symbol=stock.symbol, con_id=stock.con_id, shares=600, average=100,
+            request_id=17, observed_at=stamp(current),
+        )
+        row.update(volume_evidence=evidence, adv20_volume_basis=basis,
+                   quote_timestamp_utc=stamp(current).isoformat(), quote_timestamp_source="LAST_TRADE")
+        rows = ((stock, row),) if current <= now + 10 else ()
+        row.update(last_price=3.30, bid=3.29, ask=3.31)
+        quote = ReplayQuote(stock, 332 if gate == "mismatch" else 331,
+                            stamp(current), stamp(current), "LAST_TRADE")
+        if gate in {"callback", "services", "breaker"}:
+            at = stamp(current) + timedelta(milliseconds=137)
+            receipt = dict(symbol=stock.symbol, con_id=stock.con_id, request_id=17,
+                           bid=3.29, ask=3.31, last=3.30, raw_volume="600",
+                           last_trade_epoch=str(current), market_data_type=1,
+                           requested_utc=stamp(current), frozen_utc=at)
+            for name in ("bid", "ask", "last", "raw_volume", "last_trade_epoch", "market_data_type"):
+                receipt[name + "_received_utc"] = at
+            receipt["raw_volume_received_utc"] = stamp(current)
+            return RossSimFrame(current, rows, replace(_thresholds(), run_mode="SIM"), {},
+                                {stock: (now + 20, 332, 100)} if current == now else {},
+                                decision_at=at, first_complete={stock: receipt})
+        manual = gate == "manual"
+        return RossSimFrame(current, () if manual else rows, replace(_thresholds(), run_mode="SIM"),
+                            {stock: quote}, {stock: (now + 20, 332, 100)} if current == now else {},
+                            manual_rows=rows if manual else ())
+
+    calls = []
+
+    def assess(intent, *, assessed_at, exposure):
+        calls.append(intent)
+        assert intent.strategy_name == "RossMomentumStrategy"
+        assert (intent.gap_percent, intent.rvol, intent.float_millions) == (18., 6., 8.)
+        assert intent.tick == 2 and intent.synthetic and intent.entry_price == 3.32
+        assert assessed_at == stamp(current) + timedelta(milliseconds=137 if gate == "callback" else 0)
+        assert exposure.occupied_slots == 0
+        return SimulationRiskAssessment(gate != "risk", 7, ("risk",) if gate == "risk" else ())
+
+    owner = object.__new__(CoreOrchestrator)
+    owner.run_mode = core.RunMode.SIM
+    owner.runtime_mode_manager = NS(resolved_mode=owner.run_mode)
+    owner.selected_strategy_key = owner.primary_strategy_key = "ross_momentum"
+    owner._enabled_strategy_keys = lambda: ["ross_momentum"]
+    owner._paper_release = None
+    owner._stop_requested_at_boundary = lambda stage: False
+    owner._trace_event = lambda *args: None
+    owner.trade_registry = NS(snapshot=lambda: ())
+    owner.trade_management_engine = NS(snapshot_positions=lambda: {"external": 1} if gate == "external" else {})
+    from src.core.daily_risk_governor import DailyRiskGovernor
+    owner.daily_risk_governor = DailyRiskGovernor()
+    owner.risk_engine = NS(assess_simulated_trade_intent=assess)
+    owner.execution_engine = NS(startup_recovery_complete=lambda: gate != "startup")
+    owner._autonomous_recovery_allows_new_entries = lambda **kwargs: gate != "recovery"
+    owner._daily_risk_allows_new_entries = lambda **kwargs: gate != "daily"
+    if gate in {"services", "breaker"}:
+        from src.risk import risk_engine as risk
+        from src.strategies.ross_momentum import ross_momentum_risk_overlay as overlay
+        from src.execution.autonomous_recovery_authority import AutonomousRecoveryAuthority
+        from src.core import daily_risk_governor as daily
+
+        # Control the fixture policy, leaving the actual decision services intact.
+        settings = dict(RUN_MODE_EFFECTIVE="SIM", RISK_MAX_POSITION_SIZE=1,
+                        RISK_MAX_OPEN_POSITIONS=5, RISK_MAX_TOTAL_EXPOSURE_PCT=15,
+                        LIFECYCLE_MANUAL_KILL_SWITCH=False, RISK_STRATEGY_LIMITS={},
+                        ROSS_RISK_MIN_GAP=10, ROSS_RISK_MAX_GAP=100,
+                        ROSS_RISK_FLOAT_CEILING=20, ROSS_RISK_RVOL_FLOOR=5,
+                        ROSS_RISK_CONFIDENCE_FLOOR=0.5, ROSS_RISK_COOLDOWN_TICKS=2,
+                        ROSS_RISK_MAX_ATTEMPTS_PER_SYMBOL=3, DAILY_RISK_MAX_LOSS_AMOUNT=1,
+                        DAILY_RISK_GOVERNOR_ENABLED=True, DAILY_RISK_TIMEZONE="America/New_York")
+        base = risk.get_config
+        monkeypatch.setattr(risk, "get_config", lambda k: settings[k] if k in settings else base(k))
+        monkeypatch.setattr(overlay, "get_config", settings.__getitem__)
+        monkeypatch.setattr(daily, "get_config", settings.get)
+        monkeypatch.setattr(risk, "get_risk_account_equity", lambda: 10000)
+        monkeypatch.setattr(risk, "get_default_capital", lambda: 400)
+        monkeypatch.setattr(risk, "get_config_max_position_pct", lambda: .1)
+        monkeypatch.setattr(risk, "get_risk_profile_name", lambda: "MICRO")
+        monkeypatch.delenv("LIFECYCLE_MANUAL_KILL_SWITCH", raising=False)
+        owner.risk_engine = risk.RiskEngine()
+        owner.trade_registry = owner.risk_engine.trade_registry
+        owner.event_collector = owner.risk_engine.event_collector
+        owner.stop_controller = owner.risk_engine.stop_controller
+        owner.trade_lifecycle_engine = owner.storage_engine = None
+        owner.autonomous_recovery_authority = AutonomousRecoveryAuthority()
+        owner._trace_halt = lambda **kwargs: None
+        del owner._autonomous_recovery_allows_new_entries
+        del owner._daily_risk_allows_new_entries
+        if gate == "breaker":
+            owner.stop_controller.trip_breaker("P01_TEST", "SIM veto", "test")
+    owner._handle_fault = lambda exc: pytest.fail(str(exc))
+    original = core.get_config
+    monkeypatch.setattr(core, "get_config", lambda key: "SIM" if key == "RUN_MODE_EFFECTIVE" else original(key))
+    for mode in (core.RunMode.PAPER, core.RunMode.LIVE, core.RunMode.READ_ONLY):
+        owner.run_mode = mode
+        with pytest.raises(RuntimeError):
+            owner.configure_ross_sim(cash_cents=40000, history=history, next_frame=feed)
+    owner.run_mode = core.RunMode.SIM
+    session = owner.configure_ross_sim(cash_cents=40000, history=history, next_frame=feed)
+    if gate == "manual":
+        session.selection.pin(stock.symbol, lambda _: [stock])
+    session.account.start_trading(stock)
+    assert owner.run_once()
+    assert stock in session.pending and not calls
+    current += 10
+    assert owner.run_once()
+    if gate in {"services", "breaker"}:
+        from src.models.risk_decision import CIRCUIT_BREAKER_TRIPPED
+
+        assert not owner.autonomous_recovery_authority.last_decision.blocks_new_entries
+        assert not owner.daily_risk_governor.last_decision.blocks_new_entries
+        if gate == "breaker":
+            assert not session.account.trades
+            assert CIRCUIT_BREAKER_TRIPPED in next(iter(session.last_decisions.values()))
+        else:
+            key, = session.account.trades
+            assert session.account.trades[key].grant == 1
+            assert session.account.fill(key, stock, "entry", 1, 331, 5)
+            assert session.account.reconcile(key, stock, 1, 0, 1, verified=True)
+            assert session.account.exit_and_end(key) == 1
+            assert session.account.fill(key, stock, "exit", -1, 231, 5)
+            assert session.account.reconcile(key, stock, 0, 0, 0, verified=True)
+            assert not owner._daily_risk_allows_new_entries(cycle_started_at=stamp(current))
+            assert owner.daily_risk_governor.last_decision.realized_pnl == -1.10
+        # Restart with fresh services. Neither a latched breaker nor the realized
+        # loss can disappear when the old service objects are discarded.
+        path = tmp_path / "account.json"
+        digest = session.account.save_and_disconnect(path)
+        fresh = object.__new__(CoreOrchestrator)
+        fresh._current_cycle_id = None
+        for name in ("run_mode", "runtime_mode_manager", "selected_strategy_key", "primary_strategy_key",
+                     "_enabled_strategy_keys", "_paper_release", "_stop_requested_at_boundary",
+                     "_trace_event", "_trace_halt", "trade_management_engine", "execution_engine",
+                     "trade_lifecycle_engine", "storage_engine"):
+            setattr(fresh, name, getattr(owner, name))
+        fresh.risk_engine = risk.RiskEngine()
+        fresh.trade_registry = fresh.risk_engine.trade_registry
+        fresh.event_collector = fresh.risk_engine.event_collector
+        fresh.stop_controller = fresh.risk_engine.stop_controller
+        fresh.daily_risk_governor = DailyRiskGovernor()
+        fresh.autonomous_recovery_authority = AutonomousRecoveryAuthority()
+        resumed = fresh.configure_ross_sim(cash_cents=40000, history=history, next_frame=feed,
+                                         recovery=dict(path=path, digest=digest, snapshots={}))
+        assert not resumed.account.armed and resumed.account.risk_tick == 2
+        assert resumed.account.risk is fresh.risk_engine
+        if gate == "breaker":
+            assert resumed.account.recovery_only
+        else:
+            assert not resumed.account.recovery_only
+            assert not fresh._daily_risk_allows_new_entries(cycle_started_at=stamp(current))
+            assert fresh.daily_risk_governor.last_decision.realized_pnl == -1.10
+            assert fresh._daily_risk_allows_new_entries(cycle_started_at=stamp(current + 86400))
+        return
+    if gate == "mismatch":
+        assert session.rejected[stock.key] == "ROSS_SIM_QUOTE_MISMATCH"
+        assert stock not in session.selection.risk_facts
+    assert len(calls) == int(gate in {"allow", "manual", "risk", "callback"})
+    assert len(session.account.trades) == int(gate in {"allow", "manual", "callback"})
+    if gate == "manual":
+        assert not session.selection.watch and not session.selection.focus
+    if gate == "risk":
+        assert list(session.last_decisions.values()) == [("risk",)]
+    if gate == "allow":
+        key, = session.account.trades
+        assert session.account.trades[key].grant == 7
+        assert session.account.fill(key, stock, "partial", 3, 331)
+        assert session.account.reconcile(key, stock, 3, 4, 3, verified=True)
+        current += 10
+        assert owner.run_once()
+        assert not session.selection.focus
+        assert session.account.trades[key].covered == 3
+        assert session.account.trades[key].pending == 4
+        with pytest.raises(RuntimeError):
+            owner.configure_ross_sim(cash_cents=40000, history=history, next_frame=feed)
+
+
+def test_replay_clock_is_sim_only_and_rejects_bad_times():
+    from ross_rvol_test_support import strict_rvol_receipts
+    from src.strategies.ross_momentum.three_engine_replay import Selection
+
+    s = Selection()
+    stock = CandidateIdentity("ROSSX", con_id=123, currency="USD")
+    now = datetime(2026, 12, 17, 15, 0, tzinfo=timezone.utc)
+    sim = replace(_thresholds(), run_mode="SIM")
+    for mode in ("LIVE", "PAPER", "READ_ONLY"):
+        with pytest.raises(ValueError):
+            _evaluate_focus_gates({}, replace(sim, run_mode=mode), sim_clock=now)
+        with pytest.raises(ValueError):
+            _evaluate_watchlist_gates({}, replace(sim, run_mode=mode), sim_clock=now)
+    for seconds in (0, 1, -86400):
+        row = _context(daily=6.)
+        evidence, basis = strict_rvol_receipts(
+            symbol=stock.symbol, con_id=123, shares=600, average=100, request_id=17,
+            observed_at=now + timedelta(seconds=seconds),
+        )
+        row.update(volume_evidence=evidence, adv20_volume_basis=basis,
+                   quote_timestamp_utc=now.isoformat(), quote_timestamp_source="LAST_TRADE")
+        s.scan([(stock, row)], sim, sim_clock=now)
+        assert bool(s.focus) == (seconds == 0)
+        assert (stock in s.risk_facts) == (seconds == 0)
+        row["quote_timestamp_utc"] = (now + timedelta(seconds=5)).isoformat()
+        s.scan([(stock, row)], sim, sim_clock=now)
+        assert not s.focus and not s.risk_facts

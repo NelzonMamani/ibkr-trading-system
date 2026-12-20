@@ -3269,6 +3269,9 @@ class IbkrClient(EWrapper, EClient):
             reason = "invalid_value"
         else:
             reason = "accepted"
+        if ticker is not None and (tick_type in {66, 67, 68, 74, 88}
+                                   or (kind == "marketDataType" and returned_type != 1)):
+            ticker._first_nonlive = True
         self._quote_trace.callback(req_id, kind, reason, owner=owner, returned_type=returned_type, tick_type=tick_type)
         return ticker if reason == "accepted" else None
 
@@ -4601,6 +4604,64 @@ class IbkrClient(EWrapper, EClient):
             return self.ib.cancelScannerSubscription(reqId)
         return super().cancelScannerSubscription(reqId)
 
+    @staticmethod
+    def _freeze_first_complete(ticker):
+        """One read-only snapshot per request. Called under the reader lock, no user callbacks."""
+        if (getattr(ticker, "_first_complete", None) is not None
+                or getattr(ticker, "_first_nonlive", False)
+                or getattr(ticker, "snapshotEnd", False)
+                or getattr(ticker, "requestedMarketDataType", None) != 1
+                or getattr(ticker, "marketDataType", None) != 1
+                or getattr(ticker, "volumeTickType", None) != 8):
+            return
+        stamps = getattr(ticker, "fieldReceivedAt", {})
+        names = ("bid", "ask", "last", "volume", "market_timestamp")
+        if not all(name in stamps for name in names):
+            return
+        # Freeze values and their original receipt times together. Never re-read
+        # mutable ticker fields while forming the later strategy decision.
+        ticker._first_complete = (
+            ticker.bid, ticker.ask, ticker.last, ticker.volumeRawValue, ticker.lastTime,
+            ticker.marketDataTypeReceivedAt, tuple(stamps[name] for name in names),
+            getattr(ticker.contract, "symbol", None), getattr(ticker.contract, "conId", None),
+        )
+
+    def first_complete_snapshot(self, request_id, *, client_id, connection_epoch):
+        """Read only a still-owned live request in the original connection epoch."""
+        if any(type(n) is not int for n in (request_id, client_id, connection_epoch)):
+            return None
+        with self._lock:
+            t = self._ticker_by_req_id.get(request_id)
+            frozen = getattr(t, "_first_complete", None)
+            if (not frozen or not self.isConnected() or self._stop_event.is_set()
+                    or request_id not in self._active_market_req_ids
+                    or self._request_type_by_req_id.get(request_id) != "MARKET_DATA"
+                    or self._request_id_conflicted(request_id) or t.reqId != request_id
+                    or not (self.client_id == t.volumeClientId == client_id)
+                    or not (self._position_connection_epoch == t.volumeConnectionEpoch == connection_epoch)
+                    or t.brokerErrors or t.mixedVolumeTickTypes or t.marketDataType != 1
+                    or getattr(t, "_first_nonlive", False) or getattr(t, "strictSnapshotNonLive", False)
+                    or getattr(t, "volumeNonLiveTypeObserved", False)):
+                return None
+            bid, ask, last, volume, market, feed_at, times, symbol, con_id = frozen
+            fields = ("bid", "ask", "last", "volume", "market_timestamp")
+            if (market.microsecond or symbol != t.contract.symbol or con_id != t.contract.conId
+                    or times != tuple(t.fieldReceivedAt.get(name) for name in fields)
+                    or feed_at != t.marketDataTypeReceivedAt
+                    or getattr(t.contract, "currency", None) != "USD"
+                    or getattr(t.contract, "secType", None) != "STK"
+                    or (bid, ask, last, volume, market) != (t.bid, t.ask, t.last, t.volumeRawValue, t.lastTime)):
+                # A superseded first quote remains frozen but is no longer usable.
+                return None
+            return dict(symbol=symbol, con_id=con_id, request_id=request_id,
+                        requested_utc=t.requestStartedAt, market_data_type=1,
+                        market_data_type_received_utc=feed_at, bid=bid, ask=ask, last=last,
+                        raw_volume=volume, last_trade_epoch=int(market.timestamp()),
+                        bid_received_utc=times[0], ask_received_utc=times[1],
+                        last_received_utc=times[2], raw_volume_received_utc=times[3],
+                        last_trade_epoch_received_utc=times[4],
+                        frozen_utc=max(feed_at, *(datetime.fromisoformat(v) for v in times)))
+
     def marketDataType(self, reqId: TickerId, marketDataType: int):  # type: ignore[override]
         with self._lock:
             ticker = self._quote_callback_ticker(reqId, "marketDataType", returned_type=marketDataType)
@@ -4613,6 +4674,7 @@ class IbkrClient(EWrapper, EClient):
             ticker.marketDataType = marketDataType if marketDataType in {1, 2, 3, 4} else None
             ticker.marketDataTypeConfirmed = ticker.marketDataType is not None
             ticker.marketDataTypeReceivedAt = datetime.now(timezone.utc)
+            self._freeze_first_complete(ticker)
             event = {
                 "req_id": reqId,
                 "symbol": getattr(ticker.contract, "symbol", None),
@@ -4645,6 +4707,7 @@ class IbkrClient(EWrapper, EClient):
             self._market_data[reqId][field] = price
             setattr(ticker, field, price)
             _record_field_receipt(ticker, [field])
+            self._freeze_first_complete(ticker)
         self._market_update_event.set()
 
     def tickSize(self, reqId: TickerId, tickType: int, size: float):  # type: ignore[override]
@@ -4664,6 +4727,7 @@ class IbkrClient(EWrapper, EClient):
                 ticker.volumeRawValue = (exact_raw_volume(size) if isinstance(size, Decimal)
                                          else size if type(size) is int else _clean(size))
             _record_field_receipt(ticker, [{"bidSize": "bid_size", "askSize": "ask_size", "lastSize": "last_size"}.get(field, field)])
+            self._freeze_first_complete(ticker)
         self._market_update_event.set()
 
     def tickString(self, reqId: TickerId, tickType: int, value: str):  # type: ignore[override]
@@ -4687,6 +4751,7 @@ class IbkrClient(EWrapper, EClient):
             except Exception:
                 ticker.timestampInput = {}  # Diagnostic failure cannot reject a valid callback.
             _record_field_receipt(ticker, ["market_timestamp"])
+            self._freeze_first_complete(ticker)
         self._market_update_event.set()
 
     def historicalData(self, reqId: int, bar):  # type: ignore[override]

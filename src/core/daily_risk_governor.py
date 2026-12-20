@@ -243,7 +243,10 @@ class DailyRiskGovernor:
         storage_engine: Any | None = None,
         trade_lifecycle_engine: Any | None = None,
         provider: Any | None = None,
+        sim_closes: tuple[dict[str, Any], ...] = (),
     ) -> DailyRiskDecision:
+        if sim_closes and run_mode != "SIM":
+            raise ValueError("replay outcomes require SIM")
         if event_collector is not None:
             self.event_collector = event_collector
         if storage_engine is not None:
@@ -258,6 +261,7 @@ class DailyRiskGovernor:
             now=now,
             run_mode=run_mode_u,
             recovery_complete=recovery_complete,
+            **({"sim_closes": sim_closes} if sim_closes else {}),
         )
         include_unrealized = self._bool_config("DAILY_RISK_INCLUDE_UNREALIZED", False)
         policy = self._existing_position_policy()
@@ -352,6 +356,7 @@ class DailyRiskGovernor:
         now: datetime | None,
         run_mode: str,
         recovery_complete: bool,
+        sim_closes: tuple[dict[str, Any], ...] = (),
     ) -> DailyRiskState:
         now_utc = self._as_aware(now or datetime.now(timezone.utc))
         trading_day = self.trading_day_for(now_utc)
@@ -361,11 +366,20 @@ class DailyRiskGovernor:
         lifecycle_metrics = self._metrics_from_lifecycle(trading_day, now=now_utc, run_mode=run_mode)
         broker_metrics = self._metrics_from_broker_fills(trading_day)
 
+        # The replay account never emits broker fills. Feed its confirmed
+        # terminal results into the same identity and trading-day merge.
+        extra = ()
+        if sim_closes:
+            if run_mode != "SIM":
+                raise ValueError("replay outcomes require SIM")
+            outcomes = self._metrics_from_trade_payloads(sim_closes)
+            extra = (replace(outcomes, required_accounting=True),)
         realized_metrics = self._merge_realized_metrics(
             event_metrics,
             storage_metrics,
             broker_metrics,
             lifecycle_metrics,
+            *extra,
             trading_day=trading_day,
         )
         realized = realized_metrics.realized_pnl
@@ -387,6 +401,9 @@ class DailyRiskGovernor:
             "broker_fills": broker_metrics,
             "lifecycle": lifecycle_metrics,
         }
+        if extra:
+            source_counts["ross_sim"] = extra[0].source_count
+            source_metrics["ross_sim"] = extra[0]
         if realized_metrics.required_accounting and (
             realized_metrics.read_failed or any(metrics.read_failed for metrics in source_metrics.values())
         ):
