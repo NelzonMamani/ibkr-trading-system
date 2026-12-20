@@ -1,0 +1,125 @@
+"""Isolated one-share P01 experiments. No broker or runtime order authority."""
+from datetime import datetime
+
+from src.strategies.ross_momentum.three_engine_replay import (
+    ActiveTrading, ExitFill, ExitReceipt, Plan, Selection, Snapshot,
+)
+
+
+def _bound(stock, quote):
+    """Check contract and receipt clock on normalized observer tuples."""
+    at, bid, ask, sample = quote
+    try:
+        return (
+            (sample["symbol"], sample["con_id"]) == (stock.symbol, stock.con_id)
+            and type(sample["request_id"]) is int
+            and type(bid) is int and type(ask) is int and 1 < bid <= ask
+            and at.utcoffset() is not None
+            and datetime.fromisoformat(sample["frozen_utc"]) == at
+            and 0 <= at.timestamp() - int(sample["last_trade_epoch"]) <= 2
+            and all(0 <= (at - datetime.fromisoformat(sample[k])).total_seconds() <= 2
+                    for k in ("bid_received_utc", "ask_received_utc"))
+        )
+    except (AttributeError, ArithmeticError, KeyError, TypeError, ValueError, OSError):
+        return False
+
+
+def _close(account, key, at, bid, reason):
+    trade = account.trades[key]
+    plan = trade.plan
+    account.frame_epoch = int(at.timestamp())
+
+    def receipt(status, revision):
+        snap = Snapshot(plan.stock, trade.owned, 0, 0, plan.stop, dict(trade.fills))
+        return ExitReceipt(key, trade.exit_attempt, revision, snap, 0, 0, False, status, True)
+
+    # Only the original protective stop has a stop execution. A synthetic
+    # trail or timeout must clear that protection before a managed sell.
+    if reason == "SAMPLED_STOP":
+        applied = account.stop_fill(key, plan.stock, "protective", 1, bid)
+    else:
+        applied = (account.request_exit(key, reason)
+                   and account.settle_exit(key, receipt("CLEAR", 1)) == 1
+                   and account.apply_exit_fill(ExitFill(key, plan.stock, reason, 1, bid, 1)))
+    if not applied:
+        raise ValueError("SIM sell failed")
+    account.settle_exit(key, receipt("FILLED", 2))
+    if not trade.closed or trade.owned or trade.covered or trade.pending:
+        raise ValueError("SIM flat check failed")
+
+
+def manage(stock, quotes, plan=None):
+    """Replay one immutable initial stop plus a software trail, using usable() quotes.
+
+    One R is entry ask minus original stop in cents. After a bid reaches +1R,
+    follow the highest sampled bid one R behind. Only a later bid may exit.
+    No interpolation, commissions, order transport or shared buying power.
+    """
+    if not quotes or not _bound(stock, quotes[0]):
+        return dict(state="ENTRY_BLOCKED")
+    at, _, ask, q = quotes[0]
+    epoch = int(at.timestamp())
+    direct = plan is None
+    if direct:
+        plan = Plan(stock, "observer-manual", frozenset(), epoch, epoch+10, ask,
+                    max(1, ask-max(1, ask//100)), ask, 1, family="MANUAL")
+    if (plan.stock != stock or plan.size != 1 or type(plan.limit) is not int
+            or plan.limit < ask):
+        return dict(state="ENTRY_BLOCKED")
+    selection = Selection()
+    selection.refresh([stock])
+    account = ActiveTrading(selection, plan.limit, lambda *_: 1)
+    account.frame_epoch = epoch
+    if direct:
+        key = account.buy_and_manage(plan, epoch, ask)
+    else:
+        account.start_trading(stock)
+        key = account.confirm(plan, stock, epoch, ask, True, "observer-confirmed")
+    if not key:
+        return dict(state="ENTRY_BLOCKED")
+    if not (account.fill(key, stock, "entry", 1, ask)
+            and account.reconcile(key, stock, 1, 0, 1, verified=True)):
+        raise ValueError("SIM protection failed")
+
+    risk = ask - plan.stop
+    active = plan.stop
+    events = [dict(kind="INITIAL", utc=at.isoformat(), request_id=q["request_id"],
+                   stop_cents=active)]
+    result = dict(state="OPEN_NO_OBSERVED_EXIT", family=plan.family, entry_id=q["request_id"],
+                  entry_utc=at.isoformat(), ask_cents=ask, stop_cents=active, shares=1,
+                  initial_risk_cents=risk, active_stop_cents=active, stop_events=events)
+    previous = at
+    seen = {q["request_id"]}
+    for quote in quotes[1:]:
+        if not _bound(stock, quote):
+            continue
+        later, bid, _, sample = quote
+        request = sample["request_id"]
+        if (request in seen or later <= previous
+                or datetime.fromisoformat(sample["bid_received_utc"]) <= previous
+                or int(sample["last_trade_epoch"]) <= at.timestamp()):
+            continue
+        previous = later
+        seen.add(request)
+        if bid <= plan.stop:
+            reason = "SAMPLED_STOP"
+        elif bid <= active:
+            reason = "TRAILING_STOP"
+        elif (later-at).total_seconds() >= 120:
+            reason = "TEST_TIMEOUT"
+        else:
+            if bid >= ask + risk and bid - risk > active:
+                active = bid - risk
+                result["active_stop_cents"] = active
+                events.append(dict(kind="TRAIL_RAISED", utc=later.isoformat(),
+                                   request_id=request, bid_cents=bid, stop_cents=active))
+            continue
+        _close(account, key, later, bid, reason)
+        if account.available != plan.limit - ask + bid:
+            raise ValueError("SIM cash mismatch")
+        events.append(dict(kind=reason, utc=later.isoformat(), request_id=request,
+                           bid_cents=bid, stop_cents=active))
+        result.update(state="FLAT", exit_reason=reason, exit_utc=later.isoformat(),
+                      exit_id=request, bid_cents=bid, gross_cents=bid-ask)
+        break
+    return result

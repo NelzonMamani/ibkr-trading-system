@@ -1,0 +1,63 @@
+"""One-share direct and sequential management on sampled SIM quotes."""
+from datetime import datetime, timezone
+from unittest import TestCase
+
+from src.market_data.candidate_identity import CandidateIdentity
+from src.strategies.ross_momentum.observation_management import manage
+from src.strategies.ross_momentum.three_engine_replay import Plan
+
+
+STOCK = CandidateIdentity("XYZ", con_id=42, currency="USD")
+NOW = 1797864000
+
+
+def quote(seconds, bid, request=None):
+    at = datetime.fromtimestamp(NOW+seconds, timezone.utc)
+    return (at, bid, bid+1, dict(
+        symbol="XYZ", con_id=42, request_id=seconds+1 if request is None else request,
+        frozen_utc=at.isoformat(), bid_received_utc=at.isoformat(),
+        ask_received_utc=at.isoformat(), last_trade_epoch=NOW+seconds))
+
+
+class ManagementTest(TestCase):
+    def test_break_even_then_ratchet_and_exit_at_observed_bid(self):
+        result = manage(STOCK, [quote(0,999), quote(10,1010), quote(20,1025),
+                                quote(30,1022), quote(40,1013), quote(50,985)])
+        self.assertEqual(result["state"], "FLAT")
+        self.assertEqual(result["exit_reason"], "TRAILING_STOP")
+        self.assertEqual(result["gross_cents"], 13)
+        self.assertEqual([e["stop_cents"] for e in result["stop_events"]], [990,1000,1015,1015])
+        self.assertEqual(result["exit_id"], 41)
+
+    def test_original_stop_precedes_trail_and_timeout_on_gap(self):
+        result = manage(STOCK, [quote(0,999), quote(5,1015), quote(120,975)])
+        self.assertEqual((result["exit_reason"],result["gross_cents"]), ("SAMPLED_STOP",-25))
+
+    def test_sequential_risk_uses_setup_stop_and_actual_ask(self):
+        plan = Plan(STOCK, "signal", frozenset({"automatic"}), NOW, NOW+10,
+                    998, 975, 1005, 1, family="ABCD")
+        result = manage(STOCK, [quote(0,999),quote(2,1024),quote(3,999),quote(4,1025)],plan)
+        self.assertEqual(result["family"], "ABCD")
+        self.assertEqual(result["initial_risk_cents"],25)
+        self.assertEqual(result["active_stop_cents"],1000)
+        self.assertEqual(result["state"], "OPEN_NO_OBSERVED_EXIT")
+        self.assertNotIn("gross_cents",result)
+
+    def test_replayed_wrong_contract_stale_and_out_of_order_bids(self):
+        foreign = quote(2,1400)
+        foreign[3]["con_id"] = 100
+        stale = quote(5,1400)
+        stale[3]["last_trade_epoch"] = NOW
+        quotes = [quote(0,999),foreign,stale,quote(10,1001),quote(6,980),
+                  quote(20,1400,11),quote(30,1005),quote(120,1012)]
+        result = manage(STOCK,quotes)
+        self.assertEqual(result["exit_reason"], "TEST_TIMEOUT")
+        self.assertEqual(result["active_stop_cents"],990)
+        self.assertEqual(manage(STOCK,[foreign])["state"],"ENTRY_BLOCKED")
+
+    def test_block_wrong_plan_and_price_at_trigger(self):
+        other = CandidateIdentity("XYZ", con_id=43, currency="USD")
+        for contract, trigger in ((other,998), (STOCK,1000)):
+            plan = Plan(contract, "signal", frozenset({"automatic"}), NOW, NOW+10,
+                        trigger, 975, 1005, 1, family="ABCD")
+            self.assertEqual(manage(STOCK,[quote(0,999)],plan)["state"],"ENTRY_BLOCKED")

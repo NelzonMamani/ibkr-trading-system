@@ -1,0 +1,132 @@
+"""Contract tests for the offline Ross observer. No transport or account access."""
+from datetime import datetime, timezone
+from unittest import TestCase
+
+from src.strategies.ross_momentum.observation_replay import experiments
+
+
+OPEN = int(datetime(2026, 12, 21, 14, 40, tzinfo=timezone.utc).timestamp())
+PREVIOUS = "20261218"
+
+
+def stamp(offset):
+    return datetime.fromtimestamp(OPEN + offset, timezone.utc).isoformat()
+
+
+def quote(request_id, offset, bid, ask):
+    at = stamp(offset)
+    tick = dict(symbol="XYZ", con_id=42, request_id=request_id, market_data_type=1,
+                frozen_utc=at, bid_received_utc=at, ask_received_utc=at,
+                last_trade_epoch=str(OPEN + offset), last_trade_epoch_received_utc=at,
+                bid=bid, ask=ask, last=(bid + ask) / 2)
+    return dict(tick, rank=1, first_complete=tick)
+
+
+def history(request_id, kind, size, count, tail):
+    bars = [(325, 327, 323, 325, 1000)] * (count - len(tail)) + tail
+    end = OPEN + 10 if size == 10 else OPEN
+    return dict(
+        symbol="XYZ", con_id=42, request_id=request_id, kind=kind, state="COMPLETE",
+        requested_utc=stamp(10), ended_utc=stamp(10),
+        items=[dict(date=str(end - (count-i)*size), received_utc=stamp(10),
+                    ohlc=[n/100 for n in bar[:4]], volume=bar[4])
+               for i, bar in enumerate(bars)],
+    )
+
+
+class ObservationPipelineTest(TestCase):
+    def setUp(self):
+        # ABCD impulse, retracement and continuation on two completed streams.
+        closes = (317, 310, 300, 311, 320, 329, 326, 322, 319, 323, 328)
+        tail = [(c-1, c+1, c-2, c, 1500 if i < 6 else 500) for i, c in enumerate(closes)]
+        self.context = [
+            history(51, "minute", 60, 35, tail + [(329, 333, 328, 332, 1600)]),
+            history(52, "ten_second", 10, 90, [(328, 330, 326, 329, 1000),
+                                                (330, 336, 330, 335, 4500)]),
+            dict(symbol="XYZ", con_id=42, request_id=55, kind="daily", state="COMPLETE",
+                 ended_utc=stamp(0), items=[dict(date=PREVIOUS, ohlc=[3, 3, 3, 3])]),
+        ]
+        self.quotes = [quote(1, 10, 3.34, 3.36), quote(2, 20, 3.10, 3.12)]
+        self.evidence = dict(
+            symbol="XYZ", con_id=42, request_id=1, frozen_utc=stamp(10),
+            receipt_ids={"daily": 55}, review_ready=True, quote_valid=True,
+            volume_status="TWS_CALIBRATED", volume=1_000_000,
+            rvol_status="VERIFIED", rvol_20d=6, float_status="CORROBORATED",
+            float_shares=8_000_000, catalyst={"status": "ISSUER_EVENT"},
+        )
+
+    def replay(self, evidence):
+        rows = list(experiments(self.quotes, self.context, evidence, PREVIOUS, pins=("XYZ",)))
+        self.assertTrue(rows)
+        self.assertTrue(all(row["execution_allowed"] is False for row in rows))
+        self.assertFalse(any(row["state"] == "ERROR" for row in rows))
+        return rows
+
+    def test_ranked_abcd_is_linked_once_from_pattern_to_exit(self):
+        rows = self.replay([self.evidence])
+        shadow, = [r for r in rows if r["lane"] == "E1_E2_E3_SHADOW" and r["state"] == "CONFIRMED"]
+        signal, = [r for r in rows if r["lane"] == "E2_TRIGGER" and r["family"] == "ABCD"
+                   and r["source"] == shadow["lane"]]
+        trade, = [r for r in rows if r["lane"] == "SEQUENTIAL_SIM" and r["family"] == "ABCD"]
+        self.assertEqual(signal["event_id"], trade["event_id"])
+        self.assertEqual((signal["request_id"], signal["history_ids"]), (1, [51, 52]))
+        self.assertEqual((signal["trigger_cents"], signal["stop_cents"]), (330, 317))
+        self.assertEqual((trade["entry_id"], trade["exit_id"], trade["shares"]), (1, 2, 1))
+        self.assertEqual((trade["ask_cents"], trade["bid_cents"], trade["gross_cents"]), (336, 310, -26))
+        self.assertEqual(trade["state"], "FLAT")
+
+    def test_missing_or_mismatched_evidence_keeps_independent_tests_only(self):
+        for evidence in ([], [dict(self.evidence, con_id=43)], [dict(self.evidence, frozen_utc=stamp(9))]):
+            with self.subTest(evidence=evidence):
+                rows = self.replay(evidence)
+                self.assertTrue(any(r["lane"] == "E2_TRIGGER" and r["source"] == "E2_SYMBOL"
+                                    and r["family"] == "ABCD" for r in rows))
+                direct, = [r for r in rows if r["lane"] == "E3_DIRECT_SIM"]
+                self.assertEqual((direct["shares"], direct["state"]), (1, "FLAT"))
+                self.assertNotIn("event_id", direct)
+                self.assertFalse(any(r["lane"] == "SEQUENTIAL_SIM" for r in rows))
+                self.assertTrue(any(r["lane"] == "E1_E2_E3_SHADOW"
+                                    and r["state"] == "SELECTION_EVIDENCE_MISSING" for r in rows))
+
+    def test_chart_arriving_after_entry_cannot_be_backdated(self):
+        self.context[1]["ended_utc"] = stamp(11)
+        rows = self.replay([self.evidence])
+        self.assertTrue(any(r["lane"] == "E2_TRIGGER" and r["family"] == "ABCD"
+                            and r["source"] == "E2_SYMBOL" for r in rows))
+        self.assertTrue(any(r["lane"] == "E1_E2_E3_SHADOW" and r["request_id"] == 1
+                            and r["state"] == "NO_PRIOR_HISTORY" for r in rows))
+        self.assertFalse(any(r["lane"] == "SEQUENTIAL_SIM" for r in rows))
+
+    def test_missing_volume_after_entry_does_not_disable_trailing_exit(self):
+        self.quotes = self.quotes[:1]
+        for i, seconds, bid in ((2,20,3.60), (3,30,3.40)):
+            sample = quote(i,seconds,bid,round(bid+0.01,2))
+            sample["direct_quote"] = sample.pop("first_complete")
+            self.quotes.append(sample)
+        rows = self.replay([self.evidence])
+        trade, = [r for r in rows if r["lane"]=="SEQUENTIAL_SIM" and r["family"]=="ABCD"]
+        self.assertEqual((trade["exit_reason"],trade["gross_cents"]), ("TRAILING_STOP",4))
+        self.assertEqual([x["stop_cents"] for x in trade["stop_events"]], [317,341,341])
+
+    def test_duplicate_pillar_receipt_cannot_authorize_a_plan(self):
+        rows = self.replay([self.evidence,dict(self.evidence,rvol_20d=1)])
+        self.assertFalse(any(r["lane"]=="SEQUENTIAL_SIM" for r in rows))
+        self.assertTrue(any(r["lane"]=="E2_TRIGGER" for r in rows))
+        self.assertTrue(any(r["lane"]=="E1_SELECTION" and "UNBOUND_SELECTION_EVIDENCE" in r["reasons"]
+                            for r in rows))
+
+    def test_reports_keep_direct_and_sequential_experiments_separate(self):
+        import csv
+        import json
+        from src.strategies.ross_momentum.observation_reports import trigger_files
+        rows = self.replay([self.evidence])
+        output = trigger_files("".join(json.dumps(row)+"\n" for row in rows))
+        def read(key):
+            return list(csv.DictReader(output[key].splitlines()))
+        selections = read("engine1_selection.csv")
+        self.assertEqual((selections[0]["rank"], selections[0]["rvol_status"]), ("1","PASS"))
+        events = read("engine2_triggers.csv")
+        trades = read("engine3_management.csv")
+        abc, = [t for t in trades if t["family"]=="ABCD"]
+        self.assertTrue(any(e["event_id"]==abc["event_id"] for e in events))
+        self.assertTrue(any(t["experiment"]=="E3_DIRECT_SIM" and not t["event_id"] for t in trades))

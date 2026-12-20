@@ -28,6 +28,14 @@ def trigger_files(results):
             return "'" + value
         return value
 
+    e1, e3 = io.StringIO(newline=""), io.StringIO(newline="")
+    selection, management = csv.writer(e1), csv.writer(e3)
+    keys = ("price", "gain_pct", "volume", "rvol", "float_shares", "catalyst")
+    selection.writerow(["decision_uk", "symbol", "con_id", "request_id", "rank", "state",
+                        *[col for k in keys for col in (k, k+"_status")], "reasons"])
+    management.writerow(["decision_uk", "symbol", "con_id", "experiment", "family", "event_id",
+                         "state", "entry_uk", "ask_cents", "initial_stop_cents", "active_stop_cents",
+                         "trail_raises", "exit_uk", "exit_reason", "bid_cents", "gross_cents"])
     events, outcomes, raw = {}, {}, []
     counts, detections = Counter(), set()
     coverage = []
@@ -37,6 +45,19 @@ def trigger_files(results):
         row = json.loads(line)
         lane, state, key = row.get("lane"), row.get("state"), row.get("event_id")
         counts[(lane, state)] += 1
+        identity = [uk(row.get("decision_utc") or row.get("entry_utc")), row.get("symbol"), row.get("con_id")]
+        if lane == "E1_SELECTION":
+            fields = [row.get("pillars", {}).get(k, {}).get(field)
+                      for k in keys for field in ("value", "status")]
+            selection.writerow([cell(x) for x in [*identity, row.get("request_id"), row.get("rank"),
+                                                    state, *fields, " | ".join(row.get("reasons", []))]])
+        if lane in ("SEQUENTIAL_SIM", "E3_DIRECT_SIM"):
+            raises = sum(e.get("kind") == "TRAIL_RAISED" for e in row.get("stop_events", []))
+            management.writerow([cell(x) for x in [
+                *identity, lane, row.get("family"), key, state, uk(row.get("entry_utc")),
+                row.get("ask_cents"), row.get("stop_cents"), row.get("active_stop_cents"),
+                raises, uk(row.get("exit_utc")), row.get("exit_reason"),
+                row.get("bid_cents"), row.get("gross_cents")]])
         if lane == "E2_COVERAGE":
             coverage.append(row)
         if lane == "SEQUENTIAL_SIM" and key:
@@ -76,6 +97,8 @@ def trigger_files(results):
                    status="TRIGGERS_CAPTURED" if events else "NO_CAPTURED_TRIGGERS" if counts else "NO_REPLAY_ROWS",
                    replay_counts={f"{lane} / {state}": n for (lane, state), n in counts.items()},
                    execution_allowed=False)
-    return {"engine2_triggers.csv": output.getvalue(),
+    return {"engine1_selection.csv": e1.getvalue(),
+            "engine3_management.csv": e3.getvalue(),
+            "engine2_triggers.csv": output.getvalue(),
             "engine2_triggers.jsonl": "".join(raw),
             "engine2_summary.json": json.dumps(summary, sort_keys=True, indent=2) + "\n"}
