@@ -1,5 +1,5 @@
 """Observer post-processing only. No broker, orders, account or runtime risk authority."""
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -57,6 +57,66 @@ def chart(records, at, cutoff=None):
     return frames
 
 
+def micro_signal(stock, frames, phase, at):
+    """Reconstruct prior readiness and the next closed 10s continuation, without a quote."""
+    from src.setup_engine.setup_families.micro_pullback import MicroPullbackPattern
+
+    if at.utcoffset() is None or len(frames.get("10s", ())) < 6:
+        return None
+    anchor = frames["10s"][-1].timestamp
+    if anchor is None or anchor.utcoffset() is None:
+        return None
+    ny = anchor.astimezone(ZoneInfo("America/New_York"))
+    minute = ny.hour * 60 + ny.minute
+    previous_phase = ("PRE" if minute < 570 else "RTH_OPEN" if minute < 630 else
+                      "RTH_MID" if minute < 870 else "RTH_LATE")
+    if previous_phase != phase:
+        return None
+    # The trigger may have closed a slower bar. Exclude it from the earlier EMA.
+    previous = {name: [b for b in frames.get(name, ())
+                       if b.timestamp.timestamp() + seconds <= anchor.timestamp()]
+                for name, seconds in (("10s", 10), ("1m", 60), ("5m", 300))}
+
+    def inputs_at(clock, history):
+        monitor = SetupMonitor.from_history(Selection(), lambda *_: (stock, phase, clock, history))
+        return monitor._inputs(stock, int(clock.timestamp()), clock)
+
+    earlier = inputs_at(anchor, previous)
+    if earlier is None:
+        return None
+    pattern = MicroPullbackPattern()
+    ready = pattern.evaluate_readiness(earlier)
+    if not ready.detected:
+        return None
+    trigger, stop = (Decimal(str(v)) * 100 for v in (ready.trigger_level, ready.stop_level))
+    if not (trigger.is_finite() and stop.is_finite() and 0 < stop < trigger
+            and trigger == int(trigger) and stop == int(stop)):
+        return None
+    current = inputs_at(at, frames)
+    if current is None or Decimal(str(current.candles[-1].low)) * 100 <= stop:
+        return None
+    result = pattern.evaluate(current)
+    if (result.detected and result.session_valid and not result.non_entry_signal
+            and result.setup_family_id == "MICRO_PULLBACK"
+            and {"continuation_confirmed", "volume_confirmed"} <= set(result.setup_quality_tags)
+            and Decimal(str(result.trigger_level)) * 100 == trigger
+            and Decimal(str(result.stop_level)) * 100 == stop):
+        return int(trigger), int(stop), anchor
+    return None
+
+
+def trigger_event(stock, family, setup_id, timeframe, anchor, trigger, stop):
+    close = anchor.astimezone(UTC) + timedelta(seconds={"10s": 10, "1m": 60, "5m": 300}[timeframe])
+    return dict(event_id=f"{stock.con_id}:{family}:{timeframe}:{int(close.timestamp())}",
+                family=family, setup_id=setup_id, timeframe=timeframe,
+                bar_close_utc=close.isoformat(), trigger_cents=trigger, stop_cents=stop)
+
+
+def trigger_rows(audit, report):
+    for event in report["triggers"]:
+        yield dict(audit, source=audit["lane"], lane="E2_TRIGGER", state="TRIGGERED", **event)
+
+
 def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=None):
     if any((r["symbol"], r["con_id"]) != (stock.symbol, stock.con_id) for r in records.values()):
         raise ValueError("contract mismatch")
@@ -83,19 +143,39 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
         pattern_orb._ORB_RANGE_LOCK = saved
     if not observation:
         raise ValueError("registry input rejected")
-    rows, plans = [], []
+    rows, plans, events = [], [], []
     epoch = int(at.timestamp())
     for r in observation[1]:
         rows.append(dict(id=r.setup_id, family=r.setup_family_id, detected=r.detected,
                          session_valid=r.session_valid, reason=r.rejection_reason,
                          flags=r.risk_flags, non_entry=r.non_entry_signal))
-        if ask and r.detected and r.setup_family_id:
-            plan = monitor.confirmed_family(stock, observation, (r.setup_family_id, epoch+10, ask, 1), epoch)
-            if plan:
-                plans.append(plan)
+        if not r.detected or not r.setup_family_id:
+            continue
+        try:
+            signal = monitor.confirmed_signal(observation, r.setup_family_id)
+            if signal is None:
+                continue
+            family, tf, anchor, trigger, stop, result = signal
+            event = trigger_event(stock, family, result.setup_id, tf, anchor, trigger, stop)
+            events.append(event)
+            rows[-1]["event_id"] = event["event_id"]
+            if ask:
+                plan = monitor.confirmed_family(stock, observation, (family, epoch+10, ask, 1), epoch)
+                if plan:
+                    plans.append(plan)
+        except (TypeError, ArithmeticError, KeyError, ValueError, IndexError) as error:
+            rows[-1]["trigger_error"] = type(error).__name__
+    try:
+        micro = micro_signal(stock, frames, phase, at)
+        if micro:
+            trigger, stop, anchor = micro
+            events.append(trigger_event(stock, "MICRO_PULLBACK", "P_MICRO_PULLBACK", "10s",
+                                        anchor, trigger, stop))
+    except (TypeError, ArithmeticError, KeyError, ValueError, IndexError) as error:
+        rows.append(dict(id="P_MICRO_PULLBACK", trigger_error=type(error).__name__))
     context = observation[0].liquidity_context
     liquidity = dict(spread=context.spread, rvol=context.rvol, float_millions=context.float_millions)
-    return dict(phase=phase, liquidity=liquidity, bars={k: len(v) for k, v in frames.items()}, patterns=rows), plans
+    return dict(phase=phase, triggers=events, liquidity=liquidity, bars={k: len(v) for k, v in frames.items()}, patterns=rows), plans
 
 
 def usable(row, direct=False):
@@ -170,7 +250,41 @@ def simulate(stock, quotes, plan=None):
     return result
 
 
-def experiments(quotes, context, evidence, previous_day, pins=()):
+def historical_sweep(stock, pairs, base, start):
+    """Study every available 10s close in this slot. Never forward retrospective signals."""
+    tested = set()
+    emitted = set()
+    failures = 0
+    for pair in sorted(pairs, key=lambda p: stamp(p["ten_second"]["requested_utc"])):
+        available = max(stamp(r["ended_utc"]) for r in pair.values())
+        cutoff = min(stamp(r["requested_utc"]) for r in pair.values())
+        audit = dict(base, lane="E2_HISTORICAL_ONLY", decision_utc=available.isoformat(),
+                     history_ids=[r["request_id"] for r in pair.values()])
+        for item in pair["ten_second"]["items"]:
+            try:
+                end = int(item["date"]) + 10
+                if (end in tested or end % 10 or not start.timestamp() < end <= start.timestamp()+900
+                        or end > cutoff.timestamp()):
+                    continue
+                clock = datetime.fromtimestamp(end, UTC)
+                frames = chart(pair, available, cutoff=clock)
+                report, _ = review(stock, pair, clock, replay_bars=frames)
+                tested.add(end)
+                detected = [r for r in report["patterns"] if r.get("detected") or r.get("trigger_error")]
+                if detected:
+                    yield dict(audit, state="BAR_REVIEW", chart_utc=clock.isoformat(),
+                               patterns=detected)
+                for event in trigger_rows(dict(audit, chart_utc=clock.isoformat()), report):
+                    if event["event_id"] not in emitted and stamp(event["bar_close_utc"]) > start:
+                        emitted.add(event["event_id"])
+                        yield event
+            except (ValueError, KeyError, ArithmeticError, TypeError, IndexError, OSError):
+                failures += 1
+    yield dict(base, lane="E2_COVERAGE", state="MEASURED", evaluated_closes=len(tested),
+               failed_attempts=failures, slot_start_utc=start.isoformat())
+
+
+def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=None):
     """Emit independent tests plus the explicitly conditional shadow chain."""
     contracts = {}
     for r in [*context, *quotes]:
@@ -198,7 +312,8 @@ def experiments(quotes, context, evidence, previous_day, pins=()):
                 continue
         good.sort(key=lambda x: x[0])
         direct.sort(key=lambda x: x[0])
-        if not (history or symbol in pins or any(type(x.get("rank")) is int and 1 <= x["rank"] <= 5 for x in samples)):
+        if not (history or symbol in pins or any(
+                type(x.get("rank")) is int and 1 <= x["rank"] <= 5 for x in samples)):
             continue
         try:
             yield dict(base, lane="E3_DIRECT_SIM", **(simulate(stock, direct) if direct else
@@ -211,6 +326,11 @@ def experiments(quotes, context, evidence, previous_day, pins=()):
                     and stamp(r["requested_utc"]) <= stamp(fast["requested_utc"])]
             if slow:
                 pairs.append(dict(minute=max(slow, key=lambda r: r["requested_utc"]), ten_second=fast))
+        if pairs and capture_start:
+            try:
+                yield from historical_sweep(stock, pairs, base, stamp(capture_start))
+            except Exception as error:
+                yield dict(base, lane="E2_COVERAGE", state="INCOMPLETE", issue=type(error).__name__)
         if not pairs:
             yield dict(base, lane="E2_SYMBOL", state="NO_COMPLETE_HISTORY_PAIR")
         for pair in pairs:
@@ -220,6 +340,7 @@ def experiments(quotes, context, evidence, previous_day, pins=()):
             try:
                 report, _ = review(stock, pair, at)
                 yield dict(audit, state="EVALUATED", **report)
+                yield from trigger_rows(audit, report)
             except Exception as exc:
                 yield dict(audit, state="HISTORY_OR_REGISTRY_BLOCK", issue=str(exc)[:140])
                 # Retrospective pattern study only. Never feed it to sequential decisions.
@@ -232,6 +353,8 @@ def experiments(quotes, context, evidence, previous_day, pins=()):
                     report, _ = review(stock, pair, anchor, replay_bars=bars)
                     yield dict(audit, lane="E2_HISTORICAL_ONLY", state="EVALUATED",
                                chart_utc=anchor.isoformat(), **report)
+                    yield from trigger_rows(dict(audit, lane="E2_HISTORICAL_ONLY",
+                                                 chart_utc=anchor.isoformat()), report)
                 except Exception as error:
                     yield dict(audit, lane="E2_HISTORICAL_ONLY", state="BLOCKED", issue=str(error)[:140])
         if not good:
@@ -276,9 +399,11 @@ def experiments(quotes, context, evidence, previous_day, pins=()):
                 report, plans = review(stock, pair, at, ask,
                                        (float(gain), e["rvol_20d"], e["float_shares"]/1e6), quote=q)
                 yield dict(audit, state="CONFIRMED" if plans else "NO_CONFIRMED_TRIGGER", **report)
+                yield from trigger_rows(audit, report)
+                ids = {e["family"]: e["event_id"] for e in report["triggers"]}
                 for plan in plans:
                     if plan.key not in seen:
                         seen.add(plan.key)
-                        yield dict(audit, lane="SEQUENTIAL_SIM", **simulate(stock, good[i:], plan))
+                        yield dict(audit, lane="SEQUENTIAL_SIM", event_id=ids[plan.family], **simulate(stock, good[i:], plan))
             except Exception as exc:
                 yield dict(audit, state="BLOCKED", issue=str(exc)[:140])
