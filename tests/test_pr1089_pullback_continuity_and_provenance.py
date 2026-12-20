@@ -53,7 +53,8 @@ def _native_component_registry(pattern):
 
 def _history_inputs(rows):
     inputs = _inputs()
-    candles = _candles(rows)
+    # Keep synthetic bars on the observation clock even across a minute rollover.
+    candles = _candles(rows, end=inputs.observed_at_utc)
     return replace(inputs, execution_refinement_timeframe=inputs.primary_timeframe, candles=candles, timeframe_candles={**inputs.timeframe_candles, inputs.primary_timeframe: candles})
 
 
@@ -61,8 +62,10 @@ def _history_inputs(rows):
 @pytest.mark.parametrize("extra_waits", [0, 3])
 def test_armed_pullback_delayed_trigger(family, extra_waits):
     pattern, evaluate_trigger, rows, wait, fire, _ = _case(family)
-    original = pattern.evaluate(_history_inputs(rows))
-    assert original.detected
+    initial = _history_inputs(rows)
+    assert initial.candles[-1].timestamp == initial.observed_at_utc
+    original = pattern.evaluate(initial)
+    assert original.detected, original.rejection_reason
     for count in range(extra_waits + 1):
         inputs = _history_inputs(rows + [wait] * count)
         result = pattern.evaluate(inputs)

@@ -587,7 +587,8 @@ def test_ross_orchestrator_sim_cycle_gates_and_ownership(monkeypatch, gate, tmp_
         return datetime.fromtimestamp(t, timezone.utc)
 
     def history(identity, frames):
-        assert identity == stock and frames == ("1m", "10s")
+        expected = ("1m", "10s") if current == now else ("1m", "10s", "5m")
+        assert identity == stock and frames == expected
         bars = [Candle(o, h, low, c, 1000, stamp(now - 50 + 10 * i))
                 for i, (o, h, low, c) in enumerate([
                     (3., 3.08, 3., 3.05), (3.05, 3.2, 3.05, 3.19),

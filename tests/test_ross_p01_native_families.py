@@ -132,6 +132,14 @@ def configured_risk(monkeypatch):
 @pytest.mark.parametrize("family", sorted(ORIGINAL | set(FAMILIES) | {"MICRO_PULLBACK"}))
 @pytest.mark.parametrize("eligible", [True, False])
 def test_registry_to_risk_once(monkeypatch, family, eligible):
+    _registry_to_risk(monkeypatch, family, eligible, exhaustion=False)
+
+
+def test_pending_micro_exhaustion_vetoes_before_risk(monkeypatch):
+    _registry_to_risk(monkeypatch, "MICRO_PULLBACK", True, exhaustion=True)
+
+
+def _registry_to_risk(monkeypatch, family, eligible, *, exhaustion):
     from src.strategies.ross_momentum.three_engine_replay import ReplayQuote
     engine = configured_risk(monkeypatch)()
 
@@ -157,9 +165,14 @@ def test_registry_to_risk_once(monkeypatch, family, eligible):
             data["10s"][i] = Candle(bar.open, bar.high, bar.low, bar.close, bar.volume,
                                      stamp(NOW - 50 + i * 10))
         data["10s"][-1] = Candle(3.27, 3.28, 3.25, 3.26, 900, stamp(NOW - 10))
-        data["1m"][-1] = Candle(3., 3.30, 3., 3.29, 6000, stamp(NOW - 60))
+        # A 6x minute spike triggers the registry's parabolic warning.
+        # Keep the 10-second continuation identical in both controls.
+        data["1m"][-1] = Candle(3., 3.30, 3., 3.29, 6000 if exhaustion else 1500, stamp(NOW - 60))
+
+        history_reads = []
 
         def history(stock, frames):
+            history_reads.append((now, frames))
             return stock, "RTH_OPEN", stamp(now), data
     else:
         history = history_for(family) if family in ORIGINAL else measured_history(family)
@@ -181,6 +194,17 @@ def test_registry_to_risk_once(monkeypatch, family, eligible):
         data["10s"].append(Candle(3.26, 3.32, 3.25, 3.31, 2000, stamp(NOW)))
         now += 10
     accepted = session.advance(frame())
+    if micro:
+        # Confirmation must reuse the same registry bars as the risk-off checks.
+        assert [frames for at, frames in history_reads if at == now] == [("1m", "10s", "5m")]
+        assert session.observations[X]
+        if exhaustion:
+            assert any(r.detected and r.setup_id == "P_PARABOLIC_EXHAUSTION"
+                       for r in session.observations[X])
+            assert session.rejected[X.key] == "ROSS_SIM_RISK_OFF"
+            assert X not in session.pending and not calls and not accepted
+            assert not session.account.trades and session.account.available == 40000
+            return
     canonical = ALIASES.get(family, family)
     assert calls == [canonical]
     if eligible:
