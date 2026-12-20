@@ -1507,6 +1507,24 @@ class RossSimSession:
             if (int(clock.timestamp()) != frame.now
                     or (self.decision_at is not None and clock <= self.decision_at)):
                 raise ValueError("expected a newer Ross SIM frame")
+            # Bind the entire exit batch before consuming its clock or issuing
+            # any sell. A corrected batch must replay every factual fill.
+            requests = tuple(frame.exit_requests.items())
+            fills = tuple(frame.exit_fills)
+            groups = {}
+            try:
+                for key, _ in requests:
+                    if key not in self.account.trades:
+                        raise ValueError("unbound SIM exit request")
+                for event in fills:
+                    if type(event) is not ExitFill or event.key not in self.account.trades:
+                        raise ValueError("unbound SIM exit execution")
+                for receipt in frame.exit_receipts:
+                    if type(receipt) is not ExitReceipt or receipt.key not in self.account.trades:
+                        raise ValueError("unbound SIM exit receipt")
+                    groups.setdefault(receipt.key, []).append(receipt)
+            except TypeError as exc:
+                raise ValueError("invalid SIM exit binding") from exc
             self.account.entry_asks.clear()
             self.account.native_checks.clear()
             self.observations.clear()
@@ -1518,16 +1536,13 @@ class RossSimSession:
             self.decision_at = self.account.decision_at = clock
             self.account.frame_epoch = frame.now
             self.exit_quantities.clear()
-            for key, reason in frame.exit_requests.items():
+            for key, reason in requests:
                 self.account.request_exit(key, reason)
             # A stop can win the cancel race even after a symbol leaves Focus.
-            for event in frame.exit_fills:
+            for event in fills:
                 self.account.apply_exit_fill(event)
             # A contradictory batch must never release the first sell just
             # because its CLEAR was ordered before a working-stop update.
-            groups = {}
-            for receipt in frame.exit_receipts:
-                groups.setdefault(receipt.key, []).append(receipt)
             for key, updates in groups.items():
                 if len(updates) != 1:
                     t = self.account.trades[key]
