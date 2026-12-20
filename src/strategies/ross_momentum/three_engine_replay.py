@@ -1203,6 +1203,136 @@ class RossSimSession:
         self.rejected = {}
         self.last_decisions = {}
 
+        self._native_batch = {}
+        self.evidence_blocks = {}
+
+    def prepare_native_evidence(self, candidates, *, float_provider, scanner_provider):
+        """Prefetch before requesting quotes, outside the account lock.
+
+        Supply resolved (stock, issuer metadata) pairs and the host's dedicated
+        IBKR scanner. Return one batch for this connection and trading date.
+        Never write to the shared float cache or renew a stale fallback.
+        """
+        from src.scanner import scanner_runner as scanner
+
+        if self.native_client is None or getattr(scanner_provider, "source_name", None) != "IBKR":
+            raise ValueError("native IBKR SIM providers required")
+        self._native_batch = {}
+        rows = list(candidates)
+        if len(rows) > 50 or len({s.symbol for s, _ in rows}) != len(rows):
+            raise ValueError("expected at most 50 distinct symbols")
+        metadata = []
+        for stock, issuer in rows:
+            if (not resolved(stock) or issuer.get("symbol") != stock.symbol
+                    or not positive(issuer.get("con_id")) or issuer["con_id"] != stock.con_id
+                    or issuer.get("con_id_is_synthetic")):
+                raise ValueError("issuer contract mismatch")
+            metadata.append(issuer)
+        scanner._configure_provider_adv20_lookback(scanner_provider, policy_name="ROSS_MOMENTUM")
+        if not rows:
+            return ()
+        try:
+            news, _ = scanner._enrich_news_context(
+                [s.symbol for s, _ in rows], "IBKR",
+                symbol_metadata_by_symbol=scanner._news_symbol_metadata_for_contexts(metadata))
+        except (OSError, ValueError, RuntimeError):
+            news = {}
+        batch = {}
+        for stock, _ in rows:
+            shares, source = None, None
+            for name, lookup in (("YAHOO", float_provider.provider_yahoo),
+                                 ("FINVIZ", float_provider.provider_finviz)):
+                try:
+                    value, reason = lookup(stock.symbol)
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                if positive(value) and reason == "OK":
+                    shares, source = value, name
+                    break
+            item = news.get(stock.symbol) or {}
+            batch[stock] = (stock, self.native_scope, datetime.now(timezone.utc), shares,
+                            source, deepcopy(item.get("catalyst_evidence")))
+        if (self.native_client.client_id, self.native_client._position_connection_epoch) != self.native_scope:
+            raise ValueError("native connection changed during acquisition")
+        self._native_batch = batch
+        return tuple(batch)
+
+    def acquire_native_rows(self, scanner_provider, quotes, session_label):
+        """Use scanner-owned intraday history and the original quote, in rank order."""
+        from src.scanner import scanner_runner as scanner
+
+        if self.native_client is None or getattr(scanner_provider, "source_name", None) != "IBKR":
+            raise ValueError("native IBKR SIM providers required")
+        rows = []
+        for rank, (stock, quote) in enumerate(quotes, 1):
+            if stock not in self._native_batch or quote is None:
+                continue
+            row = scanner._build_symbol_context(scanner_provider, stock.symbol, session_label,
+                float_cache={}, universe_rank=rank, quote_override=quote)
+            if not row or row.get("snapshot_error"):
+                continue
+            scanner._populate_pct_change(row, scanner_provider)
+            # Only explicit observations from this quote may clear a halt.
+            for field in ("halted", "ssr"):
+                value = getattr(quote, field, None)
+                if type(value) is bool:
+                    row[field] = value
+            rows.append((stock, row))
+        return tuple(rows)
+
+    def _native_evidence_row(self, stock, raw, batch, clock):
+        from zoneinfo import ZoneInfo
+        from src.strategies.ross_momentum.policy.catalyst_lifecycle import revalidate_handoff
+        from src.scanner.scanner_runner import _strict_ross_rvol_20d
+
+        row = dict(raw, float_shares=None, float_source=None, float_asof=None,
+                   catalyst_present=False, catalyst_summary=None, catalyst_evidence=None,
+                   ross_catalyst_valid=False, qualifying_evidence_ids=())
+        reasons = []
+        if (raw.get("symbol") != stock.symbol or raw.get("con_id") != stock.con_id
+                or raw.get("con_id_is_synthetic")):
+            reasons.append("ROSS_NATIVE_CONTRACT_MISMATCH")
+        if raw.get("halted") is not False or raw.get("ssr") is True:
+            reasons.append("ROSS_NATIVE_RESTRICTION_UNRESOLVED")
+        evidence = batch.get(stock)
+        if not evidence:
+            reasons.append("ROSS_NATIVE_EVIDENCE_MISSING")
+        else:
+            bound, scope, acquired, shares, source, handoff = evidence
+            ny = ZoneInfo("America/New_York")
+            if (bound != stock or scope != self.native_scope or acquired > clock
+                    or acquired.astimezone(ny).date() != clock.astimezone(ny).date()):
+                reasons.append("ROSS_NATIVE_EVIDENCE_SCOPE_OR_TIME")
+            else:
+                if positive(shares) and source in ("YAHOO", "FINVIZ"):
+                    row.update(float_shares=shares, float_source=source, float_asof=acquired.isoformat(),
+                               data_quality_flags=[f for f in row.get("data_quality_flags") or ()
+                                                   if f != "FLOAT_UNKNOWN"])
+                else:
+                    reasons.append("ROSS_FLOAT_UNVERIFIED")
+                try:
+                    result = revalidate_handoff(stock.symbol, handoff)
+                    expiry = _utc(result.get("valid_until_utc"))
+                    ids = result.get("evidence_ids")
+                    valid = (result.get("qualified") is True and ids and expiry > clock
+                             and result.get("dilution_veto") is False)
+                except (ValueError, TypeError, OSError, RuntimeError):
+                    valid = False
+                if valid:
+                    row.update(catalyst_present=True, ross_catalyst_valid=True,
+                               catalyst_evidence=handoff, qualifying_evidence_ids=tuple(ids),
+                               catalyst_expiry=expiry)
+                else:
+                    reasons.append("ROSS_CATALYST_UNVERIFIED")
+        ratio, reason = _strict_ross_rvol_20d(row, sim_clock=clock)
+        row.update(rvol_20d=ratio, rvol_20d_reason=reason)
+        if reason:
+            reasons.append(reason)
+        if reasons:
+            row["execution_eligible"] = False
+        self.evidence_blocks[stock] = tuple(reasons)
+        return stock, row
+
     def restore_checkpoint(self, path, digest, snapshots):
         """Install only into a fresh session and rebind its current risk services."""
         old = self.account
@@ -1299,11 +1429,20 @@ class RossSimSession:
                 self.rejected = {}
                 return ()
             ranked, manual = tuple(frame.ranked_rows), tuple(frame.manual_rows)
+            self.evidence_blocks.clear()
+            if self.native_client is not None:
+                batch = self._native_batch
+                ranked = tuple(self._native_evidence_row(s, r, batch, clock) for s, r in ranked)
+                manual = tuple(self._native_evidence_row(s, r, batch, clock) for s, r in manual)
             self.rejected = self.selection.scan(
                 ranked, frame.thresholds, sim_clock=clock, manual_rows=manual,
             )
             quotes = {}
             for stock, row in chain(ranked, manual):
+                if self.evidence_blocks.get(stock):
+                    self.selection.risk_facts.pop(stock, None)
+                    self.rejected[stock.key] = self.evidence_blocks[stock][0]
+                    continue
                 if stock not in self.selection.risk_facts:
                     continue
                 quote = frame.quotes.get(stock)
@@ -1329,7 +1468,8 @@ class RossSimSession:
                                 if read(request, **scope) != receipt:
                                     return False
                                 wall = datetime.now(timezone.utc)
-                                return (clock <= wall and _quote_rejection(quote.stock, row, quote, wall) is None)
+                                return (clock <= wall < row["catalyst_expiry"]
+                                        and _quote_rejection(quote.stock, row, quote, wall) is None)
                             self.account.native_checks[stock] = current
                             if not current():
                                 reason = "ROSS_NATIVE_RECEIPT_EXPIRED"
