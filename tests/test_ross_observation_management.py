@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from unittest import TestCase
 
 from src.market_data.candidate_identity import CandidateIdentity
-from src.strategies.ross_momentum.observation_management import manage
+from src.strategies.ross_momentum.observation_management import compare_exits, manage
 from src.strategies.ross_momentum.three_engine_replay import Plan
 
 
@@ -260,3 +260,47 @@ class ManagementTest(TestCase):
         tick = self.connected(0, 999, 11, 0)
         tick[3]["stream_id"] = 100001
         self.assertEqual(manage(STOCK, [tick])["state"], "ENTRY_BLOCKED")
+
+    def test_matched_exits_are_independent_and_fill_only_at_observed_bids(self):
+        path = [quote(0, 999), quote(1, 1018), quote(2, 1007), quote(3, 998), quote(4, 1023)]
+        result = compare_exits(STOCK, iter(path))
+        self.assertEqual(result["state"], "MATCHED")
+        self.assertFalse(result["execution_allowed"])
+        rows = result["outcomes"]
+        for mode, reason, gross in (("FIXED_2R", "TARGET_2R", 23),
+                                    ("BREAKEVEN_2R", "BREAKEVEN_STOP", -2),
+                                    ("TRAIL_1R", "TRAILING_STOP", 7)):
+            row = rows[mode]
+            self.assertFalse(row["execution_allowed"])
+            self.assertEqual((row["entry_id"], row["ask_cents"], row["initial_risk_cents"]), (1, 1000, 10))
+            self.assertEqual((row["exit_reason"], row["gross_r"]), (reason, gross/10))
+        self.assertEqual(rows["BREAKEVEN_2R"]["stop_shortfall_cents"], 2)
+        self.assertEqual(rows["TRAIL_1R"]["stop_events"], manage(STOCK, path)["stop_events"])
+
+    def test_matched_setup_uses_fill_and_stop_without_synthetic_close(self):
+        plan = Plan(STOCK, "signal", frozenset({"automatic"}), NOW, NOW+10,
+                    998, 975, 1005, 1, family="ABCD")
+        comparison = compare_exits(STOCK, [quote(0, 999), quote(1, 1024), quote(2, 999),
+                                           quote(3, 1050)], plan)
+        self.assertEqual(comparison["state"], "INCOMPLETE")
+        self.assertFalse(comparison["coverage_gap"])
+        rows = comparison["outcomes"]
+        self.assertNotIn("gross_r", rows["TRAIL_1R"])
+        for mode in ("FIXED_2R", "BREAKEVEN_2R"):
+            self.assertEqual((rows[mode]["target_cents"], rows[mode]["gross_r"]), (1050, 2))
+
+    def test_comparison_gap_preserves_original_stop_and_timeout(self):
+        self.assertEqual(compare_exits(STOCK, [])["state"], "ENTRY_BLOCKED")
+        recovered = self.connected(2, 975, 12, 2)
+        comparison = compare_exits(STOCK, [self.connected(0, 999, 11, 0),
+                                           self.connected(1, 1010, 11, 0, 2), recovered])
+        self.assertEqual(comparison["state"], "GAPPED")
+        for row in comparison["outcomes"].values():
+            self.assertEqual((row["exit_reason"], row["gross_r"]), ("SAMPLED_STOP", -2.5))
+        stale = quote(1, 1030)
+        stale[3]["con_id"] = 45
+        result = compare_exits(STOCK, [quote(0, 999), stale, quote(120, 1030)])
+        self.assertTrue(result["coverage_gap"])
+        for row in result["outcomes"].values():
+            self.assertEqual(row["exit_reason"], "TEST_TIMEOUT")
+            self.assertEqual(row["missing_observation_seconds"], 119)

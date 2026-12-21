@@ -2,10 +2,29 @@
 from decimal import Decimal
 
 from src.market_data.candidate_identity import CandidateIdentity
-from src.strategies.ross_momentum.observation_management import _bound, manage
+from src.strategies.ross_momentum.observation_management import _bound, compare_exits
 from src.strategies.ross_momentum.observation_replay import review, stamp, usable
 from src.strategies.ross_momentum.observation_selection import select
 from src.strategies.ross_momentum.observation_stream import ClosedTradeStream
+
+
+def _entry_context(bars):
+    """Only closed, consecutive 10s candles preceding the simulated entry."""
+    from src.strategies.ross_momentum.patterns.pattern_inputs import _macd, _vwap
+    start = len(bars) - 1
+    while start > 0 and (bars[start].timestamp - bars[start-1].timestamp).total_seconds() == 10:
+        start -= 1
+    window = bars[start:]
+    last = window[-1]
+    volumes = {"green": 0, "red": 0, "flat": 0}
+    for bar in window[-6:]:
+        direction = "green" if bar.close > bar.open else "red" if bar.close < bar.open else "flat"
+        volumes[direction] += int(bar.volume)
+    # 26 slow periods plus 8 more observations for the 9-period signal.
+    macd = _macd([float(b.close) for b in window]) if len(window) >= 34 else None
+    return dict(timeframe="10s", consecutive_bars=len(window), last_open_utc=last.timestamp.isoformat(),
+                close=float(last.close), window_vwap=_vwap(window), macd=macd,
+                volume_bars=min(6, len(window)), directional_raw_volume=volumes)
 
 
 def _focus_quote(stock, sample, *, direct):
@@ -129,7 +148,10 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
                     or not any(all(e[k] == event[k] for k in keys) for e in report["triggers"])):
                 yield dict(audit, state="SIGNAL_NOT_RECONFIRMED")
                 continue
-            outcome = manage(stock, [book] + [tick for tick in direct if tick[0] > at], matches[0])
+            comparison = compare_exits(stock, [book] + [tick for tick in direct if tick[0] > at], matches[0])
+            outcome = dict(comparison["outcomes"]["TRAIL_1R"])
+            outcome["exit_comparison"] = comparison
+            outcome["entry_context"] = _entry_context(frames["10s"])
             # A trigger identifies the contract, family, timeframe and close.
             # Changing subscriptions or reconnecting does not create a new cross.
             if outcome.get("entry_id") is not None:

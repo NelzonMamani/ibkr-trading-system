@@ -60,6 +60,25 @@ class HandoffTest(TestCase):
         self.assertEqual((trade["entry_id"], trade["shares"], trade["exit_id"]), (1, 1, 2))
         self.assertEqual(trade["exit_reason"], "SAMPLED_STOP")
         self.assertFalse(trade["execution_allowed"])
+        comparison = trade["exit_comparison"]
+        self.assertEqual(comparison["state"], "MATCHED")
+        self.assertEqual(len(comparison["outcomes"]), 3)
+        context = trade["entry_context"]
+        self.assertEqual(context["volume_bars"], 6)
+        self.assertEqual(sum(context["directional_raw_volume"].values()), 9000)
+        self.assertIsNotNone(context["window_vwap"])
+
+    def test_gap_restarts_indicator_warmup(self):
+        from src.strategies.common.candles.candle_types import Candle
+        from src.strategies.ross_momentum.observation_handoff import _entry_context
+        def candle(t):
+            return Candle(3, 4, 2, 2.5, 100, datetime.fromtimestamp(NOW+t, timezone.utc))
+        bars = [candle(i*10) for i in range(34)]
+        self.assertIsNotNone(_entry_context(bars)["macd"])
+        row = _entry_context(bars + [candle(350)])
+        self.assertIsNone(row["macd"])
+        self.assertEqual(row["volume_bars"], 1)
+        self.assertEqual(row["directional_raw_volume"]["red"], 100)
 
     def test_saved_levels_cannot_override_rebuilt_signal(self):
         self.event["trigger_cents"] -= 1
