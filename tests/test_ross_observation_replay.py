@@ -355,3 +355,22 @@ class ReplayTest(TestCase):
         result, = [r for r in run() if r["lane"] == "E2_COVERAGE"]
         self.assertEqual(result["evaluated_closes"], 0)
         self.assertEqual(result["failure_reasons"], {"zero volume at 10s close": 1})
+
+    def test_measure_delayed_historical_trigger_without_entry(self):
+        slow, fast = pair()
+        fast["ended_utc"] = iso(NOW+114.381)
+        rows = list(experiments([], [slow, fast], [], "20261218", capture_start=iso(NOW-10)))
+        event, = [r for r in rows if r.get("source") == "E2_HISTORICAL_ONLY" and r["family"] == "BULL_FLAG"]
+        self.assertAlmostEqual(event["close_to_decision_seconds"], 114.381)
+        self.assertFalse(event["execution_allowed"])
+        self.assertFalse(any(r["lane"] == "SEQUENTIAL_SIM" for r in rows))
+
+    def test_invalid_quote_types_cannot_authorize_entry_or_exit(self):
+        from src.strategies.ross_momentum.observation_replay import usable
+        for field, value in (("market_data_type", True), ("request_id", True),
+                             ("last_trade_epoch", NOW + 0.9), ("ask", "Infinity")):
+            row = sample(1, 0, 3.31)
+            row["first_complete"][field] = value
+            self.assertIsNone(usable(row))
+            row["direct_quote"] = row["first_complete"]
+            self.assertIsNone(usable(row, direct=True))

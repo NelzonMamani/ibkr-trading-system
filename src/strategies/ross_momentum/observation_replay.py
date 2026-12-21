@@ -128,7 +128,9 @@ def trigger_rows(audit, report, emitted=None):
             if event["event_id"] in emitted:
                 continue
             emitted.add(event["event_id"])
-        yield dict(audit, source=audit["lane"], lane="E2_TRIGGER", state="TRIGGERED", **event)
+        lag = (stamp(audit["decision_utc"]) - stamp(event["bar_close_utc"])).total_seconds()
+        yield dict(audit, source=audit["lane"], lane="E2_TRIGGER", state="TRIGGERED",
+                   close_to_decision_seconds=lag, **event)
 
 
 def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=None, windows=None):
@@ -216,18 +218,26 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
 
 def usable(row, direct=False):
     q = (row.get("direct_quote") if direct else None) or row.get("first_complete")
-    if not q or row.get("broker_error") or row.get("feed_conflict") or q["market_data_type"] != 1:
+    if (not isinstance(q, dict) or row.get("broker_error") or row.get("feed_conflict")
+            or type(q.get("market_data_type")) is not int or q["market_data_type"] != 1):
+        return None
+    tick_raw = q.get("last_trade_epoch")
+    if (type(tick_raw) not in (int, str) or not str(tick_raw).isascii()
+            or not str(tick_raw).isdigit() or not 1 <= len(str(tick_raw)) <= 12):
+        return None
+    if any(type(item.get(k)) is not int or item[k] <= 0
+           for item in (q, row) for k in ("request_id", "con_id")):
         return None
     if any(q[k] != row[k] for k in ("symbol", "con_id", "request_id")):
         return None
     at = stamp(q["frozen_utc"])
-    tick = int(q["last_trade_epoch"])
+    tick = int(tick_raw)
     if not tick <= stamp(q["last_trade_epoch_received_utc"]).timestamp() <= at.timestamp() <= tick + 2:
         return None
     if any(not 0 <= (at-stamp(q[k+"_received_utc"])).total_seconds() <= 2 for k in ("ask","bid")):
         return None
     bid, ask = [Decimal(str(q[k])) * 100 for k in ("bid", "ask")]
-    if not 1 < bid <= ask or any(x != int(x) for x in (bid, ask)):
+    if not bid.is_finite() or not ask.is_finite() or not 1 < bid <= ask or any(x != int(x) for x in (bid, ask)):
         return None
     return at, int(bid), int(ask), dict(q, rank=row.get("rank"), receipt_kind="complete")
 
