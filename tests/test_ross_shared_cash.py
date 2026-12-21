@@ -274,3 +274,52 @@ class SharedCashTests(TestCase):
                 fresh = Plan(stock, "fresh", self.selection.sources(stock), 102, 120, 98, 95, 100, 1)
                 self.assertIsNotNone(a.confirm(fresh, stock, 103, 99, True, "break"))
                 self.assertEqual(a.available, reserved - 100)
+
+    def test_stop_reappearing_after_rejection_requires_new_terminal_evidence(self):
+        from dataclasses import replace
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from src.strategies.ross_momentum.three_engine_replay import (
+            ExitRecovery, RossSimFrame, RossSimSession,
+        )
+
+        for stock, path in zip(self.stocks, ("stop", "replace", "batch", "restart")):
+            with self.subTest(path=path):
+                self.account = ActiveTrading(self.selection, 10000, lambda plan, *_: plan.size)
+                a = self.account
+                key = self.enter(stock, size=1)
+                self.assertTrue(a.fill(key, stock, "entry", 1, 99))
+                self.assertTrue(a.reconcile(key, stock, 1, 0, 1, verified=True))
+                self.assertTrue(a.request_exit(key, "manual"))
+                t = a.trades[key]
+                flat_orders = Snapshot(stock, 1, 0, 0, 95, dict(t.fills))
+                clear = ExitReceipt(key, 0, 1, flat_orders, 0, 0, False, "CLEAR", True)
+                self.assertEqual(a.settle_exit(key, clear), 1)
+                rejected = replace(clear, attempt=1, revision=2, status="REJECTED")
+                self.assertEqual(a.settle_exit(key, rejected), 0)
+                conflict = replace(rejected, revision=3, working_stop=1,
+                                   snapshot=replace(flat_orders, covered=1))
+                if path == "restart":
+                    clock = datetime.fromtimestamp(102, timezone.utc)
+                    update = ExitRecovery(conflict, datetime.fromtimestamp(103, timezone.utc))
+                    a._recover_exit(key, update, clock)
+                elif path == "batch":
+                    session = RossSimSession(cash=10000, history=lambda *_: None, entry_guard=None,
+                                             risk=SimpleNamespace(assess_simulated_trade_intent=lambda *_: None))
+                    session.account = a
+                    a.entry_asks = {}
+                    a.recovery_only = True
+                    session.advance(RossSimFrame(103, (), None, {}, {},
+                                    exit_receipts=(conflict, replace(rejected, revision=3))))
+                    self.assertEqual(session.exit_quantities, {})
+                else:
+                    if path == "replace":
+                        conflict = replace(rejected, revision=3, replace_pending=True)
+                    self.assertEqual(a.settle_exit(key, conflict), 0)
+                retry = replace(clear, attempt=1, revision=4)
+                self.assertEqual(a.settle_exit(key, retry, retry=True), 0)
+                self.assertEqual((t.exit_attempt, t.owned, a.available), (1, 1, 9901))
+                self.assertEqual(a.settle_exit(key, replace(rejected, revision=5, status="CANCELLED")), 0)
+                retry = replace(retry, revision=6)
+                self.assertEqual(a.settle_exit(key, retry, retry=True), 1)
+                self.assertEqual(a.settle_exit(key, retry, retry=True), 0)
