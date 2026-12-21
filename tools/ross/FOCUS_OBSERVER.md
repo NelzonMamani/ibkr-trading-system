@@ -70,3 +70,22 @@ Do not sum these results as a concurrent portfolio or treat them as broker fills
 | Handoff | Synthetic bull flag, fresh quote, one-share SIM and sampled protective exit pass. | Reproduce with verified natural selection evidence. |
 | Recovery | Reject retired subscription callbacks and block retries when inventory still shows protection. Allow fresh IDs after verified reconnect. | Verify the supervised disconnect scenario. |
 | PAPER | No order authority. PAPER_READY and LIVE_READY remain NO. | Separate authorization and supervised broker lifecycle. |
+
+## Combining finished intervals
+
+Run Ross_V5_Summary.py with the session date (YYYYMMDD) after the final ZIP is
+sealed. The V5 folder uses the US trading date, while the filename uses the
+London time of the interval start. A UK midnight crossing changes the filename
+date within the same session folder. Keep all partial ZIPs after a reconnect.
+
+Identical ZIP bytes count once, regardless of filename. The summary compares
+heartbeat timestamps within each run and lists missing or overlapping seconds
+between the earliest and latest submitted window boundaries. It cannot detect
+an omitted first or last window outside those bounds. Verify the expected
+session endpoints separately. Sample counts and replay totals remain per
+distinct archive. Never assume a heartbeat means the last trade was fresh.
+
+Keep SPY and QQQ data separate from the ranked universe. For future research,
+preserve the capture universe, selection times, source and per-field timestamps,
+corporate actions and units alongside every observation. A ranking transition
+is a change of coverage. Never fill that gap with a synthetic trade.

@@ -43,7 +43,7 @@ class SummaryTest(unittest.TestCase):
             def write(index, rows):
                 with ZipFile(folder/f"{index}.zip", "w") as z:
                     z.writestr("observation.json", json.dumps(dict(
-                        version="5.0", execution_allowed=False, run="run", ny_date="2026-12-21",
+                        version="5.0", execution_allowed=False, part=index, run="run", ny_date="2026-12-21",
                         capture_start_utc=start, capture_end_utc=end, window_start=start, float_receipts=rows)))
                     z.writestr("seconds.csv", "rank,con_id,state\n")
                     z.writestr("context.json", "[]")
@@ -97,3 +97,22 @@ class SummaryTest(unittest.TestCase):
                          "review completion / 10s or more = 1", "fresh book / under 2s = 1",
                          "Trigger counts available for 0"):
                 self.assertIn(line, result)
+
+    def test_renamed_duplicate_and_split_windows_are_distinct(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for part, ticks in enumerate(((0, 1), (1, 3))):
+                with ZipFile(folder/f"{part}.zip", "w") as z:
+                    z.writestr("observation.json", json.dumps(dict(version="5.0", run="study",
+                        window_start="2026-12-21T23:45:00+00:00", window_end="2026-12-22T00:00:00+00:00",
+                        execution_allowed=False, recorded_seconds=2)))
+                    z.writestr("heartbeat.csv", "time_utc\n"+"".join(
+                        f"2026-12-21T23:45:0{t}.210+00:00\n" for t in ticks))
+                    z.writestr("seconds.csv", "symbol,rank,con_id,state\nSPY,,1,LIVE\n")
+                    z.writestr("context.json", "[]")
+            (folder/"copy.zip").write_bytes((folder/"0.zip").read_bytes())
+            result = report(folder.glob("*.zip"))
+            for value in ("skipped identical ZIP", "Archives read 2.", "3 unique heartbeats",
+                          "1 overlapping seconds", "897 missing", "SPY/LIVE = 2",
+                          "Gap UTC 2026-12-21 23:45:02 to 2026-12-21 23:45:03"):
+                self.assertIn(value, result)

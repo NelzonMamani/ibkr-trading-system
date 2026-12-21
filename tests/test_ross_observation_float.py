@@ -8,7 +8,11 @@ from src.strategies.ross_momentum.observation_float import capture, comparison
 
 
 def row(provider, shares, seconds):
-    return dict(provider=provider, symbol="XYZ", con_id=42, shares=shares, page_sha256="f"*64,
+    urls = {"FINVIZ": "https://finviz.com/quote.ashx?t=XYZ",
+            "STOCKANALYSIS": "https://stockanalysis.com/stocks/xyz/statistics/",
+            "YAHOO": "https://finance.yahoo.com/quote/XYZ/key-statistics/"}
+    return dict(provider=provider, symbol="XYZ", con_id=42, shares=shares, display=f"{shares:,}",
+                url=urls[provider], page_sha256={"FINVIZ":"a", "STOCKANALYSIS":"b", "YAHOO":"c"}[provider]*64,
                 requested_utc=f"2026-12-21T14:00:{seconds:02}+00:00",
                 received_utc=f"2026-12-21T14:00:{seconds+1:02}+00:00")
 
@@ -39,7 +43,7 @@ class FloatStudyTest(TestCase):
 
     def test_threshold_and_identity(self):
         for changes in (dict(shares=20_000_001), dict(shares=19_000_000)):
-            result = comparison(self.primary, "XYZ", 42, Mock(return_value=[dict(self.yahoo, **changes)]))
+            result = comparison(self.primary, "XYZ", 42, Mock(return_value=[dict(self.yahoo, display=str(changes["shares"]), **changes)]))
             self.assertEqual(result["state"], "CONFLICT")
         for changes in (dict(symbol="ZZZ"), dict(con_id=41), dict(page_sha256=""), dict(shares=True),
                         dict(received_utc="2026-12-21T14:00:49+00:00"), dict(provider="FINVIZ"),
@@ -61,3 +65,37 @@ class FloatStudyTest(TestCase):
         self.assertEqual(old, self.primary)
         self.assertFalse(api.float_results)
         self.assertFalse(api.float_comparisons)
+
+    def test_independent_pages_match_their_provider_and_display(self):
+        for changes in (dict(display="198.0M"), dict(display="19,80,0000"), dict(display="19.8000001M"),
+                        dict(url=self.primary[1]["url"]), dict(page_sha256=self.primary[1]["page_sha256"])):
+            with self.subTest(changes=changes):
+                result = comparison(self.primary, "XYZ", 42, Mock(return_value=[dict(self.yahoo, **changes)]))
+                self.assertEqual(result["state"], "UNAVAILABLE")
+        bad = [self.primary[0], dict(self.primary[1], display="2.00M")]
+        fetch = Mock()
+        self.assertIsNone(comparison(bad, "XYZ", 42, fetch))
+        fetch.assert_not_called()
+
+    def test_display_precision_can_hide_a_threshold_crossing(self):
+        for left, first, right, second, expected in (
+                (20_000_000, "20.00M", 19_800_000, "19.80M", "PRECISION_UNCERTAIN"),
+                (10_000_000, "10.00M", 10_200_000, "10.20M", "PRECISION_UNCERTAIN"),
+                (6_040_000, "6.04M", 6_050_000, "6.05 M", "AGREE_REVIEW_ONLY"),
+                (433_686, "433,686", 433_700, "433.70K", "AGREE_REVIEW_ONLY"),
+                (1_410_000, "1.41M", 1_480_000, "1.48M", "CONFLICT")):
+            with self.subTest(first=first, second=second):
+                primary = [self.primary[0], dict(self.primary[1], shares=left, display=first)]
+                alternate = dict(self.yahoo, shares=right, display=second)
+                result = comparison(primary, "XYZ", 42, Mock(return_value=[alternate]))
+                self.assertEqual(result["state"], expected)
+                self.assertFalse(result["execution_allowed"])
+
+    def test_archived_primary_pair_needs_distinct_valid_receipts(self):
+        from src.strategies.ross_momentum.observation_float import provider_pair_state
+        first = dict(row("FINVIZ", 6_040_000, 1), display="6.04M")
+        second = dict(row("STOCKANALYSIS", 6_060_000, 2), display="6.06M")
+        self.assertEqual(provider_pair_state(first, second, "XYZ", 42), "AGREE_REVIEW_ONLY")
+        for invalid in (first, dict(second, display="6.04M"), dict(second, page_sha256=first["page_sha256"]),
+                        dict(second, con_id=43), dict(second, url=first["url"]), None):
+            self.assertEqual(provider_pair_state(first, invalid, "XYZ", 42), "UNAVAILABLE")

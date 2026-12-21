@@ -49,7 +49,7 @@ class ClosedTradeStream:
         self.symbol, self.con_id = symbol, con_id
         self.request_id, self.epoch = request_id, connection_epoch
         self._bars = {10: deque(maxlen=180), 60: deque(maxlen=1440), 300: deque(maxlen=288)}
-        self._last = self._received = self._close = self._seed_at = None
+        self._last = self._received = self._close = self._closed_received = self._seed_at = None
         self._conflict = False
         self._minute_slots = deque(maxlen=6)
 
@@ -143,6 +143,9 @@ class ClosedTradeStream:
             return None
         self._append(10, merged)
         self._close = start + 5
+        # An in-flight review uses the last completed pair. The next
+        # five-second callback advances transport time but not its frames.
+        self._closed_received = now
         return dict(symbol=self.symbol, con_id=self.con_id, request_id=req_id, connection_epoch=epoch,
                     bar_close_utc=_iso(self._close), received_utc=now.isoformat(),
                     lag_seconds=now.timestamp()-self._close, execution_allowed=False,
@@ -155,7 +158,7 @@ class ClosedTradeStream:
         """Reconstruct only the current completed bars available at this clock."""
         from src.strategies.common.candles.candle_types import Candle
         now = _clock(at)
-        if (self._conflict or not self._close or now < self._received
+        if (self._conflict or not self._close or now < self._closed_received
                 or not self._close <= now.timestamp() < self._close + 10):
             raise ValueError("no current close")
         frames = {}

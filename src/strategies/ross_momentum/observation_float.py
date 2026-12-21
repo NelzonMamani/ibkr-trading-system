@@ -3,13 +3,51 @@ from datetime import datetime
 import re
 
 
-def _valid(row, symbol, cid):
-    return (type(cid) is int and cid > 0 and type(row.get("con_id")) is int
-            and row["con_id"] == cid and row.get("symbol") == symbol
-            and not row.get("issue") and type(row.get("shares")) is int
-            and 0 < row["shares"] < 10**13
-            and isinstance(row.get("page_sha256"), str)
-            and re.fullmatch("[a-f0-9]{64}", row["page_sha256"]))
+def _bounds(row, symbol, cid):
+    """Bind a displayed public float to the contract and its provider's endpoint."""
+    if (not isinstance(row, dict) or type(cid) is not int or cid <= 0
+            or not isinstance(symbol, str) or not re.fullmatch("[A-Z][A-Z0-9]{0,8}", symbol)
+            or type(row.get("con_id")) is not int or row["con_id"] != cid
+            or row.get("symbol") != symbol or row.get("issue")
+            or type(row.get("shares")) is not int or not 0 < row["shares"] < 10**13
+            or not isinstance(row.get("page_sha256"), str)
+            or not re.fullmatch("[a-f0-9]{64}", row["page_sha256"])):
+        return None
+    urls = {"FINVIZ": "https://finviz.com/quote.ashx?t=" + symbol,
+            "STOCKANALYSIS": f"https://stockanalysis.com/stocks/{symbol.lower()}/statistics/",
+            "YAHOO": f"https://finance.yahoo.com/quote/{symbol}/key-statistics/"}
+    provider, display = row.get("provider"), row.get("display")
+    if (not isinstance(provider, str) or provider not in urls or row.get("url") != urls[provider]
+            or not isinstance(display, str) or len(display) > 40):
+        return None
+    fields = re.fullmatch(r"([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:[.]([0-9]+))? *([KMB]?)", display)
+    if not fields:
+        return None
+    fraction = fields[2] or ""
+    numerator = int(fields[1].replace(",", "") + fraction)
+    scale = {"": 1, "K": 1000, "M": 10**6, "B": 10**9}[fields[3]]
+    denominator = 10 ** len(fraction)
+    if numerator * scale != row["shares"] * denominator:
+        return None
+    # Allow up to one display unit in either direction (rounding or truncation).
+    # Whole-share displays have no lost digits.
+    margin = (scale - 1) // denominator
+    return max(1, row["shares"] - margin), row["shares"] + margin
+
+
+def provider_pair_state(first, second, symbol, cid):
+    """Recheck page identities and precision. Caller verifies receipt clocks."""
+    a, b = _bounds(first, symbol, cid), _bounds(second, symbol, cid)
+    if (not a or not b or first["provider"] == second["provider"]
+            or first["page_sha256"] == second["page_sha256"]):
+        return "UNAVAILABLE"
+    low, high = sorted((first["shares"], second["shares"]))
+    if high * 100 > low * 102 or low <= 20_000_000 < high:
+        return "CONFLICT"
+    if (min(a[0], b[0]) <= 20_000_000 < max(a[1], b[1])
+            or a[1] * 100 > b[0] * 102 or b[1] * 100 > a[0] * 102):
+        return "PRECISION_UNCERTAIN"
+    return "AGREE_REVIEW_ONLY"
 
 
 def comparison(items, symbol, cid, fetch):
@@ -20,7 +58,7 @@ def comparison(items, symbol, cid, fetch):
     """
     if len(items) != 2 or {row.get("provider") for row in items} != {"FINVIZ", "STOCKANALYSIS"}:
         return None
-    valid = [row for row in items if _valid(row, symbol, cid)]
+    valid = [row for row in items if _bounds(row, symbol, cid)]
     if len(valid) != 1 or not any(row.get("issue") for row in items):
         return None
     original, = valid
@@ -30,7 +68,8 @@ def comparison(items, symbol, cid, fetch):
     if len(responses) != 1:
         return result
     sample = result["alternative"] = responses[0]
-    if sample.get("provider") != "YAHOO" or not _valid(sample, symbol, cid):
+    state = provider_pair_state(original, sample, symbol, cid)
+    if state == "UNAVAILABLE" or sample.get("provider") != "YAHOO":
         return result
     try:
         stamps = [datetime.fromisoformat(row[key]) for row in (original, sample)
@@ -40,10 +79,7 @@ def comparison(items, symbol, cid, fetch):
             return result
     except (ValueError, TypeError, KeyError, OverflowError):
         return result
-    low, high = sorted((original["shares"], sample["shares"]))
-    agrees = high * 100 <= low * 102 and (low > 20_000_000 or high <= 20_000_000)
-    result.update(state="AGREE_REVIEW_ONLY" if agrees else "CONFLICT",
-                  available_utc=sample["received_utc"])
+    result.update(state=state, available_utc=sample["received_utc"])
     return result
 
 
