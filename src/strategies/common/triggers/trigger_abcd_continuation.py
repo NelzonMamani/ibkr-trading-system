@@ -73,7 +73,29 @@ def evaluate_abcd_continuation_trigger(pattern_result, inputs):
 
     result_payload = pattern_result if isinstance(pattern_result, dict) else {}
     stream = result_payload.get("execution_stream")
-    if isinstance(stream, dict):
+    if "canonical_result_index" in result_payload or result_payload.get("ross_occurrence_authority") is True:
+        # The canonical stream uses bar-start timestamps. A forming high or
+        # provisional close cannot confirm an ABCD breakout.
+        from src.strategies.common.triggers.execution_cross import native_cross_rejection
+        from src.adapters.data.historical_bar_timeframes import resolve_intraday_timeframe_request
+        from datetime import timezone
+
+        rejection = native_cross_rejection(candles, result_payload)
+        if not rejection:
+            period = resolve_intraday_timeframe_request(
+                timeframe=stream["execution_trigger_timeframe"], requested_bars=2)
+            at = stream["observed_at_utc"]
+            if isinstance(at, str):
+                at = datetime.fromisoformat(at)
+            bar = candles[-1]
+            opened = bar["timestamp"] if isinstance(bar, dict) else bar.timestamp
+            age = (at.astimezone(timezone.utc) - opened.astimezone(timezone.utc)).total_seconds()
+            if age < period.bar_seconds:
+                rejection = "INCOMPLETE_EXECUTION_BAR"
+        if rejection:
+            return {"trigger_type": "XL_ABCD_CONTINUATION", "trigger_state": "BLOCKED",
+                    "trigger_ready_now": False, "trigger_reason": "abcd_" + rejection.lower()}
+    elif isinstance(stream, dict):
         rejection = abcd_candle_rejection(candles, observed_at_utc=stream.get("observed_at_utc"), require_clock=True)
         if rejection:
             return {"trigger_type": "XL_ABCD_CONTINUATION", "trigger_state": "BLOCKED",
