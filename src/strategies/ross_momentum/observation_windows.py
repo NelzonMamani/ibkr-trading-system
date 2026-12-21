@@ -15,6 +15,7 @@ from pathlib import Path
 from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
+from src.strategies.ross_momentum.observation_float import provider_pair_state
 from src.strategies.ross_momentum.observation_replay import experiments, stamp
 from src.strategies.ross_momentum.observation_reports import trigger_files
 
@@ -39,12 +40,13 @@ def _float_pair(meta, fact, capture, frozen):
                     or not re.fullmatch("[a-f0-9]{64}", row["page_sha256"])
                     or not capture <= stamp(row["requested_utc"]) <= received):
                 return False
-            values[name] = shares
+            values[name] = row
         if set(values) != {"FINVIZ", "STOCKANALYSIS"}:
             return False
-        low, high = sorted(values.values())
-        return (high == fact.get("float_shares") and high * 100 <= low * 102
-                and (low > 20000000 or high <= 20000000))
+        state = provider_pair_state(values["FINVIZ"], values["STOCKANALYSIS"],
+                                    fact["symbol"], fact["con_id"])
+        return (state == "AGREE_REVIEW_ONLY" and type(fact.get("float_shares")) is int
+                and max(row["shares"] for row in values.values()) == fact["float_shares"])
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return False
 

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import csv
 import io
+from hashlib import sha256
 import json
 import re
 import sys
@@ -124,16 +125,72 @@ def _focus_metrics(z, meta, counters):
                 counters["focus coverage"]["INVALID_RECEIPT"] += 1
 
 
-def summarize(path, *, candidates=None):
+def _clock(raw):
+    value = datetime.fromisoformat(raw)
+    if value.utcoffset() is None:
+        raise ValueError("missing time zone")
+    return int(value.timestamp())
+
+
+def _coverage(z, meta):
+    """Use observed seconds. Two partial archives can legitimately share a slot."""
+    if "heartbeat.csv" not in z.namelist():
+        return None
+    start, end = (_clock(meta[k]) for k in ("window_start", "window_end"))
+    if end - start != 900 or start % 900:
+        raise ValueError("invalid V5 quarter-hour")
+    seconds = set()
+    with z.open("heartbeat.csv") as stream:
+        for row in csv.DictReader(io.TextIOWrapper(stream, encoding="utf-8-sig")):
+            tick = _clock(row["time_utc"])
+            if not start <= tick < end or tick in seconds:
+                raise ValueError("out-of-window or duplicate heartbeat")
+            seconds.add(tick)
+    if type(meta["recorded_seconds"]) is not int or len(seconds) != meta["recorded_seconds"]:
+        raise ValueError("heartbeat count mismatch")
+    run = meta["run"]
+    if not isinstance(run, str) or not run:
+        raise ValueError("missing run")
+    return run, start, seconds
+
+
+def _coverage_lines(coverage):
+    def utc(tick):
+        return datetime.fromtimestamp(tick, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    for run, slots in sorted(coverage.items()):
+        observed = sorted({tick for part in slots for tick in part[1]})
+        overlap = sum(len(part[1]) for part in slots) - len(observed)
+        starts = {part[0] for part in slots}
+        first, last = min(starts), max(starts) + 900
+        yield (f"Run {run} | {len(starts)} quarter-hours | {len(observed)} unique heartbeats | "
+               f"{overlap} overlapping seconds | {last-first-len(observed)} missing within submitted span")
+        cursor = first
+        for tick in observed:
+            if tick > cursor:
+                yield f"  Gap UTC {utc(cursor)} to {utc(tick)}"
+            cursor = tick+1
+        if cursor < last:
+            yield f"  Gap UTC {utc(cursor)} to {utc(last)}"
+        if observed:
+            yield f"  Observed bounds UTC {utc(observed[0])} to {utc(observed[-1]+1)} (end excluded)"
+
+
+def summarize(path, *, candidates=None, coverage=None):
     with zipfile.ZipFile(path) as z:
+        if len(set(z.namelist())) != len(z.namelist()):
+            raise ValueError("duplicate archive member")
         meta = json.loads(z.read("observation.json"))
         if meta.get("version") != "5.0" or meta.get("execution_allowed") is not False:
             raise ValueError("not a V5 read-only interval")
+        receipt = _coverage(z, meta) if coverage is not None else None
         stats = Counter()
         contracts = set()
         counters = defaultdict(Counter)
         with z.open("seconds.csv") as raw:
             for row in csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8-sig")):
+                if row.get("symbol") in ("SPY", "QQQ"):
+                    counters["benchmark samples"][row["symbol"]+"/"+row["state"]] += 1
                 if not row.get("rank"):
                     continue
                 contracts.add(row["con_id"])
@@ -170,6 +227,9 @@ def summarize(path, *, candidates=None):
         counters["IB codes"].update(map(str, meta.get("ib_error_codes", [])))
         _focus_metrics(z, meta, counters)
         _float_receipts(meta, counters, candidates)
+        if receipt is not None:
+            run, start, seconds = receipt
+            coverage[run].append((start, seconds))
         return (meta["window_start"], meta.get("recorded_seconds"), len(contracts),
                 meta.get("analysis"), triggers, counters)
 
@@ -179,10 +239,19 @@ def report(paths, *, float_provider=None):
     totals = defaultdict(Counter)
     lines = ["Ross V5 offline summary | times in UTC | only completed ZIP files",
              "Window start | seconds | unique ranked contracts | replay | triggers | ranked LIVE / all rows"]
+    coverage, seen = defaultdict(list), set()
     loaded = reported = triggers = 0
     for path in sorted(paths):
         try:
-            start, seconds, names, state, count, stats = summarize(path, candidates=candidates)
+            digest = sha256()
+            with path.open("rb") as archive:
+                for chunk in iter(lambda: archive.read(1024*1024), b""):
+                    digest.update(chunk)
+            if digest.digest() in seen:
+                lines.append(f"{path.name[:18]} | skipped identical ZIP")
+                continue
+            start, seconds, names, state, count, stats = summarize(path, candidates=candidates, coverage=coverage)
+            seen.add(digest.digest())
         except (OSError, ValueError, RuntimeError, EOFError, KeyError, TypeError,
                 AttributeError, csv.Error, zipfile.BadZipFile) as exc:
             lines.append(f"{path.name[:18]} | skipped {type(exc).__name__}")
@@ -197,6 +266,9 @@ def report(paths, *, float_provider=None):
         for key, values in stats.items():
             totals[key].update(values)
     lines.append(f"Archives read {loaded}. Trigger counts available for {reported}. Sum of reported triggers {triggers}.")
+    lines.extend(_coverage_lines(coverage))
+    if loaded > sum(map(len, coverage.values())):
+        lines.append("Some archives lack a heartbeat journal. Their time coverage is unverified.")
     lines.append("Counts are per archive. Overlapping runs may repeat observations. LIVE uses V5 trade age.")
     for group, values in sorted(totals.items()):
         if values:

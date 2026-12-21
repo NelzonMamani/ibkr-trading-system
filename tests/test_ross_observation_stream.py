@@ -38,6 +38,23 @@ class StreamTest(TestCase):
             with self.assertRaises(ValueError):
                 self.stream.review(stamp(when))
 
+    def test_inflight_review_survives_first_half_of_next_candle(self):
+        # CHART_REVIEW can be journaled after the next TRADES_5S callback
+        # when review started at +61s and the worker finished at +66s.
+        for offset in range(0, 60, 5):
+            self.bar(offset)
+        snapshot = self.stream.snapshot()
+        self.assertIsNone(self.bar(60, (90, 99, 85, 91)))
+        for when in (61, 66):
+            self.assertEqual(self.stream.frames_at(stamp(when)), snapshot.frames_at(stamp(when)))
+        with self.assertRaisesRegex(ValueError, "no current close"):
+            self.stream.frames_at(stamp(60.1))  # before the final receipt
+        with self.assertRaisesRegex(ValueError, "no current close"):
+            self.stream.frames_at(stamp(70))  # next boundary, still missing its second half
+        self.bar(65)
+        with self.assertRaisesRegex(ValueError, "no current close"):
+            self.stream.frames_at(stamp(66))  # cannot use a later completed candle
+
     def test_missing_half_does_not_create_a_bar(self):
         self.assertIsNone(self.bar(5))
         self.bar(10)

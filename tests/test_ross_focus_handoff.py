@@ -123,3 +123,39 @@ class HandoffTest(TestCase):
     def test_conflicting_duplicate_still_retires_subscription(self):
         self.journal.insert(2, dict(self.journal[1], volume="123"))
         self.assertEqual(self.run_stream(), [])
+
+    def test_missing_or_malformed_feed_clock_blocks_entry_without_aborting_window(self):
+        q = self.quotes[0]["first_complete"]
+        for key in ("market_data_type_received_utc", "requested_utc"):
+            old = q.pop(key)
+            for invalid in (None, "", "broken"):
+                with self.subTest(key=key, invalid=invalid):
+                    if invalid is not None:
+                        q[key] = invalid
+                    result, = self.run_stream()
+                    self.assertEqual(result["state"], "NO_BOUND_COMPLETE_QUOTE")
+            q[key] = old
+
+    def test_incomplete_reconnect_cannot_consume_first_protective_bid(self):
+        stop = self.quotes[1]["direct_quote"]
+        stop.update(connection_epoch=72, connection_start_utc=iso(1.1),
+                    requested_utc=iso(1.2), market_data_type_received_utc=iso(1.3))
+        for change in (dict(broker_error=354), dict(feed_conflict=True), dict(market_data_type_received_utc=None)):
+            with self.subTest(change=change):
+                bad = dict(stop, bid=3.0, **change)
+                if bad["market_data_type_received_utc"] is None:
+                    del bad["market_data_type_received_utc"]
+                self.quotes.insert(1, dict(bad, direct_quote=bad, broker_error="", feed_conflict=""))
+                trade, = self.run_stream()
+                self.quotes.pop(1)
+                self.assertEqual((trade["bid_cents"], trade["reconnect_count"]), (320, 1))
+                self.assertTrue(trade["exit_after_reconnect"])
+
+    def test_recovered_complete_bid_survives_malformed_direct_receipt(self):
+        stop = self.quotes[1]["direct_quote"]
+        stop.update(connection_epoch=72, connection_start_utc=iso(1.1),
+                    requested_utc=iso(1.2), market_data_type_received_utc=iso(1.3))
+        self.quotes[1].update(first_complete=stop, direct_quote=dict(stop, bid_received_utc="bad"))
+        trade, = self.run_stream()
+        self.assertEqual((trade["state"], trade.get("exit_id")), ("FLAT", 2))
+        self.assertTrue(trade["exit_after_reconnect"])

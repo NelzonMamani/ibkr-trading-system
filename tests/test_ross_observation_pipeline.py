@@ -368,8 +368,9 @@ class ArchivedFloatTest(TestCase):
         at = datetime.fromtimestamp(OPEN, timezone.utc)
         fact = dict(symbol="XYZ", con_id=42, float_shares=20000000)
         first = dict(fact, shares=19700000, requested_utc=stamp(0), received_utc=stamp(0),
-                     provider="FINVIZ", page_sha256="f"*64)
-        other = dict(first, provider="STOCKANALYSIS", shares=20000000, page_sha256="e"*64)
+                     provider="FINVIZ", display="19,700,000", url="https://finviz.com/quote.ashx?t=XYZ", page_sha256="f"*64)
+        other = dict(first, provider="STOCKANALYSIS", shares=20000000, display="20,000,000",
+                     url="https://stockanalysis.com/stocks/xyz/statistics/", page_sha256="e"*64)
 
         def check(row):
             return _float_pair(dict(float_receipts=[row, other]), fact, at, at)
@@ -379,8 +380,11 @@ class ArchivedFloatTest(TestCase):
                         dict(page_sha256=""), dict(shares=19000000), dict(received_utc=stamp(1)),
                         dict(requested_utc=stamp(-1)), dict(shares=True)):
             self.assertFalse(check(dict(first, **changes)))
+        other["display"] = "20.00M"
+        self.assertFalse(check(first))
+        other["display"] = "20,000,000"
         fact["float_shares"] = 20000001
-        self.assertFalse(check(dict(first, shares=20000001)))
+        self.assertFalse(check(dict(first, shares=20000001, display="20,000,001")))
 
 
 class ArchivedCalibrationTest(TestCase):

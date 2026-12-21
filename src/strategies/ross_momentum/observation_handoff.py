@@ -2,10 +2,26 @@
 from decimal import Decimal
 
 from src.market_data.candidate_identity import CandidateIdentity
-from src.strategies.ross_momentum.observation_management import manage
+from src.strategies.ross_momentum.observation_management import _bound, manage
 from src.strategies.ross_momentum.observation_replay import review, stamp, usable
 from src.strategies.ross_momentum.observation_selection import select
 from src.strategies.ross_momentum.observation_stream import ClosedTradeStream
+
+
+def _focus_quote(stock, sample, *, direct):
+    """Require a timed live subscription for V5, including direct exit receipts."""
+    try:
+        tick = usable(sample, direct=direct)
+        if not tick:
+            return None
+        q = tick[3]
+        if (q.get("broker_error") or q.get("feed_conflict") not in (None, "", False, "False")
+                or not all(k in q for k in ("connection_epoch", "stream_id", "market_data_type_received_utc"))
+                or not _bound(stock, tick)):
+            return None
+        return tick
+    except (KeyError, TypeError, ValueError, ArithmeticError, OSError):
+        return None
 
 
 def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_day):
@@ -16,17 +32,16 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
         key = fact["request_id"]
         facts[key] = fact if key not in facts else {}
     for sample in quotes:
-        try:
-            tick = usable(sample, direct=True)
-            if tick:
-                direct.append(tick)
-            book = usable(sample)
-            if book:
-                q = book[3]
-                key = (q["connection_epoch"], q["frozen_utc"], str(q["stream_id"]))
-                complete[key] = book if key not in complete else None
-        except (KeyError, TypeError, ValueError, ArithmeticError, OSError):
-            continue
+        # A damaged direct receipt cannot hide a separately valid complete
+        # stop observation. Only the complete receipt can qualify entry.
+        book = _focus_quote(stock, sample, direct=False)
+        tick = _focus_quote(stock, sample, direct=True) or book
+        if tick:
+            direct.append(tick)
+        if book:
+            q = book[3]
+            key = (q["connection_epoch"], q["frozen_utc"], str(q["stream_id"]))
+            complete[key] = book if key not in complete else None
 
     active, pending, consumed = {}, {}, set()
     for row in journal:
