@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from datetime import datetime, timezone
 from threading import Lock
+from time import monotonic
 
 from src.strategies.ross_momentum.observation_stream import ClosedTradeStream
 
@@ -14,7 +15,7 @@ def utc():
 class FocusBars:
     def __init__(self, api, starts):
         self.api, self.starts = api, starts
-        self.active, self.retry = {}, {}
+        self.active, self.retry, self.progress = {}, {}, {}
         self.seq, self.next_send = 800000, 0
         self.events, self.pending, self.waiting = [], {}, {}
         self.lock = Lock()
@@ -29,23 +30,35 @@ class FocusBars:
         if now < self.next_send:
             return
         cancel = False
-        desired = {cid: c for cid, (rank, c) in group.items()
-                   if type(rank) is int and 1 <= rank <= 5 and cid == c.conId}
+        ranked = [(rank, cid, c) for cid, (rank, c) in group.items()
+                  if type(rank) is int and 1 <= rank <= 5 and cid == c.conId]
+        desired = {cid: c for rank, cid, c in sorted(ranked, key=lambda item: item[0])}
         with self.lock:
             for rid, stream in list(self.active.items()):
                 c = desired.get(stream.con_id)
-                if c is None or c.symbol != stream.symbol or rid in self.retry:
-                    del self.active[rid]
-                    future = self.pending.pop(rid, None)
-                    if future is not None:
-                        future.cancel()
-                    cancel = True
-                    self.record("CANCEL", stream, received_utc=utc())
-                    if rid in self.retry:
-                        self.retry.pop(rid)
-                        self.retry[("contract", stream.con_id)] = now + 300
-                    self.next_send = now + 1
-                    break
+                # Six consecutive missing five-second callbacks can leave a
+                # silent subscription occupying a focus slot indefinitely.
+                last, advanced = self.progress[rid]
+                silent = now - advanced
+                if (c is not None and c.symbol == stream.symbol and rid not in self.retry
+                        and silent >= 30):
+                    self.record("STREAM_STALLED", stream, received_utc=utc(),
+                                last_start=last, silent_seconds=silent)
+                    self.retry[("contract", stream.con_id)] = now + 5
+                elif c is not None and c.symbol == stream.symbol and rid not in self.retry:
+                    continue
+                del self.progress[rid]
+                del self.active[rid]
+                future = self.pending.pop(rid, None)
+                if future is not None:
+                    future.cancel()
+                cancel = True
+                self.record("CANCEL", stream, received_utc=utc())
+                if rid in self.retry:
+                    self.retry.pop(rid)
+                    self.retry[("contract", stream.con_id)] = now + 300
+                self.next_send = now + 1
+                break
             else:
                 while self.starts and now - self.starts[0] >= 601:
                     self.starts.popleft()
@@ -59,9 +72,13 @@ class FocusBars:
                     rid = self.seq
                     stream = ClosedTradeStream(c.symbol, cid, rid, self.api.epoch)
                     self.active[rid] = stream
+                    self.progress[rid] = (None, now)
                     self.record("REQUEST", stream, received_utc=utc())
                     self.starts.append(now)
-                    self.next_send = now + 2
+                    # The parent polls once per second. Allow small tick
+                    # jitter without skipping a whole poll. The process-wide
+                    # 20 starts per 601 seconds cap still applies.
+                    self.next_send = now + 0.9
                     contract = copy(c)
                     contract.exchange = "SMART"
                     break
@@ -94,6 +111,11 @@ class FocusBars:
                 if stream.conflicted:
                     self.retry[rid] = "CONFLICT"
                 return
+            # Idle bars prove transport progress. Duplicate or malformed
+            # callbacks do not reset the deadline.
+            last, _ = self.progress[rid]
+            if last is None or start > last:
+                self.progress[rid] = (start, monotonic())
             if row:
                 self.events.append(dict(row, kind="CLOSE_10S"))
                 if row["lag_seconds"] >= 10:
@@ -191,6 +213,7 @@ class FocusBars:
         with self.lock:
             ids = list(self.active)
             self.active.clear()
+            self.progress.clear()
             for future in self.pending.values():
                 future.cancel()
             self.pending.clear()

@@ -33,7 +33,7 @@ def build(source, output):
     root = Path(__file__).resolve().parents[2]
     prefix = "src/strategies/ross_momentum/"
     updated = [prefix + name + ".py" for name in (
-        "observer_enrichment", "observation_float", "observation_stream", "observation_feed", "observation_replay",
+        "observer_volume", "observer_enrichment", "observation_float", "observation_stream", "observation_feed", "observation_replay",
         "observation_management", "observation_selection", "sim_family_triggers", "three_engine_replay")]
     updated.append("src/strategies/common/triggers/trigger_abcd_continuation.py")
     bundle = output / "FocusBars.zip"
@@ -98,6 +98,25 @@ def build(source, output):
         api.research.rotate()
         self.meta['research_modules']={k:RESEARCH_PROFILE[k] for k in ('float','news')}
         self.scans=(self.base/""")
+    # The ordinary queue retains its three-second pacing and four-request limit.
+    replace("""                elif DISPLAY and self.round==2 and self.targets.get(c.conId)==c.symbol:
+                    # One later daily request to allow another independent witness.
+                    self.pending.append(('daily',c,rank,scan_at))
+""", "")
+    replace("        if not self.pending: return", """        if self.display_reader:
+            from src.strategies.ross_momentum.observer_volume import prioritize_daily
+            with self.lock:
+                daily=[dict(r) for r in self.context.values() if r['kind']=='daily']
+            prioritize_daily(leaders,self.pending,daily,self.volume_witnesses,
+                             self.display_reader.snapshot(),self.volume_meta,now(),scan_at)
+        if not self.pending: return""")
+    replace("        self.n=0;self.counts=Counter();self.last=None;self.missed=0;self.witness={}",
+            """        self.n=0;self.counts=Counter();self.last=None;self.missed=0;self.witness={}
+        api.volume_witnesses=self.witness
+        api.volume_meta=self.meta""")
+    replace("        self.meta.update(capture_end_utc=stamp()", """        from src.strategies.ross_momentum.observer_volume import record_volume_coverage
+        record_volume_coverage(self.meta,history,self.witness,api.display_reader is not None)
+        self.meta.update(capture_end_utc=stamp()""")
     replace("    def tick(self,at,rows,api):", """    def flush_focus(self,api):
         for event in api.focus.drain():
             self.focus_file.write(encode(event)+chr(10))
@@ -133,6 +152,7 @@ def build(source, output):
         raise ValueError("missing launcher digest")
     (output / "Start_Ross_Observer_focus.ps1").write_bytes(
         launcher.replace(b"Ross_Observer_v5.py", b"Ross_Observer_focus.py")
+        .replace(b"Enter skips display checks.", b"Enter skips display checks. Without a valid local comparison, volume and RVOL will remain unverified.")
         .replace(b"Stop older observers first.", b"Use only after the existing observer finishes."))
 
 
