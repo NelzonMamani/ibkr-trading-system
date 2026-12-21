@@ -17,7 +17,10 @@ class SummaryTest(unittest.TestCase):
                 with ZipFile(folder/f"{i}.zip", "w") as z:
                     z.writestr("observation.json", json.dumps(dict(version="5.0",
                         execution_allowed=False, window_start="09:00", recorded_seconds=1,
-                        analysis=status, trigger_summary=dict(trigger_count=0))))
+                        analysis=status, trigger_summary=dict(trigger_count=0), connection_epoch=71,
+                        external_evidence=[dict(lane="news", state="RETURNED", connection_epoch=71,
+                            execution_allowed=False, rows=[dict(state="UNAVAILABLE", execution_allowed=False,
+                            batch=dict(source_failures={"a":"DEPENDENCY_MISSING"}))]*2)])))
                     z.writestr("seconds.csv", "rank,con_id,state,quote_updates,last_updates\n"
                                "1,2,STALE,2,0\n,3,LIVE,2,1\n")
                     z.writestr("context.json", "[]")
@@ -29,6 +32,8 @@ class SummaryTest(unittest.TestCase):
             self.assertIn("Trigger counts available for 1", result)
             self.assertIn("skipped BadZipFile", result)
             self.assertIn("evaluated closes = 8", result)
+            self.assertIn("DEPENDENCY_MISSING = 2", result)
+            self.assertIn("UNAVAILABLE = 4", result)
 
     def test_float_misses_are_deduplicated_and_review_only(self):
         from unittest.mock import Mock

@@ -159,3 +159,30 @@ class HandoffTest(TestCase):
         trade, = self.run_stream()
         self.assertEqual((trade["state"], trade.get("exit_id")), ("FLAT", 2))
         self.assertTrue(trade["exit_after_reconnect"])
+
+    def test_reconnect_cannot_reenter_the_same_candle_cross(self):
+        repeated = [dict(row, connection_epoch=72) for row in self.journal]
+        self.journal.extend(repeated)
+        q = dict(self.quotes[0]["first_complete"], connection_epoch=72, request_id=3)
+        self.quotes.append(dict(q, first_complete=q, direct_quote=q))
+        self.context.append(dict(self.context[0], connection_epoch=72, request_id=56))
+        self.facts.append(dict(self.facts[0], connection_epoch=72, request_id=3,
+                               receipt_ids={"daily": 56}))
+        entries = [row["entry_id"] for row in self.run_stream() if "entry_id" in row]
+        self.assertEqual(entries, [1])
+
+    def test_resubscription_cannot_reenter_the_same_candle_cross(self):
+        self.journal.extend([dict(row, request_id=800002) for row in self.journal])
+        self.assertEqual([row["entry_id"] for row in self.run_stream() if "entry_id" in row], [1])
+
+    def test_direct_bid_does_not_hide_later_complete_protective_bid(self):
+        early = self.quotes[1]["direct_quote"]
+        later = dict(early, frozen_utc=iso(3), last_trade_epoch=NOW+3,
+                     last_trade_epoch_received_utc=iso(3), bid_received_utc=iso(3),
+                     ask_received_utc=iso(3))
+        early.update(bid=3.31)
+        self.quotes[1]["first_complete"] = later
+        trade, = self.run_stream()
+        self.assertEqual(trade["state"], "FLAT")
+        self.assertEqual((trade["exit_reason"], trade["exit_utc"], trade["valid_observations"]),
+                         ("SAMPLED_STOP", iso(3), 3))

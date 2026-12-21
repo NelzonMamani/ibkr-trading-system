@@ -225,6 +225,23 @@ def summarize(path, *, candidates=None, coverage=None):
             triggers = None
         counters["ranked states"].update(stats)
         counters["IB codes"].update(map(str, meta.get("ib_error_codes", [])))
+        for job in meta.get("external_evidence", []):
+            if (not isinstance(job, dict) or job.get("execution_allowed") is not False
+                    or job.get("connection_epoch") != meta.get("connection_epoch")
+                    or job.get("lane") not in ("news", "float")):
+                raise ValueError("invalid research job")
+            label = job["lane"] + (" offline" if job.get("offline") else " research")
+            counters[label + " jobs"][str(job.get("state"))] += 1
+            for index, result in enumerate(job.get("rows", [])):
+                if not isinstance(result, dict) or result.get("execution_allowed") is not False:
+                    raise ValueError("invalid research evidence")
+                counters[label + " observations"][str(result.get("state"))] += 1
+                for obs in result.get("observations", []):
+                    counters[label + " providers"][str(obs["provider"]) + " / " + str(obs["status"])] += 1
+                # Batch diagnostics are repeated on every symbol.
+                if index == 0 and job["lane"] == "news":
+                    failures = result.get("batch", {}).get("source_failures", {})
+                    counters[label + " source failures"].update(map(str, failures.values()))
         _focus_metrics(z, meta, counters)
         _float_receipts(meta, counters, candidates)
         if receipt is not None:

@@ -35,15 +35,20 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
         # A damaged direct receipt cannot hide a separately valid complete
         # stop observation. Only the complete receipt can qualify entry.
         book = _focus_quote(stock, sample, direct=False)
-        tick = _focus_quote(stock, sample, direct=True) or book
-        if tick:
-            direct.append(tick)
+        tick = _focus_quote(stock, sample, direct=True) if sample.get("direct_quote") else None
+        if tick and (not book or tick[0] != book[0]):
+            # A subscription can freeze its direct quote before volume.
+            # Keep the later complete bid eligible for protection on the same ID.
+            direct.append((*tick[:3], dict(tick[3], receipt_kind="direct")))
         if book:
+            direct.append(book)
             q = book[3]
             key = (q["connection_epoch"], q["frozen_utc"], str(q["stream_id"]))
             complete[key] = book if key not in complete else None
 
+    direct.sort(key=lambda tick: tick[0])
     active, pending, consumed = {}, {}, set()
+    admitted = set()
     for row in journal:
         epoch, rid = row["connection_epoch"], row["request_id"]
         ident = epoch, rid
@@ -85,7 +90,7 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
         elif kind == "FRESH_BOOK_STUDY":
             key = (ident, row["event_id"])
             match = pending.pop(key, None)
-            if not match or key in consumed:
+            if not match or key in consumed or row["event_id"] in admitted:
                 continue
             consumed.add(key)
             event, chart = match
@@ -125,4 +130,8 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
                 yield dict(audit, state="SIGNAL_NOT_RECONFIRMED")
                 continue
             outcome = manage(stock, [book] + [tick for tick in direct if tick[0] > at], matches[0])
+            # A trigger identifies the contract, family, timeframe and close.
+            # Changing subscriptions or reconnecting does not create a new cross.
+            if outcome.get("entry_id") is not None:
+                admitted.add(event["event_id"])
             yield dict(audit, **outcome)
