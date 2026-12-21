@@ -41,6 +41,13 @@ def trigger_files(results):
                          "state", "entry_uk", "ask_cents", "initial_stop_cents", "active_stop_cents",
                          "trail_raises", "exit_uk", "exit_reason", "bid_cents", "gross_cents",
                          "exit_stop_cents", "stop_shortfall_cents", *coverage_fields])
+    comparison = io.StringIO(newline="")
+    comparisons = csv.writer(comparison)
+    columns_abcd = ("state", "trigger_cents", "stop_cents", "target_cents", "observed_bars",
+                    "bar_start_utc", "bar_close_cents", "exit_utc", "exit_reason", "bid_cents",
+                    "gross_cents", "missing_observation_seconds", "issue")
+    comparisons.writerow(["symbol", "con_id", "event_id", "entry_utc", "ask_cents",
+                          "baseline_state", "baseline_exit", "baseline_gross_cents", *columns_abcd])
     events, outcomes, raw = {}, {}, []
     counts, detections = Counter(), set()
     coverage = []
@@ -107,6 +114,11 @@ def trigger_files(results):
             else:
                 linked += 1
                 sim = candidate
+        if sim.get("abcd_comparison"):
+            study = sim["abcd_comparison"]
+            comparisons.writerow([cell(v) for v in [event["symbol"], event["con_id"], key,
+                sim.get("entry_utc"), sim.get("ask_cents"), sim.get("state"), sim.get("exit_reason"),
+                sim.get("gross_cents"), *(study.get(k) for k in columns_abcd)]])
         detail = dict(event, source=" | ".join(sources), sim_state=sim.get("state", "NO_LINKED_SIM"),
                       bar_close_uk=uk(event["bar_close_utc"]), decision_uk=uk(event["decision_utc"]))
         for field in ("ask_cents", "bid_cents", "gross_cents"):
@@ -121,6 +133,7 @@ def trigger_files(results):
                    replay_counts={f"{lane} / {state}": n for (lane, state), n in counts.items()},
                    execution_allowed=False)
     return {"engine1_selection.csv": e1.getvalue(),
+            "engine3_abcd_comparison.csv": comparison.getvalue(),
             "engine3_management.csv": e3.getvalue(),
             "engine2_triggers.csv": output.getvalue(),
             "engine2_triggers.jsonl": "".join(raw),
