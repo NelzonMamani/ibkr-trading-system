@@ -212,6 +212,9 @@ class ReplayTest(TestCase):
                     if r["lane"]=="SEQUENTIAL_SIM" and r.get("family")=="MICRO_PULLBACK"]
         self.assertFalse(linked())
         self.assertTrue(any(r.get("handoff") == "RISK_OFF" for r in events()))
+        risk_rows = list(experiments(quotes, [slow, fast, daily], [e], "20261218"))
+        self.assertTrue(any(r["lane"] == "E1_E2_E3_SHADOW" and r["state"] == "RISK_OFF"
+                            and r["risk_off"] for r in risk_rows))
         slow["items"][-1]["volume"] = 1000
         trade, = linked()
         self.assertEqual((trade["event_id"],trade["state"]), (events()[0]["event_id"],"FLAT"))

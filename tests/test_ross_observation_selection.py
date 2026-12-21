@@ -176,3 +176,42 @@ class SelectionTest(TestCase):
                 decision = self.evaluate()
                 self.assertEqual(decision["state"] == "SELECTED", selected)
                 self.assertEqual("LAST_PRICE_NOT_FRESH" in decision["reasons"], not selected)
+
+    def timed_volume(self):
+        from datetime import timedelta
+        self.quote.update(raw_volume="1000000.000", raw_volume_received_utc=self.at.isoformat(),
+                          last_trade_epoch=str(int(self.at.timestamp()) - 1),
+                          last_trade_epoch_received_utc=self.at.isoformat(),
+                          requested_utc=(self.at - timedelta(seconds=10)).isoformat())
+        self.facts["total_shares"] = 4000000
+
+    def test_calibrated_volume_must_match_the_actual_sample(self):
+        self.timed_volume()
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+        for raw in ("999999", "1000000.00001", "NaN", "1e6", True, None):
+            with self.subTest(raw=raw):
+                self.quote["raw_volume"] = raw
+                row = self.evaluate()
+                self.assertEqual(row["state"], "SELECTION_EVIDENCE_MISSING")
+                for field in ("volume", "rvol"):
+                    self.assertEqual(row["pillars"][field]["status"], "UNKNOWN")
+
+    def test_new_trade_cannot_reuse_an_old_volume_receipt(self):
+        from datetime import timedelta
+        self.timed_volume()
+        market = self.at - timedelta(seconds=1)
+        self.quote["raw_volume_received_utc"] = market.isoformat()
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+        for field, invalid in (("raw_volume_received_utc", (market-timedelta(milliseconds=1)).isoformat()),
+                               ("raw_volume_received_utc", None),
+                               ("last_trade_epoch_received_utc", self.quote["requested_utc"]),
+                               ("requested_utc", self.at.isoformat()),
+                               ("last_trade_epoch", str(int(self.at.timestamp())-3)),
+                               ("last_trade_epoch", "1.0")):
+            with self.subTest(field=field):
+                old = self.quote[field]
+                self.quote[field] = invalid
+                row = self.evaluate()
+                self.assertIn("VOLUME_UNVERIFIED", row["reasons"])
+                self.assertIn("RVOL_UNVERIFIED", row["reasons"])
+                self.quote[field] = old

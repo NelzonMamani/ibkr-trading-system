@@ -157,6 +157,8 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
         return any(start < close <= end for start, end in windows)
 
     rows, plans, events = [], [], []
+    risk_off = sorted({r.setup_id for r in observation[1] if r.detected and
+                       (r.signal_class == "RISK_OFF" or "RISK_OFF" in r.risk_flags)})
     epoch = int(at.timestamp())
     for r in observation[1]:
         rows.append(dict(id=r.setup_id, family=r.setup_family_id, detected=r.detected,
@@ -190,8 +192,7 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
             events.append(event)
             # Prior readiness is reconstructed only from bars already closed
             # before the continuation. No historical-only route supplies an ask.
-            veto = any(r.detected and (r.signal_class == "RISK_OFF" or "RISK_OFF" in r.risk_flags)
-                       for r in observation[1])
+            veto = bool(risk_off)
             events[-1]["handoff"] = ("RISK_OFF" if veto else "CHART_ONLY" if not (facts and quote and ask)
                                       else "ASK_NOT_ABOVE_TRIGGER" if ask <= trigger else "SIM_CANDIDATE")
             if events[-1]["handoff"] == "SIM_CANDIDATE":
@@ -203,7 +204,7 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
         rows.append(dict(id="P_MICRO_PULLBACK", trigger_error=type(error).__name__))
     context = observation[0].liquidity_context
     liquidity = dict(spread=context.spread, rvol=context.rvol, float_millions=context.float_millions)
-    return dict(phase=phase, triggers=events, liquidity=liquidity, bars={k: len(v) for k, v in frames.items()}, patterns=rows), plans
+    return dict(phase=phase, triggers=events, risk_off=risk_off, liquidity=liquidity, bars={k: len(v) for k, v in frames.items()}, patterns=rows), plans
 
 
 def usable(row, direct=False):
@@ -268,37 +269,66 @@ def _abcd_closes(history, entry):
     expire = day.replace(hour=10, minute=30, second=0, microsecond=0)
     records = {}
     for record in history:
-        if record["kind"] != "ten_second":
+        if record.get("kind") != "ten_second" or record.get("state") != "COMPLETE":
             continue
         try:
             requested, ended = (stamp(record[k]) for k in ("requested_utc", "ended_utc"))
-            if not entry < requested <= ended < expire:
-                continue
-            for item in record["items"]:
-                opened = datetime.fromtimestamp(int(item["date"]), UTC)
-                if (opened < entry or opened.timestamp() % 10
-                        or opened + timedelta(seconds=10) > requested
-                        or not requested <= stamp(item["received_utc"]) <= ended):
-                    continue
-                o, h, low, close = map(lambda n: Decimal(str(n)), item["ohlc"])
-                if not 0 < low <= min(o, close) <= max(o, close) <= h:
-                    continue
-                key = (record.get("connection_epoch"), opened)
-                records.setdefault(key, []).append((ended, close * 100))
-        except (KeyError, TypeError, ArithmeticError, ValueError, OSError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
+        if not entry < requested <= ended < expire:
+            continue
+        for item in record.get("items") or ():
+            try:
+                raw = item["date"]
+                if type(raw) not in (str, int) or not str(raw).isascii() or not str(raw).isdecimal():
+                    continue
+                opened = datetime.fromtimestamp(int(raw), UTC)
+                if (opened < entry or opened.timestamp() % 10
+                        or opened + timedelta(seconds=10) > requested):
+                    continue
+            except (KeyError, TypeError, ArithmeticError, ValueError, OSError):
+                continue
+            key = (record.get("connection_epoch"), opened)
+            # Keep invalid or contradictory witnesses scoped to this close.
+            # A later correction must never change an earlier decision.
+            witness = None
+            try:
+                o, high, low, close = (Decimal(str(n)) for n in item["ohlc"])
+                volume = Decimal(str(item["volume"]))
+                values = (o, high, low, close, volume)
+                if (all(n.is_finite() for n in values) and volume >= 0
+                        and 0 < low <= min(o, close) <= max(o, close) <= high
+                        and requested <= stamp(item["received_utc"]) <= ended):
+                    witness = values
+            except (KeyError, TypeError, ArithmeticError, ValueError):
+                pass
+            records.setdefault(key, []).append((ended, witness))
 
     def lookup(at, sample):
         if at >= expire:
             return None
         opened = datetime.fromtimestamp(int(at.timestamp()) // 10 * 10 - 10, UTC)
         rows = records.get((sample.get("connection_epoch"), opened), ())
+        if not rows:
+            return None
         bid_time = stamp(sample["bid_received_utc"])
-        closes = {price for ended, price in rows if ended <= at}
-        if len(closes) == 1 and bid_time >= opened + timedelta(seconds=10):
-            return opened, closes.pop()
+        if (int(sample["last_trade_epoch"]) < opened.timestamp() + 10
+                or ("connection_start_utc" in sample and opened < stamp(sample["connection_start_utc"]))):
+            return None
+        # The bid cannot precede the first completed report. Any conflicting
+        # report known by the decision time invalidates the comparison.
+        known = {bar for ended, bar in rows if ended <= at}
+        if len(known) == 1 and None not in known and any(ended <= bid_time <= at for ended, _ in rows):
+            return opened, known.pop()[3] * 100
         return None
     return lookup
+
+
+def _latest_history(pairs, quote, at):
+    ready = (p for p in pairs
+             if p["ten_second"].get("connection_epoch") == quote.get("connection_epoch")
+             and all(stamp(r["ended_utc"]) <= at for r in p.values()))
+    return max(ready, key=lambda p: stamp(p["ten_second"]["requested_utc"]), default=None)
 
 
 def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=None, capture_windows=None):
@@ -442,21 +472,40 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                 yield dict(audit, lane="E1_SELECTION", rank=q.get("rank"), **decision)
                 if decision["state"] != "SELECTED":
                     yield dict(audit, **decision)
+                    # A single unknown catalyst is useful chart research. It
+                    # cannot create an entry or supply a price to the planner.
+                    pillars = decision["pillars"]
+                    if (e.get("catalyst", {}) and isinstance(e["catalyst"], dict)
+                            and e["catalyst"].get("status") == "UNKNOWN"
+                            and set(decision["reasons"]) <= {"REVIEW_NOT_READY", "CATALYST_UNKNOWN"}
+                            and all(v["status"] == "PASS" for k, v in pillars.items() if k != "catalyst")):
+                        prior = _latest_history(pairs, q, at)
+                        if prior:
+                            try:
+                                chart_review, _ = review(stock, prior, at, windows=windows)
+                            except (KeyError, ValueError, TypeError, ArithmeticError):
+                                continue
+                            yield dict(audit, lane="CATALYST_UNKNOWN_STUDY", state="CHART_ONLY",
+                                       history_ids=[r["request_id"] for r in prior.values()],
+                                       **chart_review)
                     continue
                 audit.update({k: decision[k] for k in ("gain_pct","volume","rvol","float_shares")})
-                ready = [p for p in pairs
-                         if p["ten_second"].get("connection_epoch") == q.get("connection_epoch")
-                         and all(stamp(r["ended_utc"]) <= at for r in p.values())]
-                if not ready:
+                pair = _latest_history(pairs, q, at)
+                if not pair:
                     yield dict(audit, state="NO_PRIOR_HISTORY")
                     continue
-                pair = max(ready, key=lambda p: stamp(p["ten_second"]["requested_utc"]))
                 audit["history_ids"] = [r["request_id"] for r in pair.values()]
                 report, plans = review(stock, pair, at, ask,
                                        (decision["gain_pct"], decision["rvol"], decision["float_shares"]/1e6), quote=q, windows=windows)
                 vetoed = {e["event_id"] for e in report["triggers"] if e.get("handoff") == "RISK_OFF"}
                 seen.update(vetoed)
-                state = "CONFIRMED" if plans else "RISK_OFF" if vetoed else "NO_CONFIRMED_TRIGGER"
+                # Preserve the veto even when the registry suppresses a
+                # canonical trigger entirely. Never treat this as no pattern.
+                if report["risk_off"]:
+                    plans = []
+                    state = "RISK_OFF"
+                else:
+                    state = "CONFIRMED" if plans else "NO_CONFIRMED_TRIGGER"
                 yield dict(audit, state=state, **report)
                 yield from trigger_rows(audit, report, sequential_events)
                 ids = {e["family"]: e["event_id"] for e in report["triggers"]}

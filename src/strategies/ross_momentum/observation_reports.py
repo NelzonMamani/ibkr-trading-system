@@ -51,6 +51,10 @@ def trigger_files(results):
     events, outcomes, raw = {}, {}, []
     counts, detections = Counter(), set()
     coverage = []
+    handoff = io.StringIO(newline="")
+    decisions = csv.writer(handoff)
+    decisions.writerow(["decision_uk", "symbol", "con_id", "request_id", "lane", "state",
+                        "selection_reasons", "detected", "chart_events", "risk_off", "issue"])
     for line in results.splitlines():
         if not line.strip():
             continue
@@ -58,6 +62,12 @@ def trigger_files(results):
         lane, state, key = row.get("lane"), row.get("state"), row.get("event_id")
         counts[(lane, state)] += 1
         identity = [uk(row.get("decision_utc") or row.get("entry_utc")), row.get("symbol"), row.get("con_id")]
+        if lane in ("E1_E2_E3_SHADOW", "CATALYST_UNKNOWN_STUDY"):
+            detected = sorted({p["id"] for p in row.get("patterns", ()) if p.get("detected")})
+            decisions.writerow([cell(v) for v in [*identity, row.get("request_id"), lane, state,
+                " | ".join(row.get("reasons", ())), " | ".join(detected),
+                " | ".join(e["event_id"] for e in row.get("triggers", ())),
+                " | ".join(row.get("risk_off", ())), row.get("issue")]])
         if lane == "E1_SELECTION":
             fields = [row.get("pillars", {}).get(k, {}).get(field)
                       for k in keys for field in ("value", "status")]
@@ -133,6 +143,7 @@ def trigger_files(results):
                    replay_counts={f"{lane} / {state}": n for (lane, state), n in counts.items()},
                    execution_allowed=False)
     return {"engine1_selection.csv": e1.getvalue(),
+            "ross_handoff.csv": handoff.getvalue(),
             "engine3_abcd_comparison.csv": comparison.getvalue(),
             "engine3_management.csv": e3.getvalue(),
             "engine2_triggers.csv": output.getvalue(),

@@ -298,3 +298,46 @@ class ObservationPipelineTest(TestCase):
         self.assertEqual(trade["exit_reason"], "TEST_TIMEOUT")
         self.assertEqual(trade["abcd_comparison"]["state"], "OPEN_NO_OBSERVED_EXIT")
         self.assertEqual(trade["abcd_comparison"]["observed_bars"], 0)
+
+    def test_abcd_comparison_requires_unambiguous_bars_available_by_bid(self):
+        from src.strategies.ross_momentum.observation_replay import _abcd_closes
+
+        def history_at(end, *, opened=OPEN+10, high=3.8, close=3.74, volume=1000):
+            return dict(kind="ten_second", state="COMPLETE", requested_utc=stamp(20),
+                        ended_utc=stamp(end), items=[dict(date=opened, received_utc=stamp(end),
+                        ohlc=[3.36, high, 3.2, close], volume=volume)])
+
+        def observed(records, bid=21, trade=21, **extra):
+            sample = dict(bid_received_utc=stamp(bid), last_trade_epoch=str(OPEN+trade), **extra)
+            lookup = _abcd_closes(records, datetime.fromisoformat(stamp(10)))
+            return lookup(datetime.fromisoformat(stamp(21)), sample)
+
+        bar = history_at(20)
+        self.assertEqual(observed([bar])[1], 374)
+        self.assertIsNone(observed([history_at(21)], bid=20))
+        self.assertIsNone(observed([bar], trade=19))
+        self.assertIsNone(observed([bar], connection_start_utc=stamp(15)))
+        self.assertIsNone(observed([history_at(20, opened=OPEN+10.5)]))
+        self.assertIsNone(observed([history_at(20, volume=-1)]))
+        self.assertIsNone(observed([history_at(20, high=float("inf"))]))
+        self.assertIsNone(observed([bar, history_at(21, high=3.9)]))
+        self.assertIsNone(observed([bar, history_at(21, close=3.75)], bid=20))
+        self.assertEqual(observed([bar, history_at(22, close=3.75)])[1], 374)
+        self.assertEqual(observed([bar, history_at(21)], bid=20)[1], 374)
+
+    def test_unknown_catalyst_is_chart_research_only(self):
+        import csv
+        import json
+        from src.strategies.ross_momentum.observation_reports import trigger_files
+        unknown = dict(self.evidence, catalyst={"status": "UNKNOWN"}, review_ready=False)
+        for fact, count in ((unknown, 1), (dict(unknown, rvol_20d=4), 0),
+                            (dict(unknown, catalyst={"status": "VETO"}), 0)):
+            rows = self.replay([fact])
+            self.assertFalse(any(r["lane"] == "SEQUENTIAL_SIM" for r in rows))
+            files = trigger_files("\n".join(map(json.dumps, rows)))
+            entries = [r for r in csv.DictReader(files["ross_handoff.csv"].splitlines())
+                       if r["lane"] == "CATALYST_UNKNOWN_STUDY"]
+            self.assertEqual(len(entries), count)
+            if entries:
+                self.assertEqual(entries[0]["state"], "CHART_ONLY")
+                self.assertIn("ABCD", entries[0]["chart_events"])
