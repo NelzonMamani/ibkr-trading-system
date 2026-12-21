@@ -346,7 +346,8 @@ class SelectionTest(TestCase):
                       "XYZ.AI announces termination of agreement", "XYZ.AI reports negative results"):
             with self.subTest(title=title):
                 self.assertEqual(status(article(title)), "UNKNOWN")
-        for title in ("XYZ.AI announces public offering", "XYZ.AI announces at-the-market agreement",
+        for title in ("XYZ.AI announces pricing of $20M private placement",
+                      "XYZ.AI announces private-placement agreement", "XYZ.AI announces public offering", "XYZ.AI announces at-the-market agreement",
                       "XYZ.AI reports reverse split", "XYZ.AI announces warrant agreement"):
             with self.subTest(title=title):
                 veto = article(title, "b")

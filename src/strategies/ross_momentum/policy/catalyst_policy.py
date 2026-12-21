@@ -332,6 +332,9 @@ def _listing_subject_assertion(symbol, title, metadata):
 
 def detect_dilution(title: str) -> bool:
     text = title.lower()
+    # A priced private placement may omit the word "offering".
+    if re.search(r"\bprivate[\s-]+placements?\b", text):
+        return True
     # Short financing abbreviations must not match ordinary words (treatment,
     # aftermath, etc.). Keep established longer offering/dilution forms intact.
     return any((re.search(r"(?<![a-z0-9])" + re.escape(keyword) + r"(?![a-z0-9])", text)

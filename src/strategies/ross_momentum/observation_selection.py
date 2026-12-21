@@ -242,7 +242,7 @@ def _issuer_articles(context, refs, identity, at, epoch, connected, issuer, *, r
 
 # Recheck V5 headline rules against the whole bound receipt. A stored label
 # or a subset of positive IDs must never conceal a conflicting capital raise.
-_VETO = re.compile(r"\b(OFFERING|DILUTION|WARRANTS?|BANKRUPTCY|RESALE|AT THE MARKET|CONVERTIBLE|REVERSE SPLIT)\b")
+_VETO = re.compile(r"\b(OFFERING|PRIVATE PLACEMENTS?|DILUTION|WARRANTS?|BANKRUPTCY|RESALE|AT THE MARKET|CONVERTIBLE|REVERSE SPLIT)\b")
 _EVENT = re.compile(r"\b(FDA APPROVES|FDA APPROVAL|AWARDED|WINS CONTRACT|RECEIVES APPROVAL|"
                     r"REPORTS .*RESULTS|ANNOUNCES .*AGREEMENT|POSITIVE .*RESULTS)\b")
 _AMBIGUOUS = re.compile(r"\b(NOT|NO|SEEKS?|SEEKING|DENIES|DENIED|PENDING|AWAITING|TERMINAT(?:ES|ION|ED)|"
