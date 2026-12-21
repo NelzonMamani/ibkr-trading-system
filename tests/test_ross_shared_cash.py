@@ -254,3 +254,23 @@ class SharedCashTests(TestCase):
         self.assertIn(x, a.armed)
         plan = Plan(x, "second", self.selection.sources(x), 100, 120, 98, 95, 100, 1)
         self.assertIsNotNone(a.confirm(plan, x, 102, 99, True, "break"))
+
+    def test_replayed_commands_for_closed_trade_leave_reentry_armed(self):
+        for stock, strict in zip(self.stocks, (False, True)):
+            with self.subTest(require_exit_receipts=strict):
+                a = self.account
+                a.require_exit_receipts = strict
+                original = Plan(stock, "manual", frozenset(), 100, 120, 98, 95, 100, 1)
+                old = a.buy_and_manage(original, 101, 99)
+                flat = Snapshot(stock, 0, 0, 0, 95, {})
+                self.assertTrue(a.entry_terminal(old, flat, status="CANCELLED", verified=True))
+                a.start_trading(stock)
+                reserved = a.available
+                self.assertEqual(a.exit_and_end(old), 0)
+                self.assertIn(stock, a.armed)
+                self.assertIsNone(a.buy_and_manage(original, 102, 99))
+                self.assertIn(stock, a.armed)
+                self.assertEqual(a.available, reserved)
+                fresh = Plan(stock, "fresh", self.selection.sources(stock), 102, 120, 98, 95, 100, 1)
+                self.assertIsNotNone(a.confirm(fresh, stock, 103, 99, True, "break"))
+                self.assertEqual(a.available, reserved - 100)
