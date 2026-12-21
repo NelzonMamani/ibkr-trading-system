@@ -232,7 +232,10 @@ def _issuer_articles(context, refs, identity, at, epoch, connected, issuer, *, r
                 and re.fullmatch("[a-f0-9]{64}", article)
                 and sha256(title.encode("utf-8", errors="replace")).hexdigest() == item.get("headline_sha256")
                 and f" {key} " in " " + " ".join(re.findall("[A-Z0-9]+", title.upper())) + " "):
-            found.add(article)
+            # A corporate-action halt notice cannot substantiate positive news.
+            # The headline alone also cannot establish current trading status.
+            if not re.search(r"\bhalted\s+due\s+to\s+(?:a\s+)?corporate\s+action\b", title, re.I):
+                found.add(article)
     return sorted(found - conflicts)
 
 

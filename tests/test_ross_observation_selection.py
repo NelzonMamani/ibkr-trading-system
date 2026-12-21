@@ -282,6 +282,9 @@ class SelectionTest(TestCase):
             row[key] = bad
             self.assertEqual(pillar()["status"], "UNKNOWN")
             row[key] = old
+        halt = "XYZ.ai Inc (XYZ) Halted due to corporate action"
+        news["items"] = [dict(article, headline=halt, headline_sha256=sha256(halt.encode()).hexdigest())]
+        self.assertEqual(pillar()["status"], "UNKNOWN")
         news["items"] = [article, dict(article, provider="OTHER")]
         self.assertEqual(pillar()["status"], "UNKNOWN")
         news["items"] = [article]

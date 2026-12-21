@@ -348,3 +348,24 @@ class ObservationPipelineTest(TestCase):
             if entries:
                 self.assertEqual(entries[0]["state"], "CHART_ONLY")
                 self.assertIn("ABCD", entries[0]["chart_events"])
+
+
+class ArchivedFloatTest(TestCase):
+    def test_provider_pair_bound_to_decision_and_threshold(self):
+        from src.strategies.ross_momentum.observation_windows import _float_pair
+        at = datetime.fromtimestamp(OPEN, timezone.utc)
+        fact = dict(symbol="XYZ", con_id=42, float_shares=20000000)
+        first = dict(fact, shares=19700000, requested_utc=stamp(0), received_utc=stamp(0),
+                     provider="FINVIZ", page_sha256="f"*64)
+        other = dict(first, provider="STOCKANALYSIS", shares=20000000, page_sha256="e"*64)
+
+        def check(row):
+            return _float_pair(dict(float_receipts=[row, other]), fact, at, at)
+
+        self.assertTrue(check(first))
+        for changes in (dict(provider="STOCKANALYSIS"), dict(issue="HTTPError"), dict(con_id=1),
+                        dict(page_sha256=""), dict(shares=19000000), dict(received_utc=stamp(1)),
+                        dict(requested_utc=stamp(-1)), dict(shares=True)):
+            self.assertFalse(check(dict(first, **changes)))
+        fact["float_shares"] = 20000001
+        self.assertFalse(check(dict(first, shares=20000001)))
