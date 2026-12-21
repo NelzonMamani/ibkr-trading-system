@@ -106,3 +106,25 @@ class SelectionTest(TestCase):
         for day in ("20261222", "20260230", "2026-12-18", 20261218, None):
             self.daily["items"][-1]["date"] = day
             self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_timed_daily_history_requires_each_callback_in_request_window(self):
+        self.daily["requested_utc"] = self.at.replace(minute=29).isoformat()
+        bar = self.daily["items"][0]
+        self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])
+        bar["received_utc"] = self.at.isoformat()
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+        other = dict(date="20261217", ohlc=[9]*4)
+        self.daily["items"].append(other)
+        for clock in (None, "bad", self.at.replace(minute=28).isoformat(),
+                      self.at.replace(second=1).isoformat()):
+            other["received_utc"] = clock
+            self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])
+        other["received_utc"] = self.daily["requested_utc"]
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+
+    def test_prior_close_cannot_arrive_before_its_trading_date(self):
+        self.daily["items"][0]["received_utc"] = "2026-12-18T01:00:00+00:00"
+        self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])
+        self.daily["items"][0].pop("received_utc")
+        self.daily["ended_utc"] = "2026-12-18T01:00:00+00:00"
+        self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])

@@ -72,7 +72,7 @@ def micro_signal(stock, frames, phase, at):
     ny = anchor.astimezone(ZoneInfo("America/New_York"))
     minute = ny.hour * 60 + ny.minute
     previous_phase = ("PRE" if minute < 570 else "RTH_OPEN" if minute < 630 else
-                      "RTH_MID" if minute < 870 else "RTH_LATE")
+                      "RTH_MID" if minute < 870 else "RTH_LATE" if minute < 960 else "AH")
     if previous_phase != phase:
         return None
     # The trigger may have closed a slower bar. Exclude it from the earlier EMA.
@@ -131,7 +131,7 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
     ny = at.astimezone(ZoneInfo("America/New_York"))
     minute = ny.hour * 60 + ny.minute
     phase = ("PRE" if minute < 570 else "RTH_OPEN" if minute < 630 else
-             "RTH_MID" if minute < 870 else "RTH_LATE")
+             "RTH_MID" if minute < 870 else "RTH_LATE" if minute < 960 else "AH")
     selection = Selection()
     if facts is None:
         selection.pin(stock.symbol, lambda _: [stock], stock.con_id)
@@ -371,7 +371,9 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                     yield dict(audit, lane="E2_HISTORICAL_ONLY", state="BLOCKED", issue=str(error)[:140])
         if not good:
             yield dict(base, lane="E1_E2_E3_SHADOW", state="NO_FRESH_COMPLETE_QUOTE")
-        seen = set()
+        # An observed chart trigger can precede a tradable ask. Deduplicate
+        # the observation separately from the SIM admission or risk veto.
+        sequential_events, seen = set(), set()
         for i, (at, bid, ask, q) in enumerate(good):
             audit = dict(base, lane="E1_E2_E3_SHADOW", decision_utc=at.isoformat(),
                          request_id=q["request_id"])
@@ -395,7 +397,7 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                 seen.update(vetoed)
                 state = "CONFIRMED" if plans else "RISK_OFF" if vetoed else "NO_CONFIRMED_TRIGGER"
                 yield dict(audit, state=state, **report)
-                yield from trigger_rows(audit, report)
+                yield from trigger_rows(audit, report, sequential_events)
                 ids = {e["family"]: e["event_id"] for e in report["triggers"]}
                 for plan in plans:
                     if ids[plan.family] not in seen:

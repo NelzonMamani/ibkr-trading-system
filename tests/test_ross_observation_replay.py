@@ -261,3 +261,19 @@ class ReplayTest(TestCase):
         rows = list(experiments([], [slow, fast], [], "20261218", capture_start=iso(NOW)))
         coverage, = [r for r in rows if r["lane"] == "E2_COVERAGE"]
         self.assertEqual(coverage["evaluated_closes"], 1)
+
+    def test_repeated_shadow_event_still_allows_later_ask_handoff(self):
+        daily = dict(kind="daily", symbol="XYZ", con_id=42, request_id=55, state="COMPLETE",
+                     ended_utc=iso(NOW), items=[dict(date="20261218", ohlc=[3, 3, 3, 3])])
+        quotes = [sample(1, 0, 3.29), sample(2, 1, 3.31), sample(3, 2, 3.31), sample(4, 5, 3.20)]
+        quotes[0]["first_complete"].update(ask=3.30, last=3.30)
+        facts = [dict(symbol="XYZ", con_id=42, request_id=i+1, review_ready=True,
+                      volume_status="TWS_CALIBRATED", float_status="CORROBORATED",
+                      catalyst={"status":"ISSUER_EVENT"}, rvol_status="VERIFIED", quote_valid=True,
+                      frozen_utc=iso(NOW+i), receipt_ids={"daily":55}, volume=1000000,
+                      rvol_20d=6, float_shares=8000000) for i in range(3)]
+        rows = list(experiments(quotes, pair()+[daily], facts, "20261218"))
+        trade, = [r for r in rows if r["lane"] == "SEQUENTIAL_SIM" and r["family"] == "BULL_FLAG"]
+        event, = [r for r in rows if r["lane"] == "E2_TRIGGER"
+                  and r["source"] == "E1_E2_E3_SHADOW" and r["event_id"] == trade["event_id"]]
+        self.assertEqual((event["request_id"], trade["entry_id"], trade["exit_id"]), (1, 2, 4))

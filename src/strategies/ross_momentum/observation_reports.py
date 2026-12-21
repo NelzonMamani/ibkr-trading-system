@@ -33,10 +33,12 @@ def trigger_files(results):
     keys = ("price", "gain_pct", "volume", "rvol", "float_shares", "catalyst")
     selection.writerow(["decision_uk", "symbol", "con_id", "request_id", "rank", "state",
                         *[col for k in keys for col in (k, k+"_status")], "reasons"])
+    coverage_fields = ("valid_observations", "last_observed_utc", "missing_observation_seconds",
+                       "max_observation_gap_s", "exit_observation_gap_s", "missing_seconds_before_exit")
     management.writerow(["decision_uk", "symbol", "con_id", "experiment", "family", "event_id",
                          "state", "entry_uk", "ask_cents", "initial_stop_cents", "active_stop_cents",
                          "trail_raises", "exit_uk", "exit_reason", "bid_cents", "gross_cents",
-                         "exit_stop_cents", "stop_shortfall_cents"])
+                         "exit_stop_cents", "stop_shortfall_cents", *coverage_fields])
     events, outcomes, raw = {}, {}, []
     counts, detections = Counter(), set()
     coverage = []
@@ -59,7 +61,8 @@ def trigger_files(results):
                 row.get("ask_cents"), row.get("stop_cents"), row.get("active_stop_cents"),
                 raises, uk(row.get("exit_utc")), row.get("exit_reason"),
                 row.get("bid_cents"), row.get("gross_cents"),
-                row.get("exit_stop_cents"), row.get("stop_shortfall_cents")]])
+                row.get("exit_stop_cents"), row.get("stop_shortfall_cents"),
+                *(row.get(k) for k in coverage_fields)]])
         if lane == "E2_COVERAGE":
             coverage.append(row)
         if lane == "SEQUENTIAL_SIM" and key:

@@ -99,7 +99,9 @@ def manage(stock, quotes, plan=None):
                    stop_cents=active)]
     result = dict(state="OPEN_NO_OBSERVED_EXIT", family=plan.family, entry_id=q["request_id"],
                   entry_utc=at.isoformat(), ask_cents=ask, stop_cents=active, shares=1,
-                  initial_risk_cents=risk, active_stop_cents=active, stop_events=events)
+                  initial_risk_cents=risk, active_stop_cents=active, stop_events=events,
+                  valid_observations=1, last_observed_utc=at.isoformat(),
+                  missing_observation_seconds=0, max_observation_gap_s=0.0)
     previous = at
     def receipt_key(sample):
         return sample["request_id"], sample.get("receipt_kind") == "direct"
@@ -114,6 +116,14 @@ def manage(stock, quotes, plan=None):
                 or datetime.fromisoformat(sample["bid_received_utc"]) <= previous
                 or int(sample["last_trade_epoch"]) <= at.timestamp()):
             continue
+        # Count only empty whole UTC second buckets between accepted quotes.
+        # The archive may end at any instant, so never infer trailing coverage.
+        elapsed = (later - previous).total_seconds()
+        missing = max(0, int(later.timestamp()) - int(previous.timestamp()) - 1)
+        result["valid_observations"] += 1
+        result["last_observed_utc"] = later.isoformat()
+        result["missing_observation_seconds"] += missing
+        result["max_observation_gap_s"] = max(result["max_observation_gap_s"], elapsed)
         previous = later
         seen.add(receipt_key(sample))
         if bid <= plan.stop:
@@ -139,7 +149,8 @@ def manage(stock, quotes, plan=None):
         events.append(dict(kind=reason, utc=later.isoformat(), request_id=request,
                            bid_cents=bid, stop_cents=trigger, active_stop_cents=active,
                            stop_shortfall_cents=shortfall))
-        result.update(exit_stop_cents=trigger, stop_shortfall_cents=shortfall)
+        result.update(exit_stop_cents=trigger, stop_shortfall_cents=shortfall,
+                      exit_observation_gap_s=elapsed, missing_seconds_before_exit=missing)
         result.update(state="FLAT", exit_reason=reason, exit_utc=later.isoformat(),
                       exit_id=request, bid_cents=bid, gross_cents=bid-ask)
         break

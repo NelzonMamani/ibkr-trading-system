@@ -109,3 +109,29 @@ class ManagementTest(TestCase):
         invalid[3]["last_trade_epoch"] = NOW + 1.5
         result = manage(STOCK, [quote(0, 999), invalid, quote(2, 989)])
         self.assertEqual((result["exit_id"], result["gross_cents"]), (3, -11))
+
+    def test_stop_gap_measures_only_accepted_receipts_and_stops_at_fill(self):
+        stale = quote(5, 960)
+        stale[3]["last_trade_epoch"] = NOW
+        last = quote(14, 975)
+        result = manage(STOCK, [quote(0, 999), stale, quote(10, 1001),
+                                quote(12, 980, request=11), last, quote(90, 960)])
+        self.assertEqual(result["valid_observations"], 3)
+        self.assertEqual(result["missing_observation_seconds"], 12)
+        self.assertEqual(result["max_observation_gap_s"], 10)
+        self.assertEqual(result["exit_observation_gap_s"], 4)
+        self.assertEqual(result["missing_seconds_before_exit"], 3)
+        self.assertEqual(result["last_observed_utc"], last[0].isoformat())
+        self.assertEqual(result["bid_cents"], 975)
+
+    def test_open_trade_does_not_infer_exit_or_coverage_after_last_bid(self):
+        plan = Plan(STOCK, "signal", frozenset({"automatic"}), NOW, NOW+10,
+                    998, 975, 1005, 1, family="ABCD")
+        for path, missing in (([quote(0, 999)], 0),
+                              ([quote(0, 999), quote(1, 999), quote(4, 999)], 2)):
+            result = manage(STOCK, path, plan)
+            self.assertEqual(result["state"], "OPEN_NO_OBSERVED_EXIT")
+            self.assertEqual(result["valid_observations"], len(path))
+            self.assertEqual(result["missing_observation_seconds"], missing)
+            self.assertEqual(result["last_observed_utc"], path[-1][0].isoformat())
+            self.assertNotIn("exit_observation_gap_s", result)

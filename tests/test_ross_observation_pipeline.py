@@ -155,3 +155,53 @@ class ObservationPipelineTest(TestCase):
             self.assertEqual((trade["state"], trade["exit_reason"], trade["bid_cents"]),
                              ("FLAT", "SAMPLED_STOP", 310))
             self.assertEqual(trade["exit_utc"], stamp(20))
+
+    def window(self, second=False, **changes):
+        import csv
+        import io
+        import json
+        from zipfile import ZipFile
+        start = 300 if second else -600
+        meta = dict(window_start=stamp(start), window_end=stamp(start+900),
+                    capture_start_utc=stamp(start), version="5.0", phase="RTH", run="sample",
+                    connection_epoch=71, source_sha256="fixture", ny_date="2026-12-21",
+                    execution_allowed=False)
+        meta.update(changes)
+        tick = quote(1, 301, 3.10, 3.12) if second else self.quotes[0]
+        row = dict(tick["first_complete"], time_utc=tick["frozen_utc"], rank=1,
+                   state="LIVE", broker_error="", feed_conflict="", raw_volume="1000000")
+        table = io.StringIO()
+        writer = csv.DictWriter(table, fieldnames=list(row))
+        writer.writeheader()
+        writer.writerow(row)
+        daily = self.context[-1]
+        daily["requested_utc"] = stamp(-1)
+        daily["items"][0]["received_utc"] = stamp(0)
+        fact = dict(self.evidence, execution_allowed=False, selected_dates=[PREVIOUS],
+                    connection_epoch=71, total_shares=3333333, rvol_20d=20000000/3333333)
+        buf = io.BytesIO()
+        with ZipFile(buf, "w") as archive:
+            archive.writestr("observation.json", json.dumps(meta))
+            archive.writestr("context.json", json.dumps([] if second else self.context))
+            archive.writestr("p01_evidence.jsonl", "" if second else json.dumps(fact))
+            archive.writestr("seconds.csv", table.getvalue())
+        return buf
+
+    def test_abcd_exit_crosses_file_boundary_without_new_selection(self):
+        import json
+        from src.strategies.ross_momentum.observation_windows import replay_windows
+        report = replay_windows([self.window(), self.window(True)], "XYZ", 42, PREVIOUS)
+        rows = list(map(json.loads, report["ross_tests.jsonl"].splitlines()))
+        for lane, family in (("SEQUENTIAL_SIM", "ABCD"), ("E3_DIRECT_SIM", "MANUAL")):
+            trade, = [r for r in rows if r["lane"] == lane and r["family"] == family]
+            self.assertEqual((trade["entry_id"], trade["exit_id"]), (1, 2))
+            self.assertEqual((trade["exit_reason"], trade["bid_cents"]), ("SAMPLED_STOP", 310))
+            self.assertEqual(trade["missing_seconds_before_exit"], 290)
+            self.assertFalse(trade["execution_allowed"])
+
+    def test_reject_unrelated_or_nonconsecutive_windows(self):
+        from src.strategies.ross_momentum.observation_windows import replay_windows
+        for other in (self.window(), self.window(True, run="other"),
+                      self.window(True, connection_epoch=72), self.window(True, phase="CLOSED")):
+            with self.assertRaises(ValueError):
+                replay_windows([self.window(), other], "XYZ", 42, PREVIOUS)

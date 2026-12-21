@@ -26,7 +26,8 @@ def _previous_close(context, identity, daily_id, previous_day, at):
         day = datetime.strptime(previous_day, "%Y%m%d").date()
     except (ValueError, TypeError):
         return None
-    today = at.astimezone(ZoneInfo("America/New_York")).date()
+    ny = ZoneInfo("America/New_York")
+    today = at.astimezone(ny).date()
     if day.strftime("%Y%m%d") != previous_day or day.weekday() >= 5 or day >= today:
         return None
     matches = [r for r in context if isinstance(r, dict) and r.get("request_id") == daily_id]
@@ -54,8 +55,16 @@ def _previous_close(context, identity, daily_id, previous_day, at):
         if not isinstance(key, str) or len(key) != 8 or not key.isascii() or not key.isdigit():
             return None
         try:
-            date(int(key[:4]), int(key[4:6]), int(key[6:]))
-        except ValueError:
+            bar_day = date(int(key[:4]), int(key[4:6]), int(key[6:]))
+            # V5 records each callback. A timed history must be internally
+            # coherent even if the malformed row is outside the gain baseline.
+            # Older untimed rows can only be bounded by the receipt end.
+            received = (_time(item.get("received_utc"))
+                        if start is not None or "received_utc" in item else end)
+            if (received is None or received > end or (start is not None and received < start)
+                    or bar_day > received.astimezone(ny).date()):
+                return None
+        except (ValueError, OverflowError):
             return None
         if previous_day < key < today_key or key > today_key:
             return None
@@ -64,10 +73,6 @@ def _previous_close(context, identity, daily_id, previous_day, at):
     if len(bars) != 1:
         return None
     bar = bars[0]
-    if "received_utc" in bar:
-        received = _time(bar["received_utc"])
-        if received is None or received > end or (start is not None and received < start):
-            return None
     values = bar.get("ohlc")
     if not isinstance(values, (list, tuple)) or len(values) != 4:
         return None
