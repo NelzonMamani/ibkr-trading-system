@@ -33,7 +33,7 @@ def build(source, output):
     root = Path(__file__).resolve().parents[2]
     prefix = "src/strategies/ross_momentum/"
     updated = [prefix + name + ".py" for name in (
-        "observation_float", "observation_stream", "observation_feed", "observation_replay",
+        "observer_enrichment", "observation_float", "observation_stream", "observation_feed", "observation_replay",
         "observation_management", "observation_selection", "sim_family_triggers", "three_engine_replay")]
     updated.append("src/strategies/common/triggers/trigger_abcd_continuation.py")
     bundle = output / "FocusBars.zip"
@@ -51,32 +51,22 @@ def build(source, output):
             raise ValueError("V5 source mismatch " + old)
         code = code.replace(old, new)
 
-    # Keep the original observer's bounded no-redirect transport and HTML
-    # parser. A failed lookup cannot promote the separate Yahoo comparison.
-    replace("def public_float(symbol,con_id):", "def public_float(symbol,con_id,*,yahoo_only=False):")
-    replace("    for provider,url,labels in (", "    sources=(")
-    replace("'/statistics/',('Float',))):", """'/statistics/',('Float',)))
-    if yahoo_only:
-        sources=(('YAHOO','https://finance.yahoo.com/quote/'+symbol+'/key-statistics/',('Float','Float 8','Float8')),)
-    for provider,url,labels in sources:""")
-    replace("            cells=Cells(); cells.feed(page)", """            if yahoo_only and '('+symbol+')' not in html.unescape(title[1]):
-                raise ValueError('identity')
-            cells=Cells(); cells.feed(page)""")
+    # Keep the original public pages and delegate any missing provider to
+    # the canonical float worker. Bind the worker interpreter and checkout.
+    profile = {"root": str(root), "python": sys.executable}
+    for lane in ("news", "float"):
+        profile[lane] = digest((root / prefix / ("observer_" + lane + "_bridge.py")).read_bytes())
     replace("        except Exception as exc: item['issue']=type(exc).__name__", """        except Exception as exc:
             item['issue']=type(exc).__name__
             if type(getattr(exc,'code',None)) is int: item['http_status']=exc.code
             if type(exc) is ValueError and str(exc) in ('size','identity','ambiguous','number','float'):
                 item['parse_failure']=str(exc)""")
-    replace("    symbol,con_id=c.symbol,c.conId", """    from src.strategies.ross_momentum.observation_float import capture
-    symbol,con_id=c.symbol,c.conId
+    replace("    symbol,con_id=c.symbol,c.conId", """    symbol,con_id=c.symbol,c.conId
     bucket=api.float_results""")
-    replace("""            items=public_float(symbol,con_id)
-            with api.lock: api.float_results.extend(items)""",
-            "            capture(api,bucket,symbol,con_id,public_float)")
-    replace("api.context={};api.float_results=[]", "api.context={};api.float_results=[];api.float_comparisons=[]")
-    replace("self.meta.update(float_receipts=list(api.float_results),",
-            "self.meta.update(float_comparisons=list(api.float_comparisons),float_receipts=list(api.float_results),")
-
+    replace("            with api.lock: api.float_results.extend(items)", """            with api.lock:
+                if api.float_results is bucket:
+                    bucket.extend(items)""")
+    replace("def replay(data=None):", "RESEARCH_PROFILE="+repr(profile)+"\ndef replay(data=None):")
     replace("def replay(data=None):", "DEPS=" + repr(deps) + "\nFOCUS_STARTS=deque()\ndef replay(data=None):")
     replace("    replay()\n    if args.self_test:", """    replay()
     sys.path.insert(0, str(Path(__file__).resolve().parent/'FocusBars.zip'))
@@ -89,7 +79,11 @@ def build(source, output):
         def __getattr__(self,name):
             return getattr(sys.__stdout__,name)
     sys.stdout=Console()
-    global FocusBars
+    global FocusBars, ResearchCapture
+    from src.strategies.ross_momentum.observer_enrichment import ResearchCapture, invoke
+    if args.self_test:
+        for lane in ('float','news'):
+            invoke(RESEARCH_PROFILE,lane,[dict(symbol='XYZ',con_id=42,rank=1,issuer='XYZ Inc')],offline=True)
     from src.strategies.ross_momentum.observation_feed import FocusBars
     if args.self_test:""")
     replace("        def managedAccounts(self,accountsList):", """        def realtimeBar(self,reqId,time,open_,high,low,close,volume,wap,count):
@@ -97,10 +91,12 @@ def build(source, output):
         def managedAccounts(self,accountsList):""")
     replace("            with self.lock:\n                if reqId in self.pin_matches:",
             "            self.focus.error(reqId,code)\n            with self.lock:\n                if reqId in self.pin_matches:")
-    replace("    segment=reader=display=None", "    api.focus=FocusBars(api,FOCUS_STARTS)\n    segment=reader=display=None")
+    replace("    segment=reader=display=None", "    api.focus=FocusBars(api,FOCUS_STARTS)\n    api.research=ResearchCapture(RESEARCH_PROFILE,api.epoch)\n    segment=reader=display=None")
     replace("                    api.advance_context(", "                    api.focus.step(group,t)\n                    api.advance_context(")
     replace("        self.scans=(self.base/", """        self.focus_file=(self.base/'focus_bars.jsonl').open('x',encoding='utf-8')
         self.meta['stream_study']='V5_FOCUS_TRADES_5S'
+        api.research.rotate()
+        self.meta['research_modules']={k:RESEARCH_PROFILE[k] for k in ('float','news')}
         self.scans=(self.base/""")
     replace("    def tick(self,at,rows,api):", """    def flush_focus(self,api):
         for event in api.focus.drain():
@@ -119,12 +115,15 @@ def build(source, output):
             except (KeyError,TypeError,ValueError,ArithmeticError,OverflowError,OSError):
                 return False
         api.focus.quotes(rows,at,complete_sample=complete_sample)
+        if self.meta['phase']!='CLOSED':
+            api.research.tick(api,rows,(self.end-at).total_seconds())
         self.flush_focus(api)""")
     replace("    def seal(self,api,reason,pool):", """    def seal(self,api,reason,pool):
         self.flush_focus(api)
-        self.focus_file.close()""")
+        self.focus_file.close()
+        self.meta['external_evidence']=api.research.seal()""")
     replace("        for name in ('seconds.csv','heartbeat.csv'", "        for name in ('focus_bars.jsonl','seconds.csv','heartbeat.csv'")
-    replace("            if display: display.close()", "            api.focus.close()\n            if display: display.close()")
+    replace("            if display: display.close()", "            api.research.close()\n            api.focus.close()\n            if display: display.close()")
     replace("    print('V5 READ ONLY.", "    print('V5 FOCUS STUDY READ ONLY.")
     compile(code, "Ross_Observer_focus.py", "exec")
     data = code.encode()

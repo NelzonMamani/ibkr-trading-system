@@ -62,12 +62,12 @@ Do not sum these results as a concurrent portfolio or treat them as broker fills
 
 | Priority | Implemented evidence | Still needed |
 | --- | --- | --- |
-| Float | A single provider failure can request Yahoo statistics for a bounded comparison in float_comparisons. | Confirm actual availability and identity. A comparison never upgrades selection. |
+| Float | Compare Finviz and StockAnalysis receipts with the existing Yahoo provider in external_evidence. | Confirm actual availability and identity. A comparison never upgrades selection. |
 | Volume and RVOL | Cross-window replay checks the archived calibration, timing, share units and daily evidence. | Obtain valid natural calibration for each qualifying contract. |
-| Catalyst | Recheck event wording, ambiguous claims and financing vetoes across bound headlines. | Qualify an eligible natural event. |
+| Catalyst | Capture RSS issuer assessments, IBKR title classifications and financing warnings. | Qualify an eligible natural event. |
 | Timely recognition | Two five-second receipts form a ten-second interval. A confirmed idle interval can contribute coverage to a minute. | Measure natural acquisition and review delays. |
-| Repeated triggers | Only current closes survive. Conflicting duplicates block the review. | Examine repeated natural crosses. |
-| Handoff | Synthetic bull flag, fresh quote, one-share SIM and sampled protective exit pass. | Reproduce with verified natural selection evidence. |
+| Repeated triggers | Only current closes survive. Conflicting duplicates block the review. | Verify natural ABCD resets and duplicate suppression after reconnect. |
+| Handoff | Synthetic bull flag, fresh quote, one-share SIM and later complete protective bid pass. | Reproduce with verified natural selection evidence. |
 | Recovery | Reject retired subscription callbacks and block retries when inventory still shows protection. Allow fresh IDs after verified reconnect. | Verify the supervised disconnect scenario. |
 | PAPER | No order authority. PAPER_READY and LIVE_READY remain NO. | Separate authorization and supervised broker lifecycle. |
 
@@ -89,3 +89,63 @@ Keep SPY and QQQ data separate from the ranked universe. For future research,
 preserve the capture universe, selection times, source and per-field timestamps,
 corporate actions and units alongside every observation. A ranking transition
 is a change of coverage. Never fill that gap with a synthetic trade.
+
+## Float verification
+
+```mermaid
+flowchart TD
+    A[Ranked contract] --> B[Finviz]
+    A --> C[StockAnalysis]
+    B --> D[Record page or failure]
+    C --> D
+    D --> E[FloatProvider checks untried sources]
+    E --> F[Yahoo via yfinance]
+    F --> G[Compare shares and precision]
+    D --> G
+    G --> H[Agreement for review]
+    G --> I[Conflict or insufficient evidence]
+```
+
+The observer keeps V5 page receipts. A failed Finviz request counts as an
+attempt. The worker skips that provider and uses a temporary provider cache.
+A match with only symbol-level Yahoo data remains NOMINAL_MATCH_ONLY.
+Two validated pages may support AGREE_REVIEW_ONLY. Neither grants selection.
+The worker records comparisons in external_evidence, replacing the earlier
+focus build's separate Yahoo HTML comparison.
+
+## News and corporate events
+
+```mermaid
+flowchart TD
+    A[Top five with issuer identity] --> B[Fast RSS sources]
+    B --> C{Unresolved issuer?}
+    C -->|Yes| D[Extended feeds and issuer queries]
+    C -->|No| E[Group duplicate stories]
+    D --> E
+    E --> F[Ross issuer event assessment and vetoes]
+    A --> G[IBKR historical headlines]
+    G --> H[Classify titles and flag dilution]
+    H --> I[Link identical normalized headlines]
+    F --> I
+    I --> J[Archive evidence for review]
+```
+
+An IBKR title alone stays unqualified. Matching text links article IDs without
+increasing the independent source count. A missing feed never proves an absence
+of news. The corporate assessment applies the existing Ross policy to collected
+stories. It does not provide a complete calendar or a new filings subscription.
+
+Build on the capture computer using the full repository environment with
+yfinance, requests and feedparser installed. Keep that checkout and interpreter
+in place. The profile stores their paths locally and pins both bridge files.
+Rebuild after updates. The offline self-test exercises both subprocesses without
+contacting providers. It cannot validate internet access or data subscriptions.
+
+Each connection uses separate float and news workers with 25-second deadlines.
+Float runs once per captured contract per interval. News checks current leaders
+at most once every 90 seconds. The first batch allows up to 15 seconds for
+issuer and headline callbacks. No new jobs start in the last 28 seconds.
+In observation.json, external_evidence records the request, result and scope.
+RETURNED means the worker replied. Inspect individual states and provider
+failures in Ross_V5_Summary.py. Counts include repeat observations. Late work
+is marked INCOMPLETE_AT_SEAL and discarded. Neither lane can submit orders.
