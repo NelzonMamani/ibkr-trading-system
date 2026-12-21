@@ -1,6 +1,6 @@
 """P01 read-only capture. One registry worker per observer connection."""
 from concurrent.futures import ThreadPoolExecutor
-from copy import copy, deepcopy
+from copy import copy
 from datetime import datetime, timezone
 from threading import Lock
 
@@ -36,7 +36,9 @@ class FocusBars:
                 c = desired.get(stream.con_id)
                 if c is None or c.symbol != stream.symbol or rid in self.retry:
                     del self.active[rid]
-                    self.pending.pop(rid, None)
+                    future = self.pending.pop(rid, None)
+                    if future is not None:
+                        future.cancel()
                     cancel = True
                     self.record("CANCEL", stream, received_utc=utc())
                     if rid in self.retry:
@@ -96,10 +98,14 @@ class FocusBars:
                 self.events.append(dict(row, kind="CLOSE_10S"))
                 if row["lag_seconds"] >= 10:
                     self.record("STALE_CLOSE", stream, received_utc=received)
-                elif rid in self.pending and not self.pending[rid].done():
-                    self.record("REVIEW_BUSY", stream, received_utc=received)
                 else:
-                    self.pending[rid] = self.worker.submit(self.evaluate, deepcopy(stream), row)
+                    # A newer close expires the old one. Keep the freshest
+                    # queued review even if the previous one is still running.
+                    old = self.pending.get(rid)
+                    if old is not None and old.cancel():
+                        self.record("REVIEW_SUPERSEDED", stream, received_utc=received,
+                                    replacing_close_utc=row["bar_close_utc"])
+                    self.pending[rid] = self.worker.submit(self.evaluate, stream.snapshot(), row)
 
     def evaluate(self, stream, row):
         try:
@@ -114,13 +120,19 @@ class FocusBars:
             finished = utc()
             if stream.request_id not in self.active or stream.request_id in self.retry:
                 kind = "RETIRED_REVIEW"
+            elif kind == "CHART_REVIEW":
+                close = datetime.fromisoformat(row["bar_close_utc"])
+                decision = datetime.fromisoformat(fields["decision_utc"])
+                end = datetime.fromisoformat(finished)
+                if not close <= decision <= end or (end - close).total_seconds() >= 10:
+                    kind = "STALE_REVIEW"
             self.record(kind, stream, bar_close_utc=row["bar_close_utc"], finished_utc=finished, **fields)
             if kind == "CHART_REVIEW" and not fields["risk_off"]:
                 for trigger in fields["triggers"]:
                     if trigger["bar_close_utc"] == row["bar_close_utc"]:
                         self.waiting[trigger["event_id"]] = (stream, trigger, finished)
 
-    def quotes(self, rows, at):
+    def quotes(self, rows, at, *, complete_sample=None):
         """Record post-decision book evidence only. No selection or risk bypass."""
         with self.lock:
             if not self.waiting:
@@ -155,6 +167,10 @@ class FocusBars:
                         kind = "STOP_ALREADY_BREACHED"
                     elif ask <= trigger["trigger_cents"]:
                         kind = "ASK_NOT_ABOVE_TRIGGER"
+                    elif complete_sample is not None and not complete_sample(row):
+                        # The book is useful timing evidence even if the last
+                        # price or volume needed for selection has not arrived.
+                        kind = "BOOK_WAIT_SAMPLE"
                     else:
                         kind = "FRESH_BOOK_STUDY"
                     self.record(kind, stream, event_id=event_id, quote_id=q["stream_id"],
@@ -162,7 +178,7 @@ class FocusBars:
                                 frozen_utc=frozen.isoformat(), lag_seconds=(frozen-close).total_seconds())
                     # An ask below the breakout can improve before expiry.
                     # A breached protective level retires this occurrence.
-                    if kind != "ASK_NOT_ABOVE_TRIGGER":
+                    if kind not in ("ASK_NOT_ABOVE_TRIGGER", "BOOK_WAIT_SAMPLE"):
                         del self.waiting[event_id]
                     break
 
@@ -175,6 +191,9 @@ class FocusBars:
         with self.lock:
             ids = list(self.active)
             self.active.clear()
+            for future in self.pending.values():
+                future.cancel()
+            self.pending.clear()
             for key, (stream, _, _) in self.waiting.items():
                 self.record("SESSION_ENDED", stream, event_id=key, received_utc=utc())
             self.waiting.clear()

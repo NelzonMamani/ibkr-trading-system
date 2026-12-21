@@ -1,6 +1,7 @@
 """Point-in-time Ross observer selection. Diagnostic only, with no order authority."""
 from datetime import date, datetime, timezone
 from hashlib import sha256
+from html import unescape
 import re
 from decimal import Decimal
 from math import isfinite
@@ -185,17 +186,17 @@ def _fresh_publication(item, at):
 def _issuer_articles(context, refs, identity, at, epoch, connected, issuer, *, require_fresh=False):
     """Bind headline IDs to issuer receipts, excluding conflicting versions."""
     if not isinstance(refs, dict) or not isinstance(issuer, str) or not issuer.strip():
-        return []
+        return {}
     records = {}
     for kind in ("issuer", "news"):
         rid = refs.get(kind)
         if type(rid) is not int or rid <= 0:
-            return []
+            return {}
         matches = [row for row in context if isinstance(row, dict) and row.get("request_id") == rid
                    and (epoch is None or (type(row.get("connection_epoch")) is int
                                           and row["connection_epoch"] == epoch))]
         if len(matches) != 1:
-            return []
+            return {}
         row = matches[0]
         start, end = _time(row.get("requested_utc")), _time(row.get("ended_utc"))
         items = row.get("items")
@@ -208,16 +209,16 @@ def _issuer_articles(context, refs, identity, at, epoch, connected, issuer, *, r
                 or not isinstance(items, list)
                 or not all(isinstance(x, dict) and (t := _time(x.get("received_utc")))
                            and start <= t <= end for x in items)):
-            return []
+            return {}
         records[kind] = items
     if len(records["issuer"]) != 1 or records["issuer"][0].get("name") != issuer:
-        return []
+        return {}
     name = re.sub(r"(?i)\b(incorporated|inc|corp|corporation|limited|ltd|plc|class [ab]|common stock)\b",
                   " ", issuer)
-    key = " ".join(re.findall("[A-Z0-9]+", name.upper()))
+    key = " ".join(re.findall("[A-Z0-9]+", unescape(name).upper()))
     if len(key) < 4:
-        return []
-    found = set()
+        return {}
+    found = {}
     signatures = {}
     conflicts = set()
     for item in records["news"]:
@@ -231,12 +232,21 @@ def _issuer_articles(context, refs, identity, at, epoch, connected, issuer, *, r
                 and (not require_fresh or _fresh_publication(item, at))
                 and re.fullmatch("[a-f0-9]{64}", article)
                 and sha256(title.encode("utf-8", errors="replace")).hexdigest() == item.get("headline_sha256")
-                and f" {key} " in " " + " ".join(re.findall("[A-Z0-9]+", title.upper())) + " "):
+                and f" {key} " in " " + " ".join(re.findall("[A-Z0-9]+", unescape(title).upper())) + " "):
             # A corporate-action halt notice cannot substantiate positive news.
             # The headline alone also cannot establish current trading status.
             if not re.search(r"\bhalted\s+due\s+to\s+(?:a\s+)?corporate\s+action\b", title, re.I):
-                found.add(article)
-    return sorted(found - conflicts)
+                found[article] = " ".join(re.findall("[A-Z0-9]+", unescape(title).upper()))
+    return {key: title for key, title in found.items() if key not in conflicts}
+
+
+# Recheck V5 headline rules against the whole bound receipt. A stored label
+# or a subset of positive IDs must never conceal a conflicting capital raise.
+_VETO = re.compile(r"\b(OFFERING|DILUTION|WARRANTS?|BANKRUPTCY|RESALE|AT THE MARKET|CONVERTIBLE|REVERSE SPLIT)\b")
+_EVENT = re.compile(r"\b(FDA APPROVES|FDA APPROVAL|AWARDED|WINS CONTRACT|RECEIVES APPROVAL|"
+                    r"REPORTS .*RESULTS|ANNOUNCES .*AGREEMENT|POSITIVE .*RESULTS)\b")
+_AMBIGUOUS = re.compile(r"\b(NOT|NO|SEEKS?|SEEKING|DENIES|DENIED|PENDING|AWAITING|TERMINAT(?:ES|ION|ED)|"
+                        r"NEGATIVE|FAILED|REJECTED|CANCELLED|CANCELED|POTENTIAL)\b")
 
 
 def select(q, e, context, previous_day, at):
@@ -268,11 +278,20 @@ def select(q, e, context, previous_day, at):
         e = {}
     clock_ok = isinstance(at, datetime) and at.utcoffset() is not None and _time(q.get("frozen_utc")) == at
     valid = clock_ok and e.get("quote_valid") is True
+    news = e.get("catalyst")
+    detailed = "calibration_id" in e or (isinstance(news, dict) and "canonical_revalidation_required" in news)
     # A fresh trade timestamp and volume do not refresh a cached LAST.
     # Legacy fixtures without per-field clocks keep their existing semantics.
     if "last_received_utc" in q:
         received = _time(q.get("last_received_utc"))
-        if not clock_ok or received is None or not 0 <= (at - received).total_seconds() <= 2:
+        fresh = clock_ok and received is not None and 0 <= (at - received).total_seconds() <= 2
+        if detailed and fresh:
+            requested = _time(q.get("requested_utc"))
+            tick = q.get("last_trade_epoch")
+            fresh = (requested is not None and requested <= received
+                     and type(tick) in (int, str) and re.fullmatch(r"[0-9]{1,12}", str(tick))
+                     and int(tick) <= received.timestamp())
+        if not fresh:
             valid = False
             reasons.append("LAST_PRICE_NOT_FRESH")
     if not valid:
@@ -288,7 +307,8 @@ def select(q, e, context, previous_day, at):
             reasons.append(reason)
 
     price = _number(q.get("last"))
-    record("price", price, valid, price is not None and 1 <= price <= 20,
+    price_valid = valid and (not detailed or "last_received_utc" in q)
+    record("price", price, price_valid, price is not None and 1 <= price <= 20,
            "PRICE_UNVERIFIED", "PRICE_OUTSIDE_1_20")
     refs = e.get("receipt_ids")
     daily = refs.get("daily") if isinstance(refs, dict) else None
@@ -300,14 +320,12 @@ def select(q, e, context, previous_day, at):
         if not isfinite(float(gain)):
             gain = None
     gain_pct = float(gain) if gain is not None else None
-    record("gain_pct", gain_pct, valid, gain is not None and gain >= 10,
+    record("gain_pct", gain_pct, price_valid, gain is not None and gain >= 10,
            "PREVIOUS_CLOSE_UNVERIFIED" if close is None else "GAIN_UNVERIFIED", "GAIN_BELOW_10")
 
     ny = at.astimezone(ZoneInfo("America/New_York")) if clock_ok else None
     minimum = 100000 if ny and ny.hour * 60 + ny.minute < 570 else 1000000
     volume = _number(e.get("volume"))
-    news = e.get("catalyst")
-    detailed = "calibration_id" in e or (isinstance(news, dict) and "canonical_revalidation_required" in news)
     calibrated = (valid and e.get("volume_status") == "TWS_CALIBRATED"
                   and _volume_matches_sample(q, volume, at))
     if detailed:
@@ -349,21 +367,27 @@ def select(q, e, context, previous_day, at):
            shares is not None and 0 < shares <= 20000000, "FLOAT_UNVERIFIED", "FLOAT_OUTSIDE_LIMIT")
     catalyst = news.get("status") if isinstance(news, dict) else None
     linked = catalyst in ("ISSUER_EVENT", "VETO")
-    review_ids = []
+    headlines = {}
     if isinstance(news, dict) and ("article_ids" in news or detailed):
         if clock_ok:
-            review_ids = _issuer_articles(context, refs, (symbol, cid), at, epoch, connected,
-                                          news.get("issuer"), require_fresh=detailed)
+            headlines = _issuer_articles(context, refs, (symbol, cid), at, epoch, connected,
+                                         news.get("issuer"), require_fresh=detailed)
         if catalyst == "ISSUER_EVENT":
             ids = news.get("article_ids")
-            linked = (isinstance(ids, list) and bool(ids) and all(i in review_ids for i in ids)
+            linked = (isinstance(ids, list) and bool(ids) and all(isinstance(i, str) and i in headlines for i in ids)
                       and len(set(ids)) == len(ids))
+            if detailed:
+                if any(_VETO.search(title) for title in headlines.values()):
+                    catalyst, linked = "VETO", True
+                elif linked:
+                    linked = all(_EVENT.search(headlines[i]) and not _AMBIGUOUS.search(headlines[i])
+                                 for i in ids)
     record("catalyst", catalyst if isinstance(catalyst, str) else None,
            linked, catalyst == "ISSUER_EVENT",
            "CATALYST_UNKNOWN", "CATALYST_VETO")
 
-    if review_ids:
-        pillars["catalyst"]["issuer_headline_ids_for_review"] = review_ids
+    if headlines:
+        pillars["catalyst"]["issuer_headline_ids_for_review"] = sorted(headlines)
 
     if not ranked:
         state = "OUTSIDE_SCANNER"

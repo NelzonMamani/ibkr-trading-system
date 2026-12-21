@@ -71,3 +71,29 @@ class SummaryTest(unittest.TestCase):
                 write(2, bad)
                 report(paths, float_provider=provider)
                 provider.provider_yahoo.assert_not_called()
+
+    def test_focus_delay_uses_recorded_clocks_not_historical_counts_or_claimed_lag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            common = dict(connection_epoch=71, execution_allowed=False, lag_seconds=0,
+                          bar_close_utc="2026-12-21T14:40:00+00:00")
+            rows = [
+                dict(common, kind="CLOSE_10S", received_utc="2026-12-21T14:40:02+00:00"),
+                dict(common, kind="STALE_REVIEW", decision_utc="2026-12-21T14:40:08+00:00",
+                     finished_utc="2026-12-21T14:40:10+00:00"),
+                dict(common, kind="FRESH_BOOK_STUDY", event_id="42:BULL_FLAG:1m:1797864000",
+                     frozen_utc="2026-12-21T14:40:01+00:00"),
+                dict(common, kind="CLOSE_10S", received_utc="2026-12-21T14:39:59+00:00"),
+                dict(common, kind="REQUEST", connection_epoch=72)]
+            for i in (0, 1):
+                with ZipFile(Path(tmp)/f"{i}.zip", "w") as z:
+                    z.writestr("observation.json", json.dumps(dict(version="5.0", connection_epoch=71,
+                        execution_allowed=False, window_start="14:30", stream_study="V5_FOCUS_TRADES_5S")))
+                    z.writestr("seconds.csv", "rank,con_id,state\n")
+                    z.writestr("context.json", "[]")
+                    if i:
+                        z.writestr("focus_bars.jsonl", "\n".join(map(json.dumps, rows)))
+            result = report(Path(tmp).glob("*.zip"))
+            for line in ("MISSING_JOURNAL = 1", "INVALID_RECEIPT = 2", "bar arrival / 2 to under 10s = 1",
+                         "review completion / 10s or more = 1", "fresh book / under 2s = 1",
+                         "Trigger counts available for 0"):
+                self.assertIn(line, result)
