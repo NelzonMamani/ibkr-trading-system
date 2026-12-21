@@ -22,7 +22,7 @@ def stamp(value):
     return t.astimezone(UTC)
 
 
-def chart(records, at, cutoff=None):
+def chart(records, at, cutoff=None, *, historical_gaps=None):
     """Never use unfinished bars, incomplete responses or fill a gap synthetically."""
     frames = {}
     for kind, name, seconds in (("minute", "1m", 60), ("ten_second", "10s", 10)):
@@ -41,6 +41,13 @@ def chart(records, at, cutoff=None):
         cursor = int((cutoff or at).timestamp()) // seconds * seconds - seconds
         tail = []
         while cursor in bars:
+            # Only retrospective sweeps may restart at an idle interval.
+            # Never join candles across it or substitute a prior closing bar.
+            if historical_gaps is not None and bars[cursor].volume == 0:
+                if not tail:
+                    raise ValueError("zero volume at " + name + " close")
+                historical_gaps.add(name)
+                break
             tail.append(bars[cursor])
             cursor -= seconds
         if not tail:
@@ -231,6 +238,8 @@ def historical_sweep(stock, pairs, base, start, finish=None):
     tested = set()
     emitted = set()
     failures = 0
+    causes = {}
+    recovered = 0
     for pair in pairs:  # Earliest available response pair first.
         available = max(stamp(r["ended_utc"]) for r in pair.values())
         # The 1m request can predate a 10s close in the same minute.
@@ -245,20 +254,31 @@ def historical_sweep(stock, pairs, base, start, finish=None):
                         or end > cutoff.timestamp()):
                     continue
                 clock = datetime.fromtimestamp(end, UTC)
-                frames = chart(pair, available, cutoff=clock)
+                gaps = set()
+                frames = chart(pair, available, cutoff=clock, historical_gaps=gaps)
                 report, _ = review(stock, pair, clock, replay_bars=frames)
                 tested.add(end)
+                recovered += bool(gaps)
+                evidence = dict(audit, idle_boundaries=sorted(gaps),
+                                retained_bars={tf: len(bars) for tf, bars in frames.items()})
                 detected = [r for r in report["patterns"] if r.get("detected") or r.get("trigger_error")]
                 if detected:
-                    yield dict(audit, state="BAR_REVIEW", chart_utc=clock.isoformat(),
+                    yield dict(evidence, state="BAR_REVIEW", chart_utc=clock.isoformat(),
                                patterns=detected)
-                for event in trigger_rows(dict(audit, chart_utc=clock.isoformat()), report):
+                for event in trigger_rows(dict(evidence, chart_utc=clock.isoformat()), report):
                     if event["event_id"] not in emitted and start < stamp(event["bar_close_utc"]) <= finish:
                         emitted.add(event["event_id"])
                         yield event
-            except (ValueError, KeyError, ArithmeticError, TypeError, IndexError, OSError):
+            except (ValueError, KeyError, ArithmeticError, TypeError, IndexError, OSError) as error:
                 failures += 1
+                reason = str(error)
+                if reason not in {"no synchronized closed bars", "history unavailable at decision",
+                                  "ambiguous history", "registry input rejected",
+                                  "zero volume at 10s close", "zero volume at 1m close"}:
+                    reason = type(error).__name__
+                causes[reason] = causes.get(reason, 0) + 1
     yield dict(base, lane="E2_COVERAGE", state="MEASURED", evaluated_closes=len(tested),
+               failure_reasons=causes, evaluated_after_idle_boundary=recovered,
                failed_attempts=failures, slot_start_utc=start.isoformat(), slot_end_utc=finish.isoformat())
 
 
