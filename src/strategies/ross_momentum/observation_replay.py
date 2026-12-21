@@ -261,6 +261,46 @@ def historical_sweep(stock, pairs, base, start, finish=None):
                failed_attempts=failures, slot_start_utc=start.isoformat(), slot_end_utc=finish.isoformat())
 
 
+def _abcd_closes(history, entry):
+    """Retain completed ten-second closes for the opening ABCD comparison."""
+    ny = ZoneInfo("America/New_York")
+    day = entry.astimezone(ny)
+    expire = day.replace(hour=10, minute=30, second=0, microsecond=0)
+    records = {}
+    for record in history:
+        if record["kind"] != "ten_second":
+            continue
+        try:
+            requested, ended = (stamp(record[k]) for k in ("requested_utc", "ended_utc"))
+            if not entry < requested <= ended < expire:
+                continue
+            for item in record["items"]:
+                opened = datetime.fromtimestamp(int(item["date"]), UTC)
+                if (opened < entry or opened.timestamp() % 10
+                        or opened + timedelta(seconds=10) > requested
+                        or not requested <= stamp(item["received_utc"]) <= ended):
+                    continue
+                o, h, low, close = map(lambda n: Decimal(str(n)), item["ohlc"])
+                if not 0 < low <= min(o, close) <= max(o, close) <= h:
+                    continue
+                key = (record.get("connection_epoch"), opened)
+                records.setdefault(key, []).append((ended, close * 100))
+        except (KeyError, TypeError, ArithmeticError, ValueError, OSError):
+            continue
+
+    def lookup(at, sample):
+        if at >= expire:
+            return None
+        opened = datetime.fromtimestamp(int(at.timestamp()) // 10 * 10 - 10, UTC)
+        rows = records.get((sample.get("connection_epoch"), opened), ())
+        bid_time = stamp(sample["bid_received_utc"])
+        closes = {price for ended, price in rows if ended <= at}
+        if len(closes) == 1 and bid_time >= opened + timedelta(seconds=10):
+            return opened, closes.pop()
+        return None
+    return lookup
+
+
 def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=None, capture_windows=None):
     """Emit independent tests plus the explicitly conditional shadow chain."""
     windows = None
@@ -426,7 +466,16 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                         # Once admitted, protection does not wait for another
                         # volume receipt or a second pass through selection.
                         path = [good[i]] + [x for x in direct if x[0] > at]
-                        yield dict(audit, lane="SEQUENTIAL_SIM", event_id=ids[plan.family],
-                                   **simulate(stock, path, plan))
+                        outcome = simulate(stock, path, plan)
+                        if (plan.family == "ABCD" and report["phase"] == "RTH_OPEN"
+                                and outcome.get("entry_id") is not None
+                                and any(e["family"] == "ABCD" and e["timeframe"] == "10s"
+                                        for e in report["triggers"])):
+                            try:
+                                outcome["abcd_comparison"] = simulate(
+                                    stock, path, plan, abcd_closes=_abcd_closes(history, at))
+                            except (ValueError, ArithmeticError, RuntimeError, KeyError, TypeError) as exc:
+                                outcome["abcd_comparison"] = dict(state="BLOCKED", issue=type(exc).__name__)
+                        yield dict(audit, lane="SEQUENTIAL_SIM", event_id=ids[plan.family], **outcome)
             except Exception as exc:
                 yield dict(audit, state="BLOCKED", issue=str(exc)[:140])

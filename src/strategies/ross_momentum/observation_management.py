@@ -68,7 +68,7 @@ def _close(account, key, at, bid, reason):
         raise ValueError("SIM flat check failed")
 
 
-def manage(stock, quotes, plan=None):
+def manage(stock, quotes, plan=None, *, abcd_closes=None):
     """Replay one immutable initial stop plus a software trail, using usable() quotes.
 
     One R is entry ask minus original stop in cents. After a bid reaches +1R,
@@ -105,6 +105,14 @@ def manage(stock, quotes, plan=None):
             and account.reconcile(key, stock, 1, 0, 1, verified=True)):
         raise ValueError("SIM protection failed")
 
+    if abcd_closes is not None:
+        from src.strategies.ross_momentum.strategy_policy import standalone_one_share_profit_basis
+        order = dict(terminal=True, filled=1, requested=1,
+                     request=dict(setup_family_id=plan.family, stop_loss_price=plan.stop / 100))
+        basis = standalone_one_share_profit_basis(order, ask / 100)
+        if plan.family != "ABCD" or not basis:
+            raise ValueError("invalid comparison basis")
+        target = Decimal(str(basis[2])) * 100
     risk = ask - plan.stop
     active = plan.stop
     events = [dict(kind="INITIAL", utc=at.isoformat(), request_id=q["request_id"],
@@ -117,6 +125,9 @@ def manage(stock, quotes, plan=None):
     connection = q.get("connection_epoch")
     result.update(reconnect_count=0, exit_after_reconnect=False,
                   entry_connection_epoch=connection, last_connection_epoch=connection)
+    if abcd_closes is not None:
+        result.update(target_cents=int(target), trigger_cents=plan.trigger, observed_bars=0)
+        evaluated = set()
     previous = at
 
     def receipt_key(sample):
@@ -153,6 +164,22 @@ def manage(stock, quotes, plan=None):
         seen.add(receipt_key(sample))
         if bid <= plan.stop:
             reason = "SAMPLED_STOP"
+        elif abcd_closes is not None:
+            # Independent comparison. No timeout or software trail. A close
+            # is usable only when it was available by this bid observation.
+            bar = abcd_closes(later, sample)
+            if bar is None:
+                continue
+            opened, close = bar
+            evaluated.add(opened)
+            result["observed_bars"] = len(evaluated)
+            if close < plan.trigger:
+                reason = "ABCD_FAILED_BREAK"
+            elif close >= target and bid >= target:
+                reason = "ABCD_2R"
+            else:
+                continue
+            result.update(bar_start_utc=opened.isoformat(), bar_close_cents=float(close))
         elif bid <= active:
             reason = "TRAILING_STOP"
         elif (later-at).total_seconds() >= 120:

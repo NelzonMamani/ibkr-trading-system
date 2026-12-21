@@ -166,3 +166,13 @@ class SelectionTest(TestCase):
         self.assertEqual(self.evaluate()["state"], "SELECTED")
         self.daily["connection_epoch"] = 1
         self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_new_trade_time_does_not_refresh_cached_last_price(self):
+        from datetime import timedelta
+        self.quote["last_trade_epoch"] = str(int(self.at.timestamp()))
+        for age, selected in ((2, True), (2.001, False), (-0.01, False)):
+            with self.subTest(age=age):
+                self.quote["last_received_utc"] = (self.at-timedelta(seconds=age)).isoformat()
+                decision = self.evaluate()
+                self.assertEqual(decision["state"] == "SELECTED", selected)
+                self.assertEqual("LAST_PRICE_NOT_FRESH" in decision["reasons"], not selected)

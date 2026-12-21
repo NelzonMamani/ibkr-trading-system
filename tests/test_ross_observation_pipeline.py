@@ -260,3 +260,41 @@ class ObservationPipelineTest(TestCase):
         trade, = [r for r in rows if r["lane"] == "SEQUENTIAL_SIM" and r["family"] == "ABCD"]
         self.assertEqual((trade["exit_id"], trade["exit_reason"]), (2, "SAMPLED_STOP"))
         self.assertFalse(any(r["lane"] == "E1_SELECTION" and r["request_id"] == 2 for r in rows))
+
+    def test_abcd_completed_close_comparison(self):
+        import csv
+        import json
+        from src.strategies.ross_momentum.observation_reports import trigger_files
+        for close, bid, end, expected in (
+            (3.74, 3.74, 20, "ABCD_2R"),
+            (3.74, 3.73, 20, None),
+            (3.73, 3.74, 20, None),
+            (3.29, 3.28, 20, "ABCD_FAILED_BREAK"),
+            (3.30, 3.28, 20, None),
+            (3.29, 3.28, 22, None),
+            (3.29, 3.10, 20, "SAMPLED_STOP"),
+        ):
+            with self.subTest(close=close, bid=bid, end=end):
+                self.setUp()
+                self.quotes[1] = quote(2, 21, bid, round(bid+.01, 2))
+                self.context.append(dict(symbol="XYZ", con_id=42, request_id=60, kind="ten_second",
+                    state="COMPLETE", requested_utc=stamp(20), ended_utc=stamp(end),
+                    items=[dict(date=str(OPEN+10), received_utc=stamp(end),
+                                ohlc=[3.36, 3.8, 3.2, close], volume=1000)]))
+                rows = self.replay([self.evidence])
+                trade, = [r for r in rows if r["lane"] == "SEQUENTIAL_SIM" and r["family"] == "ABCD"]
+                study = trade["abcd_comparison"]
+                self.assertEqual(study["target_cents"], 374)
+                self.assertEqual(study.get("exit_reason"), expected)
+                report = trigger_files("\n".join(map(json.dumps, rows)))
+                line, = csv.DictReader(report["engine3_abcd_comparison.csv"].splitlines())
+                self.assertEqual(line["exit_reason"], expected or "")
+                self.assertEqual(line["event_id"], trade["event_id"])
+
+    def test_abcd_comparison_does_not_inherit_timeout(self):
+        self.quotes[1] = quote(2, 140, 3.34, 3.36)
+        rows = self.replay([self.evidence])
+        trade, = [r for r in rows if r["lane"] == "SEQUENTIAL_SIM" and r["family"] == "ABCD"]
+        self.assertEqual(trade["exit_reason"], "TEST_TIMEOUT")
+        self.assertEqual(trade["abcd_comparison"]["state"], "OPEN_NO_OBSERVED_EXIT")
+        self.assertEqual(trade["abcd_comparison"]["observed_bars"], 0)

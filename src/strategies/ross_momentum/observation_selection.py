@@ -120,6 +120,13 @@ def select(q, e, context, previous_day, at):
         e = {}
     clock_ok = isinstance(at, datetime) and at.utcoffset() is not None and _time(q.get("frozen_utc")) == at
     valid = clock_ok and e.get("quote_valid") is True
+    # A fresh trade timestamp and volume do not refresh a cached LAST.
+    # Legacy fixtures without per-field clocks keep their existing semantics.
+    if "last_received_utc" in q:
+        received = _time(q.get("last_received_utc"))
+        if not clock_ok or received is None or not 0 <= (at - received).total_seconds() <= 2:
+            valid = False
+            reasons.append("LAST_PRICE_NOT_FRESH")
     if not valid:
         reasons.append("UNVERIFIED_QUOTE")
     if e.get("review_ready") is not True:
