@@ -112,3 +112,14 @@ class HandoffTest(TestCase):
         self.assertIn("VOLUME_UNVERIFIED", joined["reasons"])
         self.assertNotIn("entry_id", joined)
         self.assertIn("FOCUS_STREAM_SIM", reports["engine3_management.csv"])
+
+    def test_rejected_callback_does_not_retire_valid_subscription(self):
+        bad = dict(self.journal[1], ohlc=["0"]*4)
+        self.journal.insert(1, bad)
+        self.journal.insert(2, dict(bad, kind="INVALID_BAR"))
+        result, = self.run_stream()
+        self.assertEqual((result["state"], result["exit_reason"]), ("FLAT", "SAMPLED_STOP"))
+
+    def test_conflicting_duplicate_still_retires_subscription(self):
+        self.journal.insert(2, dict(self.journal[1], volume="123"))
+        self.assertEqual(self.run_stream(), [])

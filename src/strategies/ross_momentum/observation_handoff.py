@@ -52,7 +52,10 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
                 stream.push(rid, epoch, int(row["start"]), *map(float, row["ohlc"]),
                             Decimal(row["volume"]), row["received_utc"])
             except (KeyError, ValueError, TypeError, ArithmeticError, OverflowError):
-                active[ident] = None
+                # Capture journals raw callbacks before validation. Only a conflict
+                # poisons the subscription. A rejected bar still leaves a gap.
+                if stream.conflicted:
+                    active[ident] = None
         elif kind == "CHART_REVIEW" and not row["risk_off"]:
             # Ignore a review whose raw close was never available at decision time.
             try:
