@@ -192,3 +192,38 @@ class ManagementTest(TestCase):
         self.assertEqual((result["bid_cents"], result["reconnect_count"]), (998, 1))
         self.assertEqual(result["exit_reason"], "TRAILING_STOP")
         self.assertEqual(result["valid_observations"], 3)
+
+    def test_previous_subscription_cannot_close_recovered_trade(self):
+        # The market quote itself is current but the subscription predates
+        # the new feed, or a callback predates this subscription.
+        for change in (dict(requested_utc=quote(8, 970)[0].isoformat()),
+                       dict(requested_utc=quote(11, 970)[0].isoformat()),
+                       dict(bid_received_utc=quote(9, 970)[0].isoformat()),
+                       dict(ask_received_utc=quote(9, 970)[0].isoformat()),
+                       dict(last_trade_epoch_received_utc=quote(9, 970)[0].isoformat()),
+                       dict(market_data_type_received_utc=quote(9, 970)[0].isoformat()),
+                       dict(market_data_type_received_utc=quote(11, 970)[0].isoformat())):
+            with self.subTest(change=change):
+                bad = self.connected(10, 970, 21, 9)
+                bad[3].update(requested_utc=bad[0].isoformat(), market_data_type=1,
+                              market_data_type_received_utc=bad[0].isoformat(),
+                              last_trade_epoch_received_utc=bad[0].isoformat())
+                bad[3].update(change)
+                good = self.connected(11, 998, 21, 9)
+                good[3].update(requested_utc=bad[0].isoformat(), market_data_type=1,
+                               market_data_type_received_utc=bad[0].isoformat(),
+                               last_trade_epoch_received_utc=good[0].isoformat())
+                result = manage(STOCK, [self.connected(0, 999, 20, 0),
+                                        self.connected(1, 1015, 20, 0, 2), bad, good])
+                self.assertEqual((result["exit_reason"], result["bid_cents"]), ("TRAILING_STOP", 998))
+                self.assertEqual((result["reconnect_count"], result["valid_observations"]), (1, 3))
+                self.assertTrue(result["exit_after_reconnect"])
+
+    def test_trade_callback_cannot_precede_trade_or_authorize_delayed_feed(self):
+        for change in (dict(last_trade_epoch_received_utc=quote(9, 970)[0].isoformat()),
+                       dict(market_data_type=3), dict(market_data_type=True), dict(request_id=0)):
+            with self.subTest(change=change):
+                bad = self.connected(10, 970, 21, 9)
+                bad[3].update(change)
+                result = manage(STOCK, [self.connected(0, 999, 20, 0), bad, self.connected(11, 985, 21, 9)])
+                self.assertEqual(result["bid_cents"], 985)

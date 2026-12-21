@@ -17,18 +17,36 @@ def _bound(stock, quote):
             epoch = sample["connection_epoch"]
             if type(epoch) is not int or epoch <= 0:
                 return False
+        if "market_data_type" in sample and (
+                type(sample["market_data_type"]) is not int or sample["market_data_type"] != 1):
+            return False
+        start = None
         if "connection_start_utc" in sample:
             start = datetime.fromisoformat(sample["connection_start_utc"])
             if (start.utcoffset() is None or start > at
-                    or int(sample["last_trade_epoch"]) < start.timestamp()
-                    or any(not start <= datetime.fromisoformat(sample[k]) <= at
-                           for k in ("bid_received_utc", "ask_received_utc",
-                                     "last_trade_epoch_received_utc") if k in sample)):
+                    or int(sample["last_trade_epoch"]) < start.timestamp()):
+                return False
+        # A newly frozen quote may still contain callbacks from a retired
+        # subscription. Legacy tuples lack a request clock, so retain their
+        # connection boundary where present.
+        if "requested_utc" in sample:
+            requested = datetime.fromisoformat(sample["requested_utc"])
+            if requested > at or (start is not None and requested < start):
+                return False
+            start = requested
+        for field in ("bid_received_utc", "ask_received_utc",
+                      "last_trade_epoch_received_utc", "market_data_type_received_utc"):
+            if field not in sample:
+                continue
+            received = datetime.fromisoformat(sample[field])
+            if received > at or (start is not None and received < start):
+                return False
+            if field == "last_trade_epoch_received_utc" and received.timestamp() < int(sample["last_trade_epoch"]):
                 return False
         return (
             (sample["symbol"], sample["con_id"]) == (stock.symbol, stock.con_id)
             and type(sample["con_id"]) is int
-            and type(sample["request_id"]) is int
+            and type(sample["request_id"]) is int and sample["request_id"] > 0
             and type(bid) is int and type(ask) is int and 1 < bid <= ask
             and (("bid" not in sample and "ask" not in sample)
                  or (Decimal(str(sample["bid"])) == Decimal(bid).scaleb(-2)
