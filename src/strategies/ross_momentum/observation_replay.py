@@ -535,7 +535,17 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                     plans = []
                     state = "RISK_OFF"
                 else:
-                    state = "CONFIRMED" if plans else "NO_CONFIRMED_TRIGGER"
+                    # Volume can freeze a complete receipt after the candle
+                    # closes even though either side of the book predates it.
+                    book_at = min(stamp(q[k + "_received_utc"]) for k in ("bid", "ask"))
+                    waiting = set()
+                    for event in report["triggers"]:
+                        if book_at < stamp(event["bar_close_utc"]):
+                            waiting.add(event["family"])
+                            event["handoff"] = "WAIT_POST_CLOSE_QUOTE"
+                    plans = [plan for plan in plans if plan.family not in waiting]
+                    state = ("CONFIRMED" if plans else "WAIT_POST_CLOSE_QUOTE" if waiting
+                             else "NO_CONFIRMED_TRIGGER")
                 yield dict(audit, state=state, **report)
                 yield from trigger_rows(audit, report, sequential_events)
                 ids = {e["family"]: e["event_id"] for e in report["triggers"]}
