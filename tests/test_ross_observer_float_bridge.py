@@ -32,6 +32,26 @@ class ObserverFloatBridgeTest(TestCase):
             self.assertFalse(result["execution_allowed"])
             json.dumps(result, allow_nan=False)
 
+    def test_connections_close_even_when_references_are_retained(self):
+        import sqlite3
+        from tempfile import TemporaryDirectory
+        from src.market_data.float_provider import FloatProvider
+        connect = sqlite3.connect
+        held = []
+
+        def retain(*args, **kwargs):
+            held.append(connect(*args, **kwargs))
+            return held[-1]
+
+        with TemporaryDirectory() as root, patch("src.market_data.float_provider.sqlite3.connect", retain):
+            provider = FloatProvider(cache_path=Path(root)/"float.json", sqlite_path=str(Path(root)/"float.db"))
+            provider._upsert_db("XYZ", 123456, "TEST")
+            self.assertIsNotNone(provider._get_db_float("XYZ"))
+            self.assertGreaterEqual(len(held), 3)
+            for connection in held:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    connection.execute("SELECT 1")
+
     def test_no_network_and_no_cache_in_offline_mode(self):
         with patch("src.market_data.float_provider.FloatProvider") as cls:
             for allowed in (False, 1, "yes"):
