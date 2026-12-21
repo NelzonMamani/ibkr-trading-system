@@ -73,3 +73,21 @@ class ExecutionClockTest(TestCase):
             for index in (0, 7, -1, True, None):
                 execution_confirmation(inputs, "HOD_BREAK", result, index, "IGNORE")
         self.assertEqual(indices, [0, 7])
+
+    def test_idle_candle_cannot_reset_or_confirm_abcd(self):
+        opened = datetime(2026, 12, 21, 14, 40, tzinfo=timezone.utc)
+        result = PatternResult("P_ABCD", "ABCD", PatternFamily.BREAKOUT, True,
+                               Direction.LONG, 0.95, [], trigger_level=3.20, stop_level=3.00)
+        for tf, seconds in (("10s", 10), ("1m", 60), ("5m", 300)):
+            step = timedelta(seconds=seconds)
+            for prior, current in ((0, 100), (100, 0), (100, 100)):
+                with self.subTest(tf=tf, prior=prior, current=current):
+                    pair = (Candle(3.20, 3.20, 3.20, 3.20, prior, opened-step),
+                            Candle(3.25, 3.25, 3.25, 3.25, current, opened))
+                    inputs = SimpleNamespace(execution_refinement_timeframe=tf,
+                                             timeframe_candles={tf: pair},
+                                             timeframe_provenance={tf: "PRESENT"},
+                                             observed_at_utc=opened+step,
+                                             liquidity_context=SimpleNamespace(rvol=5))
+                    self.assertEqual(execution_confirmation(inputs, "ABCD", result, 7, "IGNORE"),
+                                     (pair, 3.00) if prior and current else None)

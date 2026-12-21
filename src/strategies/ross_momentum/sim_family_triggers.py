@@ -97,6 +97,12 @@ def execution_confirmation(inputs, family, result, index, quality):
     if family == "ABCD":
         # The shared trigger reports a level condition. Only its rising edge
         # is a new SIM opportunity, including after a replay restart.
+        # An idle bar can carry a stale close. Both sides of the cross
+        # must be traded, including when replay history is detached.
+        for bar in candles[-2:]:
+            volume = getattr(bar, "volume", None)
+            if type(volume) not in (int, float) or not 0 < volume < float("inf"):
+                return None
         level = result.trigger_level
         previous = getattr(candles[-2], "close", None)
         if (type(level) not in (int, float) or type(previous) not in (int, float)
