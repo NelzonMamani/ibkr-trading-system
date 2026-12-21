@@ -179,3 +179,38 @@ class SharedCashTests(TestCase):
         self.assertFalse(session.advance(replace(valid, now=103)))
         self.assertEqual(session.exit_quantities, {})
         self.assertEqual(a.trades[other].exit_phase, "DRAIN")
+
+    def test_conflicting_stop_or_late_fill_fences_rejected_sell_retry(self):
+        from src.strategies.ross_momentum.three_engine_replay import ExitFill
+        from dataclasses import replace
+
+        for stock, race in zip(self.stocks, ("stop", "replace", "fill")):
+            with self.subTest(race=race):
+                a = self.account
+                key = self.enter(stock, size=3)
+                self.assertTrue(a.fill(key, stock, stock.symbol, 3, 99))
+                self.assertTrue(a.reconcile(key, stock, 3, 0, 3, verified=True))
+                self.assertTrue(a.request_exit(key, "manual"))
+                t = a.trades[key]
+
+                def receipt(revision, status):
+                    snap = Snapshot(stock, t.owned, 0, 0, 95, dict(t.fills))
+                    return ExitReceipt(key, t.exit_attempt, revision, snap, 0, 0, False, status, True)
+
+                self.assertEqual(a.settle_exit(key, receipt(1, "CLEAR")), 3)
+                rejected = receipt(2, "REJECTED")
+                self.assertEqual(a.settle_exit(key, rejected), 0)
+                if race == "fill":
+                    self.assertTrue(a.apply_exit_fill(ExitFill(key, stock, "late", 1, 97, 1)))
+                else:
+                    conflict = replace(rejected, working_stop=3 if race == "stop" else 0,
+                                       replace_pending=race == "replace")
+                    self.assertEqual(a.settle_exit(key, conflict), 0)
+                self.assertEqual(a.settle_exit(key, receipt(3, "CLEAR"), retry=True), 0)
+                self.assertEqual(a.settle_exit(key, receipt(4, "CANCELLED")), 0)
+                retry = receipt(5, "CLEAR")
+                self.assertEqual(a.settle_exit(key, retry, retry=True), 2 if race == "fill" else 3)
+                self.assertEqual(a.settle_exit(key, retry, retry=True), 0)
+                self.assertTrue(a.apply_exit_fill(ExitFill(key, stock, "final"+stock.symbol, t.owned, 97, 2)))
+                self.assertEqual(a.settle_exit(key, receipt(6, "FILLED")), 0)
+                self.assertTrue(t.closed)
