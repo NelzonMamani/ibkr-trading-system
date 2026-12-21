@@ -1,5 +1,6 @@
 """Point-in-time Ross observer selection. Diagnostic only, with no order authority."""
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+import re
 from decimal import Decimal
 from math import isfinite
 from zoneinfo import ZoneInfo
@@ -17,6 +18,34 @@ def _time(value):
         return parsed if parsed.utcoffset() is not None else None
     except (TypeError, ValueError, AttributeError, OverflowError):
         return None
+
+
+def _volume_matches_sample(q, shares, at):
+    """When V5 supplies raw fields, recheck the numerator and its observation clock."""
+    if type(shares) is not int or not 0 < shares < 10**18:
+        return False
+    if "raw_volume" not in q and "raw_volume_received_utc" not in q:
+        return True  # Legacy ratio-only observer records.
+    raw = q.get("raw_volume")
+    if (type(raw) not in (int, str) or not re.fullmatch(r"[0-9]{1,20}(?:[.]0+)?", str(raw))
+            or Decimal(str(raw)) != shares):
+        return False
+    if "raw_volume_received_utc" not in q:
+        return True  # Untimed legacy samples still require matching shares.
+    tick = q.get("last_trade_epoch")
+    if type(tick) not in (int, str) or not re.fullmatch(r"[0-9]{1,12}", str(tick)):
+        return False
+    try:
+        market = datetime.fromtimestamp(int(tick), timezone.utc)
+    except (ValueError, OSError, OverflowError):
+        return False
+    requested = _time(q.get("requested_utc"))
+    volume_at = _time(q.get("raw_volume_received_utc"))
+    tick_at = _time(q.get("last_trade_epoch_received_utc"))
+    return (requested is not None and volume_at is not None and tick_at is not None
+            and 0 <= (at - market).total_seconds() <= 2
+            and max(requested, market) <= volume_at <= at
+            and max(requested, market) <= tick_at <= at)
 
 
 def _previous_close(context, identity, daily_id, previous_day, at, epoch, connected):
@@ -157,7 +186,8 @@ def select(q, e, context, previous_day, at):
     ny = at.astimezone(ZoneInfo("America/New_York")) if clock_ok else None
     minimum = 100000 if ny and ny.hour * 60 + ny.minute < 570 else 1000000
     volume = _number(e.get("volume"))
-    calibrated = valid and e.get("volume_status") == "TWS_CALIBRATED"
+    calibrated = (valid and e.get("volume_status") == "TWS_CALIBRATED"
+                  and _volume_matches_sample(q, volume, at))
     record("volume", volume, calibrated and type(volume) is int, volume is not None and volume >= minimum,
            "VOLUME_UNVERIFIED", f"VOLUME_BELOW_{minimum}")
     rvol = _number(e.get("rvol_20d"))
