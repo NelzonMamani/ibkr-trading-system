@@ -332,3 +332,26 @@ class ReplayTest(TestCase):
         rows = list(experiments([q], [slow, fast, daily], [fact], "20261218"))
         self.assertTrue(any(r["state"] == "NO_PRIOR_HISTORY" for r in rows))
         self.assertFalse(any(r["lane"] == "SEQUENTIAL_SIM" for r in rows))
+
+    def test_premarket_idle_bar_only_restarts_historical_coverage(self):
+        history = pair()
+        for rec in history:
+            rec["requested_utc"] = rec["ended_utc"] = iso(NOW-7200)
+            for item in rec["items"]:
+                item["date"] = str(int(item["date"])-7200)
+                item["received_utc"] = iso(NOW-7200)
+        history[1]["items"][0]["volume"] = 0
+        def run():
+            return list(experiments([], history, [], "20261218", capture_start=iso(NOW-7210)))
+        rows = run()
+        result, = [r for r in rows if r["lane"] == "E2_COVERAGE"]
+        self.assertEqual((result["evaluated_closes"], result["evaluated_after_idle_boundary"]), (1, 1))
+        self.assertTrue(any(r["lane"] == "E2_HISTORICAL_ONLY" and
+                            r.get("retained_bars", {}).get("10s") == 29 for r in rows))
+        self.assertTrue(any(r["lane"] == "E2_SYMBOL" and r["state"] == "HISTORY_OR_REGISTRY_BLOCK"
+                            for r in rows))
+        self.assertFalse(any(r["lane"] == "SEQUENTIAL_SIM" for r in rows))
+        history[1]["items"][-1]["volume"] = 0
+        result, = [r for r in run() if r["lane"] == "E2_COVERAGE"]
+        self.assertEqual(result["evaluated_closes"], 0)
+        self.assertEqual(result["failure_reasons"], {"zero volume at 10s close": 1})
