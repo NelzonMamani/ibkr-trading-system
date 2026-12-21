@@ -180,9 +180,16 @@ class ObservationPipelineTest(TestCase):
         writer.writerow(row)
         daily = self.context[-1]
         daily["requested_utc"] = stamp(-1)
-        daily["items"][0]["received_utc"] = stamp(0)
-        fact = dict(self.evidence, execution_allowed=False, selected_dates=[PREVIOUS],
-                    connection_epoch=71, total_shares=3333333, rvol_20d=20000000/3333333)
+        from datetime import timedelta
+        prior = datetime.strptime(PREVIOUS, "%Y%m%d")
+        days = [prior - timedelta(days=i) for i in range(35)]
+        dates = [d.strftime("%Y%m%d") for d in days
+                 if d.weekday() < 5 and d.strftime("%Y%m%d") != "20261126"][:20]
+        daily.update(duration="35 D", bar_size="1 day", use_rth=1, what="TRADES", format_date=1,
+                     items=[dict(date=d, ohlc=[3]*4, volume="160000", received_utc=stamp(0))
+                            for d in reversed(dates)])
+        fact = dict(self.evidence, execution_allowed=False, selected_dates=dates,
+                    connection_epoch=71, raw_total="3200000", total_shares=3200000, rvol_20d=6.25)
         buf = io.BytesIO()
         with ZipFile(buf, "w") as archive:
             archive.writestr("observation.json", json.dumps(meta))
