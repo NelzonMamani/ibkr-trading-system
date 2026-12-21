@@ -7,7 +7,7 @@ import re
 import sqlite3
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -345,7 +345,7 @@ class FloatProvider:
 
         path.parent.mkdir(parents=True, exist_ok=True)
 
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
 
             conn.execute(
                 """
@@ -362,7 +362,7 @@ class FloatProvider:
 
     def _get_db_float(self, symbol: str, *, allow_stale: bool = False) -> FloatResult | None:
 
-        with sqlite3.connect(self.sqlite_path) as conn:
+        with closing(sqlite3.connect(self.sqlite_path)) as conn, conn:
 
             row = conn.execute(
                 "SELECT float, source, last_updated FROM symbol_fundamentals WHERE symbol = ?",
@@ -400,7 +400,7 @@ class FloatProvider:
 
     def _upsert_db(self, symbol: str, value: int, source: str) -> None:
 
-        with sqlite3.connect(self.sqlite_path) as conn:
+        with closing(sqlite3.connect(self.sqlite_path)) as conn, conn:
 
             conn.execute(
                 """
