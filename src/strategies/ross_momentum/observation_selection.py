@@ -1,5 +1,5 @@
 """Point-in-time Ross observer selection. Diagnostic only, with no order authority."""
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from math import isfinite
 from zoneinfo import ZoneInfo
@@ -26,7 +26,8 @@ def _previous_close(context, identity, daily_id, previous_day, at):
         day = datetime.strptime(previous_day, "%Y%m%d").date()
     except (ValueError, TypeError):
         return None
-    if day.strftime("%Y%m%d") != previous_day or day.weekday() >= 5 or day >= at.astimezone(ZoneInfo("America/New_York")).date():
+    today = at.astimezone(ZoneInfo("America/New_York")).date()
+    if day.strftime("%Y%m%d") != previous_day or day.weekday() >= 5 or day >= today:
         return None
     matches = [r for r in context if isinstance(r, dict) and r.get("request_id") == daily_id]
     if len(matches) != 1:
@@ -43,7 +44,23 @@ def _previous_close(context, identity, daily_id, previous_day, at):
     items = receipt.get("items")
     if not isinstance(items, list):
         return None
-    bars = [b for b in items if isinstance(b, dict) and b.get("date") == previous_day]
+    # The caller supplies the exchange calendar. A newer completed bar in
+    # this same receipt contradicts its chosen prior session. Never use a
+    # stale close or silently substitute a different baseline for the gain.
+    today_key = today.strftime("%Y%m%d")
+    bars = []
+    for item in items:
+        key = item.get("date") if isinstance(item, dict) else None
+        if not isinstance(key, str) or len(key) != 8 or not key.isascii() or not key.isdigit():
+            return None
+        try:
+            date(int(key[:4]), int(key[4:6]), int(key[6:]))
+        except ValueError:
+            return None
+        if previous_day < key < today_key or key > today_key:
+            return None
+        if key == previous_day:
+            bars.append(item)
     if len(bars) != 1:
         return None
     bar = bars[0]

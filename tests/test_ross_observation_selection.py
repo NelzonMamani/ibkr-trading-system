@@ -89,3 +89,20 @@ class SelectionTest(TestCase):
             self.daily["items"][0]["date"] = day
             row = select(self.quote, self.facts, [self.daily], day, self.at)
             self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", row["reasons"])
+
+    def test_stale_reference_cannot_manufacture_a_gap(self):
+        # Thursday would pass at +10%. Friday actually closed at today's price.
+        self.daily["items"] = [dict(date="20261217", ohlc=[10]*4),
+                               dict(date="20261218", ohlc=[11]*4)]
+        for items in (self.daily["items"], self.daily["items"][::-1]):
+            row = select(self.quote, self.facts, [dict(self.daily, items=items)], "20261217", self.at)
+            self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", row["reasons"])
+            self.assertIsNone(row["gain_pct"])
+        self.assertEqual(self.evaluate()["gain_pct"], 0)
+
+    def test_daily_history_ignores_current_bar_but_rejects_future_or_ambiguous_dates(self):
+        self.daily["items"].append(dict(date="20261221", ohlc=[11]*4))
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+        for day in ("20261222", "20260230", "2026-12-18", 20261218, None):
+            self.daily["items"][-1]["date"] = day
+            self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])

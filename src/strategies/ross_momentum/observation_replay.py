@@ -219,9 +219,11 @@ def historical_sweep(stock, pairs, base, start):
     tested = set()
     emitted = set()
     failures = 0
-    for pair in sorted(pairs, key=lambda p: stamp(p["ten_second"]["requested_utc"])):
+    for pair in pairs:  # Earliest available response pair first.
         available = max(stamp(r["ended_utc"]) for r in pair.values())
-        cutoff = min(stamp(r["requested_utc"]) for r in pair.values())
+        # The 1m request can predate a 10s close in the same minute.
+        # chart() independently checks the last closed bar in each response.
+        cutoff = stamp(pair["ten_second"]["requested_utc"])
         audit = dict(base, lane="E2_HISTORICAL_ONLY", decision_utc=available.isoformat(),
                      history_ids=[r["request_id"] for r in pair.values()])
         for item in pair["ten_second"]["items"]:
@@ -304,11 +306,32 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
         except Exception as exc:
             yield dict(base, lane="E3_DIRECT_SIM", state="ERROR", issue=type(exc).__name__)
         pairs = []
-        for fast in (r for r in history if r["kind"] == "ten_second"):
-            slow = [r for r in history if r["kind"] == "minute"
-                    and stamp(r["requested_utc"]) <= stamp(fast["requested_utc"])]
+        valid = []
+        for record in history:
+            try:
+                start = stamp(record["requested_utc"])
+                end = stamp(record["ended_utc"])
+                if end < start:
+                    raise ValueError("response before request")
+            except (KeyError, ValueError, TypeError, OverflowError):
+                yield dict(base, lane="E2_SYMBOL", state="INVALID_HISTORY_CLOCK",
+                           request_id=record.get("request_id"))
+                continue
+            valid.append((start, end, record))
+        for requested, _, fast in valid:
+            if fast["kind"] != "ten_second":
+                continue
+            slow = [(start, end, rec) for start, end, rec in valid
+                    if rec["kind"] == "minute" and start <= requested]
             if slow:
-                pairs.append(dict(minute=max(slow, key=lambda r: r["requested_utc"]), ten_second=fast))
+                # Compare actual instants, not ISO text with differing offsets.
+                latest = max(start for start, _, _ in slow)
+                minute = min((x for x in slow if x[0] == latest), key=lambda x: x[1])[2]
+                pairs.append(dict(minute=minute, ten_second=fast))
+        # Overlapping requests can complete out of order. Attribute the first
+        # trigger to the first usable pair, regardless of input file ordering.
+        pairs.sort(key=lambda pair: (max(stamp(r["ended_utc"]) for r in pair.values()),
+                                     tuple(str(r.get("request_id")) for r in pair.values())))
         # Overlapping history requests can see the same closed bar. Retain all
         # review receipts, but report one independent trigger per source and bar.
         historical_events, symbol_events = set(), set()

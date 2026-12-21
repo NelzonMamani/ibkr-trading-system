@@ -35,7 +35,8 @@ def trigger_files(results):
                         *[col for k in keys for col in (k, k+"_status")], "reasons"])
     management.writerow(["decision_uk", "symbol", "con_id", "experiment", "family", "event_id",
                          "state", "entry_uk", "ask_cents", "initial_stop_cents", "active_stop_cents",
-                         "trail_raises", "exit_uk", "exit_reason", "bid_cents", "gross_cents"])
+                         "trail_raises", "exit_uk", "exit_reason", "bid_cents", "gross_cents",
+                         "exit_stop_cents", "stop_shortfall_cents"])
     events, outcomes, raw = {}, {}, []
     counts, detections = Counter(), set()
     coverage = []
@@ -57,7 +58,8 @@ def trigger_files(results):
                 *identity, lane, row.get("family"), key, state, uk(row.get("entry_utc")),
                 row.get("ask_cents"), row.get("stop_cents"), row.get("active_stop_cents"),
                 raises, uk(row.get("exit_utc")), row.get("exit_reason"),
-                row.get("bid_cents"), row.get("gross_cents")]])
+                row.get("bid_cents"), row.get("gross_cents"),
+                row.get("exit_stop_cents"), row.get("stop_shortfall_cents")]])
         if lane == "E2_COVERAGE":
             coverage.append(row)
         if lane == "SEQUENTIAL_SIM" and key:

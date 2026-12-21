@@ -236,3 +236,28 @@ class ReplayTest(TestCase):
         self.assertEqual((row["sim_state"],row["family"]), ("FLAT","BULL_FLAG"))
         self.assertEqual(len(linked["engine2_triggers.jsonl"].splitlines()),2)
         self.assertEqual(json.loads(render([])["engine2_summary.json"])["trigger_count"],0)
+
+    def test_overlapping_pairs_use_earliest_available_receipts(self):
+        slow, fast = pair()
+        earlier = dict(fast, request_id=57)
+        fast["ended_utc"] = iso(NOW+2)
+        broken = dict(slow, request_id=58, requested_utc="bad")
+        old = dict(slow, request_id=59, requested_utc="2026-12-21T15:39:59+01:00")
+        for order in ([fast, earlier], [earlier, fast]):
+            rows = list(experiments([], [broken, old, slow, *order], [], "20261218",
+                                    capture_start=iso(NOW-10)))
+            self.assertTrue(any(r["state"] == "INVALID_HISTORY_CLOCK" for r in rows))
+            for source in ("E2_SYMBOL", "E2_HISTORICAL_ONLY"):
+                event, = [r for r in rows if r.get("source") == source and r["family"] == "BULL_FLAG"]
+                self.assertEqual(event["history_ids"], [51, 57])
+                self.assertEqual(event["decision_utc"], iso(NOW))
+
+    def test_staggered_requests_allow_closed_ten_second_bar(self):
+        slow, fast = pair()
+        fast["requested_utc"] = fast["ended_utc"] = iso(NOW+11)
+        for bar in fast["items"]:
+            bar["received_utc"] = iso(NOW+11)
+        fast["items"].append(dict(fast["items"][-1], date=str(NOW)))
+        rows = list(experiments([], [slow, fast], [], "20261218", capture_start=iso(NOW)))
+        coverage, = [r for r in rows if r["lane"] == "E2_COVERAGE"]
+        self.assertEqual(coverage["evaluated_closes"], 1)
