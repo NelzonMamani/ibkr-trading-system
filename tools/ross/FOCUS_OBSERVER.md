@@ -31,10 +31,32 @@ Use connection_epoch and request_id together. A candle can span archive boundari
 TRADES_5S preserves raw components. CLOSE_10S reports arrival lag. CHART_REVIEW
 records the chart decision and completion clocks. REVIEW_BLOCKED, REVIEW_BUSY,
 STALE_CLOSE, INVALID_BAR and IB_ERROR expose gaps. FRESH_BOOK_STUDY records the
-first validated bid and ask observed after a chart review and whether the ask
-exceeded the trigger. NO_FRESH_BOOK and SESSION_ENDED describe incomplete joins.
+first validated post-review book with an ask above the trigger and a bid
+above the stop. ASK_NOT_ABOVE_TRIGGER leaves the event eligible for a later
+quote before expiry. STOP_ALREADY_BREACHED retires it. NO_FRESH_BOOK and SESSION_ENDED describe incomplete joins.
 All rows have execution_allowed false. Historical replay remains separate.
 
 Measure natural receipt delay, decision completion delay, missing slots and
 post-trigger quote coverage before drawing conclusions. The rank study does not
 certify selection, volume calibration, trading eligibility or a PAPER lifecycle.
+
+## Integrated replay and progress on 21 December 2026
+
+Use the repository's observation_windows module with the original ordered ZIPs,
+ticker, contract ID and previous trading date. Include the window that contains
+the subscription request. Look for FOCUS_STREAM_SIM in ross_tests.jsonl and
+engine3_management.csv. The standalone historical replay remains unchanged.
+The integrated replay rebuilds the traded bars and independently repeats the
+detector and selection checks. Each event is an isolated one-share experiment.
+Do not sum these results as a concurrent portfolio or treat them as broker fills.
+
+| Priority | Implemented evidence | Still needed |
+| --- | --- | --- |
+| Float | A single provider failure can request Yahoo statistics for a bounded comparison in float_comparisons. | Confirm actual availability and identity. A comparison never upgrades selection. |
+| Volume and RVOL | Cross-window replay checks the archived calibration, timing, share units and daily evidence. | Obtain valid natural calibration for each qualifying contract. |
+| Catalyst | Issuer, article and publication checks exclude corporate-action halt notices from positive evidence. | Qualify an eligible natural event. |
+| Timely recognition | Two five-second receipts form a ten-second interval. A confirmed idle interval can contribute coverage to a minute. | Measure natural acquisition and review delays. |
+| Repeated triggers | Only current closes survive. Conflicting duplicates block the review. | Examine repeated natural crosses. |
+| Handoff | Synthetic bull flag, fresh quote, one-share SIM and sampled protective exit pass. | Reproduce with verified natural selection evidence. |
+| Recovery | Reject retired subscription callbacks. Allow fresh IDs after verified reconnect. | Verify the supervised disconnect scenario. |
+| PAPER | No order authority. PAPER_READY and LIVE_READY remain NO. | Separate authorization and supervised broker lifecycle. |

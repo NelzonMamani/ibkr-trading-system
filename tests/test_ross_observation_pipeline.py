@@ -198,6 +198,18 @@ class ObservationPipelineTest(TestCase):
             archive.writestr("seconds.csv", table.getvalue())
         return buf
 
+    def test_missing_archived_calibration_cannot_enable_selection_or_suppress_stops(self):
+        import json
+        from src.strategies.ross_momentum.observation_windows import replay_windows
+        data = replay_windows([self.window(calibrations={}), self.window(True)], "XYZ", 42, PREVIOUS)
+        rows = [json.loads(line) for line in data["ross_tests.jsonl"].splitlines()]
+        self.assertFalse(any(r["lane"] == "SEQUENTIAL_SIM" for r in rows))
+        selection, = [r for r in rows if r["lane"] == "E1_SELECTION"]
+        for key in ("volume", "rvol"):
+            self.assertEqual(selection["pillars"][key]["status"], "UNKNOWN")
+        trade, = [r for r in rows if r["lane"] == "E3_DIRECT_SIM"]
+        self.assertEqual(trade["exit_reason"], "SAMPLED_STOP")
+
     def test_abcd_exit_crosses_file_boundary_without_new_selection(self):
         import json
         from src.strategies.ross_momentum.observation_windows import replay_windows
@@ -369,3 +381,52 @@ class ArchivedFloatTest(TestCase):
             self.assertFalse(check(dict(first, **changes)))
         fact["float_shares"] = 20000001
         self.assertFalse(check(dict(first, shares=20000001)))
+
+
+class ArchivedCalibrationTest(TestCase):
+    def setUp(self):
+        from src.ibkr.volume_calibration import SCHEMA, HISTORICAL_BASIS
+        self.scope = dict(con_id=42, client_id=71, connection_epoch=71, server_version=199)
+        self.watch = dict(self.scope, request_id=8, symbol="XYZ", tick_type=8, raw_value=12345,
+                          source="IBKR_NATIVE_TICK_SIZE", sdk_distribution="10.50.2",
+                          security_type="STK", currency="USD", primary_exchange="NASDAQ",
+                          market_data_status="LIVE", session_basis="IBKR_CURRENT_TRADING_DAY_CUMULATIVE",
+                          received_at_utc=stamp(0), market_timestamp_utc=stamp(0))
+        history = dict(self.scope, request_id=55, end_received=True, completed_at_utc=stamp(1),
+                       bars=[[PREVIOUS, 160000]], basis=HISTORICAL_BASIS)
+        self.comparison = dict(tws_build="10.50", con_id=42, watchlist_observed_at=stamp(0),
+                               watchlist_shares=12345, historical_bar_date=PREVIOUS,
+                               historical_bar_shares=160000, watchlist_shares_setting=True,
+                               historical_shares_setting=True)
+        self.record = dict(schema=SCHEMA, probe=dict(watchlist=self.watch, history=history),
+                           comparison=self.comparison)
+        self.cal = dict(symbol="XYZ", primary_exchange="NASDAQ", available_utc=stamp(2),
+                        source="LOCAL_TWS_OCR", record=self.record)
+        self.meta = dict(self.scope, status="SAMPLED", calibrations={"42": self.cal})
+        self.tick = dict(symbol="XYZ", con_id=42, primary_exchange="NASDAQ", frozen_utc=stamp(3))
+
+    def bound(self, **changes):
+        import json
+        from hashlib import sha256
+        from src.strategies.ross_momentum.observation_windows import _volume_bound
+        self.cal["id"] = sha256(json.dumps(self.record, sort_keys=True).encode()).hexdigest()
+        fact = dict(calibration_id=self.cal["id"])
+        fact.update(changes)
+        return _volume_bound(self.meta, fact, self.tick, datetime.fromisoformat(stamp(-1)))
+
+    def test_archive_revalidates_native_scope_and_independent_comparison(self):
+        self.assertTrue(self.bound())
+        self.assertFalse(self.bound(calibration_id="a"*64))
+        for mapping, key, value in ((self.cal, "available_utc", stamp(4)),
+                                    (self.cal, "available_utc", stamp(0)),
+                                    (self.watch, "connection_epoch", 72),
+                                    (self.meta, "server_version", 198),
+                                    (self.meta, "status", "PARTIAL"),
+                                    (self.tick, "primary_exchange", "AMEX"),
+                                    (self.comparison, "watchlist_shares", 12344),
+                                    (self.comparison, "historical_bar_shares", 160001)):
+            with self.subTest(field=key):
+                original = mapping[key]
+                mapping[key] = value
+                self.assertFalse(self.bound())
+                mapping[key] = original

@@ -146,15 +146,24 @@ class FocusBars:
                         if (frozen < stamp(finished) or frozen > at or (at-frozen).total_seconds() > 1
                                 or not requested <= stamp(q["market_data_type_received_utc"]) <= frozen
                                 or requested < datetime.fromtimestamp(stream.epoch / 1e9, timezone.utc)
-                                or any(stamp(q[k+"_received_utc"]) < max(close, requested)
+                                or any(stamp(q[k+"_received_utc"]) < max(close, requested, stamp(finished))
                                        for k in ("bid", "ask", "last_trade_epoch"))):
                             continue
                     except (TypeError, KeyError, ValueError, ArithmeticError, OSError):
                         continue
-                    self.record("FRESH_BOOK_STUDY", stream, event_id=event_id, quote_id=q["stream_id"],
+                    if bid <= trigger["stop_cents"]:
+                        kind = "STOP_ALREADY_BREACHED"
+                    elif ask <= trigger["trigger_cents"]:
+                        kind = "ASK_NOT_ABOVE_TRIGGER"
+                    else:
+                        kind = "FRESH_BOOK_STUDY"
+                    self.record(kind, stream, event_id=event_id, quote_id=q["stream_id"],
                                 bid_cents=bid, ask_cents=ask, ask_above_trigger=ask > trigger["trigger_cents"],
                                 frozen_utc=frozen.isoformat(), lag_seconds=(frozen-close).total_seconds())
-                    del self.waiting[event_id]
+                    # An ask below the breakout can improve before expiry.
+                    # A breached protective level retires this occurrence.
+                    if kind != "ASK_NOT_ABOVE_TRIGGER":
+                        del self.waiting[event_id]
                     break
 
     def drain(self):

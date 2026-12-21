@@ -119,7 +119,7 @@ def trigger_files(results):
                       for k in keys for field in ("value", "status")]
             selection.writerow([cell(x) for x in [*identity, row.get("request_id"), row.get("rank"),
                                                     state, *fields, " | ".join(row.get("reasons", []))]])
-        if lane in ("SEQUENTIAL_SIM", "E3_DIRECT_SIM"):
+        if lane in ("SEQUENTIAL_SIM", "E3_DIRECT_SIM", "FOCUS_STREAM_SIM"):
             raises = sum(e.get("kind") == "TRAIL_RAISED" for e in row.get("stop_events", []))
             management.writerow([cell(x) for x in [
                 *identity, lane, row.get("family"), key, state, uk(row.get("entry_utc")),

@@ -1,0 +1,113 @@
+"""Replay one archived focus stream. No order transport, cash authority or live admission."""
+from decimal import Decimal
+
+from src.market_data.candidate_identity import CandidateIdentity
+from src.strategies.ross_momentum.observation_management import manage
+from src.strategies.ross_momentum.observation_replay import review, stamp, usable
+from src.strategies.ross_momentum.observation_selection import select
+from src.strategies.ross_momentum.observation_stream import ClosedTradeStream
+
+
+def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_day):
+    """Consume replay_windows' scoped rows. Rebuild candles instead of trusting saved levels."""
+    stock = CandidateIdentity(symbol, con_id=cid, currency="USD")
+    direct, complete, facts = [], {}, {}
+    for fact in evidence:
+        key = fact["request_id"]
+        facts[key] = fact if key not in facts else {}
+    for sample in quotes:
+        try:
+            tick = usable(sample, direct=True)
+            if tick:
+                direct.append(tick)
+            book = usable(sample)
+            if book:
+                q = book[3]
+                key = (q["connection_epoch"], q["frozen_utc"], str(q["stream_id"]))
+                complete[key] = book if key not in complete else None
+        except (KeyError, TypeError, ValueError, ArithmeticError, OSError):
+            continue
+
+    active, pending, consumed = {}, {}, set()
+    for row in journal:
+        epoch, rid = row["connection_epoch"], row["request_id"]
+        ident = epoch, rid
+        if (type(epoch) is not int or type(rid) is not int or type(row["con_id"]) is not int
+                or (row["symbol"], row["con_id"]) != (symbol, cid)
+                or row.get("execution_allowed") is not False):
+            raise ValueError("invalid focus identity")
+        kind = row["kind"]
+        if kind == "REQUEST":
+            if ident in active:
+                raise ValueError("reused stream ID")
+            active[ident] = ClosedTradeStream(symbol, cid, rid, epoch)
+            continue
+        stream = active.get(ident)
+        if not stream:
+            continue  # Capture started mid-subscription. No joined provenance.
+        if kind in ("CANCEL", "IB_ERROR"):
+            active[ident] = None
+        elif kind == "TRADES_5S":
+            try:
+                stream.push(rid, epoch, int(row["start"]), *map(float, row["ohlc"]),
+                            Decimal(row["volume"]), row["received_utc"])
+            except (KeyError, ValueError, TypeError, ArithmeticError, OverflowError):
+                # Capture journals raw callbacks before validation. Only a conflict
+                # poisons the subscription. A rejected bar still leaves a gap.
+                if stream.conflicted:
+                    active[ident] = None
+        elif kind == "CHART_REVIEW" and not row["risk_off"]:
+            # Ignore a review whose raw close was never available at decision time.
+            try:
+                stream.frames_at(row["decision_utc"])
+            except (ValueError, TypeError, KeyError):
+                continue
+            for event in row["triggers"]:
+                key = (ident, event["event_id"])
+                pending[key] = (event, row) if key not in pending else None
+        elif kind in ("STOP_ALREADY_BREACHED", "NO_FRESH_BOOK", "SESSION_ENDED"):
+            pending.pop((ident, row["event_id"]), None)
+        elif kind == "FRESH_BOOK_STUDY":
+            key = (ident, row["event_id"])
+            match = pending.pop(key, None)
+            if not match or key in consumed:
+                continue
+            consumed.add(key)
+            event, chart = match
+            audit = dict(lane="FOCUS_STREAM_SIM", symbol=symbol, con_id=cid,
+                         event_id=event["event_id"], execution_allowed=False, decision_utc=row["frozen_utc"],
+                         risk_service="FIXED_ONE_SHARE_FIXTURE", connection_epoch=epoch)
+            book = complete.get((epoch, row["frozen_utc"], str(row["quote_id"])))
+            if not book:
+                yield dict(audit, state="NO_BOUND_COMPLETE_QUOTE")
+                continue
+            at, bid, ask, q = book
+            close, finished = stamp(event["bar_close_utc"]), stamp(chart["finished_utc"])
+            if (not close <= stamp(chart["decision_utc"]) <= finished <= at
+                    or (at-close).total_seconds() >= 10 or chart["bar_close_utc"] != event["bar_close_utc"]
+                    or (bid, ask) != (row["bid_cents"], row["ask_cents"])
+                    or min(stamp(q[k+"_received_utc"]) for k in ("ask", "bid", "last_trade_epoch")) < finished
+                    or not stamp(q["requested_utc"]) <= stamp(q["market_data_type_received_utc"]) <= at):
+                yield dict(audit, state="BOOK_MISMATCH")
+                continue
+            decision = select(q, facts.get(q["request_id"], {}), context, previous_day, at)
+            if decision["state"] != "SELECTED":
+                yield dict(audit, state=decision["state"], reasons=decision["reasons"])
+                continue
+            try:
+                frames = stream.frames_at(at.isoformat())
+                report, plans = review(stock, {}, at, ask,
+                    (decision["gain_pct"], decision["rvol"], decision["float_shares"]/1e6),
+                    replay_bars=frames, quote=q)
+            except (ValueError, TypeError, ArithmeticError, KeyError):
+                yield dict(audit, state="STREAM_HISTORY_BLOCKED")
+                continue
+            matches = [p for p in plans if p.family == event["family"] and p.trigger == event["trigger_cents"]
+                       and p.stop == event["stop_cents"] and ask > p.trigger and bid > p.stop]
+            keys = ("event_id", "family", "setup_id", "timeframe", "bar_close_utc", "trigger_cents", "stop_cents")
+            if (report["risk_off"] or len(matches) != 1
+                    or not any(all(e[k] == event[k] for k in keys) for e in report["triggers"])):
+                yield dict(audit, state="SIGNAL_NOT_RECONFIRMED")
+                continue
+            outcome = manage(stock, [book] + [tick for tick in direct if tick[0] > at], matches[0])
+            yield dict(audit, **outcome)

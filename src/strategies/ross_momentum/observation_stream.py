@@ -50,6 +50,7 @@ class ClosedTradeStream:
         self._bars = {10: deque(maxlen=180), 60: deque(maxlen=1440), 300: deque(maxlen=288)}
         self._last = self._received = self._close = self._seed_at = None
         self._conflict = False
+        self._minute_slots = deque(maxlen=6)
 
     @property
     def conflicted(self):
@@ -83,6 +84,7 @@ class ClosedTradeStream:
                 prepared[seconds].append((int(b.timestamp.timestamp()), prices, int(b.volume)))
         for size, rows in prepared.items():
             self._bars[size].extend(rows)
+        self._minute_slots.extend(prepared[10])
         self._seed_at = when
 
     def _append(self, size, bar):
@@ -90,11 +92,20 @@ class ClosedTradeStream:
         if series and series[-1][0] + size != bar[0]:
             series.clear()
         series.append(bar)
-        larger = {10: 60, 60: 300}.get(size)
-        if larger and (bar[0] + size) % larger == 0:
-            count = larger // size
-            if len(series) >= count:
-                self._append(larger, _combine([series[i] for i in range(-count, 0)]))
+        if size == 60 and (bar[0] + 60) % 300 == 0 and len(series) >= 5:
+            self._append(300, _combine([series[i] for i in range(-5, 0)]))
+
+    def _roll_minute(self, start, merged):
+        # A pair of received zero-volume halves proves coverage. A missing
+        # callback does not. Only the former may contribute to a traded minute.
+        slots = self._minute_slots
+        if slots and slots[-1][0] + 10 != start:
+            slots.clear()
+        slots.append(merged or (start, None, 0))
+        if (start + 10) % 60 == 0 and len(slots) == 6:
+            minute = _combine(slots)
+            if minute:
+                self._append(60, minute)
 
     def push(self, req_id, epoch, start, open_, high, low, close, volume, received_utc):
         """Consume a completed bar, returning a JSON receipt only at a traded 10s close."""
@@ -119,6 +130,7 @@ class ClosedTradeStream:
         if start % 10 == 0 or not prior or prior[0] != start - 5:
             return None
         merged = _combine([prior, row])
+        self._roll_minute(prior[0], merged)
         if not merged:
             return None
         self._append(10, merged)
@@ -131,11 +143,9 @@ class ClosedTradeStream:
                                 for r, t in ((prior, prior_at), (row, now))],
                     bars={k: len(self._bars[s]) for k, s in (("10s", 10), ("1m", 60), ("5m", 300))})
 
-    def review(self, at):
-        """Single-threaded chart study only. Never send a quote or produce a plan."""
-        from src.market_data.candidate_identity import CandidateIdentity
+    def frames_at(self, at):
+        """Reconstruct only the current completed bars available at this clock."""
         from src.strategies.common.candles.candle_types import Candle
-        from src.strategies.ross_momentum.observation_replay import review
         now = _clock(at)
         if (self._conflict or not self._close or now < self._received
                 or not self._close <= now.timestamp() < self._close + 10):
@@ -149,7 +159,24 @@ class ClosedTradeStream:
                 frames[key] = []
                 continue
             frames[key] = [Candle(*p, v, datetime.fromtimestamp(t, UTC)) for t, p, v in bars]
+        return frames
+
+    def review(self, at):
+        """Single-threaded chart study only. Never send a quote or produce a plan."""
+        from src.market_data.candidate_identity import CandidateIdentity
+        from src.strategies.ross_momentum.observation_replay import review
+        now = _clock(at)
+        frames = self.frames_at(at)
         stock = CandidateIdentity(self.symbol, con_id=self.con_id, currency="USD")
         report, _ = review(stock, {}, now, replay_bars=frames)
-        return dict(report, execution_allowed=False, lane="E2_STREAM_STUDY", symbol=self.symbol,
+        # A still-current 1m/5m pattern can be rediscovered on each 10s
+        # review. Publish its cross once, at its own close only.
+        events = {}
+        for event in report["triggers"]:
+            if event["bar_close_utc"] == _iso(self._close):
+                key = event["event_id"]
+                if key in events and events[key] != event:
+                    raise ValueError("conflicting stream trigger")
+                events[key] = event
+        return dict(report, triggers=list(events.values()), execution_allowed=False, lane="E2_STREAM_STUDY", symbol=self.symbol,
                     con_id=self.con_id, decision_utc=now.isoformat(), bar_close_utc=_iso(self._close))
