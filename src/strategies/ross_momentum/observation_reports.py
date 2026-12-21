@@ -4,7 +4,7 @@ def trigger_files(results):
     import csv
     import io
     import json
-    from collections import Counter
+    from collections import Counter, defaultdict
     from datetime import datetime, timedelta, timezone
 
     def uk(value):
@@ -51,6 +51,51 @@ def trigger_files(results):
     events, outcomes, raw = {}, {}, []
     counts, detections = Counter(), set()
     coverage = []
+    # Only contracts actually present in the replay are observable here.
+    # Track independent, retrospective and conditional paths separately.
+    checks = defaultdict(Counter)
+    event_ids = defaultdict(lambda: defaultdict(set))
+    gaps = defaultdict(set)
+    vetoes = defaultdict(set)
+
+    def observe(row, lane, state, event):
+        contract = row.get("symbol"), row.get("con_id")
+        if not contract[0] or type(contract[1]) is not int or contract[1] <= 0:
+            return
+        c = checks[contract]
+        if lane == "E2_TRIGGER" and state == "TRIGGERED" and event:
+            event_ids[contract][row.get("source")].add(event)
+        if lane == "E2_COVERAGE":
+            if (state == "MEASURED" and all(type(row.get(k)) is int and row[k] >= 0
+                                            for k in ("evaluated_closes", "failed_attempts"))):
+                c["closes"] += row["evaluated_closes"]
+                c["failures"] += row["failed_attempts"]
+                if not row["evaluated_closes"]:
+                    gaps[contract].add("NO_EVALUATED_CLOSE")
+            else:
+                gaps[contract].add("INCOMPLETE_SWEEP")
+        if lane == "E2_SYMBOL":
+            if state == "EVALUATED":
+                c["independent"] += 1
+            else:
+                gaps[contract].add(state or "UNKNOWN_REVIEW_STATE")
+        if lane == "E2_HISTORICAL_ONLY":
+            if state in ("EVALUATED", "BAR_REVIEW"):
+                c["historical"] += 1
+            elif state == "BLOCKED":
+                gaps[contract].add("HISTORICAL_BLOCK")
+        if lane == "E1_E2_E3_SHADOW":
+            if "patterns" in row:
+                c["conditional"] += 1
+            if state in ("NO_FRESH_COMPLETE_QUOTE", "NO_PRIOR_HISTORY", "BLOCKED"):
+                gaps[contract].add("SHADOW_" + state)
+        if lane in ("E2_SYMBOL", "E2_HISTORICAL_ONLY", "E1_E2_E3_SHADOW"):
+            vetoes[contract].update(row.get("risk_off", ()))
+            if any(p.get("trigger_error") for p in row.get("patterns", ())):
+                gaps[contract].add("TRIGGER_ERROR")
+        if row.get("handoff") == "RISK_OFF" or state == "RISK_OFF":
+            gaps[contract].add("RISK_OFF_VETO")
+
     handoff = io.StringIO(newline="")
     decisions = csv.writer(handoff)
     decisions.writerow(["decision_uk", "symbol", "con_id", "request_id", "lane", "state",
@@ -61,6 +106,7 @@ def trigger_files(results):
         row = json.loads(line)
         lane, state, key = row.get("lane"), row.get("state"), row.get("event_id")
         counts[(lane, state)] += 1
+        observe(row, lane, state, key)
         identity = [uk(row.get("decision_utc") or row.get("entry_utc")), row.get("symbol"), row.get("con_id")]
         if lane in ("E1_E2_E3_SHADOW", "CATALYST_UNKNOWN_STUDY"):
             detected = sorted({p["id"] for p in row.get("patterns", ()) if p.get("detected")})
@@ -135,7 +181,40 @@ def trigger_files(results):
             detail[field] = sim.get(field)
         writer.writerow([cell(detail.get(k)) for k in columns])
 
-    summary = dict(coverage=coverage, trigger_count=len(events), historical_only_count=historical_only,
+    coverage_csv = io.StringIO(newline="")
+    report = csv.writer(coverage_csv)
+    report.writerow(["symbol", "con_id", "coverage", "independent_reviews", "historical_closes",
+                     "failed_close_attempts", "conditional_reviews", "unique_triggers",
+                     "independent_triggers", "historical_triggers", "conditional_triggers",
+                     "risk_off_detectors", "warnings"])
+    statuses = Counter()
+    for contract, c in sorted(checks.items()):
+        sources = event_ids[contract]
+        unique = set().union(*sources.values())
+        warnings = gaps[contract]
+        if c["independent"] or sources["E2_SYMBOL"]:
+            status = "INDEPENDENT_EVALUATED"
+        elif c["closes"] or c["historical"] or sources["E2_HISTORICAL_ONLY"]:
+            status = "HISTORICAL_EVALUATED"
+        elif c["conditional"] or sources["E1_E2_E3_SHADOW"]:
+            status = "CONDITIONAL_ONLY"
+        elif "NO_COMPLETE_HISTORY_PAIR" in warnings:
+            status = "NO_COMPLETE_HISTORY_PAIR"
+        elif warnings & {"INVALID_HISTORY_CLOCK", "HISTORY_OR_REGISTRY_BLOCK",
+                         "HISTORICAL_BLOCK", "INCOMPLETE_SWEEP"} or c["failures"]:
+            status = "BLOCKED"
+        else:
+            status = "NO_EVALUATION_RECORDED"
+        statuses[status] += 1
+        # Blank means no measured sweep. Zero means a measured but empty sweep.
+        report.writerow([cell(v) for v in [
+            *contract, status, c["independent"], c.get("closes"), c.get("failures"),
+            c["conditional"], len(unique), len(sources["E2_SYMBOL"]),
+            len(sources["E2_HISTORICAL_ONLY"]), len(sources["E1_E2_E3_SHADOW"]),
+            " | ".join(sorted(vetoes[contract])), " | ".join(sorted(warnings))]])
+
+    summary = dict(coverage=coverage, coverage_by_contract_status=dict(statuses),
+                   trigger_count=len(events), historical_only_count=historical_only,
                    triggered_by_family=dict(families), linked_sim_count=linked,
                    link_conflict_count=conflicts, unmatched_sim_count=len(outcomes.keys() - events.keys()),
                    detected_contract_patterns=len(detections), trigger_source_rows=len(raw),
@@ -146,6 +225,7 @@ def trigger_files(results):
             "ross_handoff.csv": handoff.getvalue(),
             "engine3_abcd_comparison.csv": comparison.getvalue(),
             "engine3_management.csv": e3.getvalue(),
+            "engine2_coverage.csv": coverage_csv.getvalue(),
             "engine2_triggers.csv": output.getvalue(),
             "engine2_triggers.jsonl": "".join(raw),
             "engine2_summary.json": json.dumps(summary, sort_keys=True, indent=2) + "\n"}
