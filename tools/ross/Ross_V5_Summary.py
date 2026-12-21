@@ -5,11 +5,83 @@ from pathlib import Path
 import csv
 import io
 import json
+import re
 import sys
 import zipfile
 
 
-def summarize(path):
+def _float_receipts(meta, counters, candidates):
+    """Collect one Finviz-miss comparison per contract, keeping V5 evidence immutable."""
+    grouped = defaultdict(list)
+    for row in meta.get("float_receipts", []):
+        if not isinstance(row, dict) or row.get("provider") not in ("FINVIZ", "STOCKANALYSIS"):
+            counters["float receipts"]["UNKNOWN_PROVIDER"] += 1
+            continue
+        name, issue = row["provider"], row.get("issue")
+        shares = row.get("shares")
+        valid = type(shares) is int and 0 < shares < 10**13
+        status = issue if issue in ("HTTPError", "ValueError", "TimeoutError", "URLError") else (
+            "SHARES" if valid and not issue else "OTHER_ERROR")
+        counters["float receipts"][name + "/" + status] += 1
+        symbol, cid = row.get("symbol"), row.get("con_id")
+        if (isinstance(symbol, str) and re.fullmatch("[A-Z][A-Z0-9]{0,8}", symbol)
+                and type(cid) is int and cid > 0):
+            grouped[symbol, cid].append(row)
+    if candidates is None:
+        return
+    for (symbol, cid), rows in grouped.items():
+        # A symbol with multiple conIds is ambiguous to Yahoo's symbol-only lookup.
+        bucket = candidates[symbol][cid]
+        pair = {r["provider"]: r for r in rows}
+        if len(rows) != 2 or set(pair) != {"FINVIZ", "STOCKANALYSIS"}:
+            bucket.add(None)
+            continue
+        source, failed = pair["STOCKANALYSIS"], pair["FINVIZ"]
+        shares = source.get("shares")
+        try:
+            start, end = (datetime.fromisoformat(meta[k]) for k in ("capture_start_utc", "capture_end_utc"))
+            if (start.utcoffset() is None or not all(
+                    start <= datetime.fromisoformat(r["requested_utc"])
+                    <= datetime.fromisoformat(r["received_utc"]) <= end for r in rows)
+                    or failed.get("url") != "https://finviz.com/quote.ashx?t=" + symbol
+                    or source.get("url") != f"https://stockanalysis.com/stocks/{symbol.lower()}/statistics/"
+                    or not failed.get("issue") or "shares" in failed or source.get("issue")
+                    or not re.fullmatch("[0-9a-f]{64}", source["page_sha256"])
+                    or type(shares) is not int or not 0 < shares < 10**13):
+                bucket.add(None)
+                continue
+            bucket.add((meta["run"], meta["ny_date"], shares))
+        except (KeyError, ValueError, TypeError, OverflowError):
+            bucket.add(None)
+
+
+def _float_review(candidates, provider):
+    """An explicitly supplied FloatProvider can compare today's Yahoo value for review only."""
+    for symbol, contracts in sorted(candidates.items()):
+        if len(contracts) != 1:
+            continue
+        (cid, readings), = contracts.items()
+        if len(readings) != 1 or None in readings:
+            continue
+        _, _, shares = next(iter(readings))
+        prefix = f"{symbol} {cid} STOCKANALYSIS={shares}"
+        if provider is None:
+            yield prefix + " YAHOO=NOT_REQUESTED"
+            continue
+        try:
+            value, reason = provider.provider_yahoo(symbol)
+        except Exception:
+            value, reason = None, "REQUEST_ERROR"
+        if reason != "OK" or type(value) is not int or not 0 < value < 10**13:
+            yield prefix + " YAHOO=UNAVAILABLE"
+            continue
+        lo, hi = sorted((shares, value))
+        same_side = hi <= 20_000_000 or lo > 20_000_000
+        state = "AGREE" if same_side and hi * 100 <= lo * 102 else "CONFLICT"
+        yield f"{prefix} YAHOO={value} {state}"
+
+
+def summarize(path, *, candidates=None):
     with zipfile.ZipFile(path) as z:
         meta = json.loads(z.read("observation.json"))
         if meta.get("version") != "5.0" or meta.get("execution_allowed") is not False:
@@ -53,18 +125,20 @@ def summarize(path):
             triggers = None
         counters["ranked states"].update(stats)
         counters["IB codes"].update(map(str, meta.get("ib_error_codes", [])))
+        _float_receipts(meta, counters, candidates)
         return (meta["window_start"], meta.get("recorded_seconds"), len(contracts),
                 meta.get("analysis"), triggers, counters)
 
 
-def report(paths):
+def report(paths, *, float_provider=None):
+    candidates = defaultdict(lambda: defaultdict(set))
     totals = defaultdict(Counter)
     lines = ["Ross V5 offline summary | times in UTC | only completed ZIP files",
              "Window start | seconds | unique ranked contracts | replay | triggers | ranked LIVE / all rows"]
     loaded = reported = triggers = 0
     for path in sorted(paths):
         try:
-            start, seconds, names, state, count, stats = summarize(path)
+            start, seconds, names, state, count, stats = summarize(path, candidates=candidates)
         except (OSError, ValueError, RuntimeError, EOFError, KeyError, TypeError,
                 AttributeError, csv.Error, zipfile.BadZipFile) as exc:
             lines.append(f"{path.name[:18]} | skipped {type(exc).__name__}")
@@ -84,6 +158,11 @@ def report(paths):
         if values:
             lines.extend(["", group.upper()])
             lines.extend(f"  {key} = {count}" for key, count in values.most_common(35))
+    review = list(_float_review(candidates, float_provider))
+    if review:
+        lines.extend(["", "FLOAT FALLBACK REVIEW ONLY",
+                      "Yahoo comparisons are current lookups and cannot qualify earlier decisions.",
+                      *review])
     return "\n".join(lines)+"\n"
 
 
