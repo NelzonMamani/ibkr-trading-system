@@ -42,6 +42,11 @@ def run(monkeypatch,tmp_path,*,state="ready",supplied=None):
     if state == "invalidated": execution[-1] = (10.9,11.05,10.3,10.35,1500)
     data = {tf:_candles(execution if tf=="10s" else rows,step_seconds=step)
             for tf,step in (("1m",60),("5m",300),("10s",10))}
+    # A ready witness must be a closed 10s candle even when this
+    # wall-clock fixture runs in the first ten seconds of a minute.
+    now = pattern_trace.datetime.now(pattern_trace.timezone.utc)
+    bucket = now.replace(second=now.second // 10 * 10, microsecond=0)
+    data["10s"] = _candles(execution, step_seconds=10, end=bucket-timedelta(seconds=10))
     if state == "missing": data["10s"] = []
     if state == "stale": data["10s"] = [replace(c,timestamp=c.timestamp-timedelta(minutes=10)) for c in data["10s"]]
     if state == "malformed": data["10s"][-1] = replace(data["10s"][-1],close=float("inf"))
