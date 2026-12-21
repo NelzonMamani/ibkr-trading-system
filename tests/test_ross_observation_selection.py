@@ -215,3 +215,34 @@ class SelectionTest(TestCase):
                 self.assertIn("VOLUME_UNVERIFIED", row["reasons"])
                 self.assertIn("RVOL_UNVERIFIED", row["reasons"])
                 self.quote[field] = old
+
+    def test_v5_rvol_requires_exact_twenty_completed_receipts(self):
+        from datetime import timedelta
+        self.timed_volume()
+        days = [self.at.date()-timedelta(days=i) for i in range(1, 36)]
+        dates = [d.strftime("%Y%m%d") for d in days if d.weekday() < 5 and d.strftime("%Y%m%d") != "20261126"][:20]
+        bars = [dict(date=d, volume="200000.0", ohlc=[10]*4) for d in dates]
+        self.daily.update(items=bars[::-1] + [dict(date="20261221", volume="7000000")],
+                          duration="35 D", bar_size="1 day", use_rth=1, what="TRADES", format_date=1)
+        self.facts.update(selected_dates=dates, raw_total="4000000.00")
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+        for field, value in (("selected_dates", dates[:-1]), ("selected_dates", dates[::-1]),
+                             ("selected_dates", dates[:-1]+[dates[0]]), ("raw_total", "3999999"),
+                             ("total_shares", None)):
+            with self.subTest(field=field):
+                original = self.facts[field]
+                self.facts[field] = value
+                self.assertIn("RVOL_UNVERIFIED", self.evaluate()["reasons"])
+                self.facts[field] = original
+        for replacement in ("199999", "199999.5", "NaN", True, None):
+            with self.subTest(replacement=replacement):
+                bars[3]["volume"] = replacement
+                row = self.evaluate()
+                self.assertIn("RVOL_UNVERIFIED", row["reasons"])
+                self.assertEqual(row["pillars"]["volume"]["status"], "PASS")
+        bars[3]["volume"] = 200000
+        self.daily["items"].append(bars[3])
+        self.assertIn("RVOL_UNVERIFIED", self.evaluate()["reasons"])
+        self.daily["items"].pop()
+        self.daily["use_rth"] = 0
+        self.assertIn("RVOL_UNVERIFIED", self.evaluate()["reasons"])

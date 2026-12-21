@@ -48,7 +48,7 @@ def _volume_matches_sample(q, shares, at):
             and max(requested, market) <= tick_at <= at)
 
 
-def _previous_close(context, identity, daily_id, previous_day, at, epoch, connected):
+def _daily_reference(context, identity, daily_id, previous_day, at, epoch, connected):
     if type(daily_id) is not int or daily_id <= 0:
         return None
     try:
@@ -117,7 +117,41 @@ def _previous_close(context, identity, daily_id, previous_day, at, epoch, connec
     if any(_number(v) is None or v <= 0 for v in values):
         return None
     opening, high, low, close = values
-    return close if low <= min(opening, close) <= max(opening, close) <= high else None
+    return (close, receipt) if low <= min(opening, close) <= max(opening, close) <= high else None
+
+
+def _daily_total_matches(e, receipt, previous_day):
+    """Reconcile V5's denominator with the exact receipt used for the price gap."""
+    if receipt is None:
+        return False
+    if (receipt.get("duration") != "35 D" or receipt.get("bar_size") != "1 day"
+            or receipt.get("what") != "TRADES"
+            or any(type(receipt.get(k)) is not int or receipt[k] != 1 for k in ("use_rth", "format_date"))):
+        return False
+    dates = e.get("selected_dates")
+    if not isinstance(dates, list) or len(dates) != 20 or dates[0] != previous_day:
+        return False
+    # _daily_reference already checked canonical dates and callback bounds.
+    completed = [item for item in receipt["items"] if item["date"] <= previous_day]
+    completed.sort(key=lambda row: row["date"], reverse=True)
+    if (len({item["date"] for item in completed}) != len(completed)
+            or dates != [item["date"] for item in completed[:20]]):
+        return False
+    total = 0
+    for item in completed[:20]:
+        key = item["date"]
+        if date(int(key[:4]), int(key[4:6]), int(key[6:])).weekday() >= 5:
+            return False
+        raw = item.get("volume")
+        if type(raw) not in (int, str) or not re.fullmatch(r"[0-9]{1,20}(?:[.]0+)?", str(raw)):
+            return False
+        shares = int(Decimal(str(raw)))
+        if not 0 < shares < 10**18:
+            return False
+        total += shares
+    raw_total = e.get("raw_total")
+    return (type(raw_total) is str and bool(re.fullmatch(r"[0-9]{1,20}(?:[.]0+)?", raw_total))
+            and Decimal(raw_total) == total == e.get("total_shares"))
 
 
 def select(q, e, context, previous_day, at):
@@ -173,7 +207,8 @@ def select(q, e, context, previous_day, at):
            "PRICE_UNVERIFIED", "PRICE_OUTSIDE_1_20")
     refs = e.get("receipt_ids")
     daily = refs.get("daily") if isinstance(refs, dict) else None
-    close = _previous_close(context, (symbol, cid), daily, previous_day, at, epoch, connected) if clock_ok else None
+    reference = _daily_reference(context, (symbol, cid), daily, previous_day, at, epoch, connected) if clock_ok else None
+    close, receipt = reference or (None, None)
     gain = None
     if close is not None and price is not None:
         gain = (Decimal(str(price)) / Decimal(str(close)) - 1) * 100
@@ -201,6 +236,11 @@ def select(q, e, context, previous_day, at):
                     and type(volume) is int and 0 < volume < 10**18
                     and rvol == volume * 20 / total)
         passes = verified and volume * 20 >= 5 * total
+    # Ratio-only legacy diagnostics have no daily volume history. V5 emits
+    # raw_total, selected_dates and an RTH TRADES receipt together.
+    if ("raw_total" in e or "calibration_id" in e
+            or (receipt and any("volume" in bar for bar in receipt["items"]))):
+        verified = verified and _daily_total_matches(e, receipt, previous_day)
     record("rvol", rvol, verified, passes, "RVOL_UNVERIFIED", "RVOL_BELOW_5")
     shares = _number(e.get("float_shares"))
     record("float_shares", shares, e.get("float_status") == "CORROBORATED",
