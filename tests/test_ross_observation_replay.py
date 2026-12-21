@@ -261,3 +261,71 @@ class ReplayTest(TestCase):
         rows = list(experiments([], [slow, fast], [], "20261218", capture_start=iso(NOW)))
         coverage, = [r for r in rows if r["lane"] == "E2_COVERAGE"]
         self.assertEqual(coverage["evaluated_closes"], 1)
+
+    def test_repeated_shadow_event_still_allows_later_ask_handoff(self):
+        daily = dict(kind="daily", symbol="XYZ", con_id=42, request_id=55, state="COMPLETE",
+                     ended_utc=iso(NOW), items=[dict(date="20261218", ohlc=[3, 3, 3, 3])])
+        quotes = [sample(1, 0, 3.29), sample(2, 1, 3.31), sample(3, 2, 3.31), sample(4, 5, 3.20)]
+        quotes[0]["first_complete"].update(ask=3.30, last=3.30)
+        facts = [dict(symbol="XYZ", con_id=42, request_id=i+1, review_ready=True,
+                      volume_status="TWS_CALIBRATED", float_status="CORROBORATED",
+                      catalyst={"status":"ISSUER_EVENT"}, rvol_status="VERIFIED", quote_valid=True,
+                      frozen_utc=iso(NOW+i), receipt_ids={"daily":55}, volume=1000000,
+                      rvol_20d=6, float_shares=8000000) for i in range(3)]
+        rows = list(experiments(quotes, pair()+[daily], facts, "20261218"))
+        trade, = [r for r in rows if r["lane"] == "SEQUENTIAL_SIM" and r["family"] == "BULL_FLAG"]
+        event, = [r for r in rows if r["lane"] == "E2_TRIGGER"
+                  and r["source"] == "E1_E2_E3_SHADOW" and r["event_id"] == trade["event_id"]]
+        self.assertEqual((event["request_id"], trade["entry_id"], trade["exit_id"]), (1, 2, 4))
+
+    def test_historical_coverage_spans_later_window_and_excludes_disconnect(self):
+        first, later = pair(), pair()
+        for rec in later:
+            rec["request_id"] += 2
+            rec["requested_utc"] = rec["ended_utc"] = iso(NOW + 960)
+            for item in rec["items"]:
+                item["received_utc"] = iso(NOW + 960)
+                item["date"] = str(int(item["date"]) + 960)
+        bounds = [(iso(NOW-10), iso(NOW)), (iso(NOW+950), iso(NOW+960))]
+        rows = list(experiments([], first + later, [], "20261218", capture_windows=iter(bounds)))
+        coverage = [r for r in rows if r["lane"] == "E2_COVERAGE"]
+        self.assertEqual([(r["slot_start_utc"], r["slot_end_utc"]) for r in coverage], bounds)
+        self.assertEqual([r["evaluated_closes"] for r in coverage], [1, 1])
+        self.assertEqual([r["bar_close_utc"] for r in rows if r.get("source") == "E2_HISTORICAL_ONLY"
+                          and r["family"] == "BULL_FLAG"], [iso(NOW), iso(NOW+960)])
+        # Current pair supplies a trigger in the blind gap. Neither the symbol
+        # review nor the delayed-history fallback may emit it.
+        gap = [(iso(NOW-10), iso(NOW-1)), (iso(NOW+1), iso(NOW+10))]
+        for delay in (0, 12):
+            first[1]["ended_utc"] = iso(NOW+delay)
+            rows = list(experiments([], first, [], "20261218", capture_windows=gap))
+            self.assertFalse(any(r["lane"] == "E2_TRIGGER" for r in rows))
+
+    def test_reject_overlapping_capture_windows(self):
+        bounds = [(iso(NOW-10), iso(NOW)), (iso(NOW-1), iso(NOW+20))]
+        with self.assertRaises(ValueError):
+            list(experiments([], pair(), [], "20261218", capture_windows=bounds))
+
+    def test_reconnect_cannot_mix_history_pairs_or_reuse_old_chart_for_entry(self):
+        slow, fast = pair()
+        slow["connection_epoch"], fast["connection_epoch"] = 1, 2
+        rows = list(experiments([], [slow, fast], [], "20261218"))
+        self.assertTrue(any(r["state"] == "NO_COMPLETE_HISTORY_PAIR" for r in rows))
+        fast["connection_epoch"] = 1
+        q = sample(1, 1, 3.31)
+        q["first_complete"]["connection_epoch"] = 2
+        q["first_complete"]["connection_start_utc"] = iso(NOW-1)
+        q["connection_epoch"] = 2
+        daily = dict(kind="daily", symbol="XYZ", con_id=42, request_id=55, state="COMPLETE",
+                     ended_utc=iso(NOW), items=[dict(date="20261218", ohlc=[3, 3, 3, 3])],
+                     connection_epoch=2)
+        daily["requested_utc"] = iso(NOW)
+        daily["items"][0]["received_utc"] = iso(NOW)
+        fact = dict(symbol="XYZ", con_id=42, request_id=1, review_ready=True,
+                    volume_status="TWS_CALIBRATED", float_status="CORROBORATED",
+                    catalyst={"status":"ISSUER_EVENT"}, rvol_status="VERIFIED", quote_valid=True,
+                    frozen_utc=iso(NOW+1), receipt_ids={"daily":55}, volume=1000000,
+                    rvol_20d=6, float_shares=8000000, connection_epoch=2)
+        rows = list(experiments([q], [slow, fast, daily], [fact], "20261218"))
+        self.assertTrue(any(r["state"] == "NO_PRIOR_HISTORY" for r in rows))
+        self.assertFalse(any(r["lane"] == "SEQUENTIAL_SIM" for r in rows))
