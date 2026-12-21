@@ -29,6 +29,14 @@ class NewsBridgeTests(unittest.TestCase):
         self.assertEqual(event["article_sha256"], "abc")
         self.assertFalse(row["execution_allowed"])
 
+    def test_private_placement_without_offering_keyword(self):
+        titles = ["XYZ Therapeutics announces pricing of $20M private placement",
+                  "XYZ Therapeutics private-placement agreement", "XYZ Therapeutics opens private clinic"]
+        row, = collect([dict(self.candidate, ibkr_headlines=[{"headline": t} for t in titles])],
+                       network_allowed=False)
+        self.assertEqual([e["dilution_or_offering"] for e in row["ibkr_events"]], [True, True, False])
+        self.assertFalse(any(e["qualified"] for e in row["ibkr_events"]))
+
     def test_ambiguous_binding_rejected_before_fetch(self):
         with self.assertRaises(ValueError):
             collect([self.candidate, dict(self.candidate, symbol="ZZZ")], network_allowed=False)
