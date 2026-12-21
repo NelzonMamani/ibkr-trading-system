@@ -85,3 +85,27 @@ class ManagementTest(TestCase):
         valid[3].update(bid=9.88, ask=9.89)
         result = manage(STOCK, [quote(0, 999), bad, (), valid])
         self.assertEqual((result["exit_id"], result["gross_cents"]), (4, -12))
+
+    def test_repeated_gap_records_one_fill_against_the_winning_stop(self):
+        for bid, reason, trigger, shortfall in (
+            (975, "SAMPLED_STOP", 990, 15),
+            (990, "SAMPLED_STOP", 990, 0),
+            (998, "TRAILING_STOP", 1005, 7),
+            (1006, "TEST_TIMEOUT", None, None),
+        ):
+            with self.subTest(bid=bid):
+                gap = quote(120, bid)
+                result = manage(STOCK, [quote(0, 999), quote(5, 1015), gap, gap, quote(122, 950)])
+                self.assertEqual((result["exit_reason"], result["gross_cents"]), (reason, bid-1000))
+                self.assertEqual((result["exit_stop_cents"], result["stop_shortfall_cents"]),
+                                 (trigger, shortfall))
+                self.assertEqual([e["kind"] for e in result["stop_events"]],
+                                 ["INITIAL", "TRAIL_RAISED", reason])
+                final = result["stop_events"][-1]
+                self.assertEqual((final["stop_cents"], final["active_stop_cents"]), (trigger, 1005))
+
+    def test_fractional_future_trade_epoch_cannot_be_truncated_into_a_stop(self):
+        invalid = quote(1, 970)
+        invalid[3]["last_trade_epoch"] = NOW + 1.5
+        result = manage(STOCK, [quote(0, 999), invalid, quote(2, 989)])
+        self.assertEqual((result["exit_id"], result["gross_cents"]), (3, -11))

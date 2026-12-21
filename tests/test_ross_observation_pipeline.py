@@ -128,6 +128,7 @@ class ObservationPipelineTest(TestCase):
         events = read("engine2_triggers.csv")
         trades = read("engine3_management.csv")
         abc, = [t for t in trades if t["family"]=="ABCD"]
+        self.assertEqual((abc["exit_stop_cents"], abc["stop_shortfall_cents"]), ("317", "7"))
         self.assertTrue(any(e["event_id"]==abc["event_id"] for e in events))
         self.assertTrue(any(t["experiment"]=="E3_DIRECT_SIM" and not t["event_id"] for t in trades))
 

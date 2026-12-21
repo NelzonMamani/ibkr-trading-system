@@ -21,6 +21,9 @@ def _bound(stock, quote):
                      and Decimal(str(sample["ask"])) == Decimal(ask).scaleb(-2)))
             and at.utcoffset() is not None
             and datetime.fromisoformat(sample["frozen_utc"]) == at
+            and type(sample["last_trade_epoch"]) in (int, str)
+            and str(sample["last_trade_epoch"]).isascii()
+            and str(sample["last_trade_epoch"]).isdecimal()
             and 0 <= at.timestamp() - int(sample["last_trade_epoch"]) <= 2
             and all(0 <= (at - datetime.fromisoformat(sample[k])).total_seconds() <= 2
                     for k in ("bid_received_utc", "ask_received_utc"))
@@ -129,8 +132,14 @@ def manage(stock, quotes, plan=None):
         _close(account, key, later, bid, reason)
         if account.available != plan.limit - ask + bid:
             raise ValueError("SIM cash mismatch")
+        # A gap may cross the software trail and original protective stop
+        # on a single bid. Attribute the fill to only the winning exit.
+        trigger = plan.stop if reason == "SAMPLED_STOP" else active if reason == "TRAILING_STOP" else None
+        shortfall = trigger - bid if trigger is not None else None
         events.append(dict(kind=reason, utc=later.isoformat(), request_id=request,
-                           bid_cents=bid, stop_cents=active))
+                           bid_cents=bid, stop_cents=trigger, active_stop_cents=active,
+                           stop_shortfall_cents=shortfall))
+        result.update(exit_stop_cents=trigger, stop_shortfall_cents=shortfall)
         result.update(state="FLAT", exit_reason=reason, exit_utc=later.isoformat(),
                       exit_id=request, bid_cents=bid, gross_cents=bid-ask)
         break
