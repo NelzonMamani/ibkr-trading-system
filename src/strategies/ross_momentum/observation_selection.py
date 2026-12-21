@@ -155,8 +155,35 @@ def _daily_total_matches(e, receipt, previous_day):
             and Decimal(raw_total) == total == e.get("total_shares"))
 
 
-def _issuer_articles(context, refs, identity, at, epoch, connected, issuer):
-    """Return matching headline IDs for review only, without inferring publication timezone."""
+def _fresh_publication(item, at):
+    """V5 gives no zone for some headlines. Require every plausible clock to pass."""
+    raw = item.get("published_raw")
+    if not isinstance(raw, str) or not re.fullmatch(
+            r"[0-9]{4}-?[0-9]{2}-?[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?(Z|[+-][0-9]{2}:?[0-9]{2})?", raw):
+        return False
+    try:
+        if raw[:8].isdigit():
+            raw = f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+        published = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        choices = [published]
+        if published.tzinfo is None:
+            zone = ZoneInfo("America/New_York")
+            choices = [published.replace(tzinfo=timezone.utc)]
+            for fold in (0, 1):
+                local = published.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+                if local.astimezone(zone).replace(tzinfo=None) != published:
+                    return False  # nonexistent local clock during spring transition
+                choices.append(local)
+        received = _time(item.get("received_utc"))
+        return received is not None and all(
+            stamp <= received <= at and 0 <= (at - stamp).total_seconds() <= 86400
+            for stamp in choices)
+    except (ValueError, OverflowError):
+        return False
+
+
+def _issuer_articles(context, refs, identity, at, epoch, connected, issuer, *, require_fresh=False):
+    """Bind headline IDs to issuer receipts, excluding conflicting versions."""
     if not isinstance(refs, dict) or not isinstance(issuer, str) or not issuer.strip():
         return []
     records = {}
@@ -191,14 +218,22 @@ def _issuer_articles(context, refs, identity, at, epoch, connected, issuer):
     if len(key) < 4:
         return []
     found = set()
+    signatures = {}
+    conflicts = set()
     for item in records["news"]:
         title, article, provider = (item.get(k) for k in ("headline", "article_sha256", "provider"))
+        if not isinstance(article, str):
+            continue
+        signature = (provider, title, item.get("headline_sha256"), item.get("published_raw"))
+        if signatures.setdefault(article, signature) != signature:
+            conflicts.add(article)
         if (isinstance(title, str) and isinstance(provider, str) and provider.strip()
-                and isinstance(article, str) and re.fullmatch("[a-f0-9]{64}", article)
+                and (not require_fresh or _fresh_publication(item, at))
+                and re.fullmatch("[a-f0-9]{64}", article)
                 and sha256(title.encode("utf-8", errors="replace")).hexdigest() == item.get("headline_sha256")
                 and f" {key} " in " " + " ".join(re.findall("[A-Z0-9]+", title.upper())) + " "):
             found.add(article)
-    return sorted(found)
+    return sorted(found - conflicts)
 
 
 def select(q, e, context, previous_day, at):
@@ -268,8 +303,20 @@ def select(q, e, context, previous_day, at):
     ny = at.astimezone(ZoneInfo("America/New_York")) if clock_ok else None
     minimum = 100000 if ny and ny.hour * 60 + ny.minute < 570 else 1000000
     volume = _number(e.get("volume"))
+    news = e.get("catalyst")
+    detailed = "calibration_id" in e or (isinstance(news, dict) and "canonical_revalidation_required" in news)
     calibrated = (valid and e.get("volume_status") == "TWS_CALIBRATED"
                   and _volume_matches_sample(q, volume, at))
+    if detailed:
+        # A missing timed numerator in V5 cannot fall back to a legacy ratio.
+        calibration = e.get("calibration_id")
+        requested = _time(q.get("requested_utc"))
+        feed_at = _time(q.get("market_data_type_received_utc"))
+        calibrated = (calibrated and isinstance(calibration, str)
+                      and re.fullmatch("[a-f0-9]{64}", calibration) is not None
+                      and "raw_volume_received_utc" in q
+                      and type(q.get("market_data_type")) is int and q["market_data_type"] == 1
+                      and requested is not None and feed_at is not None and requested <= feed_at <= at)
     record("volume", volume, calibrated and type(volume) is int, volume is not None and volume >= minimum,
            "VOLUME_UNVERIFIED", f"VOLUME_BELOW_{minimum}")
     rvol = _number(e.get("rvol_20d"))
@@ -285,15 +332,12 @@ def select(q, e, context, previous_day, at):
         passes = verified and volume * 20 >= 5 * total
     # Ratio-only legacy diagnostics have no daily volume history. V5 emits
     # raw_total, selected_dates and an RTH TRADES receipt together.
-    if ("raw_total" in e or "calibration_id" in e
+    if ("raw_total" in e or "selected_dates" in e or detailed
             or (receipt and any("volume" in bar for bar in receipt["items"]))):
         verified = verified and _daily_total_matches(e, receipt, previous_day)
     record("rvol", rvol, verified, passes, "RVOL_UNVERIFIED", "RVOL_BELOW_5")
     shares = _number(e.get("float_shares"))
     corroborated = e.get("float_status") == "CORROBORATED" and type(shares) is int
-    news = e.get("catalyst")
-    # Older diagnostics carry only the statuses. V5 records individual sources and article IDs.
-    detailed = "calibration_id" in e or (isinstance(news, dict) and "canonical_revalidation_required" in news)
     if "float_sources" in e or detailed:
         sources = e.get("float_sources")
         corroborated = (corroborated and isinstance(sources, list) and len(sources) == 2
@@ -306,7 +350,7 @@ def select(q, e, context, previous_day, at):
     if isinstance(news, dict) and ("article_ids" in news or detailed):
         if clock_ok:
             review_ids = _issuer_articles(context, refs, (symbol, cid), at, epoch, connected,
-                                          news.get("issuer"))
+                                          news.get("issuer"), require_fresh=detailed)
         if catalyst == "ISSUER_EVENT":
             ids = news.get("article_ids")
             linked = (isinstance(ids, list) and bool(ids) and all(i in review_ids for i in ids)
