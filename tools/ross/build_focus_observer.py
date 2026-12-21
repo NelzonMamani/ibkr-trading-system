@@ -1,9 +1,11 @@
-"""Build a separate V5 stream study from the exact extracted V5 package. No TWS launch."""
+"""Build the read-only Market Data Collector (MDC) V6 from the exact extracted V5 package. No TWS launch."""
 import hashlib
 from pathlib import Path
 import sys
 import zipfile
 
+APPLICATION = "Market_Data_Collector_v6.py"
+LAUNCHER_NAME = "Start_Market_Data_Collector_v6.ps1"
 BASE = "1965e3a7bfb5ed4813805e8c6accdb98d9eb4244b16c3becd491e3c83903e21a"
 LAUNCHER = "779dfe83530d19f45385f9db8c02b0249f5d7344886f4061470e5eee9de66707"
 
@@ -94,7 +96,9 @@ def build(source, output):
     replace("    segment=reader=display=None", "    api.focus=FocusBars(api,FOCUS_STARTS)\n    api.research=ResearchCapture(RESEARCH_PROFILE,api.epoch)\n    segment=reader=display=None")
     replace("                    api.advance_context(", "                    api.focus.step(group,t)\n                    api.advance_context(")
     replace("        self.scans=(self.base/", """        self.focus_file=(self.base/'focus_bars.jsonl').open('x',encoding='utf-8')
-        self.meta['stream_study']='V5_FOCUS_TRADES_5S'
+        # Identify the producer separately from the compatible V5 archive schema.
+        self.meta.update(collector='Market Data Collector',collector_version='6.0',
+                         stream_study='V5_FOCUS_TRADES_5S')
         api.research.rotate()
         self.meta['research_modules']={k:RESEARCH_PROFILE[k] for k in ('float','news')}
         self.scans=(self.base/""")
@@ -143,15 +147,22 @@ def build(source, output):
         self.meta['external_evidence']=api.research.seal()""")
     replace("        for name in ('seconds.csv','heartbeat.csv'", "        for name in ('focus_bars.jsonl','seconds.csv','heartbeat.csv'")
     replace("            if display: display.close()", "            api.research.close()\n            api.focus.close()\n            if display: display.close()")
-    replace("    print('V5 READ ONLY.", "    print('V5 FOCUS STUDY READ ONLY.")
-    compile(code, "Ross_Observer_focus.py", "exec")
+    replace("RossObserver/5.0 public stock statistics", "MarketDataCollector/6.0 public stock statistics")
+    replace("Observer already active. Stop older versions first.",
+            "Client 71 is reserved. Wait for the existing collector to finish.")
+    replace("Offline replay tests passed", "Market Data Collector (MDC) V6 offline replay tests passed")
+    replace("    print('V5 READ ONLY.", "    print('Market Data Collector (MDC) V6 READ ONLY.")
+    compile(code, APPLICATION, "exec")
     data = code.encode()
-    (output / "Ross_Observer_focus.py").write_bytes(data)
+    (output / APPLICATION).write_bytes(data)
     launcher = shell.replace(BASE.upper().encode(), digest(data).upper().encode())
     if launcher == shell:
         raise ValueError("missing launcher digest")
-    (output / "Start_Ross_Observer_focus.ps1").write_bytes(
-        launcher.replace(b"Ross_Observer_v5.py", b"Ross_Observer_focus.py")
+    (output / LAUNCHER_NAME).write_bytes(
+        launcher.replace(b"Ross_Observer_v5.py", APPLICATION.encode("ascii"))
+        .replace(b"Ross P01 Observer V5", b"Market Data Collector (MDC) V6 - Ross P01")
+        .replace(b"Observer file hash mismatch.", b"Collector file hash mismatch.")
+        .replace(b"Observer stopped.", b"Collector stopped.")
         .replace(b"Enter skips display checks.", b"Enter skips display checks. Without a valid local comparison, volume and RVOL will remain unverified.")
         .replace(b"Stop older observers first.", b"Use only after the existing observer finishes."))
 

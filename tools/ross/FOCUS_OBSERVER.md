@@ -1,4 +1,6 @@
-# Ross P01 focus stream study
+# Market Data Collector (MDC) V6 for Ross P01
+
+See the [design decisions and Engine 3 experiment](../../docs/ross/MDC_V6_DECISIONS.md).
 
 Use this separate Windows build after V5 finishes. Never run two observers on client 71.
 Keep the original V5 package and all recordings. The new build retains the V5 lock,
@@ -10,10 +12,10 @@ Keep TWS Read-Only API enabled. No account orders or execution authority are add
 From the repository root, supply the original extracted V5 folder and a new destination.
 
     python tools/ross/build_focus_observer.py C:\Ross\V5 C:\Ross\FocusStudy
-    python -I C:\Ross\FocusStudy\Ross_Observer_focus.py --self-test
+    python -I C:\Ross\FocusStudy\Market_Data_Collector_v6.py --self-test
 
 The launcher checks the new observer digest. The observer checks the original replay,
-time zones and separate focus code archive. Run Start_Ross_Observer_focus.ps1 only
+time zones and separate focus code archive. Run Start_Market_Data_Collector_v6.ps1 only
 after the earlier observer exits. Keep all extracted files together. Windows, the
 specified IBKR SDK and appropriate live market data permissions are required for capture.
 

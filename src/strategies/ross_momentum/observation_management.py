@@ -108,6 +108,36 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
     follow the highest sampled bid one R behind. Only a later bid may exit.
     No interpolation, commissions, order transport or shared buying power.
     """
+    return _manage(stock, quotes, plan, abcd_closes, "TRAIL_1R")
+
+
+def compare_exits(stock, quotes, plan=None):
+    """Replay the same chronological one-share entry under three independent SIM policies.
+
+    FIXED_2R holds the initial stop. BREAKEVEN_2R raises it to the entry
+    ask after +1R. Both take the first observed bid at or above +2R before
+    timeout. TRAIL_1R retains the original uncapped software trail. All
+    gross returns omit fees. A matched sample does not imply a broker fill.
+    """
+    path = tuple(quotes)
+    outcomes = {}
+    for mode in ("FIXED_2R", "BREAKEVEN_2R", "TRAIL_1R"):
+        row = _manage(stock, path, plan, None, mode)
+        if row["state"] == "FLAT":
+            row["gross_r"] = row["gross_cents"] / row["initial_risk_cents"]
+        outcomes[mode] = dict(row, execution_allowed=False)
+    rows = outcomes.values()
+    gaps = any(r.get("missing_observation_seconds") or r.get("reconnect_count") for r in rows)
+    if any(r["state"] == "ENTRY_BLOCKED" for r in rows):
+        state = "ENTRY_BLOCKED"
+    elif any(r["state"] != "FLAT" for r in rows):
+        state = "INCOMPLETE"
+    else:
+        state = "GAPPED" if gaps else "MATCHED"
+    return dict(state=state, execution_allowed=False, coverage_gap=gaps, outcomes=outcomes)
+
+
+def _manage(stock, quotes, plan, abcd_closes, mode):
     if not quotes or not _bound(stock, quotes[0]):
         return dict(state="ENTRY_BLOCKED")
     at, bid, ask, q = quotes[0]
@@ -163,6 +193,8 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
     if abcd_closes is not None:
         result.update(target_cents=int(target), trigger_cents=plan.trigger, observed_bars=0)
         evaluated = set()
+    if mode != "TRAIL_1R":
+        result["target_cents"] = ask + 2 * risk
     previous = at
 
     def receipt_key(sample):
@@ -233,9 +265,20 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
                 continue
             result.update(bar_start_utc=opened.isoformat(), bar_close_cents=float(close))
         elif bid <= active:
-            reason = "TRAILING_STOP"
+            reason = "BREAKEVEN_STOP" if mode == "BREAKEVEN_2R" else "TRAILING_STOP"
         elif (later-at).total_seconds() >= 120:
             reason = "TEST_TIMEOUT"
+        elif mode != "TRAIL_1R" and bid >= result["target_cents"]:
+            reason = "TARGET_2R"
+        elif mode == "FIXED_2R":
+            continue
+        elif mode == "BREAKEVEN_2R":
+            if bid >= ask + risk and active < ask:
+                active = ask
+                result["active_stop_cents"] = active
+                events.append(dict(kind="BREAKEVEN_RAISED", utc=later.isoformat(),
+                                   request_id=request, bid_cents=bid, stop_cents=active))
+            continue
         else:
             if bid >= ask + risk and bid - risk > active:
                 active = bid - risk
@@ -248,7 +291,9 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
             raise ValueError("SIM cash mismatch")
         # A gap may cross the software trail and original protective stop
         # on a single bid. Attribute the fill to only the winning exit.
-        trigger = plan.stop if reason == "SAMPLED_STOP" else active if reason == "TRAILING_STOP" else None
+        trigger = plan.stop if reason == "SAMPLED_STOP" else None
+        if reason in ("TRAILING_STOP", "BREAKEVEN_STOP"):
+            trigger = active
         shortfall = trigger - bid if trigger is not None else None
         events.append(dict(kind=reason, utc=later.isoformat(), request_id=request,
                            bid_cents=bid, stop_cents=trigger, active_stop_cents=active,
