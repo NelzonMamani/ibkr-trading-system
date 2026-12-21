@@ -1,0 +1,177 @@
+"""P01 read-only capture. One registry worker per observer connection."""
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy, deepcopy
+from datetime import datetime, timezone
+from threading import Lock
+
+from src.strategies.ross_momentum.observation_stream import ClosedTradeStream
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class FocusBars:
+    def __init__(self, api, starts):
+        self.api, self.starts = api, starts
+        self.active, self.retry = {}, {}
+        self.seq, self.next_send = 800000, 0
+        self.events, self.pending, self.waiting = [], {}, {}
+        self.lock = Lock()
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RossChart")
+
+    def record(self, kind, stream, **fields):
+        self.events.append(dict(kind=kind, symbol=stream.symbol, con_id=stream.con_id,
+                                request_id=stream.request_id, connection_epoch=stream.epoch,
+                                execution_allowed=False, **fields))
+
+    def step(self, group, now):
+        if now < self.next_send:
+            return
+        cancel = False
+        desired = {cid: c for cid, (rank, c) in group.items()
+                   if type(rank) is int and 1 <= rank <= 5 and cid == c.conId}
+        with self.lock:
+            for rid, stream in list(self.active.items()):
+                c = desired.get(stream.con_id)
+                if c is None or c.symbol != stream.symbol or rid in self.retry:
+                    del self.active[rid]
+                    self.pending.pop(rid, None)
+                    cancel = True
+                    self.record("CANCEL", stream, received_utc=utc())
+                    if rid in self.retry:
+                        self.retry.pop(rid)
+                        self.retry[("contract", stream.con_id)] = now + 300
+                    self.next_send = now + 1
+                    break
+            else:
+                while self.starts and now - self.starts[0] >= 601:
+                    self.starts.popleft()
+                if len(self.starts) >= 20 or len(self.active) >= 5:
+                    return
+                for cid, c in desired.items():
+                    if (self.retry.get(("contract", cid), 0) > now
+                            or any(s.con_id == cid for s in self.active.values())):
+                        continue
+                    self.seq += 1
+                    rid = self.seq
+                    stream = ClosedTradeStream(c.symbol, cid, rid, self.api.epoch)
+                    self.active[rid] = stream
+                    self.record("REQUEST", stream, received_utc=utc())
+                    self.starts.append(now)
+                    self.next_send = now + 2
+                    contract = copy(c)
+                    contract.exchange = "SMART"
+                    break
+                else:
+                    return
+                # Do not hold a callback lock while sending a socket request.
+
+        if cancel:
+            self.api.cancelRealTimeBars(rid)
+        else:
+            self.api.reqRealTimeBars(rid, contract, 5, "TRADES", False, [])
+
+    def error(self, rid, code):
+        with self.lock:
+            if rid in self.active:
+                self.retry[rid] = code
+                self.record("IB_ERROR", self.active[rid], code=code, received_utc=utc())
+
+    def bar(self, rid, start, o, h, l, c, volume, received):
+        with self.lock:
+            stream = self.active.get(rid)
+            if not stream or rid in self.retry:
+                return
+            self.record("TRADES_5S", stream, start=str(start), received_utc=received,
+                        ohlc=list(map(str, (o, h, l, c))), volume=str(volume))
+            try:
+                row = stream.push(rid, self.api.epoch, start, o, h, l, c, volume, received)
+            except (TypeError, ValueError, ArithmeticError, OverflowError):
+                self.record("INVALID_BAR", stream, received_utc=received)
+                if stream.conflicted:
+                    self.retry[rid] = "CONFLICT"
+                return
+            if row:
+                self.events.append(dict(row, kind="CLOSE_10S"))
+                if row["lag_seconds"] >= 10:
+                    self.record("STALE_CLOSE", stream, received_utc=received)
+                elif rid in self.pending and not self.pending[rid].done():
+                    self.record("REVIEW_BUSY", stream, received_utc=received)
+                else:
+                    self.pending[rid] = self.worker.submit(self.evaluate, deepcopy(stream), row)
+
+    def evaluate(self, stream, row):
+        try:
+            report = stream.review(utc())
+            fields = dict(triggers=report["triggers"], risk_off=report["risk_off"],
+                          decision_utc=report["decision_utc"])
+            kind = "CHART_REVIEW"
+        except Exception as exc:
+            fields = dict(issue=type(exc).__name__, detail=str(exc)[:120])
+            kind = "REVIEW_BLOCKED"
+        with self.lock:
+            finished = utc()
+            if stream.request_id not in self.active or stream.request_id in self.retry:
+                kind = "RETIRED_REVIEW"
+            self.record(kind, stream, bar_close_utc=row["bar_close_utc"], finished_utc=finished, **fields)
+            if kind == "CHART_REVIEW" and not fields["risk_off"]:
+                for trigger in fields["triggers"]:
+                    if trigger["bar_close_utc"] == row["bar_close_utc"]:
+                        self.waiting[trigger["event_id"]] = (stream, trigger, finished)
+
+    def quotes(self, rows, at):
+        """Record post-decision book evidence only. No selection or risk bypass."""
+        with self.lock:
+            if not self.waiting:
+                return
+            from src.strategies.ross_momentum.observation_replay import usable, stamp
+            for event_id, (stream, trigger, finished) in list(self.waiting.items()):
+                close = stamp(trigger["bar_close_utc"])
+                if (stream.request_id not in self.active or stream.request_id in self.retry
+                        or (at - close).total_seconds() >= 10):
+                    self.record("NO_FRESH_BOOK", stream, event_id=event_id, received_utc=at.isoformat())
+                    del self.waiting[event_id]
+                    continue
+                for row in rows:
+                    if (row.get("symbol"), row.get("con_id")) != (stream.symbol, stream.con_id):
+                        continue
+                    try:
+                        q = dict(row, request_id=row["stream_id"], frozen_utc=row["time_utc"])
+                        quote = usable(dict(q, direct_quote=q), direct=True)
+                        if not quote:
+                            continue
+                        frozen, bid, ask, _ = quote
+                        requested = stamp(q["requested_utc"])
+                        if (frozen < stamp(finished) or frozen > at or (at-frozen).total_seconds() > 1
+                                or not requested <= stamp(q["market_data_type_received_utc"]) <= frozen
+                                or requested < datetime.fromtimestamp(stream.epoch / 1e9, timezone.utc)
+                                or any(stamp(q[k+"_received_utc"]) < max(close, requested)
+                                       for k in ("bid", "ask", "last_trade_epoch"))):
+                            continue
+                    except (TypeError, KeyError, ValueError, ArithmeticError, OSError):
+                        continue
+                    self.record("FRESH_BOOK_STUDY", stream, event_id=event_id, quote_id=q["stream_id"],
+                                bid_cents=bid, ask_cents=ask, ask_above_trigger=ask > trigger["trigger_cents"],
+                                frozen_utc=frozen.isoformat(), lag_seconds=(frozen-close).total_seconds())
+                    del self.waiting[event_id]
+                    break
+
+    def drain(self):
+        with self.lock:
+            rows, self.events = self.events, []
+        return rows
+
+    def close(self):
+        with self.lock:
+            ids = list(self.active)
+            self.active.clear()
+            for key, (stream, _, _) in self.waiting.items():
+                self.record("SESSION_ENDED", stream, event_id=key, received_utc=utc())
+            self.waiting.clear()
+        for rid in ids:
+            try:
+                self.api.cancelRealTimeBars(rid)
+            except Exception:
+                pass  # Parent closes the entire socket in its finally block.
+        self.worker.shutdown(wait=True)
