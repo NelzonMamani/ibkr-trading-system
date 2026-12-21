@@ -180,9 +180,16 @@ class ObservationPipelineTest(TestCase):
         writer.writerow(row)
         daily = self.context[-1]
         daily["requested_utc"] = stamp(-1)
-        daily["items"][0]["received_utc"] = stamp(0)
-        fact = dict(self.evidence, execution_allowed=False, selected_dates=[PREVIOUS],
-                    connection_epoch=71, total_shares=3333333, rvol_20d=20000000/3333333)
+        from datetime import timedelta
+        prior = datetime.strptime(PREVIOUS, "%Y%m%d")
+        days = [prior - timedelta(days=i) for i in range(35)]
+        dates = [d.strftime("%Y%m%d") for d in days
+                 if d.weekday() < 5 and d.strftime("%Y%m%d") != "20261126"][:20]
+        daily.update(duration="35 D", bar_size="1 day", use_rth=1, what="TRADES", format_date=1,
+                     items=[dict(date=d, ohlc=[3]*4, volume="160000", received_utc=stamp(0))
+                            for d in reversed(dates)])
+        fact = dict(self.evidence, execution_allowed=False, selected_dates=dates,
+                    connection_epoch=71, raw_total="3200000", total_shares=3200000, rvol_20d=6.25)
         buf = io.BytesIO()
         with ZipFile(buf, "w") as archive:
             archive.writestr("observation.json", json.dumps(meta))
@@ -341,3 +348,24 @@ class ObservationPipelineTest(TestCase):
             if entries:
                 self.assertEqual(entries[0]["state"], "CHART_ONLY")
                 self.assertIn("ABCD", entries[0]["chart_events"])
+
+
+class ArchivedFloatTest(TestCase):
+    def test_provider_pair_bound_to_decision_and_threshold(self):
+        from src.strategies.ross_momentum.observation_windows import _float_pair
+        at = datetime.fromtimestamp(OPEN, timezone.utc)
+        fact = dict(symbol="XYZ", con_id=42, float_shares=20000000)
+        first = dict(fact, shares=19700000, requested_utc=stamp(0), received_utc=stamp(0),
+                     provider="FINVIZ", page_sha256="f"*64)
+        other = dict(first, provider="STOCKANALYSIS", shares=20000000, page_sha256="e"*64)
+
+        def check(row):
+            return _float_pair(dict(float_receipts=[row, other]), fact, at, at)
+
+        self.assertTrue(check(first))
+        for changes in (dict(provider="STOCKANALYSIS"), dict(issue="HTTPError"), dict(con_id=1),
+                        dict(page_sha256=""), dict(shares=19000000), dict(received_utc=stamp(1)),
+                        dict(requested_utc=stamp(-1)), dict(shares=True)):
+            self.assertFalse(check(dict(first, **changes)))
+        fact["float_shares"] = 20000001
+        self.assertFalse(check(dict(first, shares=20000001)))

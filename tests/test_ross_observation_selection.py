@@ -282,3 +282,40 @@ class SelectionTest(TestCase):
             row[key] = bad
             self.assertEqual(pillar()["status"], "UNKNOWN")
             row[key] = old
+        halt = "XYZ.ai Inc (XYZ) Halted due to corporate action"
+        news["items"] = [dict(article, headline=halt, headline_sha256=sha256(halt.encode()).hexdigest())]
+        self.assertEqual(pillar()["status"], "UNKNOWN")
+        news["items"] = [article, dict(article, provider="OTHER")]
+        self.assertEqual(pillar()["status"], "UNKNOWN")
+        news["items"] = [article]
+        catalyst["canonical_revalidation_required"] = True
+        for raw, expected in (("2026-12-21 13:35:00", "UNKNOWN"),  # future in New York
+                              ("20261221 09:30:00", "PASS"),
+                              ("2026-12-20 14:30:00Z", "PASS"),
+                              ("2026-12-20 14:29:59Z", "UNKNOWN"),
+                              ("2026-12-21 09:30:01-05:00", "UNKNOWN"),
+                              ("2026-12-21 09:30:00-05:00", "PASS"),
+                              (None, "UNKNOWN")):
+            with self.subTest(raw=raw):
+                article["published_raw"] = raw
+                self.assertEqual(pillar()["status"], expected)
+
+    def test_v5_calibrated_feed_cannot_downgrade_to_legacy(self):
+        self.timed_volume()
+        self.facts.update(calibration_id="f"*64)
+        self.quote.update(market_data_type=1, market_data_type_received_utc=self.at.isoformat())
+        self.assertEqual(self.evaluate()["pillars"]["volume"]["status"], "PASS")
+        for key in ("raw_volume", "raw_volume_received_utc", "market_data_type_received_utc"):
+            original = self.quote.pop(key)
+            self.assertIn("VOLUME_UNVERIFIED", self.evaluate()["reasons"])
+            self.quote[key] = original
+        for feed in (True, 1.0, 3, None):
+            self.quote["market_data_type"] = feed
+            self.assertIn("VOLUME_UNVERIFIED", self.evaluate()["reasons"])
+        self.quote["market_data_type"] = 1
+        self.facts["calibration_id"] = "invalid"
+        self.assertIn("VOLUME_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_orphaned_dates_cannot_verify_ratio_only(self):
+        self.facts["selected_dates"] = ["20261218"]
+        self.assertIn("RVOL_UNVERIFIED", self.evaluate()["reasons"])

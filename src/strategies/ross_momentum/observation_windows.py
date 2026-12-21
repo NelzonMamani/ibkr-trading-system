@@ -4,6 +4,7 @@ Run as a module with a symbol, conId, prior trading date YYYYMMDD and ZIPs
 in chronological order. Writes reports to a new directory, never to the inputs.
 """
 import csv
+import re
 import io
 import json
 from datetime import datetime, timedelta, timezone
@@ -19,6 +20,32 @@ from src.strategies.ross_momentum.observation_reports import trigger_files
 
 _INTERRUPTIONS = {"LOST_SESSION", "DISCONNECTED", "IB_ERROR_502", "IB_ERROR_504",
                   "IB_ERROR_1100", "IB_ERROR_1101", "IB_ERROR_1102", "IB_ERROR_1300"}
+
+
+def _float_pair(meta, fact, capture, frozen):
+    """Reconcile the claimed conservative float against the archived provider pages."""
+    values = {}
+    try:
+        for row in meta["float_receipts"]:
+            if (row["symbol"], row["con_id"]) != (fact["symbol"], fact["con_id"]):
+                continue
+            received = stamp(row["received_utc"])
+            if received > frozen:
+                continue
+            name, shares = row["provider"], row.get("shares")
+            if (name in values or row.get("issue") or type(row["con_id"]) is not int
+                    or type(shares) is not int or not 0 < shares < 10**13
+                    or not re.fullmatch("[a-f0-9]{64}", row["page_sha256"])
+                    or not capture <= stamp(row["requested_utc"]) <= received):
+                return False
+            values[name] = shares
+        if set(values) != {"FINVIZ", "STOCKANALYSIS"}:
+            return False
+        low, high = sorted(values.values())
+        return (high == fact.get("float_shares") and high * 100 <= low * 102
+                and (low > 20000000 or high <= 20000000))
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return False
 
 
 def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False):
@@ -100,6 +127,11 @@ def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False
                 if (type(rid) is not int or rid in facts or fact["connection_epoch"] != epoch
                         or fact.get("execution_allowed") is not False):
                     raise ValueError("ambiguous pillar evidence")
+                if (fact.get("float_status") == "CORROBORATED"
+                        and ("float_receipts" in meta or "float_sources" in fact)
+                        and not _float_pair(meta, fact, capture, stamp(fact["frozen_utc"]))):
+                    # Preserve chart and protective-stop replay on missing selection evidence.
+                    fact.update(float_status="UNVERIFIED", review_ready=False)
                 facts[rid] = fact
             count = 0
             last_second = None
