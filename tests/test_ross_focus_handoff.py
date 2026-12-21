@@ -131,6 +131,26 @@ class HandoffTest(TestCase):
         self.assertIn("VOLUME_UNVERIFIED", joined["reasons"])
         self.assertNotIn("entry_id", joined)
         self.assertIn("FOCUS_STREAM_SIM", reports["engine3_management.csv"])
+        decisions = list(csv.DictReader(io.StringIO(reports["engine3_decisions.csv"])))
+        rejected, = [r for r in decisions if r["experiment"] == "FOCUS_STREAM_SIM"]
+        self.assertIn("VOLUME_UNVERIFIED", rejected["selection_reasons"])
+        self.assertEqual(rejected["comparison_state"], "NOT_COMPARED")
+        self.assertFalse(rejected["policy"] or rejected["gross_r"])
+        direct = [r for r in decisions if r["experiment"] == "E3_DIRECT_SIM"]
+        self.assertEqual({r["policy"] for r in direct}, {"FIXED_2R", "BREAKEVEN_2R", "TRAIL_1R"})
+
+    def test_report_uses_one_common_entry_for_three_exit_policies(self):
+        import csv
+        import json
+        from src.strategies.ross_momentum.observation_reports import trigger_files
+        trade, = self.run_stream()
+        report = trigger_files(json.dumps(trade))
+        rows = list(csv.DictReader(report["engine3_decisions.csv"].splitlines()))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({r["comparison_state"] for r in rows}, {"MATCHED"})
+        self.assertEqual({r["spread_cents"] for r in rows}, {"1"})
+        self.assertEqual({r["event_id"] for r in rows}, {trade["event_id"]})
+        self.assertTrue(all(r["observed_mae_r"] and r["gross_r"] for r in rows))
 
     def test_rejected_callback_does_not_retire_valid_subscription(self):
         bad = dict(self.journal[1], ohlc=["0"]*4)

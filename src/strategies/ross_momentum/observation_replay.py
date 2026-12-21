@@ -361,7 +361,7 @@ def _latest_history(pairs, quote, at):
     return max(ready, key=lambda p: stamp(p["ten_second"]["requested_utc"]), default=None)
 
 
-def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=None, capture_windows=None):
+def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=None, capture_windows=None, *, compare_direct=False):
     """Emit independent tests plus the explicitly conditional shadow chain."""
     windows = None
     if capture_windows is not None:
@@ -418,8 +418,14 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                            request_id=q["request_id"], rank=q.get("rank"), **select(q, entry, context, previous_day, at))
             continue
         try:
-            yield dict(base, lane="E3_DIRECT_SIM", **(simulate(stock, direct) if direct else
-                                                      dict(state="NO_FRESH_CENT_QUOTE")))
+            if compare_direct and direct:
+                from src.strategies.ross_momentum.observation_management import compare_exits
+                comparison = compare_exits(stock, direct)
+                baseline = comparison["outcomes"]["TRAIL_1R"]
+                yield dict(base, lane="E3_DIRECT_SIM", exit_comparison=comparison, **baseline)
+            else:
+                yield dict(base, lane="E3_DIRECT_SIM", **(simulate(stock, direct) if direct else
+                                                          dict(state="NO_FRESH_CENT_QUOTE")))
         except Exception as exc:
             yield dict(base, lane="E3_DIRECT_SIM", state="ERROR", issue=type(exc).__name__)
         pairs = []

@@ -197,3 +197,21 @@ events separately from stocks, using symbol and contract identity. Reuse
 the original dated raw receipts for other offline studies. Preserve the
 scanner universe and rank changes. Coverage of the current leaders alone
 cannot represent an unfiltered universe or long-horizon fundamentals.
+
+## V6 startup and decision audit
+
+Build from the full Windows checkout. Run the generated offline self-test
+before reserving client 71. The research preflight uses the interpreter
+that built V6. It checks yfinance, requests and feedparser with network
+calls disabled. Read research_imports in observation.json. DEGRADED means
+at least one check failed. Basic collection may still run, but external
+coverage is incomplete. An import pass does not establish provider access.
+Keep the SDK environment separate. Never restart an active V5 for this test.
+
+The offline observation_windows command also writes engine3_decisions.csv.
+Read the experiment, candidate timestamp and comparison state first. Direct
+entries are diagnostics. Compare the three policies only within a MATCHED
+group. A blank entry time on a rejected candidate is intentional. The
+candidate time identifies the decision without inventing a fill. The
+existing engine3_management.csv still shows one baseline per experiment.
+See the decision record for formulas, limitations and transcript review.

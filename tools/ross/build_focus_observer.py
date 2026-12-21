@@ -1,5 +1,6 @@
 """Build the read-only Market Data Collector (MDC) V6 from the exact extracted V5 package. No TWS launch."""
 import hashlib
+import inspect
 from pathlib import Path
 import sys
 import zipfile
@@ -12,6 +13,49 @@ LAUNCHER = "779dfe83530d19f45385f9db8c02b0249f5d7344886f4061470e5eee9de66707"
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def research_preflight(profile):
+    """Check optional imports in the research interpreter without requesting market data."""
+    import json
+    import subprocess
+    names = ("yfinance", "requests", "feedparser")
+    probe = """
+import contextlib, importlib, json, os, sys
+def offline(event, args):
+    if event in ('socket.connect', 'socket.getaddrinfo', 'socket.sendto'):
+        raise PermissionError('offline import check')
+sys.addaudithook(offline)
+sys.path.insert(0, sys.argv[1])
+result = {}
+with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink):
+    for name in sys.argv[2:]:
+        try:
+            importlib.import_module(name)
+            result[name] = 'IMPORTED'
+        except ModuleNotFoundError as exc:
+            result[name] = 'MISSING' if exc.name == name else 'IMPORT_ERROR'
+        except Exception:
+            result[name] = 'IMPORT_ERROR'
+print(json.dumps(result))
+"""
+    try:
+        proc = subprocess.run([profile["python"], "-I", "-c", probe, profile["root"], *names],
+                              cwd=profile["root"], timeout=12, check=True, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        result = json.loads(proc.stdout)
+        if (not isinstance(result, dict) or set(result) != set(names)
+                or any(v not in ("IMPORTED", "MISSING", "IMPORT_ERROR") for v in result.values())):
+            raise ValueError("unexpected import report")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        result = dict.fromkeys(names, "CHECK_FAILED")
+    degraded = [name for name in names if result[name] != "IMPORTED"]
+    print("MDC V6 research imports", "DEGRADED" if degraded else "OK",
+          " ".join(name + "=" + result[name] for name in names), flush=True)
+    if degraded:
+        print("Basic capture remains available. Check optional packages in the Python environment used to build MDC.",
+              flush=True)
+    return result
 
 
 def build(source, output):
@@ -68,6 +112,8 @@ def build(source, output):
     replace("            with api.lock: api.float_results.extend(items)", """            with api.lock:
                 if api.float_results is bucket:
                     bucket.extend(items)""")
+    replace("def replay(data=None):", inspect.getsource(research_preflight)
+            + "\nRESEARCH_IMPORTS={}\ndef replay(data=None):")
     replace("def replay(data=None):", "RESEARCH_PROFILE="+repr(profile)+"\ndef replay(data=None):")
     replace("def replay(data=None):", "DEPS=" + repr(deps) + "\nFOCUS_STARTS=deque()\ndef replay(data=None):")
     replace("    replay()\n    if args.self_test:", """    replay()
@@ -82,6 +128,7 @@ def build(source, output):
             return getattr(sys.__stdout__,name)
     sys.stdout=Console()
     global FocusBars, ResearchCapture
+    RESEARCH_IMPORTS.update(research_preflight(RESEARCH_PROFILE))
     from src.strategies.ross_momentum.observer_enrichment import ResearchCapture, invoke
     if args.self_test:
         for lane in ('float','news'):
@@ -100,6 +147,7 @@ def build(source, output):
         self.meta.update(collector='Market Data Collector',collector_version='6.0',
                          stream_study='V5_FOCUS_TRADES_5S')
         api.research.rotate()
+        self.meta['research_imports']=dict(RESEARCH_IMPORTS)
         self.meta['research_modules']={k:RESEARCH_PROFILE[k] for k in ('float','news')}
         self.scans=(self.base/""")
     # The ordinary queue retains its three-second pacing and four-request limit.

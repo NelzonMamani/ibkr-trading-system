@@ -242,7 +242,7 @@ def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False
     if not sources:
         raise ValueError("no windows")
     results = list(experiments(quotes, context, evidence, previous_day, pins=(symbol,),
-                               capture_windows=intervals))
+                               capture_windows=intervals, compare_direct=True))
     if journal:
         from src.strategies.ross_momentum.observation_handoff import stream_outcomes
         results.extend(stream_outcomes(symbol, con_id, journal, quotes, context, evidence, previous_day))
