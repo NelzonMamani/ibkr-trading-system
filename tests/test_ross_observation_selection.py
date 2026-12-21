@@ -319,3 +319,57 @@ class SelectionTest(TestCase):
     def test_orphaned_dates_cannot_verify_ratio_only(self):
         self.facts["selected_dates"] = ["20261218"]
         self.assertIn("RVOL_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_detailed_issuer_claim_rechecks_all_bound_headlines(self):
+        from hashlib import sha256
+        stamp = self.at.isoformat()
+        common = dict(symbol="XYZ", con_id=42, state="COMPLETE", requested_utc=stamp, ended_utc=stamp)
+        issuer = dict(common, request_id=8, kind="issuer", items=[dict(name="XYZ.AI Inc", received_utc=stamp)])
+        news = dict(common, request_id=9, kind="news", items=[])
+        self.facts["receipt_ids"].update(issuer=8, news=9)
+        self.facts["catalyst"] = dict(status="ISSUER_EVENT", issuer="XYZ.AI Inc", article_ids=["a"*64],
+                                     canonical_revalidation_required=True)
+
+        def article(title, letter="a"):
+            return dict(headline=title, headline_sha256=sha256(title.encode()).hexdigest(), provider="DJ",
+                        article_sha256=letter*64, received_utc=stamp, published_raw=stamp)
+
+        def status(*items):
+            news["items"] = list(items)
+            row = select(self.quote, self.facts, [self.daily, issuer, news], "20261218", self.at)
+            return row["pillars"]["catalyst"]["status"]
+
+        positive = article("XYZ.AI wins contract")
+        self.assertEqual(status(positive), "PASS")
+        self.assertEqual(status(positive, article("Unrelated announces offering", "b")), "PASS")
+        for title in ("XYZ.AI stock quote", "XYZ.AI seeks FDA approval", "XYZ.AI denies FDA approval",
+                      "XYZ.AI announces termination of agreement", "XYZ.AI reports negative results"):
+            with self.subTest(title=title):
+                self.assertEqual(status(article(title)), "UNKNOWN")
+        for title in ("XYZ.AI announces public offering", "XYZ.AI announces at-the-market agreement",
+                      "XYZ.AI reports reverse split", "XYZ.AI announces warrant agreement"):
+            with self.subTest(title=title):
+                veto = article(title, "b")
+                self.assertEqual(status(positive, veto), "FAIL")
+                self.assertEqual(status(veto, positive), "FAIL")
+                self.assertEqual(status(positive, dict(veto, headline_sha256="x")), "PASS")
+
+    def test_detailed_cached_last_requires_current_request_and_trade(self):
+        from datetime import timedelta
+        self.timed_volume()
+        self.facts.update(calibration_id="f"*64)
+        self.quote.update(market_data_type=1, market_data_type_received_utc=self.at.isoformat(),
+                          requested_utc=(self.at-timedelta(seconds=.5)).isoformat())
+        for age in (0, .5):
+            self.quote["last_received_utc"] = (self.at-timedelta(seconds=age)).isoformat()
+            self.assertEqual(self.evaluate()["pillars"]["price"]["status"], "PASS")
+        self.quote["last_received_utc"] = (self.at-timedelta(seconds=.51)).isoformat()
+        self.assertEqual(self.evaluate()["pillars"]["price"]["status"], "UNKNOWN")
+        self.quote["requested_utc"] = (self.at-timedelta(seconds=10)).isoformat()
+        self.quote["last_received_utc"] = (self.at-timedelta(seconds=1.01)).isoformat()
+        self.assertEqual(self.evaluate()["pillars"]["price"]["status"], "UNKNOWN")
+        self.quote.pop("last_received_utc")
+        row = self.evaluate()
+        self.assertEqual(row["pillars"]["price"]["status"], "UNKNOWN")
+        self.assertEqual(row["pillars"]["gain_pct"]["status"], "UNKNOWN")
+        self.assertEqual(row["pillars"]["volume"]["status"], "PASS")

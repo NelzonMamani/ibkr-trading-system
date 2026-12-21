@@ -1,6 +1,6 @@
 """Summarize finished Ross V5 archives offline. No IBKR dependency."""
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import csv
 import io
@@ -81,6 +81,49 @@ def _float_review(candidates, provider):
         yield f"{prefix} YAHOO={value} {state}"
 
 
+def _focus_metrics(z, meta, counters):
+    """Keep the live callback study separate from V5 historical trigger counts."""
+    if meta.get("stream_study") != "V5_FOCUS_TRADES_5S":
+        return
+    if "focus_bars.jsonl" not in z.namelist():
+        counters["focus coverage"]["MISSING_JOURNAL"] += 1
+        return
+    with z.open("focus_bars.jsonl") as raw:
+        for line in raw:
+            try:
+                row = json.loads(line)
+                kind = row["kind"]
+                epoch = row["connection_epoch"]
+                if (row.get("execution_allowed") is not False or type(epoch) is not int
+                        or epoch <= 0 or epoch != meta["connection_epoch"]
+                        or not isinstance(kind, str) or not re.fullmatch("[A-Z0-9_]{1,48}", kind)):
+                    raise ValueError("invalid focus receipt")
+                metric = None
+                if kind in ("CLOSE_10S", "CHART_REVIEW", "STALE_REVIEW"):
+                    close = datetime.fromisoformat(row["bar_close_utc"])
+                    if kind == "CLOSE_10S":
+                        metric = "bar arrival"
+                        end = datetime.fromisoformat(row["received_utc"])
+                    else:
+                        metric = "review completion"
+                        end = datetime.fromisoformat(row["finished_utc"])
+                        if not close <= datetime.fromisoformat(row["decision_utc"]) <= end:
+                            raise ValueError("review chronology")
+                elif kind in ("BOOK_WAIT_SAMPLE", "FRESH_BOOK_STUDY"):
+                    metric = "waiting for sample" if kind == "BOOK_WAIT_SAMPLE" else "fresh book"
+                    close = datetime.fromtimestamp(int(row["event_id"].rsplit(":", 1)[1]), timezone.utc)
+                    end = datetime.fromisoformat(row["frozen_utc"])
+                if metric:
+                    if close.utcoffset() is None or end.utcoffset() is None or end < close:
+                        raise ValueError("invalid focus clock")
+                    lag = (end-close).total_seconds()
+                    bucket = "under 2s" if lag < 2 else "2 to under 10s" if lag < 10 else "10s or more"
+                    counters["focus delay from candle close"][metric+" / "+bucket] += 1
+                counters["focus journal rows"][kind] += 1
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, OSError):
+                counters["focus coverage"]["INVALID_RECEIPT"] += 1
+
+
 def summarize(path, *, candidates=None):
     with zipfile.ZipFile(path) as z:
         meta = json.loads(z.read("observation.json"))
@@ -125,6 +168,7 @@ def summarize(path, *, candidates=None):
             triggers = None
         counters["ranked states"].update(stats)
         counters["IB codes"].update(map(str, meta.get("ib_error_codes", [])))
+        _focus_metrics(z, meta, counters)
         _float_receipts(meta, counters, candidates)
         return (meta["window_start"], meta.get("recorded_seconds"), len(contracts),
                 meta.get("analysis"), triggers, counters)

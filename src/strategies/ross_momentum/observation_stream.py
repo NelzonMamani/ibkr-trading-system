@@ -4,6 +4,7 @@ The caller owns transport, serialization and connection lifetime. Only push()
 belongs on the callback path. Keep the registry in a single replay worker.
 """
 from collections import deque
+from copy import copy
 from datetime import datetime, timezone
 from decimal import Decimal
 from math import isfinite
@@ -51,6 +52,13 @@ class ClosedTradeStream:
         self._last = self._received = self._close = self._seed_at = None
         self._conflict = False
         self._minute_slots = deque(maxlen=6)
+
+    def snapshot(self):
+        """Detach worker queues while sharing immutable bar tuples and timestamps."""
+        detached = copy(self)
+        detached._bars = {size: bars.copy() for size, bars in self._bars.items()}
+        detached._minute_slots = self._minute_slots.copy()
+        return detached
 
     @property
     def conflicted(self):

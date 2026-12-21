@@ -29,16 +29,26 @@ minute requires a full aligned minute and patterns may need longer warm-up.
 Each completed ZIP contains focus_bars.jsonl alongside the original V5 reports.
 Use connection_epoch and request_id together. A candle can span archive boundaries.
 TRADES_5S preserves raw components. CLOSE_10S reports arrival lag. CHART_REVIEW
-records the chart decision and completion clocks. REVIEW_BLOCKED, REVIEW_BUSY,
-STALE_CLOSE, INVALID_BAR and IB_ERROR expose gaps. FRESH_BOOK_STUDY records the
+records the chart decision and completion clocks. REVIEW_BLOCKED, REVIEW_SUPERSEDED,
+STALE_CLOSE, STALE_REVIEW, INVALID_BAR and IB_ERROR expose gaps.
+The worker keeps the newest queued close. It discards reviews that finish
+after the next close. A recoverable invalid bar leaves a gap and preserves
+the subscription. A conflicting duplicate retires it. FRESH_BOOK_STUDY records the
 first validated post-review book with an ask above the trigger and a bid
-above the stop. ASK_NOT_ABOVE_TRIGGER leaves the event eligible for a later
+above the stop and a complete fresh sample. BOOK_WAIT_SAMPLE records an
+otherwise eligible book while the last trade or volume is missing or stale.
+This wait applies only to entry research. Protective exits continue on bids.
+ASK_NOT_ABOVE_TRIGGER leaves the event eligible for a later
 quote before expiry. STOP_ALREADY_BREACHED retires it. NO_FRESH_BOOK and SESSION_ENDED describe incomplete joins.
 All rows have execution_allowed false. Historical replay remains separate.
 
 Measure natural receipt delay, decision completion delay, missing slots and
 post-trigger quote coverage before drawing conclusions. The rank study does not
 certify selection, volume calibration, trading eligibility or a PAPER lifecycle.
+
+Ross_V5_Summary.py reports separate arrival, review completion and book
+delays for focus journals. Counts refer to observations, including repeated
+waits. Empty or missing journals cannot establish a zero-trigger session.
 
 ## Integrated replay and progress on 21 December 2026
 
@@ -54,9 +64,9 @@ Do not sum these results as a concurrent portfolio or treat them as broker fills
 | --- | --- | --- |
 | Float | A single provider failure can request Yahoo statistics for a bounded comparison in float_comparisons. | Confirm actual availability and identity. A comparison never upgrades selection. |
 | Volume and RVOL | Cross-window replay checks the archived calibration, timing, share units and daily evidence. | Obtain valid natural calibration for each qualifying contract. |
-| Catalyst | Issuer, article and publication checks exclude corporate-action halt notices from positive evidence. | Qualify an eligible natural event. |
+| Catalyst | Recheck event wording, ambiguous claims and financing vetoes across bound headlines. | Qualify an eligible natural event. |
 | Timely recognition | Two five-second receipts form a ten-second interval. A confirmed idle interval can contribute coverage to a minute. | Measure natural acquisition and review delays. |
 | Repeated triggers | Only current closes survive. Conflicting duplicates block the review. | Examine repeated natural crosses. |
 | Handoff | Synthetic bull flag, fresh quote, one-share SIM and sampled protective exit pass. | Reproduce with verified natural selection evidence. |
-| Recovery | Reject retired subscription callbacks. Allow fresh IDs after verified reconnect. | Verify the supervised disconnect scenario. |
+| Recovery | Reject retired subscription callbacks and block retries when inventory still shows protection. Allow fresh IDs after verified reconnect. | Verify the supervised disconnect scenario. |
 | PAPER | No order authority. PAPER_READY and LIVE_READY remain NO. | Separate authorization and supervised broker lifecycle. |

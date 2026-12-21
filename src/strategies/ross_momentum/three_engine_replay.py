@@ -569,6 +569,13 @@ class ExitReceipt:
     status: str
     verified: bool = False
 
+    @property
+    def protection_uncertain(self):
+        # A zero open-order counter cannot overrule covered inventory.
+        return (self.replace_pending is not False or self.working_stop != 0
+                or type(self.snapshot) is not Snapshot
+                or type(self.snapshot.covered) is not int or self.snapshot.covered != 0)
+
 
 @dataclass(frozen=True)
 class ExitRecovery:
@@ -1217,8 +1224,7 @@ class ActiveTrading:
                 # A replay cannot grant another sell. A conflicting report of
                 # activity at the rejection revision invalidates retry authority.
                 if (t.exit_phase == "REVIEW" and
-                        (receipt.working_exit or receipt.working_stop
-                         or receipt.replace_pending is not False
+                        (receipt.working_exit or receipt.protection_uncertain
                          or receipt.status in ("WORKING", "FILLED"))):
                     t.exit_phase = "RACE"
                 return 0
@@ -1231,7 +1237,7 @@ class ActiveTrading:
                     or (receipt.status == "FILLED" and t.owned)):
                 t.exit_phase = "RACE" if t.exit_attempt else "CONFLICT"
                 return 0
-            if receipt.replace_pending is not False or receipt.working_stop:
+            if receipt.protection_uncertain:
                 # A newer competing stop invalidates retry authority just
                 # as a conflict at the rejection revision does.
                 if t.exit_phase == "REVIEW":
@@ -1589,8 +1595,7 @@ class RossSimSession:
                     if (t.exit_phase in {"DRAIN", "WORKING", "REVIEW", "RACE"}
                             and any(positive(u.revision) and u.revision >= t.exit_revision
                                     and (u.working_exit or u.status in ("WORKING", "FILLED")
-                                         or (t.exit_phase == "REVIEW" and
-                                             (u.working_stop or u.replace_pending is not False)))
+                                         or (t.exit_phase == "REVIEW" and u.protection_uncertain))
                                     for u in updates)):
                         t.exit_phase = "RACE" if t.exit_attempt else "CONFLICT"
                     t.exit_revision = max([t.exit_revision, *revisions])

@@ -107,7 +107,18 @@ def build(source, output):
             self.focus_file.write(encode(event)+chr(10))
         self.focus_file.flush()
     def tick(self,at,rows,api):
-        api.focus.quotes(rows,at)
+        def complete_sample(row):
+            try:
+                sample=snapshot(row,at,row['stream_id'])
+                q=sample and sample.get('first_complete')
+                if not q or not fresh_volume(sample,q): return False
+                last=_aware_timestamp(q['last_received_utc'])
+                return (_aware_timestamp(q['requested_utc'])<=last
+                        and int(q['last_trade_epoch'])<=last.timestamp()
+                        and 0<=(_aware_timestamp(q['frozen_utc'])-last).total_seconds()<=2)
+            except (KeyError,TypeError,ValueError,ArithmeticError,OverflowError,OSError):
+                return False
+        api.focus.quotes(rows,at,complete_sample=complete_sample)
         self.flush_focus(api)""")
     replace("    def seal(self,api,reason,pool):", """    def seal(self,api,reason,pool):
         self.flush_focus(api)

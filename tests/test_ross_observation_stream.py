@@ -230,3 +230,91 @@ class FeedTest(TestCase):
         self.feed.quotes([dict(row, bid=3.03)], datetime.fromisoformat(stamp(4)))
         self.assertNotIn("two", self.feed.waiting)
         self.assertEqual(self.feed.drain()[-1]["kind"], "STOP_ALREADY_BREACHED")
+
+    def test_queued_review_yields_to_latest_traded_close(self):
+        from threading import Event
+        from unittest.mock import patch
+        self.feed.step(self.group, 1)
+        unblock, started = Event(), Event()
+        def occupied():
+            started.set()
+            unblock.wait(5)
+        self.feed.worker.submit(occupied)
+        self.assertTrue(started.wait(2))
+        with patch("src.strategies.ross_momentum.observation_feed.utc", return_value=stamp(21)), \
+             patch.object(ClosedTradeStream, "review", return_value=dict(
+                 triggers=[], risk_off=[], decision_utc=stamp(21))) as review:
+            try:
+                for offset in (0, 5):
+                    self.feed.bar(800001, NOW+offset, 3, 3, 3, 3, 100, stamp(offset+5))
+                old = self.feed.pending[800001]
+                for offset in (10, 15):
+                    self.feed.bar(800001, NOW+offset, 3, 3, 3, 3, 100, stamp(offset+5))
+            finally:
+                unblock.set()
+            self.feed.pending[800001].result(timeout=2)
+        self.assertTrue(old.cancelled())
+        review.assert_called_once()
+        reviews = [e for e in self.feed.drain() if e["kind"] == "CHART_REVIEW"]
+        self.assertEqual([e["bar_close_utc"] for e in reviews], [stamp(20)])
+
+    def test_running_review_cannot_publish_a_stale_trigger_or_drop_new_close(self):
+        from threading import Event
+        from unittest.mock import patch
+        self.feed.step(self.group, 1)
+        started, unblock = Event(), Event()
+        def delayed(at):
+            if not started.is_set():
+                started.set()
+                unblock.wait(5)
+                return dict(triggers=[dict(event_id="stale", bar_close_utc=stamp(10))],
+                            risk_off=[], decision_utc=at)
+            return dict(triggers=[], risk_off=[], decision_utc=at)
+        clock = [stamp(11)]
+        with patch("src.strategies.ross_momentum.observation_feed.utc", side_effect=lambda: clock[0]), \
+             patch.object(ClosedTradeStream, "review", side_effect=delayed):
+            try:
+                for offset in (0, 5):
+                    self.feed.bar(800001, NOW+offset, 3, 3, 3, 3, 100, stamp(offset+5))
+                self.assertTrue(started.wait(2))
+                clock[0] = stamp(21)
+                for offset in (10, 15):
+                    self.feed.bar(800001, NOW+offset, 3, 3, 3, 3, 100, stamp(offset+5))
+            finally:
+                unblock.set()
+            self.feed.pending[800001].result(timeout=2)
+        self.assertFalse(self.feed.waiting)
+        events = self.feed.drain()
+        self.assertEqual([e["bar_close_utc"] for e in events if e["kind"] == "STALE_REVIEW"], [stamp(10)])
+        self.assertEqual([e["bar_close_utc"] for e in events if e["kind"] == "CHART_REVIEW"], [stamp(20)])
+
+    def test_worker_snapshot_isolated_from_later_callback(self):
+        stream = ClosedTradeStream("XYZ", 42, 9, 71)
+        for t in range(0, 60, 5):
+            stream.push(9,71,NOW+t,3,3,3,3,100,stamp(t+5))
+        view = stream.snapshot()
+        for t in (60, 65):
+            stream.push(9,71,NOW+t,3,3,3,3,100,stamp(t+5))
+        self.assertEqual(len(view.frames_at(stamp(61))["10s"]), 6)
+        self.assertEqual(len(stream.frames_at(stamp(71))["10s"]), 7)
+
+    def test_book_before_volume_preserves_later_complete_sample_and_stop_veto(self):
+        self.feed.step(self.group, 1)
+        stream = self.feed.active[800001]
+        trigger = dict(bar_close_utc=stamp(0), trigger_cents=310, stop_cents=303)
+        row = dict(symbol="T1", con_id=1, stream_id=123, requested_utc=stamp(-5),
+                   bid=3.10, ask=3.11, bid_received_utc=stamp(1), ask_received_utc=stamp(1),
+                   market_data_type=1, market_data_type_received_utc=stamp(-3),
+                   last_trade_epoch=NOW+1, last_trade_epoch_received_utc=stamp(1), time_utc=stamp(1))
+        self.feed.waiting["one"] = (stream, trigger, stamp(.5))
+        self.feed.waiting["two"] = (stream, dict(trigger, stop_cents=310), stamp(.5))
+        for second in (1, 2):
+            row.update(time_utc=stamp(second), complete=(second == 2))
+            self.feed.quotes([row], datetime.fromisoformat(stamp(second)),
+                             complete_sample=lambda q: q["complete"])
+        self.assertFalse(self.feed.waiting)
+        events = self.feed.drain()
+        self.assertEqual([e["kind"] for e in events],
+                         ["REQUEST", "BOOK_WAIT_SAMPLE", "STOP_ALREADY_BREACHED", "FRESH_BOOK_STUDY"])
+        self.assertEqual(events[-1]["event_id"], "one")
+        self.assertEqual(events[-1]["frozen_utc"], stamp(2))
