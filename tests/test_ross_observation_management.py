@@ -172,3 +172,23 @@ class ManagementTest(TestCase):
                                 self.connected(13, 988, 11, 10, 2)])
         self.assertEqual((result["reconnect_count"], result["bid_cents"]), (1, 988))
         self.assertFalse(result["exit_after_reconnect"])
+
+    def test_incomplete_or_moving_connection_cannot_sell(self):
+        for field in ("connection_epoch", "connection_start_utc"):
+            partial = self.connected(5, 970, 11, 5)
+            del partial[3][field]
+            self.assertEqual(manage(STOCK, [partial])["state"], "ENTRY_BLOCKED")
+            result = manage(STOCK, [self.connected(0, 999, 10, 0), partial,
+                                    self.connected(6, 985, 11, 5)])
+            self.assertEqual((result["bid_cents"], result["reconnect_count"]), (985, 1))
+
+    def test_overlapping_reconnect_and_start_drift_do_not_consume_request(self):
+        result = manage(STOCK, [
+            self.connected(0, 999, 10, 0),
+            self.connected(2, 1015, 10, 0, 2),
+            self.connected(3, 970, 10, 1, 3),
+            self.connected(4, 970, 11, 1),
+            self.connected(5, 998, 11, 5)])
+        self.assertEqual((result["bid_cents"], result["reconnect_count"]), (998, 1))
+        self.assertEqual(result["exit_reason"], "TRAILING_STOP")
+        self.assertEqual(result["valid_observations"], 3)

@@ -11,6 +11,8 @@ def _bound(stock, quote):
     """Check contract and receipt clock on normalized observer tuples."""
     try:
         at, bid, ask, sample = quote
+        if ("connection_epoch" in sample) != ("connection_start_utc" in sample):
+            return False
         if "connection_epoch" in sample:
             epoch = sample["connection_epoch"]
             if type(epoch) is not int or epoch <= 0:
@@ -123,6 +125,7 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
                   valid_observations=1, last_observed_utc=at.isoformat(),
                   missing_observation_seconds=0, max_observation_gap_s=0.0)
     connection = q.get("connection_epoch")
+    connected_at = datetime.fromisoformat(q["connection_start_utc"]) if connection is not None else None
     result.update(reconnect_count=0, exit_after_reconnect=False,
                   entry_connection_epoch=connection, last_connection_epoch=connection)
     if abcd_closes is not None:
@@ -149,6 +152,13 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
                 or int(sample["last_trade_epoch"]) <= at.timestamp()):
             continue
         reconnected = current != connection
+        if current is not None:
+            # A connection cannot move its start or overlap an accepted quote
+            # from the previous feed. Reject before consuming the request ID.
+            start = datetime.fromisoformat(sample["connection_start_utc"])
+            if (reconnected and start <= previous) or (not reconnected and start != connected_at):
+                continue
+            connected_at = start
         if reconnected:
             result["reconnect_count"] += 1
             result["last_connection_epoch"] = connection = current
