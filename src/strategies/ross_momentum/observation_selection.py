@@ -1,5 +1,6 @@
 """Point-in-time Ross observer selection. Diagnostic only, with no order authority."""
 from datetime import date, datetime, timezone
+from hashlib import sha256
 import re
 from decimal import Decimal
 from math import isfinite
@@ -154,6 +155,52 @@ def _daily_total_matches(e, receipt, previous_day):
             and Decimal(raw_total) == total == e.get("total_shares"))
 
 
+def _issuer_articles(context, refs, identity, at, epoch, connected, issuer):
+    """Return matching headline IDs for review only, without inferring publication timezone."""
+    if not isinstance(refs, dict) or not isinstance(issuer, str) or not issuer.strip():
+        return []
+    records = {}
+    for kind in ("issuer", "news"):
+        rid = refs.get(kind)
+        if type(rid) is not int or rid <= 0:
+            return []
+        matches = [row for row in context if isinstance(row, dict) and row.get("request_id") == rid
+                   and (epoch is None or (type(row.get("connection_epoch")) is int
+                                          and row["connection_epoch"] == epoch))]
+        if len(matches) != 1:
+            return []
+        row = matches[0]
+        start, end = _time(row.get("requested_utc")), _time(row.get("ended_utc"))
+        items = row.get("items")
+        if (row.get("kind") != kind or row.get("state") != "COMPLETE"
+                or type(row.get("request_id")) is not int or type(row.get("con_id")) is not int
+                or (row.get("symbol"), row.get("con_id")) != identity
+                or (epoch is None and "connection_epoch" in row)
+                or not start or not end or not start <= end <= at
+                or (connected is not None and start < connected)
+                or not isinstance(items, list)
+                or not all(isinstance(x, dict) and (t := _time(x.get("received_utc")))
+                           and start <= t <= end for x in items)):
+            return []
+        records[kind] = items
+    if len(records["issuer"]) != 1 or records["issuer"][0].get("name") != issuer:
+        return []
+    name = re.sub(r"(?i)\b(incorporated|inc|corp|corporation|limited|ltd|plc|class [ab]|common stock)\b",
+                  " ", issuer)
+    key = " ".join(re.findall("[A-Z0-9]+", name.upper()))
+    if len(key) < 4:
+        return []
+    found = set()
+    for item in records["news"]:
+        title, article, provider = (item.get(k) for k in ("headline", "article_sha256", "provider"))
+        if (isinstance(title, str) and isinstance(provider, str) and provider.strip()
+                and isinstance(article, str) and re.fullmatch("[a-f0-9]{64}", article)
+                and sha256(title.encode("utf-8", errors="replace")).hexdigest() == item.get("headline_sha256")
+                and f" {key} " in " " + " ".join(re.findall("[A-Z0-9]+", title.upper())) + " "):
+            found.add(article)
+    return sorted(found)
+
+
 def select(q, e, context, previous_day, at):
     """Assess one frozen quote and all its pillars, even when a manual pin has no rank."""
     rank = q.get("rank")
@@ -243,13 +290,33 @@ def select(q, e, context, previous_day, at):
         verified = verified and _daily_total_matches(e, receipt, previous_day)
     record("rvol", rvol, verified, passes, "RVOL_UNVERIFIED", "RVOL_BELOW_5")
     shares = _number(e.get("float_shares"))
-    record("float_shares", shares, e.get("float_status") == "CORROBORATED",
-           shares is not None and 0 < shares <= 20000000, "FLOAT_UNVERIFIED", "FLOAT_OUTSIDE_LIMIT")
+    corroborated = e.get("float_status") == "CORROBORATED" and type(shares) is int
     news = e.get("catalyst")
+    # Older diagnostics carry only the statuses. V5 records individual sources and article IDs.
+    detailed = "calibration_id" in e or (isinstance(news, dict) and "canonical_revalidation_required" in news)
+    if "float_sources" in e or detailed:
+        sources = e.get("float_sources")
+        corroborated = (corroborated and isinstance(sources, list) and len(sources) == 2
+                        and "FINVIZ" in sources and "STOCKANALYSIS" in sources)
+    record("float_shares", shares, corroborated,
+           shares is not None and 0 < shares <= 20000000, "FLOAT_UNVERIFIED", "FLOAT_OUTSIDE_LIMIT")
     catalyst = news.get("status") if isinstance(news, dict) else None
+    linked = catalyst in ("ISSUER_EVENT", "VETO")
+    review_ids = []
+    if isinstance(news, dict) and ("article_ids" in news or detailed):
+        if clock_ok:
+            review_ids = _issuer_articles(context, refs, (symbol, cid), at, epoch, connected,
+                                          news.get("issuer"))
+        if catalyst == "ISSUER_EVENT":
+            ids = news.get("article_ids")
+            linked = (isinstance(ids, list) and bool(ids) and all(i in review_ids for i in ids)
+                      and len(set(ids)) == len(ids))
     record("catalyst", catalyst if isinstance(catalyst, str) else None,
-           catalyst in ("ISSUER_EVENT", "VETO"), catalyst == "ISSUER_EVENT",
+           linked, catalyst == "ISSUER_EVENT",
            "CATALYST_UNKNOWN", "CATALYST_VETO")
+
+    if review_ids:
+        pillars["catalyst"]["issuer_headline_ids_for_review"] = review_ids
 
     if not ranked:
         state = "OUTSIDE_SCANNER"

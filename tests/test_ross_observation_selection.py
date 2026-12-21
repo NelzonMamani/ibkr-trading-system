@@ -246,3 +246,39 @@ class SelectionTest(TestCase):
         self.daily["items"].pop()
         self.daily["use_rth"] = 0
         self.assertIn("RVOL_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_float_requires_distinct_supported_sources_when_reported(self):
+        for sources in (None, ["FINVIZ"], ["FINVIZ", "FINVIZ"], ["FINVIZ", {}]):
+            self.facts["float_sources"] = sources
+            self.assertIn("FLOAT_UNVERIFIED", self.evaluate()["reasons"])
+        self.facts["float_sources"] = ["STOCKANALYSIS", "FINVIZ"]
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+        self.facts["float_shares"] = 250.5
+        self.assertIn("FLOAT_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_issuer_headlines_are_review_only_and_must_match_receipts(self):
+        from hashlib import sha256
+        stamp = self.at.isoformat()
+        common = dict(symbol="XYZ", con_id=42, state="COMPLETE", requested_utc=stamp, ended_utc=stamp)
+        issuer = dict(common, request_id=8, kind="issuer", items=[dict(name="XYZ.AI Inc", received_utc=stamp)])
+        title = "XYZ.ai announces agreement"
+        article = dict(headline=title, headline_sha256=sha256(title.encode()).hexdigest(), provider="DJ",
+                       article_sha256="a"*64, received_utc=stamp, published_raw="2026-12-21 13:35:00")
+        news = dict(common, request_id=9, kind="news", items=[article, article])
+        self.facts["receipt_ids"].update(issuer=8, news=9)
+        catalyst = self.facts["catalyst"] = dict(status="UNKNOWN", issuer="XYZ.AI Inc", article_ids=[])
+
+        def pillar():
+            return select(self.quote, self.facts, [self.daily, issuer, news], "20261218", self.at)["pillars"]["catalyst"]
+
+        self.assertEqual(pillar()["issuer_headline_ids_for_review"], ["a"*64])
+        self.assertEqual(pillar()["status"], "UNKNOWN")
+        catalyst.update(status="ISSUER_EVENT", article_ids=["a"*64])
+        self.assertEqual(pillar()["status"], "PASS")
+        for row, key, bad in ((news, "con_id", 41), (issuer, "ended_utc", self.at.replace(second=1).isoformat()),
+                              (article, "headline", "altered"), (catalyst, "article_ids", ["b"*64]),
+                              (catalyst, "article_ids", []), (catalyst, "article_ids", ["a"*64]*2)):
+            old = row[key]
+            row[key] = bad
+            self.assertEqual(pillar()["status"], "UNKNOWN")
+            row[key] = old
