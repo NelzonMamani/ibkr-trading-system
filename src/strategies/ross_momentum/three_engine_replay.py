@@ -526,6 +526,14 @@ class Trade:
         return debits + self.pending * self.plan.limit
 
 
+def _matches_sim_fills(executions, fills):
+    """Dictionary equality alone accepts True as one share and floats as cents."""
+    return (type(executions) is dict and executions == fills
+            and all(type(row) is tuple and len(row) == 3
+                    and all(type(value) is int for value in row)
+                    for row in executions.values()))
+
+
 @dataclass(frozen=True)
 class Snapshot:
     stock: CandidateIdentity
@@ -834,7 +842,7 @@ class ActiveTrading:
             if (type(snapshot) is not Snapshot or not resolved(snapshot.stock)
                     or any(type(n) is not int for n in
                            (snapshot.owned, snapshot.pending, snapshot.covered, snapshot.stop))
-                    or any(type(n) is not int for row in snapshot.executions.values() for n in row)
+                    or not _matches_sim_fills(snapshot.executions, t.fills)
                     or t.frozen or t.exiting or t.covered != t.owned or key != t.plan.key
                     or key not in seen or expected != snapshots[key]):
                 raise ValueError("unreconciled SIM trade")
@@ -1070,7 +1078,7 @@ class ActiveTrading:
             self.stop_new_entries(t.plan.stock)
             if (status not in ("REJECTED", "CANCELLED") or verified is not True
                     or type(snapshot) is not Snapshot or snapshot.stock != t.plan.stock
-                    or snapshot.executions != t.fills or snapshot.pending != 0
+                    or not _matches_sim_fills(snapshot.executions, t.fills) or snapshot.pending != 0
                     or snapshot.stop != t.plan.stop or type(snapshot.stop) is not int
                     or (status == "REJECTED" and t.owned)):
                 return False
@@ -1086,16 +1094,16 @@ class ActiveTrading:
             if self.disconnected:
                 raise RuntimeError("disconnected SIM account")
             t = self.trades[key]
-            self.stop_new_entries(t.plan.stock)
             if t.exiting or t.closed:
                 return 0
+            self.stop_new_entries(t.plan.stock)
             t.frozen = True
             if (not t.owned or type(snapshot) is not Snapshot
                     or not resolved(snapshot.stock) or snapshot.stock != t.plan.stock
                     or any(type(n) is not int for n in
                            (snapshot.owned, snapshot.pending, snapshot.covered, snapshot.stop))
                     or snapshot.pending or snapshot.covered or snapshot.owned != t.owned
-                    or snapshot.stop != t.plan.stop or snapshot.executions != t.fills):
+                    or snapshot.stop != t.plan.stop or not _matches_sim_fills(snapshot.executions, t.fills)):
                 return 0
             t.cancelled = True
             if self.require_exit_receipts:
@@ -1217,8 +1225,7 @@ class ActiveTrading:
                 return 0
             x = receipt.snapshot
             if (type(x) is not Snapshot or not resolved(x.stock) or x.stock != t.plan.stock
-                    or type(x.executions) is not dict or x.executions != t.fills or x.stop != t.plan.stop
-                    or any(type(v) is not int for row in x.executions.values() for v in row)
+                    or not _matches_sim_fills(x.executions, t.fills) or x.stop != t.plan.stop
                     or any(type(v) is not int or v < 0 for v in (x.owned, x.pending, x.covered, x.stop))
                     or x.owned != t.owned or x.pending not in (0, t.pending)):
                 return 0

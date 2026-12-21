@@ -214,3 +214,43 @@ class SharedCashTests(TestCase):
                 self.assertTrue(a.apply_exit_fill(ExitFill(key, stock, "final"+stock.symbol, t.owned, 97, 2)))
                 self.assertEqual(a.settle_exit(key, receipt(6, "FILLED")), 0)
                 self.assertTrue(t.closed)
+
+    def test_partial_buy_requires_typed_execution_evidence_before_cash_release(self):
+        a = self.account
+        x = self.stocks[0]
+        k = self.enter(x)
+        self.assertTrue(a.fill(k, x, "buy", 1, 99))
+        t = a.trades[k]
+        reserved = a.available
+        for row in ((True, 99, 0), (1, 99.0, 0), (1, 99, False)):
+            with self.subTest(row=row):
+                snap = Snapshot(x, 1, 0, 1, 95, {"buy": row})
+                self.assertFalse(a.entry_terminal(k, snap, status="CANCELLED", verified=True))
+                self.assertEqual((t.pending, a.available), (29, reserved))
+        self.assertTrue(a.fill(k, x, "late", 2, 98))
+        valid = Snapshot(x, 3, 0, 3, 95, dict(t.fills))
+        self.assertTrue(a.entry_terminal(k, valid, status="CANCELLED", verified=True))
+        self.assertEqual((t.owned, t.pending, a.available), (3, 0, 9705))
+
+    def test_rejected_stop_cannot_release_pending_buy_on_malformed_evidence(self):
+        a = self.account
+        x = self.stocks[0]
+        k = self.enter(x)
+        self.assertTrue(a.fill(k, x, "buy", 1, 99))
+        bad = Snapshot(x, 1, 0, 0, 95, {"buy": (True, 99, False)})
+        self.assertEqual(a.protection_rejected(k, bad), 0)
+        self.assertEqual((a.trades[k].pending, a.available), (29, 7001))
+        good = Snapshot(x, 1, 0, 0, 95, dict(a.trades[k].fills))
+        self.assertEqual(a.protection_rejected(k, good), 1)
+
+    def test_stale_protection_rejection_does_not_disarm_new_occurrence(self):
+        a = self.account
+        x = self.stocks[0]
+        old = self.enter(x)
+        flat = Snapshot(x, 0, 0, 0, 95, {})
+        self.assertTrue(a.entry_terminal(old, flat, status="CANCELLED", verified=True))
+        a.start_trading(x)
+        self.assertEqual(a.protection_rejected(old, flat), 0)
+        self.assertIn(x, a.armed)
+        plan = Plan(x, "second", self.selection.sources(x), 100, 120, 98, 95, 100, 1)
+        self.assertIsNotNone(a.confirm(plan, x, 102, 99, True, "break"))
