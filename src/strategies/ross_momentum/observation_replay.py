@@ -124,7 +124,7 @@ def trigger_rows(audit, report, emitted=None):
         yield dict(audit, source=audit["lane"], lane="E2_TRIGGER", state="TRIGGERED", **event)
 
 
-def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=None):
+def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=None, windows=None):
     if any((r["symbol"], r["con_id"]) != (stock.symbol, stock.con_id) for r in records.values()):
         raise ValueError("contract mismatch")
     frames = replay_bars or chart(records, at)
@@ -150,6 +150,12 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
         pattern_orb._ORB_RANGE_LOCK = saved
     if not observation:
         raise ValueError("registry input rejected")
+    def captured(event):
+        if windows is None:
+            return True
+        close = stamp(event["bar_close_utc"])
+        return any(start < close <= end for start, end in windows)
+
     rows, plans, events = [], [], []
     epoch = int(at.timestamp())
     for r in observation[1]:
@@ -164,6 +170,8 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
                 continue
             family, tf, anchor, trigger, stop, result = signal
             event = trigger_event(stock, family, result.setup_id, tf, anchor, trigger, stop)
+            if not captured(event):
+                continue
             events.append(event)
             rows[-1]["event_id"] = event["event_id"]
             if ask:
@@ -176,8 +184,10 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
         micro = micro_signal(stock, frames, phase, at)
         if micro:
             trigger, stop, anchor = micro
-            events.append(trigger_event(stock, "MICRO_PULLBACK", "P_MICRO_PULLBACK", "10s",
-                                        anchor, trigger, stop))
+            event = trigger_event(stock, "MICRO_PULLBACK", "P_MICRO_PULLBACK", "10s",
+                                  anchor, trigger, stop)
+        if micro and captured(event):
+            events.append(event)
             # Prior readiness is reconstructed only from bars already closed
             # before the continuation. No historical-only route supplies an ask.
             veto = any(r.detected and (r.signal_class == "RISK_OFF" or "RISK_OFF" in r.risk_flags)
@@ -214,8 +224,9 @@ def usable(row, direct=False):
     return at, int(bid), int(ask), dict(q, rank=row.get("rank"), receipt_kind="complete")
 
 
-def historical_sweep(stock, pairs, base, start):
+def historical_sweep(stock, pairs, base, start, finish=None):
     """Study every available 10s close in this slot. Never forward retrospective signals."""
+    finish = finish or start + timedelta(seconds=900)
     tested = set()
     emitted = set()
     failures = 0
@@ -229,7 +240,7 @@ def historical_sweep(stock, pairs, base, start):
         for item in pair["ten_second"]["items"]:
             try:
                 end = int(item["date"]) + 10
-                if (end in tested or end % 10 or not start.timestamp() < end <= start.timestamp()+900
+                if (end in tested or end % 10 or not start.timestamp() < end <= finish.timestamp()
                         or end > cutoff.timestamp()):
                     continue
                 clock = datetime.fromtimestamp(end, UTC)
@@ -241,17 +252,23 @@ def historical_sweep(stock, pairs, base, start):
                     yield dict(audit, state="BAR_REVIEW", chart_utc=clock.isoformat(),
                                patterns=detected)
                 for event in trigger_rows(dict(audit, chart_utc=clock.isoformat()), report):
-                    if event["event_id"] not in emitted and stamp(event["bar_close_utc"]) > start:
+                    if event["event_id"] not in emitted and start < stamp(event["bar_close_utc"]) <= finish:
                         emitted.add(event["event_id"])
                         yield event
             except (ValueError, KeyError, ArithmeticError, TypeError, IndexError, OSError):
                 failures += 1
     yield dict(base, lane="E2_COVERAGE", state="MEASURED", evaluated_closes=len(tested),
-               failed_attempts=failures, slot_start_utc=start.isoformat())
+               failed_attempts=failures, slot_start_utc=start.isoformat(), slot_end_utc=finish.isoformat())
 
 
-def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=None):
+def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=None, capture_windows=None):
     """Emit independent tests plus the explicitly conditional shadow chain."""
+    windows = None
+    if capture_windows is not None:
+        windows = tuple((stamp(a), stamp(b)) for a, b in capture_windows)
+        if (not windows or any(a >= b for a, b in windows)
+                or any(prev[1] > nxt[0] for prev, nxt in zip(windows, windows[1:]))):
+            raise ValueError("empty, overlapping or unordered capture windows")
     contracts = {}
     for r in [*context, *quotes]:
         contracts.setdefault((r["symbol"], r["con_id"]), ([], []))
@@ -322,7 +339,8 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
             if fast["kind"] != "ten_second":
                 continue
             slow = [(start, end, rec) for start, end, rec in valid
-                    if rec["kind"] == "minute" and start <= requested]
+                    if rec["kind"] == "minute" and start <= requested
+                    and rec.get("connection_epoch") == fast.get("connection_epoch")]
             if slow:
                 # Compare actual instants, not ISO text with differing offsets.
                 latest = max(start for start, _, _ in slow)
@@ -335,12 +353,13 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
         # Overlapping history requests can see the same closed bar. Retain all
         # review receipts, but report one independent trigger per source and bar.
         historical_events, symbol_events = set(), set()
-        if pairs and capture_start:
+        if windows or (pairs and capture_start):
             try:
-                for result in historical_sweep(stock, pairs, base, stamp(capture_start)):
-                    if result["lane"] == "E2_TRIGGER":
-                        historical_events.add(result["event_id"])
-                    yield result
+                for lower, upper in windows or ((stamp(capture_start), None),):
+                    for result in historical_sweep(stock, pairs, base, lower, upper):
+                        if result["lane"] == "E2_TRIGGER":
+                            historical_events.add(result["event_id"])
+                        yield result
             except Exception as error:
                 yield dict(base, lane="E2_COVERAGE", state="INCOMPLETE", issue=type(error).__name__)
         if not pairs:
@@ -350,7 +369,7 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
             audit = dict(base, lane="E2_SYMBOL", decision_utc=at.isoformat(),
                          history_ids=[r["request_id"] for r in pair.values()])
             try:
-                report, _ = review(stock, pair, at)
+                report, _ = review(stock, pair, at, windows=windows)
                 yield dict(audit, state="EVALUATED", **report)
                 yield from trigger_rows(audit, report, symbol_events)
             except Exception as exc:
@@ -362,7 +381,7 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                         if stamp(r["requested_utc"]) > stamp(r["ended_utc"]):
                             raise ValueError("invalid request time")
                     bars = chart(pair, at, cutoff=anchor)
-                    report, _ = review(stock, pair, anchor, replay_bars=bars)
+                    report, _ = review(stock, pair, anchor, replay_bars=bars, windows=windows)
                     yield dict(audit, lane="E2_HISTORICAL_ONLY", state="EVALUATED",
                                chart_utc=anchor.isoformat(), **report)
                     yield from trigger_rows(dict(audit, lane="E2_HISTORICAL_ONLY",
@@ -385,14 +404,16 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                     yield dict(audit, **decision)
                     continue
                 audit.update({k: decision[k] for k in ("gain_pct","volume","rvol","float_shares")})
-                ready = [p for p in pairs if all(stamp(r["ended_utc"]) <= at for r in p.values())]
+                ready = [p for p in pairs
+                         if p["ten_second"].get("connection_epoch") == q.get("connection_epoch")
+                         and all(stamp(r["ended_utc"]) <= at for r in p.values())]
                 if not ready:
                     yield dict(audit, state="NO_PRIOR_HISTORY")
                     continue
                 pair = max(ready, key=lambda p: stamp(p["ten_second"]["requested_utc"]))
                 audit["history_ids"] = [r["request_id"] for r in pair.values()]
                 report, plans = review(stock, pair, at, ask,
-                                       (decision["gain_pct"], decision["rvol"], decision["float_shares"]/1e6), quote=q)
+                                       (decision["gain_pct"], decision["rvol"], decision["float_shares"]/1e6), quote=q, windows=windows)
                 vetoed = {e["event_id"] for e in report["triggers"] if e.get("handoff") == "RISK_OFF"}
                 seen.update(vetoed)
                 state = "CONFIRMED" if plans else "RISK_OFF" if vetoed else "NO_CONFIRMED_TRIGGER"

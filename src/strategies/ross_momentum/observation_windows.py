@@ -6,7 +6,8 @@ in chronological order. Writes reports to a new directory, never to the inputs.
 import csv
 import io
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from math import isfinite
 from decimal import Decimal
 from pathlib import Path
 from zipfile import ZipFile
@@ -16,13 +17,21 @@ from src.strategies.ross_momentum.observation_replay import experiments, stamp
 from src.strategies.ross_momentum.observation_reports import trigger_files
 
 
-def replay_windows(paths, symbol, con_id, previous_day):
+_INTERRUPTIONS = {"LOST_SESSION", "DISCONNECTED", "IB_ERROR_502", "IB_ERROR_504",
+                  "IB_ERROR_1100", "IB_ERROR_1101", "IB_ERROR_1102", "IB_ERROR_1300"}
+
+
+def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False):
+    """Replay one recorded run. Only documented interruptions may change epochs."""
     if not symbol or type(con_id) is not int or con_id <= 0:
         raise ValueError("invalid contract")
     quotes, context, evidence, sources = [], [], [], []
     scope = boundary = None
     ny = ZoneInfo("America/New_York")
     history_ids = set()
+    intervals = []
+    interrupted = False
+    prior_epoch = None
     offset = 0
     for path in paths:
         with ZipFile(path) as archive:
@@ -31,37 +40,64 @@ def replay_windows(paths, symbol, con_id, previous_day):
             meta = json.loads(archive.read("observation.json"))
             start, end = stamp(meta["window_start"]), stamp(meta["window_end"])
             capture = stamp(meta["capture_start_utc"])
-            identity = tuple(meta[k] for k in ("run", "connection_epoch", "ny_date", "source_sha256"))
+            sample_start = capture.replace(microsecond=capture.microsecond//1000*1000)
+            identity = tuple(meta[k] for k in ("run", "ny_date", "source_sha256"))
+            epoch = meta["connection_epoch"]
+            if type(epoch) is not int or epoch <= 0:
+                raise ValueError("invalid connection epoch")
+            # V5 records time.time_ns() just before connecting to TWS.
+            connected = datetime.fromtimestamp(epoch // 10**9, timezone.utc).replace(
+                microsecond=epoch % 10**9 // 1000)
+            reconnect = prior_epoch is not None and prior_epoch != epoch
+            if reconnect:
+                if (allow_reconnect is not True or not interrupted or epoch <= prior_epoch
+                        or connected < boundary or connected > capture):
+                    raise ValueError("unverified reconnect")
+            elif prior_epoch is not None and (interrupted or start != boundary):
+                raise ValueError("nonconsecutive windows")
             if (not all(identity) or meta["version"] != "5.0" or meta["execution_allowed"] is not False
                     or meta["phase"] not in ("PRE", "RTH", "AH")
                     or start.astimezone(ny).date().isoformat() != meta["ny_date"]
                     or end-start != timedelta(minutes=15) or int(start.timestamp()) % 900
                     or start.microsecond or not start <= capture < end
-                    or (scope is not None and (identity != scope or start != boundary))):
+                    or connected > capture or (scope is not None and identity != scope)):
                 raise ValueError("discontinuous or incompatible V5 windows")
-            scope, boundary = identity, end
+            interrupted = meta.get("end_reason") in _INTERRUPTIONS
+            if interrupted and meta.get("status") != "PARTIAL":
+                raise ValueError("missing interruption evidence")
+            if interrupted or meta.get("status") == "PARTIAL":
+                end = min(end, stamp(meta["capture_end_utc"]))
+            if end <= capture:
+                raise ValueError("empty capture interval")
+            scope, boundary, prior_epoch = identity, end, epoch
+            intervals.append((capture.isoformat(), end.isoformat()))
             sources.append(dict(window_start=start.isoformat(), capture_start=capture.isoformat(),
-                                request_offset=offset, run=meta["run"], epoch=meta["connection_epoch"]))
+                                request_offset=offset, run=meta["run"], epoch=epoch,
+                                reconnect=reconnect, capture_end=end.isoformat(),
+                                end_reason=meta.get("end_reason"), history_ids={}))
             window_history = set()
             for item in json.loads(archive.read("context.json")):
                 if (item["symbol"], item["con_id"]) != (symbol, con_id):
                     continue
                 rid = item["request_id"]
-                if type(rid) is not int or rid in history_ids:
+                if type(rid) is not int or rid <= 0 or (epoch, rid) in history_ids:
                     raise ValueError("ambiguous history ID")
-                history_ids.add(rid)
+                history_ids.add((epoch, rid))
                 if item["state"] == "COMPLETE" and not (
-                        start <= stamp(item["requested_utc"]) <= stamp(item["ended_utc"]) < end):
+                        sample_start <= stamp(item["requested_utc"]) <= stamp(item["ended_utc"]) < end):
                     continue
                 window_history.add(rid)
-                context.append(item)
+                # IBKR history request IDs restart with each connection.
+                mapped = len(context) + 1
+                sources[-1]["history_ids"][str(rid)] = mapped
+                context.append(dict(item, request_id=mapped, connection_epoch=epoch))
             facts = {}
             for line in archive.read("p01_evidence.jsonl").splitlines():
                 fact = json.loads(line)
                 if (fact["symbol"], fact["con_id"]) != (symbol, con_id):
                     continue
                 rid = fact["request_id"]
-                if (type(rid) is not int or rid in facts or fact["connection_epoch"] != scope[1]
+                if (type(rid) is not int or rid in facts or fact["connection_epoch"] != epoch
                         or fact.get("execution_allowed") is not False):
                     raise ValueError("ambiguous pillar evidence")
                 facts[rid] = fact
@@ -72,21 +108,39 @@ def replay_windows(paths, symbol, con_id, previous_day):
                     if (row["symbol"], row["con_id"]) != (symbol, str(con_id)):
                         continue
                     frozen = stamp(row["time_utc"])
-                    if not start <= frozen < end or (last_second is not None and int(frozen.timestamp()) <= last_second):
+                    # seconds.csv truncates the first sample to milliseconds.
+                    if (not sample_start <= frozen < end
+                            or (last_second is not None and int(frozen.timestamp()) <= last_second)):
                         raise ValueError("out-of-order or misplaced sample")
                     last_second = int(frozen.timestamp())
-                    if (row["state"] != "LIVE" or row["market_data_type"] != "1"
+                    # V5 calls a missing last trade price MISSING even when
+                    # a live bid, ask and recent trade timestamp are available.
+                    missing_last = row["state"] == "MISSING" and not row.get("last")
+                    if ((row["state"] != "LIVE" and not missing_last) or row["market_data_type"] != "1"
                             or row["broker_error"] or row["feed_conflict"] not in ("", "False")
                             or not all(row[k] for k in ("bid", "ask", "last_trade_epoch"))):
                         continue
-                    tick = dict(row, request_id=offset+count, market_data_type=1, con_id=con_id,
+                    try:
+                        last = float(row.get("last"))
+                    except (TypeError, ValueError):
+                        last = None
+                    if last is not None and (not isfinite(last) or last <= 0):
+                        last = None
+                    try:
+                        bid, ask = float(row["bid"]), float(row["ask"])
+                    except (ValueError, TypeError):
+                        continue
+                    if not (isfinite(bid) and isfinite(ask) and 0 < bid <= ask):
+                        continue
+                    tick = dict(row, connection_epoch=epoch, connection_start_utc=connected.isoformat(),
+                                request_id=offset+count, market_data_type=1, con_id=con_id,
                                 rank=int(row["rank"]) if row["rank"] else None,
-                                frozen_utc=row["time_utc"], last=float(row["last"]),
-                                bid=float(row["bid"]), ask=float(row["ask"]))
+                                frozen_utc=row["time_utc"], last=last,
+                                bid=bid, ask=ask)
                     sample = dict(symbol=symbol, con_id=con_id, request_id=offset+count,
                                   rank=tick["rank"], direct_quote=tick)
                     fact = facts.get(count)
-                    if fact and fact["frozen_utc"] == row["time_utc"]:
+                    if last is not None and fact and fact["frozen_utc"] == row["time_utc"]:
                         if fact.get("review_ready") and (
                                 not fact.get("selected_dates") or fact["selected_dates"][0] != previous_day
                                 or Decimal(row["raw_volume"]) != fact.get("volume")
@@ -97,14 +151,17 @@ def replay_windows(paths, symbol, con_id, previous_day):
                         if meta["phase"] == "AH":
                             fact["review_ready"] = False
                         sample["first_complete"] = tick
-                        evidence.append(dict(fact, request_id=offset+count))
+                        refs = {kind: sources[-1]["history_ids"][str(original)]
+                                for kind, original in (fact.get("receipt_ids") or {}).items()
+                                if type(original) is int and original in window_history}
+                        evidence.append(dict(fact, request_id=offset+count, receipt_ids=refs))
                     quotes.append(sample)
             offset += count
             sources[-1]["rows"] = count
     if not sources:
         raise ValueError("no windows")
     results = list(experiments(quotes, context, evidence, previous_day, pins=(symbol,),
-                               capture_start=sources[0]["capture_start"]))
+                               capture_windows=intervals))
     raw = "".join(json.dumps(r, allow_nan=False)+"\n" for r in results)
     return dict(trigger_files(raw), **{"ross_tests.jsonl": raw,
                 "windows.json": json.dumps(sources, indent=2)})
@@ -117,9 +174,12 @@ if __name__ == "__main__":
     parser.add_argument("con_id", type=int)
     parser.add_argument("previous_day")
     parser.add_argument("archives", nargs="+")
+    parser.add_argument("--allow-reconnect", action="store_true",
+                        help="Bridge documented TWS disconnects within one V5 run only")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    reports = replay_windows(args.archives, args.symbol, args.con_id, args.previous_day)
+    reports = replay_windows(args.archives, args.symbol, args.con_id, args.previous_day,
+                             allow_reconnect=args.allow_reconnect)
     args.output.mkdir()
     for name, content in reports.items():
         (args.output/name).write_text(content, encoding="utf-8", newline="")

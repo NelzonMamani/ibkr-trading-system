@@ -135,3 +135,40 @@ class ManagementTest(TestCase):
             self.assertEqual(result["missing_observation_seconds"], missing)
             self.assertEqual(result["last_observed_utc"], path[-1][0].isoformat())
             self.assertNotIn("exit_observation_gap_s", result)
+
+    def connected(self, second, bid, epoch, start, request=1):
+        tick = quote(second, bid, request)
+        tick[3].update(connection_epoch=epoch,
+                       connection_start_utc=quote(start, bid)[0].isoformat())
+        return tick
+
+    def test_reconnect_keeps_trail_and_accepts_reused_request_id(self):
+        rows = [self.connected(0, 999, 11, 0), self.connected(1, 1015, 11, 0, 2),
+                self.connected(200, 998, 12, 199)]
+        result = manage(STOCK, rows)
+        self.assertEqual((result["exit_reason"], result["exit_stop_cents"]), ("TRAILING_STOP", 1005))
+        self.assertEqual(result["bid_cents"], 998)
+        self.assertEqual(result["missing_seconds_before_exit"], 198)
+        self.assertEqual(result["reconnect_count"], 1)
+        self.assertTrue(result["exit_after_reconnect"])
+
+    def test_stale_connection_fields_cannot_consume_first_recovered_bid(self):
+        for field in ("bid_received_utc", "ask_received_utc", "last_trade_epoch_received_utc",
+                      "last_trade_epoch"):
+            stale = self.connected(10, 970, 21, 10)
+            stale[3][field] = NOW+9 if field == "last_trade_epoch" else quote(9, 970)[0].isoformat()
+            result = manage(STOCK, [self.connected(0, 999, 20, 0), stale,
+                                    self.connected(11, 989, 21, 10)])
+            self.assertEqual(result["bid_cents"], 989)
+            self.assertTrue(result["exit_after_reconnect"])
+            self.assertEqual(result["valid_observations"], 2)
+
+    def test_replayed_old_epoch_and_untagged_quotes_cannot_exit(self):
+        for invalid in (0, -1, True, "10", None):
+            self.assertEqual(manage(STOCK, [self.connected(0, 999, invalid, 0)])["state"],
+                             "ENTRY_BLOCKED")
+        result = manage(STOCK, [self.connected(0, 999, 10, 0), self.connected(10, 999, 11, 10),
+                                self.connected(11, 970, 10, 0, 2), quote(12, 950),
+                                self.connected(13, 988, 11, 10, 2)])
+        self.assertEqual((result["reconnect_count"], result["bid_cents"]), (1, 988))
+        self.assertFalse(result["exit_after_reconnect"])

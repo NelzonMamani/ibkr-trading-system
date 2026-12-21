@@ -156,7 +156,7 @@ class ObservationPipelineTest(TestCase):
                              ("FLAT", "SAMPLED_STOP", 310))
             self.assertEqual(trade["exit_utc"], stamp(20))
 
-    def window(self, second=False, **changes):
+    def window(self, second=False, *, offset=301, no_last=False, no_bid=False, state="LIVE", **changes):
         import csv
         import io
         import json
@@ -167,9 +167,13 @@ class ObservationPipelineTest(TestCase):
                     connection_epoch=71, source_sha256="fixture", ny_date="2026-12-21",
                     execution_allowed=False)
         meta.update(changes)
-        tick = quote(1, 301, 3.10, 3.12) if second else self.quotes[0]
+        tick = quote(1, offset, 3.10, 3.12) if second else self.quotes[0]
         row = dict(tick["first_complete"], time_utc=tick["frozen_utc"], rank=1,
-                   state="LIVE", broker_error="", feed_conflict="", raw_volume="1000000")
+                   state=state, broker_error="", feed_conflict="", raw_volume="1000000")
+        if no_bid:
+            row["bid"] = ""
+        if no_last:
+            row["last"] = ""
         table = io.StringIO()
         writer = csv.DictWriter(table, fieldnames=list(row))
         writer.writeheader()
@@ -205,3 +209,54 @@ class ObservationPipelineTest(TestCase):
                       self.window(True, connection_epoch=72), self.window(True, phase="CLOSED")):
             with self.assertRaises(ValueError):
                 replay_windows([self.window(), other], "XYZ", 42, PREVIOUS)
+
+    def test_disconnect_partial_window_and_reused_id_stop_without_last(self):
+        import json
+        from src.strategies.ross_momentum.observation_windows import replay_windows
+        # A genuine V5 disconnect seals a partial segment. The next
+        # subscription starts inside the same nominal quarter-hour.
+        def archives():
+            return [self.window(),
+                    self.window(True, status="PARTIAL", end_reason="DISCONNECTED",
+                                capture_end_utc=stamp(320), offset=301),
+                    self.window(True, capture_start_utc=stamp(360), offset=361,
+                                connection_epoch=(OPEN+355)*10**9, no_last=True)]
+        with self.assertRaises(ValueError):
+            replay_windows(archives(), "XYZ", 42, PREVIOUS)
+        paths = archives()
+        # The interrupted segment has no usable price for this contract.
+        paths[1] = self.window(True, status="PARTIAL", end_reason="DISCONNECTED",
+                               capture_end_utc=stamp(320), offset=301, no_bid=True)
+        report = replay_windows(paths, "XYZ", 42, PREVIOUS, allow_reconnect=True)
+        rows = list(map(json.loads, report["ross_tests.jsonl"].splitlines()))
+        trade, = [r for r in rows if r["lane"] == "SEQUENTIAL_SIM" and r["family"] == "ABCD"]
+        self.assertEqual((trade["exit_id"], trade["exit_reason"]), (3, "SAMPLED_STOP"))
+        self.assertEqual(trade["reconnect_count"], 1)
+        self.assertTrue(trade["exit_after_reconnect"])
+        self.assertEqual(trade["missing_seconds_before_exit"], 350)
+        self.assertEqual(len(json.loads(report["windows.json"])), 3)
+        self.assertEqual(len([r for r in rows if r["lane"] == "E2_COVERAGE"]), 3)
+
+    def test_reconnect_requires_documented_gap_and_matching_run(self):
+        from src.strategies.ross_momentum.observation_windows import replay_windows
+        for change in (dict(run="different"), dict(connection_epoch=71),
+                       dict(connection_epoch=(OPEN+12)*10**9)):
+            updated = dict(connection_epoch=(OPEN+290)*10**9)
+            updated.update(change)
+            with self.assertRaises(ValueError):
+                replay_windows([self.window(status="PARTIAL", end_reason="LOST_SESSION",
+                                            capture_end_utc=stamp(30)), self.window(True, **updated)],
+                               "XYZ", 42, PREVIOUS, allow_reconnect=True)
+        with self.assertRaises(ValueError):
+            replay_windows([self.window(), self.window(True, connection_epoch=(OPEN+290)*10**9)],
+                           "XYZ", 42, PREVIOUS, allow_reconnect=True)
+
+    def test_missing_last_state_retains_live_stop_without_selection(self):
+        import json
+        from src.strategies.ross_momentum.observation_windows import replay_windows
+        files = [self.window(), self.window(True, state="MISSING", no_last=True)]
+        result = replay_windows(files, "XYZ", 42, PREVIOUS)
+        rows = list(map(json.loads, result["ross_tests.jsonl"].splitlines()))
+        trade, = [r for r in rows if r["lane"] == "SEQUENTIAL_SIM" and r["family"] == "ABCD"]
+        self.assertEqual((trade["exit_id"], trade["exit_reason"]), (2, "SAMPLED_STOP"))
+        self.assertFalse(any(r["lane"] == "E1_SELECTION" and r["request_id"] == 2 for r in rows))

@@ -128,3 +128,41 @@ class SelectionTest(TestCase):
         self.daily["items"][0].pop("received_utc")
         self.daily["ended_utc"] = "2026-12-18T01:00:00+00:00"
         self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])
+
+    def reconnect(self):
+        start = self.at.replace(minute=29).isoformat()
+        self.quote.update(connection_epoch=2, connection_start_utc=start,
+                          requested_utc=start, last_received_utc=self.at.isoformat())
+        self.daily.update(connection_epoch=2, requested_utc=start)
+        self.daily["items"][0]["received_utc"] = self.at.isoformat()
+        self.facts["connection_epoch"] = 2
+
+    def test_reused_daily_request_id_selects_only_current_connection(self):
+        self.reconnect()
+        old = dict(self.daily, connection_epoch=1, items=[])
+        result = select(self.quote, self.facts, [old, self.daily], "20261218", self.at)
+        self.assertEqual(result["state"], "SELECTED")
+        for epoch in (1, None, 2.0, True):
+            self.daily["connection_epoch"] = epoch
+            self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])
+
+    def test_reconnect_requires_current_facts_and_fresh_receipt_clocks(self):
+        self.reconnect()
+        old = self.at.replace(minute=28).isoformat()
+        for record, field, value in ((self.facts, "connection_epoch", 1),
+                                     (self.facts, "connection_epoch", 2.0),
+                                     (self.quote, "last_received_utc", old),
+                                     (self.quote, "requested_utc", old),
+                                     (self.quote, "connection_start_utc", None),
+                                     (self.daily, "requested_utc", old)):
+            with self.subTest(field=field, value=value):
+                previous = record[field]
+                record[field] = value
+                self.assertEqual(self.evaluate()["state"], "SELECTION_EVIDENCE_MISSING")
+                record[field] = previous
+
+    def test_legacy_evidence_epoch_does_not_enable_scoped_daily_history(self):
+        self.facts["connection_epoch"] = 1
+        self.assertEqual(self.evaluate()["state"], "SELECTED")
+        self.daily["connection_epoch"] = 1
+        self.assertIn("PREVIOUS_CLOSE_UNVERIFIED", self.evaluate()["reasons"])

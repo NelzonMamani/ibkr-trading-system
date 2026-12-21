@@ -19,7 +19,7 @@ def _time(value):
         return None
 
 
-def _previous_close(context, identity, daily_id, previous_day, at):
+def _previous_close(context, identity, daily_id, previous_day, at, epoch, connected):
     if type(daily_id) is not int or daily_id <= 0:
         return None
     try:
@@ -31,6 +31,13 @@ def _previous_close(context, identity, daily_id, previous_day, at):
     if day.strftime("%Y%m%d") != previous_day or day.weekday() >= 5 or day >= today:
         return None
     matches = [r for r in context if isinstance(r, dict) and r.get("request_id") == daily_id]
+    # History request IDs restart on reconnect. Only the current connection
+    # can supply a close, even when the old ID, ticker and contract all match.
+    if epoch is not None:
+        matches = [r for r in matches if type(r.get("connection_epoch")) is int
+                   and r["connection_epoch"] == epoch]
+    elif any("connection_epoch" in r for r in matches):
+        return None
     if len(matches) != 1:
         return None
     receipt = matches[0]
@@ -40,6 +47,8 @@ def _previous_close(context, identity, daily_id, previous_day, at):
         return None
     end = _time(receipt.get("ended_utc"))
     start = _time(receipt.get("requested_utc")) if "requested_utc" in receipt else None
+    if connected is not None and (start is None or start < connected):
+        return None
     if end is None or end > at or ("requested_utc" in receipt and (start is None or start > end)):
         return None
     items = receipt.get("items")
@@ -94,6 +103,18 @@ def select(q, e, context, previous_day, at):
              and type(e.get("con_id")) is int and type(e.get("request_id")) is int
              and (e.get("symbol"), e.get("con_id"), e.get("request_id")) == (symbol, cid, rid)
              and e.get("frozen_utc") == q.get("frozen_utc"))
+    # Legacy single-window V5 records tagged only the evidence. Once the
+    # quote is scoped, never fall back to the legacy request-ID join.
+    epoch = q.get("connection_epoch")
+    connected = _time(q.get("connection_start_utc"))
+    if "connection_epoch" in q or "connection_start_utc" in q:
+        frozen = _time(q.get("frozen_utc"))
+        bound = (bound and type(epoch) is int and epoch > 0
+                 and type(e.get("connection_epoch")) is int and e["connection_epoch"] == epoch
+                 and connected is not None and frozen is not None and connected <= frozen
+                 and all((received := _time(value)) is not None and connected <= received <= frozen
+                         for key, value in q.items()
+                         if key == "requested_utc" or key.endswith("_received_utc")))
     if not bound:
         reasons.append("UNBOUND_SELECTION_EVIDENCE")
         e = {}
@@ -116,7 +137,7 @@ def select(q, e, context, previous_day, at):
            "PRICE_UNVERIFIED", "PRICE_OUTSIDE_1_20")
     refs = e.get("receipt_ids")
     daily = refs.get("daily") if isinstance(refs, dict) else None
-    close = _previous_close(context, (symbol, cid), daily, previous_day, at) if clock_ok else None
+    close = _previous_close(context, (symbol, cid), daily, previous_day, at, epoch, connected) if clock_ok else None
     gain = None
     if close is not None and price is not None:
         gain = (Decimal(str(price)) / Decimal(str(close)) - 1) * 100

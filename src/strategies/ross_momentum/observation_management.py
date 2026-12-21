@@ -11,6 +11,18 @@ def _bound(stock, quote):
     """Check contract and receipt clock on normalized observer tuples."""
     try:
         at, bid, ask, sample = quote
+        if "connection_epoch" in sample:
+            epoch = sample["connection_epoch"]
+            if type(epoch) is not int or epoch <= 0:
+                return False
+        if "connection_start_utc" in sample:
+            start = datetime.fromisoformat(sample["connection_start_utc"])
+            if (start.utcoffset() is None or start > at
+                    or int(sample["last_trade_epoch"]) < start.timestamp()
+                    or any(not start <= datetime.fromisoformat(sample[k]) <= at
+                           for k in ("bid_received_utc", "ask_received_utc",
+                                     "last_trade_epoch_received_utc") if k in sample)):
+                return False
         return (
             (sample["symbol"], sample["con_id"]) == (stock.symbol, stock.con_id)
             and type(sample["con_id"]) is int
@@ -102,9 +114,13 @@ def manage(stock, quotes, plan=None):
                   initial_risk_cents=risk, active_stop_cents=active, stop_events=events,
                   valid_observations=1, last_observed_utc=at.isoformat(),
                   missing_observation_seconds=0, max_observation_gap_s=0.0)
+    connection = q.get("connection_epoch")
+    result.update(reconnect_count=0, exit_after_reconnect=False,
+                  entry_connection_epoch=connection, last_connection_epoch=connection)
     previous = at
+
     def receipt_key(sample):
-        return sample["request_id"], sample.get("receipt_kind") == "direct"
+        return sample.get("connection_epoch"), sample["request_id"], sample.get("receipt_kind") == "direct"
 
     seen = {receipt_key(q)}
     for quote in quotes[1:]:
@@ -112,10 +128,19 @@ def manage(stock, quotes, plan=None):
             continue
         later, bid, _, sample = quote
         request = sample["request_id"]
-        if (receipt_key(sample) in seen or later <= previous
+        current = sample.get("connection_epoch")
+        # V5 epochs use time_ns. Do not return to an old feed or mix untagged
+        # legacy observations into a session with connection evidence.
+        if ((connection is None) != (current is None)
+                or (connection is not None and current < connection)
+                or receipt_key(sample) in seen or later <= previous
                 or datetime.fromisoformat(sample["bid_received_utc"]) <= previous
                 or int(sample["last_trade_epoch"]) <= at.timestamp()):
             continue
+        reconnected = current != connection
+        if reconnected:
+            result["reconnect_count"] += 1
+            result["last_connection_epoch"] = connection = current
         # Count only empty whole UTC second buckets between accepted quotes.
         # The archive may end at any instant, so never infer trailing coverage.
         elapsed = (later - previous).total_seconds()
@@ -152,6 +177,7 @@ def manage(stock, quotes, plan=None):
         result.update(exit_stop_cents=trigger, stop_shortfall_cents=shortfall,
                       exit_observation_gap_s=elapsed, missing_seconds_before_exit=missing)
         result.update(state="FLAT", exit_reason=reason, exit_utc=later.isoformat(),
+                      exit_after_reconnect=reconnected,
                       exit_id=request, bid_cents=bid, gross_cents=bid-ask)
         break
     return result
