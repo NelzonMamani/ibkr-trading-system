@@ -175,6 +175,40 @@ class FeedTest(TestCase):
         self.feed.bar(800001, NOW, 3, 3, 3, 3, 1, stamp(5))
         self.assertEqual(self.feed.drain()[-1]["kind"], "CANCEL")
 
+    def test_launch_rank_order_with_one_start_per_poll_and_small_jitter(self):
+        shuffled = dict(reversed(list(self.group.items())))
+        for t in (0, .15, .99, 2, 2.98, 4):
+            self.feed.step(shuffled, t)
+        self.assertEqual([call.args[1].conId for call in self.api.reqRealTimeBars.call_args_list],
+                         [1, 2, 3, 4, 5])
+
+    def test_silent_stream_retires_and_restarts_within_budget(self):
+        group = {1: self.group[1]}
+        self.feed.step(group, 0)
+        self.feed.step(group, 30)
+        self.api.cancelRealTimeBars.assert_called_once_with(800001)
+        self.feed.bar(800001, NOW, 3, 3, 3, 3, 1, stamp(5))
+        self.assertEqual([x["kind"] for x in self.feed.drain()], ["REQUEST", "STREAM_STALLED", "CANCEL"])
+        self.feed.step(group, 34)
+        self.assertFalse(self.feed.active)
+        self.starts.extend([0] * 19)
+        self.feed.step(group, 35)
+        self.assertFalse(self.feed.active)
+        self.feed.step(group, 601)
+        self.assertEqual(list(self.feed.active), [800002])
+
+    def test_idle_progress_but_duplicate_does_not_extend_deadline(self):
+        from unittest.mock import patch
+        group = {1: self.group[1]}
+        self.feed.step(group, 0)
+        with patch("src.strategies.ross_momentum.observation_feed.monotonic", return_value=10):
+            self.feed.bar(800001, NOW, 3, 3, 3, 3, 0, stamp(5))
+        self.feed.step(group, 30)
+        self.assertIn(800001, self.feed.active)
+        self.feed.bar(800001, NOW, 3, 3, 3, 3, 0, stamp(32))
+        self.feed.step(group, 40)
+        self.assertFalse(self.feed.active)
+
     def test_reconnect_budget_and_error_cooldown(self):
         self.starts.extend([0] * 20)
         self.feed.step(self.group, 600)

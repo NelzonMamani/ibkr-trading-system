@@ -100,7 +100,14 @@ def _focus_metrics(z, meta, counters):
                         or not isinstance(kind, str) or not re.fullmatch("[A-Z0-9_]{1,48}", kind)):
                     raise ValueError("invalid focus receipt")
                 metric = None
-                if kind in ("CLOSE_10S", "CHART_REVIEW", "STALE_REVIEW"):
+                if kind == "TRADES_5S":
+                    start = row["start"]
+                    if not re.fullmatch(r"[0-9]{1,12}", str(start)) or int(start) % 5:
+                        raise ValueError("unaligned trade interval")
+                    metric = "5s callback"
+                    close = datetime.fromtimestamp(int(start) + 5, timezone.utc)
+                    end = datetime.fromisoformat(row["received_utc"])
+                elif kind in ("CLOSE_10S", "CHART_REVIEW", "STALE_REVIEW"):
                     close = datetime.fromisoformat(row["bar_close_utc"])
                     if kind == "CLOSE_10S":
                         metric = "bar arrival"
@@ -242,6 +249,23 @@ def summarize(path, *, candidates=None, coverage=None):
                 if index == 0 and job["lane"] == "news":
                     failures = result.get("batch", {}).get("source_failures", {})
                     counters[label + " source failures"].update(map(str, failures.values()))
+        for result in meta.get("volume_coverage", {}).values():
+            if result.get("execution_allowed") is not False:
+                raise ValueError("invalid volume coverage")
+            counters["contract volume coverage"][result["state"]] += 1
+        if "volume_rechecks" in meta:
+            counters["daily comparison retries"]["queued"] += len(meta["volume_rechecks"])
+        if "calibrations" in meta:
+            counters["calibration intervals"]["record present" if meta["calibrations"]
+                                               else "no record"] += 1
+            counters["display intervals"][str(meta.get("display_state", "NO_DISPLAY_METADATA"))] += 1
+        if "p01_evidence.jsonl" in z.namelist():
+            with z.open("p01_evidence.jsonl") as raw:
+                for line in raw:
+                    if line.strip():
+                        item = json.loads(line)
+                        for key in ("volume_status", "rvol_status"):
+                            counters[key + " observations"][str(item.get(key, "UNKNOWN"))] += 1
         _focus_metrics(z, meta, counters)
         _float_receipts(meta, counters, candidates)
         if receipt is not None:

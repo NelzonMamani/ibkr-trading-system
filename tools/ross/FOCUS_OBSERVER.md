@@ -149,3 +149,49 @@ In observation.json, external_evidence records the request, result and scope.
 RETURNED means the worker replied. Inspect individual states and provider
 failures in Ross_V5_Summary.py. Counts include repeat observations. Late work
 is marked INCOMPLETE_AT_SEAL and discarded. Neither lane can submit orders.
+
+## Streaming and volume verification
+
+```mermaid
+flowchart TD
+    A[Ranked IBKR contracts] --> B[Five-second trades]
+    A --> C[Bid and ask updates]
+    A --> D[Cumulative volume]
+    B --> E[Ten-second candles]
+    E --> F[One-minute and five-minute context]
+    E --> G[Engine 2 setup review]
+    F --> G
+    D --> H[Compare with TWS and daily history]
+    H --> I[Engine 1 volume and RVOL evidence]
+    G --> J[Check trigger and quote timing]
+    C --> J
+    J --> K[Archive fresh book or wait reason]
+    I --> L[Offline selection replay]
+    K --> L
+    L --> M[Engine 3 one-share simulation]
+```
+
+The diagram shows data dependencies. The live collector records observations.
+Engine 3 runs in offline replay. Stock selection never gates independent chart capture.
+
+Start the five subscriptions in rank order at about one per second. After 30
+seconds without an advancing valid bar, retire the stream and allow a new
+request after five seconds, subject to the shared pacing limit. Look for
+STREAM_STALLED and CANCEL. A valid idle bar demonstrates transport progress.
+A replacement subscription must warm up again. Count gaps as missing data.
+
+For automatic comparisons select the display option only when the TWS
+watchlist and daily RTH history show full shares. Keep the selected regions
+visible and on the same issuer. Without display capture the existing local
+comparison is required. Stable screen readings and a fresh native sample
+can move a daily request forward. Allow one recheck per contract at least
+90 seconds after a completed request, up to five per interval. A queued
+request in volume_rechecks does not attest to a response or calibration.
+Inspect volume_coverage and the per-observation volume and RVOL states.
+
+Compare callback arrival from the end of each five-second interval, ten-second
+bar delay, review completion and fresh book timing separately. Count benchmark
+events separately from stocks, using symbol and contract identity. Reuse
+the original dated raw receipts for other offline studies. Preserve the
+scanner universe and rank changes. Coverage of the current leaders alone
+cannot represent an unfiltered universe or long-horizon fundamentals.

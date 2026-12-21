@@ -1,0 +1,74 @@
+"""Schedule independent daily comparison opportunities. Never establish share units."""
+from datetime import datetime
+
+
+def prioritize_daily(leaders, pending, daily, witnesses, frames, meta, at, scan):
+    """Promote a ready daily request or replace one mistimed request per contract.
+
+    Called only when the normal pacing gate opens. The observer still performs
+    the complete OCR, history and native tick checks after the callback.
+    """
+    try:
+        if len(frames) < 2:
+            return
+        before, prior, old = frames[-2]
+        stamp, watch, current = frames[-1]
+        if (not current or old != current or not 0 < (stamp-before).total_seconds() <= 2
+                or not 0 <= (at-stamp).total_seconds() <= 2):
+            return
+        symbol = current[0]
+        if symbol not in watch or prior.get(symbol) != watch[symbol]:
+            return
+        matches = [(rank, c) for rank, c in leaders if c.symbol == symbol and rank is not None]
+        if len(matches) != 1:
+            return
+        rank, contract = matches[0]
+        cid = contract.conId
+        if str(cid) in meta["calibrations"] or not witnesses.get(cid):
+            return
+        tick = witnesses[cid][-1]["first_complete"]
+        received = datetime.fromisoformat(tick["raw_volume_received_utc"])
+        if ((tick["symbol"], tick["con_id"]) != (symbol, cid)
+                or not 0 <= (at-received).total_seconds() <= 2):
+            return
+        # Schedule by identity and clocks only. Do not search for matching API values.
+        for i, (kind, other, _, _) in enumerate(pending):
+            if kind == "daily" and (other.symbol, other.conId) == (symbol, cid):
+                pending.insert(0, pending.pop(i))
+                return
+        previous = [r for r in daily if r["con_id"] == cid]
+        if len(previous) != 1:
+            return
+        last = previous[0]
+        if (last["symbol"] != symbol or last["state"] != "COMPLETE"
+                or (received-datetime.fromisoformat(last["ended_utc"])).total_seconds() < 90):
+            return
+        retries = meta.setdefault("volume_rechecks", {})
+        if str(cid) in retries or len(retries) >= 5:
+            return
+        retries[str(cid)] = dict(symbol=symbol, previous_request_id=last["request_id"],
+                                 queued_utc=at.isoformat(), execution_allowed=False)
+        pending.insert(0, ("daily", contract, rank, scan))
+    except (TypeError, ValueError, KeyError, AttributeError, IndexError, OverflowError):
+        # Malformed optional input cannot delay chart capture.
+        return
+
+
+def record_volume_coverage(meta, history, witnesses, display_enabled):
+    """Explain missing calibration without claiming an unobserved root cause."""
+    outcomes = {}
+    for row in history:
+        if row["kind"] != "daily":
+            continue
+        cid = row["con_id"]
+        if str(cid) in meta["calibrations"]:
+            state = "CALIBRATED"
+        elif not witnesses.get(cid):
+            state = "NO_FRESH_NATIVE_SAMPLE"
+        elif row["state"] != "COMPLETE":
+            state = "DAILY_" + row["state"]
+        else:
+            state = "NO_VALID_DISPLAY_COMPARISON" if display_enabled else "NO_VALID_LOCAL_COMPARISON"
+        outcomes[str(cid)] = dict(symbol=row["symbol"], last_daily_request_id=row["request_id"],
+                                  state=state, execution_allowed=False)
+    meta["volume_coverage"] = outcomes

@@ -82,6 +82,8 @@ class SummaryTest(unittest.TestCase):
             common = dict(connection_epoch=71, execution_allowed=False, lag_seconds=0,
                           bar_close_utc="2026-12-21T14:40:00+00:00")
             rows = [
+                dict(common, kind="TRADES_5S", start="1797863995", received_utc="2026-12-21T14:40:01+00:00"),
+                dict(common, kind="TRADES_5S", start="1797863996", received_utc="2026-12-21T14:40:01+00:00"),
                 dict(common, kind="CLOSE_10S", received_utc="2026-12-21T14:40:02+00:00"),
                 dict(common, kind="STALE_REVIEW", decision_utc="2026-12-21T14:40:08+00:00",
                      finished_utc="2026-12-21T14:40:10+00:00"),
@@ -92,13 +94,18 @@ class SummaryTest(unittest.TestCase):
             for i in (0, 1):
                 with ZipFile(Path(tmp)/f"{i}.zip", "w") as z:
                     z.writestr("observation.json", json.dumps(dict(version="5.0", connection_epoch=71,
-                        execution_allowed=False, window_start="14:30", stream_study="V5_FOCUS_TRADES_5S")))
+                        execution_allowed=False, window_start="14:30", calibrations={}, volume_rechecks={"1": {}},
+                        volume_coverage={"1": dict(state="NO_VALID_DISPLAY_COMPARISON", execution_allowed=False)},
+                        stream_study="V5_FOCUS_TRADES_5S")))
                     z.writestr("seconds.csv", "rank,con_id,state\n")
                     z.writestr("context.json", "[]")
+                    z.writestr("p01_evidence.jsonl", json.dumps(dict(volume_status="UNCALIBRATED",
+                                                                    rvol_status="UNVERIFIED_UNITS")))
                     if i:
                         z.writestr("focus_bars.jsonl", "\n".join(map(json.dumps, rows)))
             result = report(Path(tmp).glob("*.zip"))
-            for line in ("MISSING_JOURNAL = 1", "INVALID_RECEIPT = 2", "bar arrival / 2 to under 10s = 1",
+            for line in ("MISSING_JOURNAL = 1", "INVALID_RECEIPT = 3", "5s callback / under 2s = 1",
+                         "NO_VALID_DISPLAY_COMPARISON = 2", "queued = 2", "NO_DISPLAY_METADATA = 2", "UNCALIBRATED = 2", "UNVERIFIED_UNITS = 2", "bar arrival / 2 to under 10s = 1",
                          "review completion / 10s or more = 1", "fresh book / under 2s = 1",
                          "Trigger counts available for 0"):
                 self.assertIn(line, result)
