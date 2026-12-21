@@ -31,3 +31,45 @@ class ExecutionClockTest(TestCase):
                 self.assertIsNone(check(opened + step - timedelta(microseconds=1)))
                 self.assertIsNone(check(opened + 2*step))
                 self.assertIsNone(check(opened.replace(tzinfo=None)))
+
+    def test_abcd_requires_a_new_cross_even_after_restart(self):
+        opened = datetime(2026, 12, 21, 14, 40, tzinfo=timezone.utc)
+        result = PatternResult("P_ABCD", "ABCD", PatternFamily.BREAKOUT, True,
+                               Direction.LONG, 0.95, [], trigger_level=3.20, stop_level=3.00)
+        step = timedelta(seconds=10)
+        bars = [Candle(3.18, 3.40, 3.10, close, 100 + i, opened + i*step)
+                for i, close in enumerate((3.19, 3.25, 3.32, 3.20, 3.28))]
+        for i, expected in enumerate((True, False, False, True), 1):
+            pair = tuple(bars[i-1:i+1])
+            inputs = SimpleNamespace(execution_refinement_timeframe="10s",
+                                     timeframe_candles={"10s": pair},
+                                     timeframe_provenance={"10s": "PRESENT"},
+                                     observed_at_utc=opened+(i+1)*step,
+                                     liquidity_context=SimpleNamespace(rvol=5))
+            self.assertEqual(execution_confirmation(inputs, "ABCD", result, 7, "IGNORE"),
+                             (pair, 3.00) if expected else None)
+
+    def test_clock_loop_preserves_detector_occurrence(self):
+        from unittest.mock import patch
+        from src.strategies.ross_momentum.sim_family_triggers import TRIGGERS
+
+        opened = datetime(2026, 12, 21, 14, 40, tzinfo=timezone.utc)
+        result = PatternResult("P_HOD_BREAK", "HOD break", PatternFamily.BREAKOUT, True,
+                               Direction.LONG, 0.95, [], trigger_level=3.20, stop_level=3.00)
+        pair = (Candle(3.10, 3.19, 3.08, 3.18, 100, opened-timedelta(seconds=10)),
+                Candle(3.18, 3.31, 3.15, 3.30, 200, opened))
+        inputs = SimpleNamespace(execution_refinement_timeframe="10s",
+                                 timeframe_candles={"10s": pair},
+                                 timeframe_provenance={"10s": "PRESENT"},
+                                 observed_at_utc=opened+timedelta(seconds=10),
+                                 liquidity_context=SimpleNamespace(rvol=5))
+        indices = []
+
+        def record(payload, context):
+            indices.append(payload["canonical_result_index"])
+            return {}
+
+        with patch.dict(TRIGGERS, HOD_BREAK=record):
+            for index in (0, 7, -1, True, None):
+                execution_confirmation(inputs, "HOD_BREAK", result, index, "IGNORE")
+        self.assertEqual(indices, [0, 7])

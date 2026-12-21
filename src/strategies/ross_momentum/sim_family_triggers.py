@@ -78,7 +78,8 @@ def execution_confirmation(inputs, family, result, index, quality):
     """Use only the policy's execution stream. Never infer a trigger from detection alone."""
     tf = inputs.execution_refinement_timeframe
     candles = inputs.timeframe_candles.get(tf, ())
-    if (tf not in {"10s", "1m", "5m"} or len(candles) < 2
+    if (type(index) is not int or index < 0
+            or tf not in {"10s", "1m", "5m"} or len(candles) < 2
             or inputs.timeframe_provenance.get(tf) != "PRESENT"):
         return None
     # A caller can supply a detached observation without SetupMonitor.recognize().
@@ -88,10 +89,18 @@ def execution_confirmation(inputs, family, result, index, quality):
         return None
     width = {"10s": 10, "1m": 60, "5m": 300}[tf]
     boundary = int(observed.timestamp()) // width * width
-    for index, bar in enumerate(reversed(candles[-2:]), 1):
+    for offset, bar in enumerate(reversed(candles[-2:]), 1):
         start = getattr(bar, "timestamp", None)
         if (not isinstance(start, datetime) or start.utcoffset() is None
-                or start.timestamp() != boundary - index * width):
+                or start.timestamp() != boundary - offset * width):
+            return None
+    if family == "ABCD":
+        # The shared trigger reports a level condition. Only its rising edge
+        # is a new SIM opportunity, including after a replay restart.
+        level = result.trigger_level
+        previous = getattr(candles[-2], "close", None)
+        if (type(level) not in (int, float) or type(previous) not in (int, float)
+                or not 0 < previous <= level):
             return None
     if family == "GAP_GO":
         stop = gap_stop(inputs, result, candles)
