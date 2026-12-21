@@ -22,5 +22,15 @@ class RossAbcdBarClock(TestCase):
                 self.assertFalse(fires())
                 stream["observed_at_utc"] = (start+delta).isoformat()
                 self.assertTrue(fires())
+                stream["observed_at_utc"] = (start+2*delta-timedelta(microseconds=1)).isoformat()
+                self.assertTrue(fires())
+                stream["observed_at_utc"] = (start+2*delta).isoformat()
+                self.assertFalse(fires(), "the next execution bar is already closed")
+                stream["observed_at_utc"] = (start+delta+timedelta(seconds=1)).isoformat()
+                for bar in bars:
+                    bar["timestamp"] += timedelta(seconds=1)
+                self.assertFalse(fires(), "off-grid bars cannot establish a breakout")
+                for bar in bars:
+                    bar["timestamp"] -= timedelta(seconds=1)
                 bars[0]["timestamp"] -= delta
                 self.assertFalse(fires())

@@ -92,6 +92,10 @@ def evaluate_abcd_continuation_trigger(pattern_result, inputs):
             age = (at.astimezone(timezone.utc) - opened.astimezone(timezone.utc)).total_seconds()
             if age < period.bar_seconds:
                 rejection = "INCOMPLETE_EXECUTION_BAR"
+            elif opened.microsecond or int(opened.timestamp()) % period.bar_seconds:
+                rejection = "MISALIGNED_EXECUTION_BAR"
+            elif age >= 2 * period.bar_seconds:
+                rejection = "STALE_EXECUTION_BAR"
         if rejection:
             return {"trigger_type": "XL_ABCD_CONTINUATION", "trigger_state": "BLOCKED",
                     "trigger_ready_now": False, "trigger_reason": "abcd_" + rejection.lower()}
