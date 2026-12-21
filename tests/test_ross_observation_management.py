@@ -227,3 +227,36 @@ class ManagementTest(TestCase):
                 bad[3].update(change)
                 result = manage(STOCK, [self.connected(0, 999, 20, 0), bad, self.connected(11, 985, 21, 9)])
                 self.assertEqual(result["bid_cents"], 985)
+
+    def subscribed(self, second, bid, stream, requested, request, epoch=11, start=0):
+        row = self.connected(second, bid, epoch, start, request)
+        row[3].update(stream_id=stream, requested_utc=quote(requested, bid)[0].isoformat())
+        return row
+
+    def test_late_retired_stream_cannot_hit_stop_or_consume_valid_request(self):
+        entry = self.subscribed(0, 999, "100001", 0, 1)
+        raised = self.subscribed(3, 1015, 100002, 2, 2)
+        for stream, requested in (("100001", 0), (100002, 4), ("100003", 1),
+                                  (True, 4), ("0100003", 4), (0, 4), (None, 4)):
+            with self.subTest(stream=stream, requested=requested):
+                stale = self.subscribed(5, 970, stream, requested, 3)
+                if stream is None:
+                    del stale[3]["stream_id"]
+                good = self.subscribed(6, 998, "100002", 2, 3)
+                outcome = manage(STOCK, [entry, raised, stale, good])
+                self.assertEqual((outcome["exit_reason"], outcome["bid_cents"]),
+                                 ("TRAILING_STOP", 998))
+                self.assertEqual(outcome["valid_observations"], 3)
+
+    def test_stream_id_resets_only_after_reconnect(self):
+        entry = self.subscribed(0, 999, 100009, 0, 1)
+        recovered = self.subscribed(5, 1015, "100001", 4, 1, epoch=12, start=4)
+        stale = self.subscribed(6, 970, 100001, 5, 2, epoch=12, start=4)
+        good = self.subscribed(7, 998, 100001, 4, 2, epoch=12, start=4)
+        result = manage(STOCK, [entry, recovered, stale, good])
+        self.assertEqual((result["reconnect_count"], result["bid_cents"]), (1, 998))
+
+    def test_stream_id_alone_cannot_authorize_entry(self):
+        tick = self.connected(0, 999, 11, 0)
+        tick[3]["stream_id"] = 100001
+        self.assertEqual(manage(STOCK, [tick])["state"], "ENTRY_BLOCKED")

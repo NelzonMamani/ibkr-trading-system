@@ -1,0 +1,114 @@
+"""All inputs are artificial and exercise only detached one-share SIM."""
+from datetime import datetime, timezone
+from unittest import TestCase
+
+from src.strategies.ross_momentum.observation_handoff import stream_outcomes
+from src.strategies.ross_momentum.observation_stream import ClosedTradeStream
+
+
+NOW = 1797864000
+
+
+def iso(t):
+    return datetime.fromtimestamp(NOW+t, timezone.utc).isoformat()
+
+
+class HandoffTest(TestCase):
+    def setUp(self):
+        self.meta = dict(symbol="XYZ", con_id=42, connection_epoch=71, execution_allowed=False)
+        common = dict(self.meta, request_id=800001)
+        self.journal = [dict(common, kind="REQUEST", received_utc=iso(-1801))]
+        stream = ClosedTradeStream("XYZ", 42, 800001, 71)
+        bars = [(3., 3.05, 2.98, 3.02)] * 21
+        bars += [(3., 3.08, 2.98, 3.05), (3.05, 3.2, 3.05, 3.19), (3.19, 3.30, 3.18, 3.29)]
+        bars += [(3.29, 3.30, 3.28, 3.29)] * 5 + [(3.29, 3.32, 3.29, 3.31)]
+        for n in range(360):
+            start = n*5 - 1800
+            volume = 750 if n >= 348 else 500
+            prices = bars[n//12]
+            stream.push(800001, 71, NOW+start, *prices, volume, iso(start+5))
+            self.journal.append(dict(common, kind="TRADES_5S", start=str(NOW+start),
+                                     ohlc=list(map(str, prices)), volume=str(volume), received_utc=iso(start+5)))
+        report = stream.review(iso(.1))
+        self.event, = [t for t in report["triggers"] if t["family"] == "BULL_FLAG"]
+        self.journal.append(dict(common, kind="CHART_REVIEW", triggers=[self.event], risk_off=[],
+                                 bar_close_utc=iso(0), decision_utc=iso(.1), finished_utc=iso(.2)))
+        self.journal.append(dict(common, kind="FRESH_BOOK_STUDY", event_id=self.event["event_id"],
+                                 quote_id=100001, bid_cents=331, ask_cents=332, frozen_utc=iso(1)))
+        self.quotes = []
+        for i, bid in [(1, 3.31), (2, 3.20)]:
+            q = dict(self.meta, connection_start_utc=iso(-2000), request_id=i, stream_id="100001",
+                     rank=1, requested_utc=iso(-50), market_data_type=1, market_data_type_received_utc=iso(-49),
+                     bid=bid, ask=3.32, last=3.31, last_trade_epoch=NOW+i, frozen_utc=iso(i),
+                     last_trade_epoch_received_utc=iso(i), bid_received_utc=iso(i), ask_received_utc=iso(i))
+            self.quotes.append(dict(q, direct_quote=q, first_complete=q if i == 1 else None))
+        self.context = [dict(self.meta, request_id=55, kind="daily", state="COMPLETE",
+                             requested_utc=iso(-2), ended_utc=iso(0),
+                             items=[dict(date="20261218", ohlc=[3]*4, received_utc=iso(-1))])]
+        self.facts = [dict(self.meta, request_id=1, frozen_utc=iso(1), receipt_ids={"daily":55},
+                           review_ready=True, volume_status="TWS_CALIBRATED", float_status="CORROBORATED",
+                           catalyst={"status":"ISSUER_EVENT"}, rvol_status="VERIFIED", quote_valid=True,
+                           volume=1000000, rvol_20d=6, float_shares=8000000)]
+
+    def run_stream(self):
+        return list(stream_outcomes("XYZ", 42, self.journal, self.quotes, self.context, self.facts, "20261218"))
+
+    def test_reconstructed_signal_and_protected_one_share_exit_once(self):
+        self.journal.append(self.journal[-1])
+        trade, = self.run_stream()
+        self.assertEqual(trade["state"], "FLAT", trade)
+        self.assertEqual((trade["entry_id"], trade["shares"], trade["exit_id"]), (1, 1, 2))
+        self.assertEqual(trade["exit_reason"], "SAMPLED_STOP")
+        self.assertFalse(trade["execution_allowed"])
+
+    def test_saved_levels_cannot_override_rebuilt_signal(self):
+        self.event["trigger_cents"] -= 1
+        self.assertEqual(self.run_stream()[0]["state"], "SIGNAL_NOT_RECONFIRMED")
+
+    def test_quote_before_review_and_missing_selection_are_blocked(self):
+        q = self.quotes[0]["first_complete"]
+        q["ask_received_utc"] = iso(.1)
+        self.assertEqual(self.run_stream()[0]["state"], "BOOK_MISMATCH")
+        q["ask_received_utc"] = iso(1)
+        self.facts.clear()
+        self.assertEqual(self.run_stream()[0]["state"], "SELECTION_EVIDENCE_MISSING")
+
+    def test_three_window_archive_replay_does_not_assume_missing_volume_units(self):
+        import csv
+        import io
+        import json
+        from zipfile import ZipFile
+        from src.strategies.ross_momentum.observation_windows import replay_windows
+
+        archives = []
+        for start in (-2400, -1500, -600):
+            meta = dict(self.meta, version="5.0", phase="RTH", run="synthetic", source_sha256="test",
+                        window_start=iso(start), window_end=iso(start+900), capture_start_utc=iso(start),
+                        ny_date="2026-12-21", stream_study="V5_FOCUS_TRADES_5S", calibrations={})
+            table = io.StringIO()
+            for i, quote in enumerate(self.quotes):
+                q = quote["direct_quote"]
+                row = dict(q, time_utc=q["frozen_utc"], state="LIVE", broker_error="", feed_conflict="",
+                           raw_volume="1000000")
+                if not i:
+                    writer = csv.DictWriter(table, fieldnames=list(row))
+                    writer.writeheader()
+                if start == -600:
+                    writer.writerow(row)
+            events = [r for r in self.journal
+                      if iso(start) <= r.get("received_utc", iso(1)) < iso(start+900)]
+            data = io.BytesIO()
+            with ZipFile(data, "w") as z:
+                z.writestr("observation.json", json.dumps(meta))
+                z.writestr("focus_bars.jsonl", "".join(json.dumps(r)+"\n" for r in events))
+                z.writestr("seconds.csv", table.getvalue())
+                z.writestr("context.json", json.dumps(self.context if start == -600 else []))
+                z.writestr("p01_evidence.jsonl", json.dumps(self.facts[0]) if start == -600 else "")
+            archives.append(data)
+        reports = replay_windows(archives, "XYZ", 42, "20261218")
+        results = list(map(json.loads, reports["ross_tests.jsonl"].splitlines()))
+        joined, = [r for r in results if r["lane"] == "FOCUS_STREAM_SIM"]
+        self.assertEqual(joined["state"], "SELECTION_EVIDENCE_MISSING")
+        self.assertIn("VOLUME_UNVERIFIED", joined["reasons"])
+        self.assertNotIn("entry_id", joined)
+        self.assertIn("FOCUS_STREAM_SIM", reports["engine3_management.csv"])

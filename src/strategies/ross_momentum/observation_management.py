@@ -7,10 +7,23 @@ from src.strategies.ross_momentum.three_engine_replay import (
 )
 
 
+def _subscription(sample):
+    """Normalize the SDK integer and its canonical seconds.csv spelling."""
+    if "stream_id" not in sample:
+        return None
+    raw = sample["stream_id"]
+    if (type(raw) not in (int, str) or not str(raw).isascii()
+            or not str(raw).isdigit() or not 1 <= len(str(raw)) <= 10
+            or str(raw).startswith("0") or int(raw) > 2**31-1):
+        raise ValueError("invalid stream ID")
+    return int(raw), datetime.fromisoformat(sample["requested_utc"])
+
+
 def _bound(stock, quote):
     """Check contract and receipt clock on normalized observer tuples."""
     try:
         at, bid, ask, sample = quote
+        _subscription(sample)
         if ("connection_epoch" in sample) != ("connection_start_utc" in sample):
             return False
         if "connection_epoch" in sample:
@@ -142,6 +155,7 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
                   initial_risk_cents=risk, active_stop_cents=active, stop_events=events,
                   valid_observations=1, last_observed_utc=at.isoformat(),
                   missing_observation_seconds=0, max_observation_gap_s=0.0)
+    subscription = _subscription(q)
     connection = q.get("connection_epoch")
     connected_at = datetime.fromisoformat(q["connection_start_utc"]) if connection is not None else None
     result.update(reconnect_count=0, exit_after_reconnect=False,
@@ -170,6 +184,15 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
                 or int(sample["last_trade_epoch"]) <= at.timestamp()):
             continue
         reconnected = current != connection
+        # V5 allocates increasing stream IDs per connection. A freshly
+        # stamped late callback cannot resurrect a retired subscription.
+        incoming = _subscription(sample)
+        if subscription is not None:
+            if incoming is None:
+                continue
+            if not reconnected and incoming != subscription:
+                if incoming[0] <= subscription[0] or incoming[1] < previous:
+                    continue
         if current is not None:
             # A connection cannot move its start or overlap an accepted quote
             # from the previous feed. Reject before consuming the request ID.
@@ -177,6 +200,7 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
             if (reconnected and start <= previous) or (not reconnected and start != connected_at):
                 continue
             connected_at = start
+        subscription = incoming
         if reconnected:
             result["reconnect_count"] += 1
             result["last_connection_epoch"] = connection = current

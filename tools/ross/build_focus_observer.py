@@ -33,7 +33,7 @@ def build(source, output):
     root = Path(__file__).resolve().parents[2]
     prefix = "src/strategies/ross_momentum/"
     updated = [prefix + name + ".py" for name in (
-        "observation_stream", "observation_feed", "observation_replay",
+        "observation_float", "observation_stream", "observation_feed", "observation_replay",
         "observation_management", "observation_selection", "sim_family_triggers", "three_engine_replay")]
     updated.append("src/strategies/common/triggers/trigger_abcd_continuation.py")
     bundle = output / "FocusBars.zip"
@@ -50,6 +50,32 @@ def build(source, output):
         if code.count(old) != 1:
             raise ValueError("V5 source mismatch " + old)
         code = code.replace(old, new)
+
+    # Keep the original observer's bounded no-redirect transport and HTML
+    # parser. A failed lookup cannot promote the separate Yahoo comparison.
+    replace("def public_float(symbol,con_id):", "def public_float(symbol,con_id,*,yahoo_only=False):")
+    replace("    for provider,url,labels in (", "    sources=(")
+    replace("'/statistics/',('Float',))):", """'/statistics/',('Float',)))
+    if yahoo_only:
+        sources=(('YAHOO','https://finance.yahoo.com/quote/'+symbol+'/key-statistics/',('Float','Float 8','Float8')),)
+    for provider,url,labels in sources:""")
+    replace("            cells=Cells(); cells.feed(page)", """            if yahoo_only and '('+symbol+')' not in html.unescape(title[1]):
+                raise ValueError('identity')
+            cells=Cells(); cells.feed(page)""")
+    replace("        except Exception as exc: item['issue']=type(exc).__name__", """        except Exception as exc:
+            item['issue']=type(exc).__name__
+            if type(getattr(exc,'code',None)) is int: item['http_status']=exc.code
+            if type(exc) is ValueError and str(exc) in ('size','identity','ambiguous','number','float'):
+                item['parse_failure']=str(exc)""")
+    replace("    symbol,con_id=c.symbol,c.conId", """    from src.strategies.ross_momentum.observation_float import capture
+    symbol,con_id=c.symbol,c.conId
+    bucket=api.float_results""")
+    replace("""            items=public_float(symbol,con_id)
+            with api.lock: api.float_results.extend(items)""",
+            "            capture(api,bucket,symbol,con_id,public_float)")
+    replace("api.context={};api.float_results=[]", "api.context={};api.float_results=[];api.float_comparisons=[]")
+    replace("self.meta.update(float_receipts=list(api.float_results),",
+            "self.meta.update(float_comparisons=list(api.float_comparisons),float_receipts=list(api.float_results),")
 
     replace("def replay(data=None):", "DEPS=" + repr(deps) + "\nFOCUS_STARTS=deque()\ndef replay(data=None):")
     replace("    replay()\n    if args.self_test:", """    replay()

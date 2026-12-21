@@ -4,6 +4,7 @@ Run as a module with a symbol, conId, prior trading date YYYYMMDD and ZIPs
 in chronological order. Writes reports to a new directory, never to the inputs.
 """
 import csv
+from hashlib import sha256
 import re
 import io
 import json
@@ -48,11 +49,41 @@ def _float_pair(meta, fact, capture, frozen):
         return False
 
 
+def _volume_bound(meta, fact, tick, capture):
+    """Validate both share-unit witnesses before using this archive's calibration."""
+    try:
+        from src.ibkr.volume_calibration import validate_paper_volume_calibration
+
+        cal = meta["calibrations"][str(tick["con_id"])]
+        available = stamp(cal["available_utc"])
+        record = cal["record"]
+        digest = sha256(json.dumps(record, allow_nan=False, sort_keys=True).encode()).hexdigest()
+        if (meta["status"] != "SAMPLED" or not capture <= available <= stamp(tick["frozen_utc"])
+                or cal["id"] != digest or fact["calibration_id"] != digest
+                or cal["source"] not in ("LOCAL_TWS_OCR", "LOCAL_COMPARISON")
+                or type(meta["client_id"]) is not int or meta["client_id"] != 71
+                or type(meta["server_version"]) is not int):
+            return False
+        # A later decision must never make an incomplete calibration appear timely.
+        scope = validate_paper_volume_calibration(record, now=available)
+        return (scope["symbol"] == cal["symbol"] == tick["symbol"]
+                and scope["con_id"] == tick["con_id"]
+                and scope["connection_epoch"] == meta["connection_epoch"]
+                and scope["client_id"] == meta["client_id"]
+                and scope["server_version"] == meta["server_version"]
+                and scope["sdk_distribution"] == "10.50.2"
+                and scope["primary_exchange"] == cal["primary_exchange"] == tick["primary_exchange"]
+                and capture <= stamp(record["probe"]["watchlist"]["received_at_utc"]))
+    except (ImportError, KeyError, TypeError, AttributeError, ValueError, RuntimeError, OverflowError):
+        return False
+
+
 def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False):
     """Replay one recorded run. Only documented interruptions may change epochs."""
     if not symbol or type(con_id) is not int or con_id <= 0:
         raise ValueError("invalid contract")
     quotes, context, evidence, sources = [], [], [], []
+    journal = []
     scope = boundary = None
     ny = ZoneInfo("America/New_York")
     history_ids = set()
@@ -102,6 +133,16 @@ def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False
                                 request_offset=offset, run=meta["run"], epoch=epoch,
                                 reconnect=reconnect, capture_end=end.isoformat(),
                                 end_reason=meta.get("end_reason"), history_ids={}))
+            focus = meta.get("stream_study") == "V5_FOCUS_TRADES_5S"
+            if focus:
+                with archive.open("focus_bars.jsonl") as events:
+                    for line in events:
+                        event = json.loads(line)
+                        if (event["symbol"], event["con_id"]) == (symbol, con_id):
+                            if (event["connection_epoch"] != epoch or event["execution_allowed"] is not False
+                                    or type(event["con_id"]) is not int):
+                                raise ValueError("unbound stream receipt")
+                            journal.append(event)
             window_history = set()
             for item in json.loads(archive.read("context.json")):
                 if (item["symbol"], item["con_id"]) != (symbol, con_id):
@@ -128,7 +169,7 @@ def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False
                         or fact.get("execution_allowed") is not False):
                     raise ValueError("ambiguous pillar evidence")
                 if (fact.get("float_status") == "CORROBORATED"
-                        and ("float_receipts" in meta or "float_sources" in fact)
+                        and (focus or "float_receipts" in meta or "float_sources" in fact)
                         and not _float_pair(meta, fact, capture, stamp(fact["frozen_utc"]))):
                     # Preserve chart and protective-stop replay on missing selection evidence.
                     fact.update(float_status="UNVERIFIED", review_ready=False)
@@ -173,6 +214,12 @@ def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False
                                   rank=tick["rank"], direct_quote=tick)
                     fact = facts.get(count)
                     if last is not None and fact and fact["frozen_utc"] == row["time_utc"]:
+                        if (fact.get("volume_status") == "TWS_CALIBRATED"
+                                and (focus or "calibrations" in meta or "calibration_id" in fact)
+                                and not _volume_bound(meta, fact, tick, sample_start)):
+                            # The price path must remain available for an existing position.
+                            fact.update(volume_status="UNVERIFIED", rvol_status="UNVERIFIED",
+                                        review_ready=False)
                         if fact.get("review_ready") and (
                                 not fact.get("selected_dates") or fact["selected_dates"][0] != previous_day
                                 or Decimal(row["raw_volume"]) != fact.get("volume")
@@ -194,6 +241,9 @@ def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False
         raise ValueError("no windows")
     results = list(experiments(quotes, context, evidence, previous_day, pins=(symbol,),
                                capture_windows=intervals))
+    if journal:
+        from src.strategies.ross_momentum.observation_handoff import stream_outcomes
+        results.extend(stream_outcomes(symbol, con_id, journal, quotes, context, evidence, previous_day))
     raw = "".join(json.dumps(r, allow_nan=False)+"\n" for r in results)
     return dict(trigger_files(raw), **{"ross_tests.jsonl": raw,
                 "windows.json": json.dumps(sources, indent=2)})

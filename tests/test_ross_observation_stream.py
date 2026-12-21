@@ -60,6 +60,44 @@ class StreamTest(TestCase):
         self.bar(20)
         self.assertEqual(self.bar(25)["bars"]["10s"], 1)
 
+    def test_minute_aggregates_confirmed_idle_slots_without_fabricating_ten_second_bars(self):
+        for offset in range(0, 130, 5):
+            if offset in (10, 15, 110, 115):
+                self.assertIsNone(self.bar(offset, (99, 100, 98, 99), size=0))
+            else:
+                receipt = self.bar(offset)
+        self.assertEqual(receipt["bars"], {"10s": 1, "1m": 2, "5m": 0})
+        for minute in self.stream._bars[60]:
+            self.assertEqual(minute[1:], ((3, 3.2, 2.9, 3.1), 1000))
+        self.assertEqual(self.stream.review(stamp(131))["bars"]["1m"], 2)
+
+    def test_missing_tick_is_not_idle_and_five_minute_needs_five_complete_minutes(self):
+        for offset in range(0, 600, 5):
+            if offset == 35:
+                continue
+            receipt = self.bar(offset, size=0 if offset % 60 in (10, 15) else 100)
+            if offset == 295:
+                self.assertEqual(receipt["bars"]["1m"], 4)
+                self.assertEqual(receipt["bars"]["5m"], 0)
+        self.assertEqual(receipt["bars"]["5m"], 1)
+        self.assertEqual(self.stream._bars[300][-1][2], 5000)
+
+    def test_stream_review_only_emits_distinct_events_at_current_close(self):
+        from unittest.mock import patch
+        for offset in range(0, 70, 5):
+            self.bar(offset)
+        prior = dict(event_id="42:ABCD:1m:old", bar_close_utc=stamp(60))
+        current = dict(event_id="42:ABCD:10s:current", bar_close_utc=stamp(70))
+        other = dict(event_id="42:BULL_FLAG:10s:current", bar_close_utc=stamp(70))
+        events = [prior, current, dict(current), other]
+        with patch("src.strategies.ross_momentum.observation_replay.review",
+                   return_value=({"triggers": events}, [])):
+            result = self.stream.review(stamp(71))
+            events.append(dict(current, trigger_cents=888))
+            with self.assertRaisesRegex(ValueError, "conflicting stream trigger"):
+                self.stream.review(stamp(71))
+        self.assertEqual(result["triggers"], [current, other])
+
     def test_wrong_contract_stream_or_clock_and_invalid_data(self):
         for req, epoch in ((9, 72), (8, 71), (9.0, 71)):
             with self.assertRaises(ValueError):
@@ -150,7 +188,7 @@ class FeedTest(TestCase):
     def test_fresh_book_after_review_expires_without_promotion(self):
         self.feed.step(self.group, 1)
         stream = self.feed.active[800001]
-        trigger = dict(bar_close_utc=stamp(0), trigger_cents=310)
+        trigger = dict(bar_close_utc=stamp(0), trigger_cents=310, stop_cents=303)
         self.feed.waiting["one"] = (stream, trigger, stamp(0.5))
         row = dict(symbol="T1", con_id=1, stream_id=123, requested_utc=stamp(-5),
                    bid=3.1, ask=3.11, bid_received_utc=stamp(-0.1), ask_received_utc=stamp(1),
@@ -168,3 +206,27 @@ class FeedTest(TestCase):
         self.feed.waiting["two"] = (stream, trigger, stamp(0.5))
         self.feed.quotes([row], datetime.fromisoformat(stamp(10)))
         self.assertEqual(self.feed.drain()[-1]["kind"], "NO_FRESH_BOOK")
+
+    def test_below_trigger_quote_waits_for_real_cross_and_cannot_reuse_predecision_book(self):
+        self.feed.step(self.group, 1)
+        stream = self.feed.active[800001]
+        trigger = dict(bar_close_utc=stamp(0), trigger_cents=310, stop_cents=303)
+        self.feed.waiting["one"] = (stream, trigger, stamp(.5))
+        for second, bid, ask, received in [(1,3.09,3.10,1),(2,3.1,3.11,.2),(4,3.1,3.11,4)]:
+            row = dict(symbol="T1", con_id=1, stream_id=123, requested_utc=stamp(-5),
+                       bid=bid, ask=ask, bid_received_utc=stamp(received), ask_received_utc=stamp(received),
+                       market_data_type=1, market_data_type_received_utc=stamp(-3),
+                       last_trade_epoch=NOW+second, last_trade_epoch_received_utc=stamp(second),
+                       time_utc=stamp(second))
+            self.feed.quotes([row], datetime.fromisoformat(stamp(second)))
+            self.assertEqual("one" in self.feed.waiting, second < 4)
+        events = self.feed.drain()
+        self.assertEqual([e["kind"] for e in events],
+                         ["REQUEST", "ASK_NOT_ABOVE_TRIGGER", "FRESH_BOOK_STUDY"])
+        self.assertEqual(events[-1]["lag_seconds"], 4)
+        self.assertFalse(events[-1]["execution_allowed"])
+
+        self.feed.waiting["two"] = (stream, trigger, stamp(.5))
+        self.feed.quotes([dict(row, bid=3.03)], datetime.fromisoformat(stamp(4)))
+        self.assertNotIn("two", self.feed.waiting)
+        self.assertEqual(self.feed.drain()[-1]["kind"], "STOP_ALREADY_BREACHED")
