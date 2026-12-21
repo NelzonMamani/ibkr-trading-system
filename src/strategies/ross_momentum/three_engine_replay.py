@@ -974,6 +974,13 @@ class ActiveTrading:
 
     def buy_and_manage(self, plan, now, price):
         with self.lock:
+            if self.disconnected:
+                raise RuntimeError("disconnected SIM account")
+            # Delayed commands for a settled occurrence cannot disarm a
+            # freshly armed setup on the same contract.
+            prior = self.trades.get(plan.key)
+            if prior is not None and prior.closed:
+                return None
             self.stop_new_entries(plan.stock)
             return self.confirm(plan, plan.stock, now, price, False, "direct", direct=True)
 
@@ -1261,11 +1268,13 @@ class ActiveTrading:
             if self.disconnected:
                 raise RuntimeError("disconnected SIM account")
             t = self.trades[key]
+            if t.closed:
+                return 0
             self.stop_new_entries(t.plan.stock)
             if self.require_exit_receipts:
                 self.request_exit(key, "END")
                 return 0
-            if t.pending or t.closed or t.exiting or t.frozen:
+            if t.pending or t.exiting or t.frozen:
                 return 0
             t.exiting = True
             return t.owned
