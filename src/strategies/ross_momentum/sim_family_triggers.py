@@ -81,6 +81,18 @@ def execution_confirmation(inputs, family, result, index, quality):
     if (tf not in {"10s", "1m", "5m"} or len(candles) < 2
             or inputs.timeframe_provenance.get(tf) != "PRESENT"):
         return None
+    # A caller can supply a detached observation without SetupMonitor.recognize().
+    # Bar timestamps are starts. Require the last two completed stream buckets.
+    observed = inputs.observed_at_utc
+    if not isinstance(observed, datetime) or observed.utcoffset() is None:
+        return None
+    width = {"10s": 10, "1m": 60, "5m": 300}[tf]
+    boundary = int(observed.timestamp()) // width * width
+    for index, bar in enumerate(reversed(candles[-2:]), 1):
+        start = getattr(bar, "timestamp", None)
+        if (not isinstance(start, datetime) or start.utcoffset() is None
+                or start.timestamp() != boundary - index * width):
+            return None
     if family == "GAP_GO":
         stop = gap_stop(inputs, result, candles)
         return (candles, stop) if stop is not None else None

@@ -79,6 +79,7 @@ def evaluate_abcd_continuation_trigger(pattern_result, inputs):
         from src.strategies.common.triggers.execution_cross import native_cross_rejection
         from src.adapters.data.historical_bar_timeframes import resolve_intraday_timeframe_request
         from datetime import timezone
+        from src.strategies.ross_momentum.policy.pattern_input_policy import PatternInputPolicy
 
         rejection = native_cross_rejection(candles, result_payload)
         if not rejection:
@@ -92,6 +93,13 @@ def evaluate_abcd_continuation_trigger(pattern_result, inputs):
             age = (at.astimezone(timezone.utc) - opened.astimezone(timezone.utc)).total_seconds()
             if age < period.bar_seconds:
                 rejection = "INCOMPLETE_EXECUTION_BAR"
+            elif opened.microsecond or int(opened.timestamp()) % period.bar_seconds:
+                rejection = "MISALIGNED_EXECUTION_BAR"
+            # Production receives bounded snapshots, not a guaranteed
+            # update each bucket. Use the same freshness limit as the
+            # registry instead of imposing a second, shorter expiry.
+            elif age > PatternInputPolicy.from_policy_v2().candle_freshness_seconds[period.logical_timeframe]:
+                rejection = "STALE_EXECUTION_BAR"
         if rejection:
             return {"trigger_type": "XL_ABCD_CONTINUATION", "trigger_state": "BLOCKED",
                     "trigger_ready_now": False, "trigger_reason": "abcd_" + rejection.lower()}
