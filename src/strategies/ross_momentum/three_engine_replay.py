@@ -903,7 +903,10 @@ class ActiveTrading:
         if t.owned != x.owned or x.pending not in (0, t.pending):
             raise ValueError("unmatched position during exit recovery")
         t.exit_revision, t.covered, t.cancelled = r.revision, x.covered, not x.pending
-        if r.status in {"CANCELLED", "REJECTED"} and t.exit_attempt:
+        if t.exit_attempt and r.working_stop:
+            # A terminal managed order does not certify stop cancellation.
+            t.exit_phase = "RACE"
+        elif r.status in {"CANCELLED", "REJECTED"} and t.exit_attempt:
             t.exit_phase = "REVIEW"
         if not (x.owned or x.pending):
             if r.status == "CLEAR" or not t.fills:
@@ -1229,6 +1232,10 @@ class ActiveTrading:
                 t.exit_phase = "RACE" if t.exit_attempt else "CONFLICT"
                 return 0
             if receipt.replace_pending is not False or receipt.working_stop:
+                # A newer competing stop invalidates retry authority just
+                # as a conflict at the rejection revision does.
+                if t.exit_phase == "REVIEW":
+                    t.exit_phase = "RACE"
                 return 0
             x = receipt.snapshot
             if (type(x) is not Snapshot or not resolved(x.stock) or x.stock != t.plan.stock
@@ -1581,7 +1588,9 @@ class RossSimSession:
                     # next CLEAR reuse a rejection preceding a possible live sell.
                     if (t.exit_phase in {"DRAIN", "WORKING", "REVIEW", "RACE"}
                             and any(positive(u.revision) and u.revision >= t.exit_revision
-                                    and (u.working_exit or u.status in ("WORKING", "FILLED"))
+                                    and (u.working_exit or u.status in ("WORKING", "FILLED")
+                                         or (t.exit_phase == "REVIEW" and
+                                             (u.working_stop or u.replace_pending is not False)))
                                     for u in updates)):
                         t.exit_phase = "RACE" if t.exit_attempt else "CONFLICT"
                     t.exit_revision = max([t.exit_revision, *revisions])
