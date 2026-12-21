@@ -1199,7 +1199,9 @@ class ActiveTrading:
                 # A replay cannot grant another sell. A conflicting report of
                 # activity at the rejection revision invalidates retry authority.
                 if (t.exit_phase == "REVIEW" and
-                        (receipt.working_exit or receipt.status in ("WORKING", "FILLED"))):
+                        (receipt.working_exit or receipt.working_stop
+                         or receipt.replace_pending is not False
+                         or receipt.status in ("WORKING", "FILLED"))):
                     t.exit_phase = "RACE"
                 return 0
             # Once a higher verified revision has been seen, a previously
