@@ -158,8 +158,22 @@ def calibration_history_valid(history, epoch):
             microsecond=epoch % 10**9 // 10**6 * 1000)
         start = datetime.fromisoformat(history["requested_utc"])
         end = datetime.fromisoformat(history["ended_utc"])
-        return connected <= start <= end and all(
-            start <= datetime.fromisoformat(item["received_utc"]) <= end for item in history["items"])
+        if not connected <= start <= end:
+            return False
+        from zoneinfo import ZoneInfo
+        for item in history["items"]:
+            received = datetime.fromisoformat(item["received_utc"])
+            if not start <= received <= end:
+                return False
+            # Undated clock-only probes cannot form bars in calibration_bars.
+            if "date" in item:
+                day = datetime.strptime(item["date"], "%Y%m%d").date()
+                local = received.astimezone(ZoneInfo("America/New_York"))
+                if (day.strftime("%Y%m%d") != item["date"] or day.weekday() >= 5
+                        or day > local.date()
+                        or (day == local.date() and (local.hour, local.minute) < (9, 30))):
+                    return False
+        return True
     except (ValueError, TypeError, KeyError, OverflowError, OSError):
         return False
 
