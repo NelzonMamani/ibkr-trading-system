@@ -64,3 +64,68 @@ No actual fill or replacement timing is inferred. One share cannot be trimmed.
 7. Cancellation and error tests cover simulated interruptions. Broker restart,
    partial fills and cancel/replace races still require separate proof.
 8. Supervised PAPER is pending explicit authorization. PAPER_READY and LIVE_READY remain NO.
+
+## Comparing decisions under the same conditions
+
+These paths describe analysis of recordings, never order routing.
+
+```mermaid
+flowchart TD
+    A[Calibrated volume and corroborated float] --> B{Same feed and phase?}
+    B -->|Yes| C[Measure rotation per second]
+    B -->|No| D[Reset baseline]
+    E[First five seconds of trades] --> F{Order of extremes known?}
+    F -->|No| G[Record ambiguity]
+    F -->|Yes| H[Track break and reversal]
+    C --> I[Research context]
+    H --> I
+    J[Existing confirmed setup and fresh quote] --> K[Protected one-share simulation]
+    K --> L[Fixed 2R, breakeven, trail]
+    K --> M[Red close or rejection]
+    K --> N[Heavy red volume or rejection]
+    L --> O{Same entry and complete paths?}
+    M --> O
+    N --> O
+    O -->|Yes| P[Compare return, duration and giveback]
+    O -->|No| Q[Keep incomplete records visible]
+```
+
+1. E1_SELECTION. Rotation velocity divides the change in cumulative shares
+   by verified float and callback elapsed seconds. Study only consecutive
+   selected observations. It is a receipt rate, not exchange latency or
+   directional buying. The New York session buckets use 09:30 and 16:00,
+   so early-close days require separate session review.
+2. E2_PULLBACK_STUDY. The FCUV-style reversal label is computed after the
+   second five-second segment. A high and low inside the same first segment
+   cannot establish trade order. Keep such rows under E2_REVERSAL_STUDY
+   without creating an entry. A rebound alone cannot reset an ABCD setup.
+3. FOCUS_STREAM_SIM. See engine3_paired_exits.csv. Gross R uses the original
+   ask less original protective stop as denominator. Giveback measures peak
+   sampled bid less exit bid in R. Adverse R measures the deepest observed
+   move below entry. The cost sensitivity subtracts one cent per share from
+   the observed result, once. It does not claim to model commissions.
+   Positive volume_minus_close_r favours the volume policy on that event.
+   Negative extra_hold_seconds means it exited earlier. Candle variants have
+   no artificial time cap, unlike the three benchmark experiments. Report
+   incomplete counts alongside matched outcomes to expose selection bias.
+
+### Protection after an add
+
+```mermaid
+flowchart TD
+    A[Additional shares filled] --> B{Replacement status}
+    B -->|Pending| C[Flag uncovered increment]
+    B -->|Cancelled| D[Stress all shares uncovered]
+    B -->|Acknowledged| E[Apply stop slippage and total fees]
+    E --> F{Partial sale?}
+    F -->|No| G[Estimate net result at stop]
+    F -->|Yes| H{Remaining coverage confirmed?}
+    H -->|No| I[Flag excess stop shares and withhold net result]
+    H -->|Yes| G
+```
+
+VTIX illustration with 8,000 shares at a revised $3.75 average. A two-cent
+adverse stop fill and $5 total fees turn nominal breakeven into a $165 loss.
+Selling 1,000 at $4.50 and confirming protection on 7,000 leaves $605 net
+under the same stress. These are assumed scenarios, not reported fills.
+No actual stop replacement, sale or simulated broker connection is requested.

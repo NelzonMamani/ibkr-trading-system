@@ -41,6 +41,30 @@ def _combine(rows):
             sum(r[2] for r in active))
 
 
+def _reversal(level, floor, second, received):
+    """A first-half high precedes every print in the second half.
+
+    None as second means both extremes came from the first half, so
+    high-before-low cannot be assumed. No evidence of short covering.
+    """
+    if second is None:
+        status = "UNRESOLVED_FIRST_HALF_ORDER"
+    else:
+        _, (opening, high, low, close), volume = second
+        if not volume or low >= floor:
+            return None
+        if close > floor:
+            status = "RECLAIMED_ABOVE_HIGH" if close > level else "RECLAIMED_BASE"
+        elif opening < floor < high:
+            status = "RECLAIM_FAILED"
+        elif high > floor:
+            status = "BREACH_RECLAIM_UNRESOLVED"
+        else:
+            status = "BREACH_ONLY"
+    return dict(status=status, reference_high=level, pullback_low=floor,
+                evaluated_utc=received.isoformat(), execution_allowed=False)
+
+
 def _retention(structure, micro, size, start, floor, red_high):
     """Freeze structural anchors before the red leg. Never synthesize a pivot.
 
@@ -167,40 +191,43 @@ class ClosedTradeStream:
             if minute:
                 self._append(60, minute)
 
-    def _first_pullback_probe(self, half, available):
+    def _pullback_studies(self, half, available, second, received):
         """Study the first half of a developing 10s candle using only TRADES.
 
         A local green impulse and contiguous red pullback are a research
         proxy. Neither first-of-session status nor exact tick time is known.
-        The second half must never influence this observation.
+        Only the separate reversal study may inspect the second half.
         """
         start, (opening, high, low, close), volume = half
         bars = self._bars[10]
         if (not volume or not bars or bars[-1][0] + 10 != start
                 or available.timestamp() >= start + 10):
-            return None
+            return None, None
         level = bars[-1][1][1]
         # Starting above the level is a gap. A touch is not a break.
         if not opening <= level < high:
-            return None
+            return None, None
         floor, reds, later_high = level, 0, level
         for _, (o, h, l, c), _ in reversed(bars):
             if c >= o:
-                if c == o or not reds or low < floor:
-                    return None  # ambiguous ordering if support also broke
+                if c == o or not reds:
+                    return None, None
+                if low < floor:
+                    return None, _reversal(level, floor, None, received)
                 leg = start - 10 * reds
                 retention = {name: _retention(self._bars[size], bars, size, leg, floor, later_high)
                              for name, size in (("1m", 60), ("5m", 300))}
-                return dict(retention=retention, source="TRADES_5S", observed_utc=available.isoformat(),
+                probe = dict(retention=retention, source="TRADES_5S", observed_utc=available.isoformat(),
                             interval_start_utc=_iso(start), interval_end_utc=_iso(start + 5),
                             reference_high=level, pullback_low=floor, red_bars=reds,
                             held_above_at_5s=close > level, execution_allowed=False)
+                return probe, _reversal(level, floor, second, received)
             if later_high > h:
-                return None  # already broke a red high in this same leg
+                return None, None  # already broke a red high in this same leg
             later_high = h
             reds += 1
             floor = min(floor, l)
-        return None
+        return None, None
 
     def push(self, req_id, epoch, start, open_, high, low, close, volume, received_utc):
         """Consume a completed bar, returning a JSON receipt only at a traded 10s close."""
@@ -225,7 +252,7 @@ class ClosedTradeStream:
         if start % 10 == 0 or not prior or prior[0] != start - 5:
             return None
         merged = _combine([prior, row])
-        probe = self._first_pullback_probe(prior, prior_at) if merged else None
+        probe, reversal = self._pullback_studies(prior, prior_at, row, now)
         self._roll_minute(prior[0], merged)
         if not merged:
             return None
@@ -243,7 +270,8 @@ class ClosedTradeStream:
         return dict(symbol=self.symbol, con_id=self.con_id, request_id=req_id, connection_epoch=epoch,
                     bar_close_utc=_iso(self._close), received_utc=now.isoformat(),
                     lag_seconds=now.timestamp()-self._close, execution_allowed=False,
-                    pullback_at_10s=outcome, first_pullback_probe=probe, ohlc=merged[1], volume=merged[2], source="TRADES_5S",
+                    pullback_at_10s=outcome, first_pullback_probe=probe, reversal_study=reversal,
+                    ohlc=merged[1], volume=merged[2], source="TRADES_5S",
                     components=[dict(date=str(r[0]), ohlc=r[1], volume=r[2], received_utc=t.isoformat())
                                 for r, t in ((prior, prior_at), (row, now))],
                     bars={k: len(self._bars[s]) for k, s in (("10s", 10), ("1m", 60), ("5m", 300))})

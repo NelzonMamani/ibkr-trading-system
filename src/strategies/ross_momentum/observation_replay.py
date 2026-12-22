@@ -10,7 +10,7 @@ from src.strategies.ross_momentum.three_engine_replay import (
 )
 
 from src.strategies.ross_momentum.observation_management import manage as simulate
-from src.strategies.ross_momentum.observation_selection import select
+from src.strategies.ross_momentum.observation_selection import RotationStudy, select
 
 UTC = timezone.utc
 
@@ -408,6 +408,7 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
             if value:
                 direct.append(value)
         good.sort(key=lambda x: x[0])
+        rotation = RotationStudy()
         direct.sort(key=lambda x: x[0])
         if not (history or symbol in pins or any(
                 type(x.get("rank")) is int and 1 <= x["rank"] <= 5 for x in samples)):
@@ -415,7 +416,7 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
             for at, _, _, q in good:
                 entry = facts.get((symbol, cid, q["request_id"]), {})
                 yield dict(base, lane="E1_SELECTION", decision_utc=at.isoformat(),
-                           request_id=q["request_id"], rank=q.get("rank"), **select(q, entry, context, previous_day, at))
+                           request_id=q["request_id"], rank=q.get("rank"), **select(q, entry, context, previous_day, at, rotation=rotation))
             continue
         try:
             if compare_direct and direct:
@@ -504,7 +505,7 @@ def experiments(quotes, context, evidence, previous_day, pins=(), capture_start=
                          request_id=q["request_id"])
             e = facts.get((symbol, cid, q["request_id"]), {})
             try:
-                decision = select(q, e, context, previous_day, at)
+                decision = select(q, e, context, previous_day, at, rotation=rotation)
                 yield dict(audit, lane="E1_SELECTION", rank=q.get("rank"), **decision)
                 if decision["state"] != "SELECTED":
                     yield dict(audit, **decision)

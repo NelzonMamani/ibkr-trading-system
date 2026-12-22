@@ -41,6 +41,11 @@ def trigger_files(results):
                          "state", "entry_uk", "ask_cents", "initial_stop_cents", "active_stop_cents",
                          "trail_raises", "exit_uk", "exit_reason", "bid_cents", "gross_cents",
                          "exit_stop_cents", "stop_shortfall_cents", *coverage_fields])
+    paired = io.StringIO(newline="")
+    reviews = csv.writer(paired)
+    review_fields = ("exit_reason", "hold_seconds", "gross_r", "giveback_r", "adverse_r", "one_cent_worse_r")
+    reviews.writerow(["decision_uk", "symbol", "con_id", "event_id", "family", "status", "policy",
+                      *review_fields, "volume_minus_close_r", "extra_hold_seconds"])
     audit = io.StringIO(newline="")
     policies = csv.writer(audit)
     policy_fields = ("state", "candidate_request_id", "candidate_utc", "issue", "protection_reason", "entry_utc", "entry_bid_cents",
@@ -123,6 +128,14 @@ def trigger_files(results):
                 " | ".join(row.get("reasons", ())), " | ".join(detected),
                 " | ".join(e["event_id"] for e in row.get("triggers", ())),
                 " | ".join(row.get("risk_off", ())), row.get("issue")]])
+        if lane == "FOCUS_STREAM_SIM" and "exit_review" in row:
+            review = row["exit_review"]
+            for mode, metrics in (review["policies"] or {"": {}}).items():
+                reviews.writerow([cell(v) for v in [
+                    *identity, key, row.get("family"), review["status"], mode,
+                    *(metrics.get(f) for f in review_fields),
+                    review.get("volume_minus_close_r") if mode == "RED_VOLUME_OR_TAIL" else None,
+                    review.get("extra_hold_seconds") if mode == "RED_VOLUME_OR_TAIL" else None]])
         if lane == "E1_SELECTION":
             fields = [row.get("pillars", {}).get(k, {}).get(field)
                       for k in keys for field in ("value", "status")]
@@ -244,6 +257,7 @@ def trigger_files(results):
             "ross_handoff.csv": handoff.getvalue(),
             "engine3_abcd_comparison.csv": comparison.getvalue(),
             "engine3_decisions.csv": audit.getvalue(),
+            "engine3_paired_exits.csv": paired.getvalue(),
             "engine3_management.csv": e3.getvalue(),
             "engine2_coverage.csv": coverage_csv.getvalue(),
             "engine2_triggers.csv": output.getvalue(),

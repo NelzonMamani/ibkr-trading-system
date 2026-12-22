@@ -287,7 +287,45 @@ def _empty_news_receipt(context, identity, at, epoch, connected):
     return dict(request_id=rid, ended_utc=end.isoformat(), age_seconds=(at-end).total_seconds())
 
 
-def select(q, e, context, previous_day, at):
+class RotationStudy:
+    """One ordered contract stream. Rates use callback clocks, never exchange latency."""
+
+    def __init__(self):
+        self.previous = None
+
+    def _record(self, state, q, evidence, at):
+        prior, self.previous = self.previous, None
+        result = dict(execution_allowed=False, status="UNAVAILABLE")
+        stream = q.get("stream_id")
+        if (state != "SELECTED" or "calibration_id" not in evidence
+                or "connection_epoch" not in q or type(stream) not in (int, str)
+                or not re.fullmatch("[1-9][0-9]*", str(stream))
+                or q.get("broker_error") or q.get("feed_conflict") not in (None, "", False, "False")):
+            return result
+        received = _time(q["raw_volume_received_utc"]).astimezone(timezone.utc)
+        local = received.astimezone(ZoneInfo("America/New_York"))
+        minute = local.hour * 60 + local.minute
+        scope = (q["symbol"], q["con_id"], q["connection_epoch"], q["connection_start_utc"],
+                 str(stream), q["requested_utc"], evidence["calibration_id"], evidence["float_shares"],
+                 local.date(), minute < 570, minute < 960)
+        volume, rid = evidence["volume"], q["request_id"]
+        self.previous = scope, rid, at, received, volume
+        if prior is None or prior[0] != scope:
+            return dict(result, status="BASELINE")
+        _, old_id, frozen, before, old_volume = prior
+        dt = (received - before).total_seconds()
+        # Global row IDs can skip other symbols. Require consecutive sample seconds.
+        if rid <= old_id or dt <= 0 or volume < old_volume:
+            self.previous = None
+            return dict(result, status="RESET")
+        if int(at.timestamp()) - int(frozen.timestamp()) != 1 or dt > 2:
+            return dict(result, status="GAP")
+        delta = volume - old_volume
+        return dict(result, status="MEASURED", prior_request_id=old_id, elapsed_seconds=dt,
+                    delta_shares=delta, rotations_per_second=delta / evidence["float_shares"] / dt)
+
+
+def select(q, e, context, previous_day, at, *, rotation=None):
     """Assess one frozen quote and all its pillars, even when a manual pin has no rank."""
     rank = q.get("rank")
     ranked = type(rank) is int and 1 <= rank <= 50
@@ -476,5 +514,7 @@ def select(q, e, context, previous_day, at):
             empty_receipt=empty,
             supporting_context=[k for k in ("top_three", "preferred_gain", "preferred_price")
                                 if preferences[k] is True])
+    if rotation is not None:
+        preferences["rotation_velocity"] = rotation._record(state, q, e, at)
     return dict(state=state, gain_pct=gain_pct, volume=volume, rvol=rvol, float_shares=shares,
                 pillars=pillars, reasons=reasons, ross_preferences=preferences)
