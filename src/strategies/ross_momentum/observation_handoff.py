@@ -183,10 +183,13 @@ def _candle_study(stock, path, plan, stream, rows):
             info["coverage"] = "INTERRUPTED"
             return
         bid_at = stamp(sample["bid_received_utc"])
+        candidate = None
         while True:
             if pending is None:
                 pending = next(rows, None)
             if pending is None:
+                if candidate:
+                    return candidate
                 if later.timestamp() >= expected + 10:
                     info["coverage"] = "GAP"
                 return
@@ -199,8 +202,8 @@ def _candle_study(stock, path, plan, stream, rows):
                 continue
             try:
                 received = stamp(row["received_utc"])
-                if received >= bid_at:
-                    return
+                if received > bid_at or (received == bid_at and row["kind"] == "TRADES_5S"):
+                    return candidate
                 pending = None
                 if row["kind"] != "TRADES_5S":
                     info["coverage"] = "INTERRUPTED"
@@ -217,7 +220,7 @@ def _candle_study(stock, path, plan, stream, rows):
             except (KeyError, TypeError, ArithmeticError, ValueError, OverflowError):
                 info["coverage"] = "INTERRUPTED"
                 return
-            if not bar:
+            if not bar or candidate:
                 continue
             o, h, l, c = map(lambda x: Decimal(str(x)), bar["ohlc"])
             wick = (h - max(o, c)) / (h - l) if h > l else Decimal(0)
@@ -227,7 +230,7 @@ def _candle_study(stock, path, plan, stream, rows):
                 if later.timestamp() - (start + 5) >= 10:
                     info["coverage"] = "GAP"
                     return
-                return dict(candle_reason="RED_CLOSE" if c < o else "TOPPING_TAIL",
+                candidate = dict(candle_reason="RED_CLOSE" if c < o else "TOPPING_TAIL",
                             upper_wick_ratio=float(wick), red_close=c < o,
                             signal_received_utc=received.isoformat(), bar_close_utc=bar["bar_close_utc"])
 

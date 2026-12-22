@@ -229,13 +229,15 @@ class HandoffTest(TestCase):
         self.assertEqual((trade["exit_reason"], trade["exit_utc"], trade["valid_observations"]),
                          ("SAMPLED_STOP", iso(3), 3))
 
-    def candle_case(self, prices, bid=3.31, received=20, interrupt=False):
+    def candle_case(self, prices, bid=3.31, received=20, interrupt=False, after=None):
         common = self.journal[0]
         if interrupt:
             self.journal.append(dict(common, kind="CANCEL", received_utc=iso(11)))
         for t in (10, 15):
             self.journal.append(dict(common, kind="TRADES_5S", start=str(NOW+t),
                                      ohlc=prices, volume="100", received_utc=iso(received)))
+        if after:
+            self.journal.append(dict(common, kind=after, received_utc=iso(20.5)))
         q = dict(self.quotes[1]["direct_quote"], bid=bid, request_id=21, last_trade_epoch=NOW+21,
                  frozen_utc=iso(21), bid_received_utc=iso(21), ask_received_utc=iso(21),
                  last_trade_epoch_received_utc=iso(21))
@@ -266,3 +268,11 @@ class HandoffTest(TestCase):
     def test_protection_precedes_candle(self):
         study = self.candle_case([3.32, 3.33, 3.30, 3.31], bid=3.20)
         self.assertEqual(study["exit_reason"], "SAMPLED_STOP")
+
+    def test_interrupted_between_signal_and_bid(self):
+        for kind in ("CANCEL", "IB_ERROR"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                study = self.candle_case([3.32, 3.33, 3.30, 3.31], after=kind)
+                self.assertEqual(study["coverage"], "INTERRUPTED")
+                self.assertNotIn("exit_id", study)
