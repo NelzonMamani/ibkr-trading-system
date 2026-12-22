@@ -141,3 +141,9 @@ New tutorial evidence:
 In engine3_tutorial_exits.csv, bar_delivery_s measures the interval from the end of the triggering bar to callback receipt. signal_to_bid_s measures time from that receipt to the subsequent accepted bid. bid_to_snapshot_s measures time from bid receipt to the frozen snapshot. These are replay observations. They exclude broker routing and fills.
 
 For example, a bar ending at second 15 and arriving at 17.25 with the next accepted bid at 18 incurred 2.25 seconds of delivery delay and 0.75 seconds of bid delay. A conflicting repeat before that bid invalidates the candle study. An identical repeat does not create another signal. An interrupted candidate contributes no exit MACD or latency fields. Protective stops retain precedence.
+
+### Entry delay and volume calibration
+
+Use ross_entry_timing.csv for FOCUS_STREAM_SIM rows. The first four durations sum to close_to_snapshot_s. They measure the wait from candle close to review start, the review itself, the wait until the last required bid, ask or trade timestamp callback, and the remaining wait until snapshot. Close to review includes upstream transport and scheduling. A bound book can still fail selection. Invalid books leave timing empty. The report excludes triggers that never produced a focus study row, so it cannot measure overall quote availability or fill latency.
+
+In engine1_selection.csv compare rvol_status against matched_clock_at_least_5x. The latter uses cumulative shares for the same New York minute across 20 verified prior sessions. Blank means unavailable. A matched-clock pass cannot override a daily failure. Use the phase, minute, session count and prior total to investigate disagreements before considering a change in policy.
