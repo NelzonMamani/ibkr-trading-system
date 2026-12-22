@@ -197,6 +197,36 @@ class FeedTest(TestCase):
         self.feed.step(group, 601)
         self.assertEqual(list(self.feed.active), [800002])
 
+    def test_advancing_expired_bars_recycle_only_delayed_contract(self):
+        from unittest.mock import patch
+        group = {i: self.group[i] for i in (1, 2)}
+        self.feed.step(group, 0)
+        self.feed.step(group, 1)
+        for t in range(5, 31, 5):
+            with patch("src.strategies.ross_momentum.observation_feed.monotonic", return_value=t):
+                for rid, lag in ((800001, 10), (800002, 0)):
+                    self.feed.bar(rid, NOW+t-5, 3, 3, 3, 3, 0, stamp(t+lag))
+            self.feed.step(group, t)
+        self.api.cancelRealTimeBars.assert_called_once_with(800001)
+        stalled, = [e for e in self.feed.drain() if e["kind"] == "STREAM_STALLED"]
+        self.assertEqual((stalled["reason"], stalled["silent_seconds"]), ("DELAYED", 0))
+        self.assertEqual(stalled["seconds_without_timely_bar"], 30)
+        self.feed.step(group, 34)
+        self.assertEqual(list(self.feed.active), [800002])
+        self.feed.step(group, 35)
+        self.assertEqual(list(self.feed.active), [800002, 800003])
+        self.assertEqual(list(self.starts), [0, 1, 35])
+
+    def test_backlog_catching_up_before_deadline_preserves_subscription(self):
+        from unittest.mock import patch
+        group = {1: self.group[1]}
+        self.feed.step(group, 0)
+        for t, lag in ((5, 12), (10, 10), (15, 9.9)):
+            with patch("src.strategies.ross_momentum.observation_feed.monotonic", return_value=t):
+                self.feed.bar(800001, NOW+t-5, 3, 3, 3, 3, 0, stamp(t+lag))
+        self.feed.step(group, 30)
+        self.api.cancelRealTimeBars.assert_not_called()
+
     def test_idle_progress_but_duplicate_does_not_extend_deadline(self):
         from unittest.mock import patch
         group = {1: self.group[1]}
@@ -249,6 +279,9 @@ class FeedTest(TestCase):
         self.feed.quotes([row], at)
         self.assertIn("one", self.feed.waiting)
         row["bid_received_utc"] = stamp(1)
+        for bid in (3.01, 3.10):
+            self.feed.quotes([dict(row, connection_epoch=71, bid=bid)], at)
+            self.assertIn("one", self.feed.waiting)
         self.feed.quotes([row], at)
         study = self.feed.drain()[-1]
         self.assertEqual(study["kind"], "FRESH_BOOK_STUDY")

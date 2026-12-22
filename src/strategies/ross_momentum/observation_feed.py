@@ -16,6 +16,7 @@ class FocusBars:
     def __init__(self, api, starts):
         self.api, self.starts = api, starts
         self.active, self.retry, self.progress = {}, {}, {}
+        self.last_timely = {}
         self.seq, self.next_send = 800000, 0
         self.events, self.pending, self.waiting = [], {}, {}
         self.lock = Lock()
@@ -40,14 +41,18 @@ class FocusBars:
                 # silent subscription occupying a focus slot indefinitely.
                 last, advanced = self.progress[rid]
                 silent = now - advanced
+                untimely = now - self.last_timely[rid]
                 if (c is not None and c.symbol == stream.symbol and rid not in self.retry
-                        and silent >= 30):
+                        and (silent >= 30 or untimely >= 30)):
                     self.record("STREAM_STALLED", stream, received_utc=utc(),
-                                last_start=last, silent_seconds=silent)
+                                last_start=last, silent_seconds=silent,
+                                seconds_without_timely_bar=untimely,
+                                reason="SILENT" if silent >= 30 else "DELAYED")
                     self.retry[("contract", stream.con_id)] = now + 5
                 elif c is not None and c.symbol == stream.symbol and rid not in self.retry:
                     continue
                 del self.progress[rid]
+                del self.last_timely[rid]
                 del self.active[rid]
                 future = self.pending.pop(rid, None)
                 if future is not None:
@@ -73,6 +78,7 @@ class FocusBars:
                     stream = ClosedTradeStream(c.symbol, cid, rid, self.api.epoch)
                     self.active[rid] = stream
                     self.progress[rid] = (None, now)
+                    self.last_timely[rid] = now
                     self.record("REQUEST", stream, received_utc=utc())
                     self.starts.append(now)
                     # The parent polls once per second. Allow small tick
@@ -115,7 +121,12 @@ class FocusBars:
             # callbacks do not reset the deadline.
             last, _ = self.progress[rid]
             if last is None or start > last:
-                self.progress[rid] = (start, monotonic())
+                now = monotonic()
+                self.progress[rid] = (start, now)
+                # A moving backlog can keep transport alive indefinitely.
+                # Use the same expiry as chart review, including idle bars.
+                if datetime.fromisoformat(received).timestamp() - (start + 5) < 10:
+                    self.last_timely[rid] = now
             if row:
                 self.events.append(dict(row, kind="CLOSE_10S"))
                 if row["lag_seconds"] >= 10:
@@ -171,6 +182,10 @@ class FocusBars:
                     if (row.get("symbol"), row.get("con_id")) != (stream.symbol, stream.con_id):
                         continue
                     try:
+                        # A late callback from an earlier connection cannot
+                        # consume this trigger, even on a protective breach.
+                        if row.get("connection_epoch", stream.epoch) != stream.epoch:
+                            continue
                         q = dict(row, request_id=row["stream_id"], frozen_utc=row["time_utc"])
                         quote = usable(dict(q, direct_quote=q), direct=True)
                         if not quote:
@@ -214,6 +229,7 @@ class FocusBars:
             ids = list(self.active)
             self.active.clear()
             self.progress.clear()
+            self.last_timely.clear()
             for future in self.pending.values():
                 future.cancel()
             self.pending.clear()
