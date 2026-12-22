@@ -49,7 +49,8 @@ def trigger_files(results):
     management.writerow(["decision_uk", "symbol", "con_id", "experiment", "family", "event_id",
                          "state", "entry_uk", "ask_cents", "initial_stop_cents", "active_stop_cents",
                          "trail_raises", "exit_uk", "exit_reason", "bid_cents", "gross_cents",
-                         "exit_stop_cents", "stop_shortfall_cents", *coverage_fields])
+                         "exit_stop_cents", "stop_shortfall_cents", *coverage_fields,
+                         "initial_risk_cents", "realised_r", "loss_beyond_1r_cents", "exit_review"])
     tutorial = io.StringIO(newline="")
     exits = csv.writer(tutorial)
     study_fields = ("state", "exit_reason", "observed_exit", "coverage", "comparison_ready",
@@ -186,7 +187,7 @@ def trigger_files(results):
                 raises, uk(row.get("exit_utc")), row.get("exit_reason"),
                 row.get("bid_cents"), row.get("gross_cents"),
                 row.get("exit_stop_cents"), row.get("stop_shortfall_cents"),
-                *(row.get(k) for k in coverage_fields)]])
+                *(row.get(k) for k in coverage_fields), *exit_review(row)]])
         if lane == "E2_COVERAGE":
             coverage.append(row)
         if lane == "SEQUENTIAL_SIM" and key:
@@ -292,3 +293,27 @@ def trigger_files(results):
             "engine2_triggers.csv": output.getvalue(),
             "engine2_triggers.jsonl": "".join(raw),
             "engine2_summary.json": json.dumps(summary, sort_keys=True, indent=2) + "\n"}
+
+
+def exit_review(row):
+    """Separate adverse price gaps from unknown outcomes. Never impute a fill."""
+    ask, stop = row.get("ask_cents"), row.get("stop_cents")
+    if not (type(ask) is int and type(stop) is int and 0 < stop < ask):
+        return None, None, None, "NO_VALID_ENTRY"
+    risk = ask - stop
+    if row.get("state") == "ENTRY_BLOCKED":
+        return None, None, None, "ENTRY_BLOCKED"
+    if row.get("state") != "FLAT":
+        return risk, None, None, "UNRESOLVED"
+    bid = row.get("bid_cents")
+    if type(bid) is not int or bid <= 0 or bid - ask != row.get("gross_cents"):
+        return risk, None, None, "INCONSISTENT_EXIT"
+    beyond = max(0, stop - bid)
+    flags = []
+    if beyond:
+        flags.append("LOSS_BEYOND_1R")
+    if row.get("stop_shortfall_cents", 0) and row["stop_shortfall_cents"] > 0:
+        flags.append("STOP_SHORTFALL")
+    if row.get("missing_observation_seconds") or row.get("exit_after_reconnect"):
+        flags.append("COVERAGE_GAP")
+    return risk, (bid - ask) / risk, beyond, "|".join(flags) or "OBSERVED"

@@ -279,9 +279,33 @@ class ClosedTradeStream:
                     lag_seconds=now.timestamp()-self._close, execution_allowed=False,
                     pullback_at_10s=outcome, first_pullback_probe=probe, reversal_study=reversal,
                     ohlc=merged[1], volume=merged[2], source="TRADES_5S",
+                    volume_pulse=self.volume_pulse(),
                     components=[dict(date=str(r[0]), ohlc=r[1], volume=r[2], received_utc=t.isoformat())
                                 for r, t in ((prior, prior_at), (row, now))],
                     bars={k: len(self._bars[s]) for k, s in (("10s", 10), ("1m", 60), ("5m", 300))})
+
+    def volume_pulse(self):
+        """Last closed 10s versus five preceding slots. No daily RVOL substitution."""
+        slots = tuple(self._minute_slots)
+        if (self._conflict or len(slots) != 6 or not slots[-1][1]
+                or any(b[0] != slots[0][0]+10*i for i, b in enumerate(slots))):
+            return None
+        # Do not compare opening/closing auction activity with a different session.
+        from zoneinfo import ZoneInfo
+        ny = ZoneInfo("America/New_York")
+        first, last = (datetime.fromtimestamp(slots[i][0], ny) for i in (0, -1))
+        if first.date() != last.date() or any(first.hour*60+first.minute < cut <= last.hour*60+last.minute
+                                              for cut in (240, 570, 780, 960, 1200)):
+            return None
+        previous = sum(v for _, _, v in slots[:-1])
+        if previous <= 0:
+            return None
+        _, (opening, _, _, close), current = slots[-1]
+        green = [v for _, prices, v in slots[:-1] if prices and prices[3] > prices[0]]
+        return dict(basis="10S_OVER_PRIOR_FIVE_10S", prior_total=previous, current=current,
+                    ratio=current*5/previous, prior_peak_green=max(green, default=None),
+                    red_above_peak_green=bool(green and close < opening and current > max(green)),
+                    execution_allowed=False)
 
     def minutes_at(self, at):
         """Closed minute context while a new ten-second candle is in flight."""

@@ -147,6 +147,13 @@ def _build(source, output):
             raise ValueError("V5 source mismatch " + old)
         code = code.replace(old, new)
 
+    # V5 embeds its own report writer. Refresh the standalone copy as well
+    # as the library so archived results carry current exit evidence.
+    start = code.index("def trigger_files(results):")
+    end = code.index("# Standalone observer subset", start)
+    renderer = (root / prefix / "observation_reports.py").read_text(encoding="utf-8")
+    replace(code[start:end], renderer.rstrip() + "\n\n")
+
     # Keep the original public pages and delegate any missing provider to
     # the canonical float worker. Bind the worker interpreter and checkout.
     profile = {"root": str(root), "python": sys.executable}
