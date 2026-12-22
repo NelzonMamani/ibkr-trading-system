@@ -1,4 +1,4 @@
-"""P01 observer subprocess. Uncached, symbol-only float research, never selection."""
+"""P01 observer subprocess. Cached, symbol-only float research, never selection."""
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
@@ -37,13 +37,13 @@ def _fetch(provider, name, symbol):
 def _captured(row, symbol, cid, now):
     try:
         start, end = (datetime.fromisoformat(row[k]) for k in ("requested_utc", "received_utc"))
-        return bool(_bounds(row, symbol, cid) and start <= end <= now
+        return bool(not row.get("cached") and _bounds(row, symbol, cid) and start <= end <= now
                     and (now-start).total_seconds() <= 30)
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
 
 
-def _review(symbol, cid, receipts, provider):
+def _review(symbol, cid, receipts, provider, persistent=False):
     by_name = defaultdict(list)
     for r in receipts:
         if (isinstance(r, dict) and r.get("symbol") == symbol and type(r.get("con_id")) is int
@@ -57,13 +57,28 @@ def _review(symbol, cid, receipts, provider):
     # A captured failure also counts as an attempt. Never retry a rate limit
     # through a second client or reuse the provider's stale fallback cache.
     if provider is not None:
-        result["observations"] = [_fetch(provider, name, symbol) for name in ("YAHOO", "FINVIZ")
-                                  if name not in by_name]
+        from .observer_float_cache import lookup
+        for name in ("YAHOO", "FINVIZ"):
+            if name in by_name:
+                continue
+            observation = (lookup(name, symbol, cid, lambda: _fetch(provider, name, symbol))
+                           if persistent else _fetch(provider, name, symbol))
+            result["observations"].append(observation)
+        key = os.environ.get("ROSS_FMP_API_KEY", "").strip()
+        if (persistent and key and not any(o.get("shares") for o in result["observations"])
+                and "YAHOO" not in by_name):
+            from .observation_float import _fmp_float
+            result["observations"].append(lookup("FMP", symbol, cid, lambda: _fmp_float(symbol, cid, key)))
     now = _now()
     valid = [group[0] for group in by_name.values() if _captured(group[0], symbol, cid, now)]
     result["captured_shares"] = {r["provider"]: r["shares"] for r in valid}
     values = list(result["captured_shares"].values())
+    result["cached_shares"] = {r["provider"]: r["shares"]
+        for r in [*(group[0] for group in by_name.values()), *result["observations"]]
+        if r.get("cached") and r.get("shares")}
     for observation in result["observations"]:
+        if observation.get("cached") or not observation.get("shares"):
+            continue
         started = datetime.fromisoformat(observation["requested_utc"])
         if observation["shares"] and 0 <= (now-started).total_seconds() <= 30:
             values.append(observation["shares"])
@@ -89,7 +104,7 @@ def _review(symbol, cid, receipts, provider):
                 else "NOMINAL_MATCH_ONLY")
 
 
-def collect(candidates, *, network_allowed=True):
+def collect(candidates, *, network_allowed=True, persistent=False):
     """One result per distinct identity. All external calls require explicit True."""
     grouped, symbols, contracts = defaultdict(list), defaultdict(set), defaultdict(set)
     for c in candidates:
@@ -109,7 +124,7 @@ def collect(candidates, *, network_allowed=True):
             symbol, cid = key
             if len(symbols[symbol]) > 1 or len(contracts[cid]) > 1:
                 return dict(symbol=symbol, con_id=cid, state="AMBIGUOUS_IDENTITY", execution_allowed=False)
-            return _review(symbol, cid, grouped[key], provider)
+            return _review(symbol, cid, grouped[key], provider, persistent)
         with ThreadPoolExecutor(max_workers=3) as pool:
             return list(pool.map(one, grouped))
 
@@ -131,7 +146,7 @@ def main():
     if not isinstance(data, list):
         parser.error("expected a JSON list")
     with open(os.devnull, "w") as sink, redirect_stdout(sink):
-        results = collect(data, network_allowed=not args.offline)
+        results = collect(data, network_allowed=not args.offline, persistent=not args.offline)
     print(json.dumps(results, allow_nan=False))
 
 

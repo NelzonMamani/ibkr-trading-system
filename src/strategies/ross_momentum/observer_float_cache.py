@@ -1,0 +1,107 @@
+"""Persistent MDC research receipts. Never write into scanner selection tables."""
+from contextlib import closing
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+from uuid import uuid4
+
+
+def cache_path():
+    return Path(os.getenv("ROSS_FLOAT_DB") or Path.home() / "RossObservationEvidence" / "float.sqlite3")
+
+
+def _connect(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=2)
+    try:
+        db.execute("""CREATE TABLE IF NOT EXISTS ross_float_receipts (
+            provider TEXT, symbol TEXT, cid INTEGER, expires REAL, token TEXT, payload TEXT,
+            PRIMARY KEY(provider, symbol, cid))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS ross_float_pacing (
+            provider TEXT PRIMARY KEY, resume REAL, token TEXT)""")
+        db.execute("BEGIN IMMEDIATE")
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+def invalidate(symbol, cid, *, path=None):
+    """Remove prior evidence after a confirmed capital change, retaining provider cooldowns."""
+    with closing(_connect(path or cache_path())) as db, db:
+        db.execute("DELETE FROM ross_float_receipts WHERE symbol=? AND cid=?", (symbol, cid))
+
+
+def lookup(provider, symbol, cid, fetch, *, path=None):
+    """Reserve before I/O. Concurrent callers never duplicate a request."""
+    path = path or cache_path()
+    key = provider, symbol, cid
+    token = uuid4().hex
+    def unavailable(reason):
+        return dict(symbol=symbol, con_id=cid, provider=provider, issue=reason, status=reason)
+    try:
+        deadline = time.monotonic() + 6
+        while True:
+            with closing(_connect(path)) as db, db:
+                now = time.time()
+                row = db.execute("""SELECT expires,payload FROM ross_float_receipts
+                    WHERE provider=? AND symbol=? AND cid=?""", key).fetchone()
+                if row and now < row[0]:
+                    if not row[1]:
+                        return unavailable("IN_FLIGHT")
+                    value = json.loads(row[1])
+                    if (value.get("provider"), value.get("symbol"), value.get("con_id")) != key:
+                        return unavailable("CACHE_MISMATCH")
+                    return dict(value, cached=True)
+                pace = db.execute("SELECT resume,token FROM ross_float_pacing WHERE provider=?",
+                                  (provider,)).fetchone()
+                if not pace or pace[0] <= now:
+                    db.execute("INSERT OR REPLACE INTO ross_float_receipts VALUES (?,?,?,?,?,NULL)",
+                               (*key, now+60, token))
+                    db.execute("INSERT OR REPLACE INTO ross_float_pacing VALUES (?,?,?)",
+                               (provider, now+60, token))
+                    break
+                if not pace[1] and pace[0] - now > 1:
+                    return unavailable("PROVIDER_COOLDOWN")
+            if time.monotonic() >= deadline:
+                return unavailable("PROVIDER_BUSY")
+            time.sleep(.2)
+        try:
+            item = fetch()
+        except OSError as exc:
+            item = dict(unavailable(type(exc).__name__), http_status=getattr(exc, "code", None))
+        if (not isinstance(item, dict) or item.get("provider") != provider
+                or item.get("symbol", symbol) != symbol or item.get("con_id", cid) != cid):
+            item = unavailable("INVALID_RESPONSE")
+        item = dict(item, symbol=symbol, con_id=cid)
+        status = item.get("issue") or item.get("status")
+        blocked = (item.get("http_status") in (401, 403, 429)
+                   or status in ("HTTP_401", "HTTP_403", "HTTP_429", "RATE_LIMITED", "ACCESS_DENIED"))
+        success = (not blocked and status in (None, "OK") and type(item.get("shares")) is int
+                   and 0 < item["shares"] < 10**13)
+        now = time.time()
+        ttl = 900
+        if success:
+            received = datetime.fromisoformat(item["received_utc"])
+            if received.utcoffset() is None or not 0 <= now-received.timestamp() < 86400:
+                item = unavailable("INVALID_CLOCK")
+            else:
+                ttl = received.timestamp()+86400-now
+        # Yahoo's existing adapter masks HTTP status on generic failures.
+        delay = 3600 if blocked else (60 if status == "REQUEST_ERROR" else 1)
+        if blocked and type(item.get("retry_after_s")) is int:
+            delay = max(delay, item["retry_after_s"])
+        with closing(_connect(path)) as db, db:
+            db.execute("UPDATE ross_float_pacing SET resume=?,token=NULL WHERE provider=? AND token=?",
+                       (now+delay, provider, token))
+            updated = db.execute("""UPDATE ross_float_receipts SET expires=?,payload=?
+                WHERE provider=? AND symbol=? AND cid=? AND token=?""",
+                (now+ttl, json.dumps(item, allow_nan=False), *key, token))
+            if not updated.rowcount:
+                return unavailable("INVALIDATED")
+        return item
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return unavailable("CACHE_UNAVAILABLE")
