@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from contextlib import closing
+from datetime import datetime
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -30,6 +33,9 @@ class FloatDiscoveryWorker:
         self._queue: Queue[str | None] = Queue()
         self._queued: set[str] = set()
         self._retry_after: dict[str, float] = {}
+        self._prep_pending: dict[str, tuple[float, float]] = {}
+        self._prep_pause: dict[str, float] = {}
+        self._prep_next = 0.0
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -47,6 +53,7 @@ class FloatDiscoveryWorker:
             first_stop = not self._stop.is_set()
             self._stop.set()
             thread = self._thread
+            self._prep_pending.clear()
             if first_stop:
                 while True:
                     try:
@@ -73,6 +80,7 @@ class FloatDiscoveryWorker:
                 print(f"[FLOAT][BACKOFF] symbol={normalized} scope=BACKGROUND")
                 return False
             self._retry_after.pop(normalized, None)
+            self._prep_pending.pop(normalized, None)
             self._queued.add(normalized)
             self._queue.put(normalized)
             return True
@@ -92,11 +100,59 @@ class FloatDiscoveryWorker:
             failures=tuple(getattr(self._provider, "last_float_failures", []) or ()),
         )
 
+    def enqueue_preparation(self, symbol: str, cutoff: float, deadline: float) -> None:
+        with self._lock:
+            if not self._stop.is_set() and symbol not in self._queued:
+                self._prep_pending[symbol] = (cutoff, deadline)
+
+    def _fresh_for_prep(self, symbol: str, cutoff: float) -> bool:
+        now = time.time()
+        cutoff = max(cutoff, now - self._provider.ttl.total_seconds())
+        with closing(sqlite3.connect(self._provider.sqlite_path, timeout=0.2)) as conn:
+            row = conn.execute(
+                "SELECT float, last_updated FROM symbol_fundamentals WHERE symbol = ?",
+                (symbol,),
+            ).fetchone()
+        entry = self._provider._load_cache().get(symbol)
+        for receipt in (row, (entry.get("float"), entry.get("timestamp")) if isinstance(entry, dict) else None):
+            if receipt is None:
+                continue
+            value, stamp = receipt
+            try:
+                when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                if (when.tzinfo and type(value) in (float, int) and value > 0
+                        and float(value).is_integer() and cutoff <= when.timestamp() <= now):
+                    return True
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                continue
+        return False
+
+    def _prepare_next(self) -> None:
+        with self._lock:
+            if (self._stop.is_set() or not self._queue.empty() or not self._prep_pending
+                    or time.monotonic() < self._prep_next):
+                return
+            symbol = next(iter(self._prep_pending))
+            cutoff, deadline = self._prep_pending.pop(symbol)
+            if time.time() >= deadline or time.monotonic() < self._retry_after.get(symbol, 0):
+                return
+            self._queued.add(symbol)
+        try:
+            if not self._fresh_for_prep(symbol, cutoff):
+                self._prep_next = time.monotonic() + 5
+                self._discover_and_cache(symbol, prep_deadline=deadline)
+        except Exception as exc:
+            print(f"[FLOAT][PREP] symbol={symbol} error={type(exc).__name__}")
+        finally:
+            with self._lock:
+                self._queued.discard(symbol)
+
     def _worker_loop(self) -> None:
         while True:
             try:
                 symbol = self._queue.get(timeout=1.0)
             except Empty:
+                self._prepare_next()
                 continue
 
             try:
@@ -109,16 +165,25 @@ class FloatDiscoveryWorker:
                     self._queued.discard(symbol)
                 self._queue.task_done()
 
-    def _discover_and_cache(self, symbol: str) -> None:
+    def _discover_and_cache(self, symbol: str, *, prep_deadline: float | None = None) -> None:
         for provider_name, provider_fn in (
             ("YAHOO", self._provider.provider_yahoo),
             ("FINVIZ", self._provider.provider_finviz),
         ):
             if self._stop.is_set():
                 return
+            if prep_deadline is not None:
+                if time.time() >= prep_deadline:
+                    return
+                if time.monotonic() < self._prep_pause.get(provider_name, 0):
+                    continue
             value, reason = provider_fn(symbol)
+            if prep_deadline is not None and reason in {"RATE_LIMITED", "ACCESS_DENIED"}:
+                self._prep_pause[provider_name] = time.monotonic() + 3600
             if self._stop.is_set():
                 return
+            if prep_deadline is not None and reason in {"REQUEST_ERROR", "HTTP_ERROR"}:
+                self._prep_pause[provider_name] = time.monotonic() + 60
             if value is not None and value > 0:
                 self._provider.record_discovery(symbol=symbol, value=int(value), source=provider_name)
                 print(
@@ -131,6 +196,8 @@ class FloatDiscoveryWorker:
                 f"symbol={symbol} provider={provider_name} result=FAIL reason={reason or 'UNKNOWN'}"
             )
 
+        if prep_deadline is not None:
+            return  # Preparation failures must not suppress a scanner request.
         # Both remote lookups failed. Keep the miss local to this worker,
         # separate from positive caches and explicit foreground requests.
         with self._lock:

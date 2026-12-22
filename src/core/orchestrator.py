@@ -661,6 +661,13 @@ class CoreOrchestrator:
         self._clean_start_ready_for_trading = True
         print(f"[BOOT] Event replay mode resolved — mode={self.replay_mode.value}")
         self._run_startup_validations()
+        if self.run_mode == RunMode.READ_ONLY and self.primary_strategy_key == "ross_momentum":
+            from src.strategies.ross_momentum.session_preparation import RossPreparation
+            self._ross_prep = RossPreparation(
+                holidays=get_config("MARKET_HOLIDAYS"),
+                half_days=get_config("MARKET_HALF_DAYS"),
+                early_close=get_config("MARKET_EARLY_CLOSE_TIME"),
+            )
         self._ensure_premarket_prep_artifact()
         self._run_force_clean_start_if_enabled()
         self._maybe_force_flatten_all_positions_on_startup()
@@ -5758,6 +5765,8 @@ class CoreOrchestrator:
                 gap_pct_by_symbol=gap_pct_by_symbol,
                 reason="SCANNER_UNIVERSE_SNAPSHOT",
             )
+            if (prep := getattr(self, "_ross_prep", None)) is not None:
+                prep.observe(datetime.now(timezone.utc), prep_symbols, watchlist_symbols, auto_focus_symbols)
             self._write_current_prep_artifact(prep_symbols)
         try:
             stored = self.storage_engine.store_watchlist(
@@ -7670,6 +7679,9 @@ class CoreOrchestrator:
     def _maybe_run_scheduled_prep_update(self, now: datetime, session: str) -> None:
         if self._prep_update_thread and self._prep_update_thread.is_alive():
             return
+        prep = getattr(self, "_ross_prep", None)
+        if prep is not None and prep.entering_window(now):
+            self._prep_next_due_at = now
         if self._prep_next_due_at is None:
             self._schedule_next_prep_update(now, session)
             return
@@ -7682,6 +7694,12 @@ class CoreOrchestrator:
                 changed = False
                 try:
                     session_mode = get_current_market_session()
+                    if prep is not None:
+                        from src.market_data.float_discovery_worker import get_float_discovery_worker
+                        symbols = prep.prepare(
+                            datetime.now(timezone.utc), symbols,
+                            lambda: get_float_discovery_worker(get_config("SCANNER_FLOAT_CACHE_FILE")),
+                        )
                     self.prep_engine.update_from_universe(symbols, reason="SCHEDULED_PREP_UPDATE")
                     print(f"[PREP] mode={session_mode} prepared_symbols={len(symbols)}")
                     payload = self.prep_engine.build_artifact_payload(symbols)
