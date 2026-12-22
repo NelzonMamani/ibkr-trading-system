@@ -41,6 +41,15 @@ def trigger_files(results):
                          "state", "entry_uk", "ask_cents", "initial_stop_cents", "active_stop_cents",
                          "trail_raises", "exit_uk", "exit_reason", "bid_cents", "gross_cents",
                          "exit_stop_cents", "stop_shortfall_cents", *coverage_fields])
+    audit = io.StringIO(newline="")
+    policies = csv.writer(audit)
+    policy_fields = ("state", "candidate_request_id", "candidate_utc", "issue", "protection_reason", "entry_utc", "entry_bid_cents",
+                     "ask_cents", "stop_cents", "spread_cents", "initial_risk_cents", "spread_r",
+                     "bid_stop_buffer_cents", "active_stop_cents", "exit_utc", "exit_reason",
+                     "bid_cents", "stop_shortfall_cents", "gross_cents", "gross_r",
+                     "observed_mfe_r", "observed_mae_r", "missing_observation_seconds", "reconnect_count")
+    policies.writerow(["decision_uk", "symbol", "con_id", "experiment", "event_id", "family",
+                       "comparison_state", "policy", "selection_reasons", *policy_fields])
     comparison = io.StringIO(newline="")
     comparisons = csv.writer(comparison)
     columns_abcd = ("state", "trigger_cents", "stop_cents", "target_cents", "observed_bars",
@@ -107,7 +116,7 @@ def trigger_files(results):
         lane, state, key = row.get("lane"), row.get("state"), row.get("event_id")
         counts[(lane, state)] += 1
         observe(row, lane, state, key)
-        identity = [uk(row.get("decision_utc") or row.get("entry_utc")), row.get("symbol"), row.get("con_id")]
+        identity = [uk(row.get("decision_utc") or row.get("entry_utc") or row.get("candidate_utc")), row.get("symbol"), row.get("con_id")]
         if lane in ("E1_E2_E3_SHADOW", "CATALYST_UNKNOWN_STUDY"):
             detected = sorted({p["id"] for p in row.get("patterns", ()) if p.get("detected")})
             decisions.writerow([cell(v) for v in [*identity, row.get("request_id"), lane, state,
@@ -120,6 +129,16 @@ def trigger_files(results):
             selection.writerow([cell(x) for x in [*identity, row.get("request_id"), row.get("rank"),
                                                     state, *fields, " | ".join(row.get("reasons", []))]])
         if lane in ("SEQUENTIAL_SIM", "E3_DIRECT_SIM", "FOCUS_STREAM_SIM"):
+            if lane in ("E3_DIRECT_SIM", "FOCUS_STREAM_SIM"):
+                group = row.get("exit_comparison") or {}
+                outcomes_by_policy = group.get("outcomes") or {"": row}
+                for policy, detail in outcomes_by_policy.items():
+                    # Keep blocked decisions visible, but never attach a
+                    # hypothetical policy or a return to a missing entry.
+                    policies.writerow([cell(v) for v in [
+                        *identity, lane, key, row.get("family"), group.get("state", "NOT_COMPARED"),
+                        policy, " | ".join(row.get("reasons", [])),
+                        *(detail.get(field) for field in policy_fields)]])
             raises = sum(e.get("kind") == "TRAIL_RAISED" for e in row.get("stop_events", []))
             management.writerow([cell(x) for x in [
                 *identity, lane, row.get("family"), key, state, uk(row.get("entry_utc")),
@@ -224,6 +243,7 @@ def trigger_files(results):
     return {"engine1_selection.csv": e1.getvalue(),
             "ross_handoff.csv": handoff.getvalue(),
             "engine3_abcd_comparison.csv": comparison.getvalue(),
+            "engine3_decisions.csv": audit.getvalue(),
             "engine3_management.csv": e3.getvalue(),
             "engine2_coverage.csv": coverage_csv.getvalue(),
             "engine2_triggers.csv": output.getvalue(),

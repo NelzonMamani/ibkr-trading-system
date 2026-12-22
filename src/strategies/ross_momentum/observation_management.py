@@ -118,11 +118,15 @@ def compare_exits(stock, quotes, plan=None):
     ask after +1R. Both take the first observed bid at or above +2R before
     timeout. TRAIL_1R retains the original uncapped software trail. All
     gross returns omit fees. A matched sample does not imply a broker fill.
+
+    MFE and MAE are non-negative magnitudes in initial R for matched paths
+    only. The bid at entry captures the spread. Each policy stops observing
+    at its own exit. Missing time and reconnects disqualify the whole group.
     """
     path = tuple(quotes)
     outcomes = {}
     for mode in ("FIXED_2R", "BREAKEVEN_2R", "TRAIL_1R"):
-        row = _manage(stock, path, plan, None, mode)
+        row = _manage(stock, path, plan, None, mode, explain=True)
         if row["state"] == "FLAT":
             row["gross_r"] = row["gross_cents"] / row["initial_risk_cents"]
         outcomes[mode] = dict(row, execution_allowed=False)
@@ -134,10 +138,15 @@ def compare_exits(stock, quotes, plan=None):
         state = "INCOMPLETE"
     else:
         state = "GAPPED" if gaps else "MATCHED"
+    if state == "MATCHED":
+        for row in rows:
+            ask, risk = row["ask_cents"], row["initial_risk_cents"]
+            row["observed_mfe_r"] = max(0, row["highest_bid_cents"] - ask) / risk
+            row["observed_mae_r"] = max(0, ask - row["lowest_bid_cents"]) / risk
     return dict(state=state, execution_allowed=False, coverage_gap=gaps, outcomes=outcomes)
 
 
-def _manage(stock, quotes, plan, abcd_closes, mode):
+def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False):
     if not quotes or not _bound(stock, quotes[0]):
         return dict(state="ENTRY_BLOCKED")
     at, bid, ask, q = quotes[0]
@@ -151,8 +160,19 @@ def _manage(stock, quotes, plan, abcd_closes, mode):
         return dict(state="ENTRY_BLOCKED")
     # Exits are valued at the bid. Do not open an experiment with a stop
     # already breached by the entry spread and then wait for a later bid.
-    if type(plan.stop) is not int or plan.stop <= 0 or bid <= plan.stop:
-        return dict(state="ENTRY_BLOCKED", issue="INVALID_ENTRY_PROTECTION")
+    explanation = {}
+    valid_stop = type(plan.stop) is int and 0 < plan.stop < ask
+    if explain:
+        explanation.update(entry_bid_cents=bid, ask_cents=ask, spread_cents=ask-bid,
+                           candidate_utc=at.isoformat(), candidate_request_id=q["request_id"])
+        if valid_stop:
+            explanation.update(stop_cents=plan.stop, initial_risk_cents=ask-plan.stop,
+                               bid_stop_buffer_cents=bid-plan.stop, spread_r=(ask-bid)/(ask-plan.stop))
+    if not valid_stop or bid <= plan.stop:
+        if explain:
+            explanation["protection_reason"] = ("INVALID_STOP_PRICE" if not valid_stop else
+                                                "BID_AT_STOP" if bid == plan.stop else "BID_BELOW_STOP")
+        return dict(state="ENTRY_BLOCKED", issue="INVALID_ENTRY_PROTECTION", **explanation)
     selection = Selection()
     selection.refresh([stock])
     account = ActiveTrading(selection, plan.limit, lambda *_: 1)
@@ -185,6 +205,9 @@ def _manage(stock, quotes, plan, abcd_closes, mode):
                   initial_risk_cents=risk, active_stop_cents=active, stop_events=events,
                   valid_observations=1, last_observed_utc=at.isoformat(),
                   missing_observation_seconds=0, max_observation_gap_s=0.0)
+    if explain:
+        result.update(explanation)
+        result.update(lowest_bid_cents=bid, highest_bid_cents=bid)
     subscription = _subscription(q)
     connection = q.get("connection_epoch")
     connected_at = datetime.fromisoformat(q["connection_start_utc"]) if connection is not None else None
@@ -246,6 +269,9 @@ def _manage(stock, quotes, plan, abcd_closes, mode):
         result["max_observation_gap_s"] = max(result["max_observation_gap_s"], elapsed)
         previous = later
         seen.add(receipt_key(sample))
+        if explain:
+            result["lowest_bid_cents"] = min(result["lowest_bid_cents"], bid)
+            result["highest_bid_cents"] = max(result["highest_bid_cents"], bid)
         if bid <= plan.stop:
             reason = "SAMPLED_STOP"
         elif abcd_closes is not None:

@@ -105,3 +105,67 @@ Separate new setups from repeated callbacks. Keep concurrent account exposure
 and cash constraints explicit. Measure net R after costs, adverse and favourable
 excursions, drawdown, missed fills and data coverage on held-out trading days.
 Retain the baseline until independent sessions support a change.
+
+## Engine 3 decision record · 21 December 2026
+
+This is an offline research comparison. Treat all three exit variants as
+system hypotheses until the relevant teaching is documented. A single
+example of discretion cannot establish a general rule.
+
+### Why an entry is blocked
+
+For a long trade let A be the observed ask, B the bid and S the planned
+initial stop, all in cents. Require a valid quote and 0 < S < B <= A.
+The entry risk R = A − S, spread = A − B and remaining buffer = B − S.
+Spread in R = (A − B) / R. If the buffer is zero or negative, the bid
+already touches or breaches protection. Reject instead of moving S to
+accommodate the spread. This is necessary but insufficient for approval.
+
+The 14:30 UK MYND diagnostic on 21 December used A = 167, B = 166,
+S = 166. R was one cent and spread consumed 1R. The result was BID_AT_STOP.
+This stop comes from the direct SIM fixture. It is not a Ross setup stop.
+Across 48 archives, 257 archived direct entries outside SPY and QQQ were
+rechecked on their original sampled paths. 115 had bids at the stop, 73
+below it, 65 had gaps and 4 were incomplete. No matched group could rank
+the policies. This is a diagnostic of coverage and entry assumptions,
+separate from the historical trigger count. Replaying across multiple ZIPs
+can change the horizon and sample count.
+
+### How to interpret the exit record
+
+- Use one event and entry across policies. The three rows are alternatives,
+  never three simultaneous positions. Keep E3_DIRECT_SIM separate from
+  FOCUS_STREAM_SIM. A missing focus selection retains its reason and has no
+  comparison. Never promote a rejected candidate to a fill.
+- The fixed target is A + 2R. The breakeven variant raises the software
+  stop to A once a bid reaches A + R. The trailing variant then raises the
+  stop to max(previous stop, highest eligible bid − R). A later eligible
+  bid may cross it. Use actual sampled bids, including shortfalls. Retain
+  original stop precedence. This is a software experiment, not a broker
+  order modification.
+- Gross R = (exit bid − A) / R. Observed favourable excursion =
+  max(0, highest bid − A) / R. Observed adverse excursion =
+  max(0, A − lowest bid) / R. Include the entry spread, stop measuring
+  at each policy's exit and suppress excursion scores for nonmatched groups.
+  The sampled extremes cannot certify intrasecond highs or lows.
+- Gross results exclude costs. For a one-share study subtract measured
+  round-trip costs in cents before dividing by R. Never deduct the spread
+  twice. Never rank policies from a single day or incomplete comparisons.
+
+### Transcript review protocol
+
+For each extract record the video, time range, session, symbol and setup.
+Separate what the trader said, what the chart actually shows, and what
+the implementation infers. Assign one or more engines. For each proposed
+rule record the required inputs and units, when each became available,
+a formula or explicit decision table, the action, alternate action,
+invalidation, missing-data response and a counterexample. Link each rule
+to the existing implementation, a positive and negative replay test and
+an out-of-sample comparison. Label unverified interpretations as hypotheses.
+
+Start with Engine 3. Track initial protection, whether a stop was raised,
+the evidence available before that change, whether it was a manual exit,
+partial trim or stop execution, and the conditions for another entry.
+Then reconstruct Engine 2's trigger and reset. Finally check Engine 1's
+selection facts and any exception. A later outcome cannot justify an
+earlier decision. Preserve disagreement between sources for review.

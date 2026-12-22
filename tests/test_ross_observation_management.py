@@ -304,3 +304,36 @@ class ManagementTest(TestCase):
         for row in result["outcomes"].values():
             self.assertEqual(row["exit_reason"], "TEST_TIMEOUT")
             self.assertEqual(row["missing_observation_seconds"], 119)
+
+    def test_compare_explains_entry_spread_and_stop_without_counting_a_fill(self):
+        at, _, ask, receipt = quote(0, 999)
+        for bid, reason in ((990, "BID_AT_STOP"), (989, "BID_BELOW_STOP")):
+            comparison = compare_exits(STOCK, [(at, bid, ask, receipt)])
+            self.assertEqual(comparison["state"], "ENTRY_BLOCKED")
+            for row in comparison["outcomes"].values():
+                self.assertEqual(row["protection_reason"], reason)
+                self.assertEqual(row["initial_risk_cents"], 10)
+                self.assertEqual(row["spread_cents"], 1000-bid)
+                self.assertEqual(row["spread_r"], (1000-bid)/10)
+                self.assertEqual(row["bid_stop_buffer_cents"], bid-990)
+                self.assertNotIn("entry_id", row)
+                self.assertNotIn("observed_mae_r", row)
+
+    def test_bid_excursions_end_at_each_exit_and_include_entry_spread(self):
+        invalid = quote(2, 2000, 45)
+        invalid[3]["con_id"] = 100
+        path = [quote(0, 999), quote(1, 1018), invalid, quote(2, 1007),
+                quote(3, 998), quote(4, 1023), quote(5, 900)]
+        rows = compare_exits(STOCK, path)["outcomes"]
+        for mode, mfe, mae in (("TRAIL_1R", 1.8, 0.1), ("BREAKEVEN_2R", 1.8, 0.2),
+                               ("FIXED_2R", 2.3, 0.2)):
+            self.assertEqual((rows[mode]["observed_mfe_r"], rows[mode]["observed_mae_r"]), (mfe, mae))
+        stopped = compare_exits(STOCK, [quote(0, 999), quote(1, 975)])
+        for row in stopped["outcomes"].values():
+            self.assertEqual((row["observed_mfe_r"], row["observed_mae_r"]), (0, 2.5))
+
+    def test_partial_or_gapped_comparisons_have_no_matched_excursions(self):
+        for path in ([quote(0, 999), quote(1, 1022)], [quote(0, 999), quote(2, 985)]):
+            for row in compare_exits(STOCK, path)["outcomes"].values():
+                self.assertNotIn("observed_mae_r", row)
+                self.assertNotIn("observed_mfe_r", row)
