@@ -125,6 +125,9 @@ class HandoffTest(TestCase):
                 z.writestr("p01_evidence.jsonl", json.dumps(self.facts[0]) if start == -600 else "")
             archives.append(data)
         reports = replay_windows(archives, "XYZ", 42, "20261218")
+        windows = json.loads(reports["windows.json"])
+        self.assertEqual([w["callback_quality"]["status"] for w in windows], ["UNAVAILABLE"] * 3)
+        self.assertFalse(any(w["callback_quality"]["execution_allowed"] for w in windows))
         results = list(map(json.loads, reports["ross_tests.jsonl"].splitlines()))
         joined, = [r for r in results if r["lane"] == "FOCUS_STREAM_SIM"]
         self.assertEqual(joined["state"], "SELECTION_EVIDENCE_MISSING")

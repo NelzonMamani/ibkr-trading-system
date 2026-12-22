@@ -15,6 +15,7 @@ from pathlib import Path
 from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
+from src.strategies.ross_momentum.observation_callbacks import callback_quality
 from src.strategies.ross_momentum.observation_float import provider_pair_state
 from src.strategies.ross_momentum.observation_replay import experiments, stamp
 from src.strategies.ross_momentum.observation_reports import trigger_files
@@ -239,6 +240,7 @@ def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False
                     quotes.append(sample)
             offset += count
             sources[-1]["rows"] = count
+            sources[-1]["callback_quality"] = callback_quality(archive, meta, symbol, con_id)
     if not sources:
         raise ValueError("no windows")
     results = list(experiments(quotes, context, evidence, previous_day, pins=(symbol,),

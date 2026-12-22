@@ -187,3 +187,13 @@ request ID. This prevents a stale quote from appearing to be an exit or
 moving a simulated stop. Keep incomplete intervals visible and retain the
 existing live protective-order policy. A simulation cannot verify a broker
 position after disconnection.
+
+## 22 December 2026 — evidence quality
+
+A timed-out or incomplete Engine 2 replay has unknown coverage. Keep its
+other observations and exclude it from claims of zero triggers. In windows.json
+report quote callback integrity and bid and ask receipt gaps separately by
+subscription. Silence may reflect unchanged prices. Receipt gaps cannot measure
+exchange latency or certify a fill. Legacy V5 files cannot reconstruct those
+callbacks. See [Ross video review](ROSS_VIDEO_REVIEW.md) for the decisions
+that still need chart, tape and commentary evidence.
