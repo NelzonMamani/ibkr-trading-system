@@ -122,11 +122,50 @@ class DecisionEvidence(TestCase):
         return replay_books([self.review], [(datetime.fromisoformat(iso(2)), [self.q]),
                                             (datetime.fromisoformat(iso(10)), [])], 3)["test"]
 
+    def test_csv_false_is_clean_but_unknown_flags_block(self):
+        self.q["raw_volume_received_utc"] = iso(1.2)
+        for flag, clean in (("", True), ("False", True), ("True", False), ("?", False)):
+            self.q = replay["archive_snapshot"](dict(self.q, feed_conflict=flag), 3)
+            self.assertEqual(self.run_book()["state"] == "FRESH_BOOK_STUDY", clean)
+
+    def test_retirement_before_or_at_quote_wins_even_out_of_order(self):
+        self.q["raw_volume_received_utc"] = iso(1.2)
+        samples = [(datetime.fromisoformat(iso(2)), [self.q])]
+        for kind in ("CANCEL", "IB_ERROR"):
+            for t in (0, 1, 2, 3):
+                end = dict(self.review, kind=kind, received_utc=iso(t))
+                result = replay_books([end, self.review], samples, 3)["test"]
+                if t <= 2:
+                    self.assertEqual(result["terminal_reason"], "STREAM_LOST")
+                    self.assertNotIn("first_price_ready", result)
+                else:
+                    self.assertEqual(result["state"], "FRESH_BOOK_STUDY")
+            self.assertEqual(replay_books([self.review, end], [], 3)["test"]["terminal_reason"], "STREAM_LOST")
+            other = dict(end, request_id=5, received_utc=iso(1))
+            self.assertEqual(replay_books([self.review, other], samples, 3)["test"]["state"], "FRESH_BOOK_STUDY")
+            with self.assertRaises(ValueError):
+                replay_books([self.review, dict(end, con_id=88)], samples, 3)
+
+    def test_activity_uses_only_received_same_stream_intervals(self):
+        book = dict(frozen_utc=iso(7))
+        def activity(*rows):
+            return replay["recent_activity"](rows, self.review, book)
+        row = dict(self.review, kind="TRADES_5S", start=BASE, received_utc=iso(6),
+                   volume="0", ohlc=["1"]*4)
+        self.assertEqual(activity(row, row)["interval_volume"], 0)
+        self.assertEqual(activity(row, dict(row, volume="2"))["status"], "CONFLICT")
+        for change in (dict(request_id=22), dict(connection_epoch=12), dict(con_id=2),
+                       dict(start=BASE-10), dict(received_utc=iso(7.1)), dict(start=BASE+5)):
+            self.assertEqual(activity(dict(row, **change))["status"], "NO_RECENT_BAR")
+
     def test_valid_book_requires_volume(self):
         r = self.run_book()
         self.assertEqual(r["checks"], {"UNALIGNED_RAW_VOLUME": 1})
         self.assertEqual(r["block"], "PRICE_READY_SAMPLE_INCOMPLETE")
         self.assertEqual(r["first_price_ready"]["ask_cents"], 102)
+        clocks = r["first_price_ready"]["sample_clocks"]
+        self.assertEqual(clocks["raw_volume_minus_trade_second_ms"], -200)
+        self.assertEqual(clocks["raw_volume_age_ms"], 1200)
         self.assertEqual(r["state"], "NO_FRESH_BOOK")
         self.q["raw_volume_received_utc"] = iso(1.2)
         self.assertEqual(self.run_book()["state"], "FRESH_BOOK_STUDY")

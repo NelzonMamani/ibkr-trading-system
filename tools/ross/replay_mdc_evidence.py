@@ -78,22 +78,44 @@ def volume_point(daily, minute, prior):
                     execution_allowed=False)
 
 
+def archive_snapshot(row, epoch):
+    """Decode strict CSV flags once before either sampling strategy sees the book."""
+    return dict(row, connection_epoch=epoch, con_id=int(row["con_id"]), stream_id=int(row["stream_id"]),
+                feed_conflict=row["feed_conflict"] not in ("", "False"),
+                market_data_type=int(row["market_data_type"] or 0))
+
+
 def replay_books(journal, snapshots, epoch):
     """Reuse the real gate. Count missing evidence independently from price eligibility."""
     feed = FocusBars(None, None)
     pending = []
+    retired = {}
+    bindings = {}
     for review in journal:
+        if review["kind"] in ("CANCEL", "IB_ERROR", "CHART_REVIEW"):
+            if review["connection_epoch"] != epoch or review["execution_allowed"] is not False:
+                raise ValueError("invalid lifecycle scope")
+            rid = review["request_id"]
+            identity = review["symbol"], review["con_id"]
+            if bindings.setdefault(rid, identity) != identity:
+                raise ValueError("changed focus identity")
+            if review["kind"] != "CHART_REVIEW":
+                when = stamp(review["received_utc"])
+                retired[rid] = min(when, retired.get(rid, when))
+                continue
         if review["kind"] != "CHART_REVIEW" or review["risk_off"]:
             continue
-        if review["connection_epoch"] != epoch or review["execution_allowed"] is not False:
-            raise ValueError("invalid review")
         for t in review["triggers"]:
             if t["bar_close_utc"] == review["bar_close_utc"]:
                 pending.append((stamp(review["finished_utc"]), t, review))
     pending.sort(key=lambda x: x[0], reverse=True)
     report = {}
     try:
-        for at, rows in snapshots:
+        # Retire at the callback timestamp, even with no subsequent quote.
+        # At equal times retirement wins. A late review cannot revive its request.
+        from heapq import merge
+        boundaries = ((at, ()) for at in sorted(set(retired.values())))
+        for at, rows in merge(boundaries, snapshots, key=lambda pair: pair[0]):
             while pending and pending[-1][0] <= at:
                 finished, t, r = pending.pop()
                 rid, key = r["request_id"], t["event_id"]
@@ -103,15 +125,19 @@ def replay_books(journal, snapshots, epoch):
                 feed.active[rid] = stream
                 feed.waiting[key] = (stream, t, finished.isoformat())
                 report[key] = dict(symbol=r["symbol"], state="CENSORED", execution_allowed=False)
+            for rid in tuple(feed.active):
+                if rid in retired and retired[rid] <= at:
+                    del feed.active[rid]
             feed.quotes(rows, at, complete_sample=complete_sample)
             for event in feed.drain():
                 result = report[event["event_id"]]
                 result["checks"] = event["book_checks"]
                 if "admission_block" in event:
                     result["block"] = event["admission_block"]
+                    result["terminal_reason"] = event["terminal_reason"]
                 if event["kind"] in ("BOOK_WAIT_SAMPLE", "FRESH_BOOK_STUDY"):
                     result.setdefault("first_price_ready", {k: event[k] for k in
-                                      ("frozen_utc", "lag_seconds", "bid_cents", "ask_cents", "quote_id", "sample_issue")})
+                                      ("frozen_utc", "lag_seconds", "bid_cents", "ask_cents", "quote_id", "sample_issue", "sample_clocks")})
                 if event["kind"] not in ("BOOK_WAIT_SAMPLE", "ASK_NOT_ABOVE_TRIGGER"):
                     result["state"] = event["kind"]
         for _, trigger, review in pending:
@@ -366,6 +392,35 @@ def continuity(journal, history):
     return dict(counts)
 
 
+def recent_activity(journal, review, book):
+    """Latest fully received five-second interval at price readiness. Never a daily total."""
+    at = stamp(book["frozen_utc"])
+    scope = ("connection_epoch", "request_id", "symbol", "con_id")
+    samples = {}
+    for row in journal:
+        if row["kind"] != "TRADES_5S" or any(row.get(k) != review[k] for k in scope):
+            continue
+        receipt = stamp(row["received_utc"])
+        if receipt > at or row.get("execution_allowed") is not False:
+            continue
+        start = int(row["start"])
+        age = at.timestamp() - (start + 5)
+        if start % 5 or not 0 <= age < 10 or receipt.timestamp() < start + 5:
+            continue
+        raw = Decimal(str(row["volume"]))
+        if not raw.is_finite() or not 0 <= raw < 10**15 or raw != int(raw):
+            continue
+        value = (int(raw), tuple(row["ohlc"]))
+        if samples.setdefault(start, value) != value:
+            return dict(status="CONFLICT", execution_allowed=False)
+    if not samples:
+        return dict(status="NO_RECENT_BAR", execution_allowed=False)
+    latest = max(samples)
+    return dict(status="OBSERVED", start=latest, interval_volume=samples[latest][0],
+                close_age_ms=round((at.timestamp()-latest-5)*1000, 3),
+                execution_allowed=False)
+
+
 def audit(path, prior):
     with ZipFile(path) as z:
         if len(set(z.namelist())) != len(z.namelist()):
@@ -408,9 +463,8 @@ def audit(path, prior):
             entries[identity + (at,)] = stream
             if identity + (at,) in ends:
                 exit_rows[identity + (at,)] = r
-            groups[at].append(dict(r, connection_epoch=epoch, con_id=identity[1], stream_id=stream,
-                                   market_data_type=int(r["market_data_type"] or 0)))
-        books = replay_books(reviews, sorted(groups.items()), epoch)
+            groups[at].append(archive_snapshot(r, epoch))
+        books = replay_books(journal, sorted(groups.items()), epoch)
         bids = defaultdict(list)
         ticks = defaultdict(list)
         windows = defaultdict(list)
@@ -445,7 +499,7 @@ def audit(path, prior):
         combined = defaultdict(list, {at: list(rows) for at, rows in groups.items()})
         for at, rows in event_samples(sorted(groups.items()), updates):
             combined[at].extend(rows)
-        callback_books = replay_books(reviews, sorted(combined.items()), epoch)
+        callback_books = replay_books(journal, sorted(combined.items()), epoch)
         for r in reviews:
             for trigger in r["triggers"]:
                 result = callback_books.get(trigger["event_id"])
@@ -454,6 +508,7 @@ def audit(path, prior):
                 book = result["first_price_ready"]
                 events = bids[r["symbol"], r["con_id"], book["quote_id"]]
                 result["observed_path"] = quote_path(book, trigger, events)
+                result["recent_activity"] = recent_activity(journal, r, book)
         exits = []
         for t in trades:
             identity = t["symbol"], t["con_id"]

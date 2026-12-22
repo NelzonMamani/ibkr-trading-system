@@ -41,3 +41,11 @@ Finviz direct acquisition now requests the stock endpoint, with exact archived t
 Broker headline routing groups article IDs, keeps issuer and timing checks separate and never automatically qualifies news. Across 894 receipts for 208 IDs, routes were 57 corporate, 14 capital structure, 36 trading status, 21 commentary, 25 continuation fragments, five legal and 50 unresolved. Seven met integrity and timing checks at least once for link review. These counts do not establish issuer-specific catalysts.
 
 Local validation covered 181 tests with the tools namespace deliberately shadowed, 21 generated collector volume checks, two-window rotation, first-minute pacing, float guard cases, callback drain and ZIP publication, and isolated package replay of all 20 recordings. Rebuild the standalone package for future collection only. No change to a running collector, broker or automations.
+
+## Review corrections and field clocks
+
+Use the selected Ross READ_ONLY manager path for continuity, before manual and mock fallback. Only current-cycle automatic ranking rows refresh the stored watch history. The inactive policy helper cannot supply this evidence.
+
+Replay normalizes the CSV spelling False and treats unknown conflict flags as blocked. Replay CANCEL and IB_ERROR at receipt time before equal-time quotes, including a cancellation that precedes a late review. A retired focus request cannot be revived by a new snapshot. Neither correction changed admission on this batch. All 13 opportunities expired.
+
+The first price-ready observations in nine callback paths had a median cumulative volume receipt age of 14.269 seconds. Each had a positive, fully received five-second TRADES interval on the same subscription. The median elapsed time since the interval closed was 3.145 seconds. Receipt age and interval-close age measure different clocks. Retain both for analysis. The interval is recent activity only, never a cumulative numerator, ADV20 calibration or order permission.

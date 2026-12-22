@@ -249,6 +249,7 @@ class FocusBars:
                     count(sample_issue or kind)
                     self.record(kind, stream, event_id=event_id, quote_id=stream_id,
                                 book_checks=dict(checks), sample_issue=sample_issue,
+                                sample_clocks=_sample_clocks(row) if sample_issue else None,
                                 bid_cents=bid, ask_cents=ask, ask_above_trigger=ask > trigger["trigger_cents"],
                                 frozen_utc=frozen.isoformat(), lag_seconds=(frozen-close).total_seconds())
                     # An ask below the breakout can improve before expiry.
@@ -326,3 +327,21 @@ def _admission_block(checks):
     if "ASK_NOT_ABOVE_TRIGGER" in checks:
         return "BREAKOUT_NOT_CONFIRMED"
     return "NO_USABLE_BOOK" if checks else "NO_MATCHING_SNAPSHOT"
+
+
+def _sample_clocks(row):
+    """Signed offsets diagnose alignment without accepting a stale numerator."""
+    from src.strategies.ross_momentum.observation_replay import stamp
+    try:
+        at = stamp(row["time_utc"])
+        tick = int(row["last_trade_epoch"])
+        result = {}
+        for field in ("last", "raw_volume"):
+            received = row.get(field + "_received_utc")
+            if received:
+                when = stamp(received)
+                result[field + "_age_ms"] = round((at-when).total_seconds()*1000, 3)
+                result[field + "_minus_trade_second_ms"] = round((when.timestamp()-tick)*1000, 3)
+        return result
+    except (ValueError, TypeError, AttributeError, KeyError, ArithmeticError, OSError):
+        return {}
