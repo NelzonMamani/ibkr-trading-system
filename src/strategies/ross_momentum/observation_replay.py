@@ -236,7 +236,10 @@ def usable(row, direct=False):
     tick = int(tick_raw)
     if not tick <= stamp(q["last_trade_epoch_received_utc"]).timestamp() <= at.timestamp() <= tick + 2:
         return None
-    if any(not 0 <= (at-stamp(q[k+"_received_utc"])).total_seconds() <= 2 for k in ("ask","bid")):
+    from src.market_data.ross_book_clock import book_rejection
+    if q.get("book_source") == "TICK_BID_ASK" and book_rejection(q.get("book_market_utc"), at, at):
+        return None
+    if book_rejection(q.get("bid_received_utc"), q.get("ask_received_utc"), at):
         return None
     bid, ask = [Decimal(str(q[k])) * 100 for k in ("bid", "ask")]
     if not bid.is_finite() or not ask.is_finite() or not 1 < bid <= ask or any(x != int(x) for x in (bid, ask)):

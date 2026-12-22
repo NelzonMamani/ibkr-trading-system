@@ -200,6 +200,15 @@ def first_complete_quote(stock, row, receipt, *, decision_at):
                                          snapshot_asof_utc=frozen), now=clock) or _entry_age_rejection(market, clock)
         if reason:
             return None, reason
+        from src.market_data.ross_book_clock import book_rejection
+        side_reason = book_rejection(times["bid"], times["ask"], clock)
+        if receipt.get("book_source") == "TICK_BID_ASK":
+            event = _utc(receipt["book_market_utc"])
+            if not started <= event <= times["bid"] == times["ask"]:
+                return None, "MD_SNAPSHOT_RECEIPT_CHRONOLOGY"
+            side_reason = side_reason or book_rejection(event, clock, clock)
+        if side_reason:
+            return None, side_reason
         volume = Decimal(str(receipt["raw_volume"]))
         if not volume.is_finite() or volume <= 0:
             return None, "MD_MISSING_VOLUME"

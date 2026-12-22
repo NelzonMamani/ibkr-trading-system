@@ -163,6 +163,7 @@ def _build(source, output):
     updated = [prefix + name + ".py" for name in (
         "observer_volume", "observer_float_cache", "observer_enrichment", "observation_float", "observation_stream", "observation_feed", "observation_replay",
         "observation_structure", "observation_management", "observation_selection", "sim_family_triggers", "three_engine_replay")]
+    updated.append("src/market_data/ross_book_clock.py")
     updated.append("src/strategies/common/triggers/trigger_abcd_continuation.py")
     updated.append(prefix + "observation_reports.py")
     for unit in ("observation_callbacks", "observation_reports"):

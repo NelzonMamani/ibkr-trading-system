@@ -54,7 +54,7 @@ def _progress(checks, result, seconds, bid):
                 row.setdefault("first_favourable_s", seconds)
         if seconds >= limit:
             gap = (result["missing_observation_seconds"] or result["reconnect_count"]
-                   or limit - row.get("last_s", 0) > 1)
+                   or result["resubscription_count"] or limit - row.get("last_s", 0) > 1)
             row["status"] = "GAPPED" if gap else "MEASURED"
 
 
@@ -74,6 +74,7 @@ def _bound(stock, quote):
     """Check contract and receipt clock on normalized observer tuples."""
     try:
         at, bid, ask, sample = quote
+        from src.market_data.ross_book_clock import book_rejection
         _subscription(sample)
         # A clean outer wrapper cannot clear a fault on the actual receipt.
         # Accept the CSV spelling of a false conflict alongside legacy tuples.
@@ -89,6 +90,12 @@ def _bound(stock, quote):
         if "market_data_type" in sample and (
                 type(sample["market_data_type"]) is not int or sample["market_data_type"] != 1):
             return False
+        if sample.get("book_source") == "TICK_BID_ASK":
+            event = datetime.fromisoformat(sample["book_market_utc"])
+            if (book_rejection(event, at, at)
+                    or event > datetime.fromisoformat(sample["bid_received_utc"])
+                    or sample["bid_received_utc"] != sample["ask_received_utc"]):
+                return False
         start = None
         if "connection_start_utc" in sample:
             start = datetime.fromisoformat(sample["connection_start_utc"])
@@ -126,8 +133,7 @@ def _bound(stock, quote):
             and str(sample["last_trade_epoch"]).isascii()
             and str(sample["last_trade_epoch"]).isdecimal()
             and 0 <= at.timestamp() - int(sample["last_trade_epoch"]) <= 2
-            and all(0 <= (at - datetime.fromisoformat(sample[k])).total_seconds() <= 2
-                    for k in ("bid_received_utc", "ask_received_utc"))
+            and not book_rejection(sample.get("bid_received_utc"), sample.get("ask_received_utc"), at)
         )
     except (AttributeError, ArithmeticError, KeyError, TypeError, ValueError, OSError):
         return False
@@ -177,7 +183,7 @@ def compare_exits(stock, quotes, plan=None):
 
     MFE and MAE are non-negative magnitudes in initial R for matched paths
     only. The bid at entry captures the spread. Each policy stops observing
-    at its own exit. Missing time and reconnects disqualify the whole group.
+    at its own exit. Missing time, reconnects and stream replacements disqualify the group.
     """
     path = tuple(quotes)
     outcomes = {}
@@ -187,7 +193,8 @@ def compare_exits(stock, quotes, plan=None):
             row["gross_r"] = row["gross_cents"] / row["initial_risk_cents"]
         outcomes[mode] = dict(row, execution_allowed=False)
     rows = outcomes.values()
-    gaps = any(r.get("missing_observation_seconds") or r.get("reconnect_count") for r in rows)
+    gaps = any(r.get("missing_observation_seconds") or r.get("reconnect_count")
+               or r.get("resubscription_count") for r in rows)
     if any(r["state"] == "ENTRY_BLOCKED" for r in rows):
         state = "ENTRY_BLOCKED"
     elif any(r["state"] != "FLAT" for r in rows):
@@ -268,7 +275,8 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
     subscription = _subscription(q)
     connection = q.get("connection_epoch")
     connected_at = datetime.fromisoformat(q["connection_start_utc"]) if connection is not None else None
-    result.update(reconnect_count=0, exit_after_reconnect=False, exit_on_reconnect=False,
+    result.update(reconnect_count=0, resubscription_count=0,
+                  exit_after_reconnect=False, exit_on_reconnect=False,
                   entry_connection_epoch=connection, last_connection_epoch=connection)
     if abcd_closes is not None:
         result.update(target_cents=int(target), trigger_cents=plan.trigger, observed_bars=0)
@@ -296,6 +304,9 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
         request = sample["request_id"]
         current = sample.get("connection_epoch")
         bid_at = datetime.fromisoformat(sample["bid_received_utc"])
+        # A delayed paired callback must not price a later timed exit.
+        if sample.get("book_source") == "TICK_BID_ASK":
+            bid_at = datetime.fromisoformat(sample["book_market_utc"])
         # V5 epochs use time_ns. Do not return to an old feed or mix untagged
         # legacy observations into a session with connection evidence.
         if ((connection is None) != (current is None)
@@ -322,6 +333,10 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
             if (reconnected and start <= previous) or (not reconnected and start != connected_at):
                 continue
             connected_at = start
+        # A validated replacement can supply a protective bid even when
+        # switching feeds broke coverage within a single UTC second.
+        if not reconnected and subscription is not None and incoming != subscription:
+            result["resubscription_count"] += 1
         subscription = incoming
         if reconnected:
             result["reconnect_count"] += 1

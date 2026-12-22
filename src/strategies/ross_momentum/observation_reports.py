@@ -44,7 +44,7 @@ def trigger_files(results):
                         *["rvol_study_"+k for k in raw_fields]])
     coverage_fields = ("valid_observations", "last_observed_utc", "missing_observation_seconds",
                        "max_observation_gap_s", "exit_observation_gap_s", "missing_seconds_before_exit",
-                       "reconnect_count", "exit_after_reconnect",
+                       "reconnect_count", "exit_after_reconnect", "resubscription_count",
                        "entry_connection_epoch", "last_connection_epoch")
     management.writerow(["decision_uk", "symbol", "con_id", "experiment", "family", "event_id",
                          "state", "entry_uk", "ask_cents", "initial_stop_cents", "active_stop_cents",
@@ -315,6 +315,7 @@ def exit_review(row):
     if row.get("stop_shortfall_cents", 0) and row["stop_shortfall_cents"] > 0:
         flags.append("STOP_SHORTFALL")
     # Older archives used exit_after_reconnect only for the first recovered quote.
-    if row.get("missing_observation_seconds") or row.get("reconnect_count") or row.get("exit_after_reconnect"):
+    if (row.get("missing_observation_seconds") or row.get("reconnect_count")
+            or row.get("resubscription_count") or row.get("exit_after_reconnect")):
         flags.append("COVERAGE_GAP")
     return risk, (bid - ask) / risk, beyond, "|".join(flags) or "OBSERVED"

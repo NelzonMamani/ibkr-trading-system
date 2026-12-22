@@ -248,7 +248,14 @@ def ross_intent_quote_rejection(intent, mode):
         return 'MD_TIMESTAMP_UNKNOWN'
     reason = evidence_rejection(evidence.get('selection'))
     if reason is None and evidence.get('snapshot') is not None:
-        reason = evidence_rejection(evidence['snapshot'])
+        snapshot = evidence['snapshot']
+        assessed = datetime.now(timezone.utc)
+        reason = evidence_rejection(snapshot, now=assessed)
+        if reason is None:
+            receipts = snapshot.get('snapshot_receipts', {})
+            if 'field.bid' in receipts or 'field.ask' in receipts:
+                from src.market_data.ross_book_clock import book_rejection
+                reason = book_rejection(receipts.get('field.bid'), receipts.get('field.ask'), assessed)
     return reason
 
 

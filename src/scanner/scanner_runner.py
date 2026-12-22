@@ -5058,7 +5058,7 @@ def _quote_assessment_delay(context, assessed_at):
 
 
 def _refresh_provisional_shortlist(candidates, provider, session_label, float_cache,
-                                   limit, thresholds, drop_ledger, runtime_bound_reached=None, deadline_s=None):
+                                   limit, thresholds, drop_ledger, runtime_bound_reached=None, deadline_s=None, ross_books=False):
     # Rank with the existing authority and bound acquisition to K. Later slow
     # rows cannot consume the remaining freshness lifetime of eligible leaders.
     if not callable(getattr(provider, "refresh_quote", None)):
@@ -5077,7 +5077,8 @@ def _refresh_provisional_shortlist(candidates, provider, session_label, float_ca
         if selection_deadline is not None:
             effective_deadline = (min(deadline_s, selection_deadline)
                                   if deadline_s is not None else selection_deadline)
-        _refresh_shortlisted_quote(context, provider, session_label, float_cache, deadline_s=effective_deadline)
+        _refresh_shortlisted_quote(context, provider, session_label, float_cache,
+                                    deadline_s=effective_deadline, ross_book=ross_books and index < 5)
         next_deadline = _shortlist_selection_deadline(ranked[:index + 1], thresholds)
         if next_deadline is not None:
             selection_deadline = (min(selection_deadline, next_deadline)
@@ -5106,15 +5107,29 @@ def _refresh_provisional_shortlist(candidates, provider, session_label, float_ca
     return survivors
 
 
-def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *, deadline_s=None):
+def _ross_side_refresh_reason(context):
+    # Only inspect genuine snapshot field clocks. Preserve discovery-only sources.
+    from src.market_data.ross_book_clock import book_rejection
+    evidence = context.get("snapshot_evidence")
+    fields = evidence.get("field_received_at_utc") if isinstance(evidence, dict) else None
+    if not isinstance(fields, dict) or not ("bid" in fields or "ask" in fields):
+        return None
+    return book_rejection(fields.get("bid"), fields.get("ask"), datetime.now(timezone.utc))
+
+
+def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *, deadline_s=None, ross_book=False):
     """Refresh only aged shortlisted quotes, once, through the existing provider.
 
     Rebuild derived metrics with the same reference/identity/history caches.
     Failed refreshes retain the original stale rejection. Cancellation escapes.
     """
     checkpoint()
-    if _stale_market_data_drop(context) != "DROP_STALE_MARKET_DATA":
-        return
+    trade_drop = _stale_market_data_drop(context)
+    if trade_drop != "DROP_STALE_MARKET_DATA":
+        if trade_drop or not ross_book or not _ross_side_refresh_reason(context):
+            return
+        # Use the same single, deadline-bounded rebuild as a stale trade.
+        context["ross_side_refresh"] = "REQUESTED"
     refresh = getattr(provider, "refresh_quote", None)
     if not callable(refresh):
         return
@@ -5174,6 +5189,11 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
         context.pop("quote_time_assessments", None)
         context.update(rebuilt)
         time_drop = _stale_market_data_drop(context)
+        if ross_book and context.get("ross_side_refresh"):
+            fields = (rebuilt.get("snapshot_evidence") or {}).get("field_received_at_utc") or {}
+            from src.market_data.ross_book_clock import book_rejection
+            context["ross_side_refresh"] = book_rejection(
+                fields.get("bid"), fields.get("ask"), datetime.now(timezone.utc)) or "FRESH_SIDES"
         print(f"[SCANNER][SHORTLIST_REFRESH] symbol={symbol} status=completed "
               f"previous_request_id={before_request} request_id={context.get('quote_request_id')} "
               f"previous_market_timestamp={before_stamp} market_timestamp={context.get('quote_timestamp_utc')} "
@@ -5181,6 +5201,8 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
               f"assessed_at={datetime.now(timezone.utc).isoformat()} "
               f"time_drop={time_drop or 'NONE'} flags={context.get('data_quality_flags')}")
     except Exception as exc:
+        if ross_book and context.get("ross_side_refresh"):
+            context["ross_side_refresh"] = "FAILED"
         print(f"[SCANNER][SHORTLIST_REFRESH] symbol={symbol} status=failed error={type(exc).__name__} "
               f"stage={stage} request_id={getattr(quote, 'request_id', None)} "
               f"market_timestamp={getattr(quote, 'timestamp_utc', None)} "
@@ -5825,7 +5847,7 @@ def _reassess_ross_watchlist(payload, symbols, *, news_maintenance, market_data_
         refresh_deadline = deadline_s - min(1., remaining / 3.)
     eligible = _refresh_provisional_shortlist(
         eligible, provider, session, deepcopy(bundle["float_cache"]), len(contexts),
-        thresholds, {}, deadline_s=refresh_deadline,
+        thresholds, {}, deadline_s=refresh_deadline, ross_books=True,
     )
     symbol_contexts = {row["symbol"]: build_symbol_context(
         row["symbol"], session_label=session, base_context=row,
@@ -6931,7 +6953,7 @@ def run_scanner_cycle(
         candidates = _refresh_provisional_shortlist(
             candidates, provider, session_label, float_cache, watchlist_limit,
             thresholds, drop_ledger, runtime_bound_reached=_runtime_bound_reached,
-            deadline_s=runtime_deadline_value,
+            deadline_s=runtime_deadline_value, ross_books=resolved_policy.policy_name == "ROSS_MOMENTUM",
         )
         refresh_rejected_symbols = discovery_survivor_symbols - {row["symbol"] for row in candidates}
         candidate_metrics_for_ranking: List[CandidateMetrics] = []
