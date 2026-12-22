@@ -30,6 +30,10 @@ class ReconnectCoverageTest(TestCase):
                 self.assertEqual(row["missing_observation_seconds"], 0)
                 self.assertEqual(row["reconnect_count"], connections[-1] - 1)
                 self.assertTrue(row["exit_after_reconnect"])
+                self.assertFalse(row["exit_on_reconnect"])
+                legacy = dict(row, exit_after_reconnect=False)
+                legacy.pop("exit_on_reconnect")
+                self.assertEqual(exit_review(legacy)[-1], "COVERAGE_GAP")
                 self.assertEqual(row["exit_id"], 4)
                 self.assertEqual(exit_review(row), (10, -1, 0, "COVERAGE_GAP"))
 

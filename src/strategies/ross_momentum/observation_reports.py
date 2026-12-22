@@ -314,6 +314,7 @@ def exit_review(row):
         flags.append("LOSS_BEYOND_1R")
     if row.get("stop_shortfall_cents", 0) and row["stop_shortfall_cents"] > 0:
         flags.append("STOP_SHORTFALL")
-    if row.get("missing_observation_seconds") or row.get("exit_after_reconnect"):
+    # Older archives used exit_after_reconnect only for the first recovered quote.
+    if row.get("missing_observation_seconds") or row.get("reconnect_count") or row.get("exit_after_reconnect"):
         flags.append("COVERAGE_GAP")
     return risk, (bid - ask) / risk, beyond, "|".join(flags) or "OBSERVED"

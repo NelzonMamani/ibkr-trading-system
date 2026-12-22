@@ -148,6 +148,7 @@ class ManagementTest(TestCase):
         result = manage(STOCK, rows)
         self.assertEqual((result["exit_reason"], result["exit_stop_cents"]), ("TRAILING_STOP", 1005))
         self.assertEqual(result["bid_cents"], 998)
+        self.assertTrue(result["exit_on_reconnect"])
         self.assertEqual(result["missing_seconds_before_exit"], 198)
         self.assertEqual(result["reconnect_count"], 1)
         self.assertTrue(result["exit_after_reconnect"])
@@ -171,7 +172,10 @@ class ManagementTest(TestCase):
                                 self.connected(11, 970, 10, 0, 2), quote(12, 950),
                                 self.connected(13, 988, 11, 10, 2)])
         self.assertEqual((result["reconnect_count"], result["bid_cents"]), (1, 988))
-        self.assertFalse(result["exit_after_reconnect"])
+        self.assertEqual(result["last_connection_epoch"], 11)
+        self.assertEqual(result["valid_observations"], 3)
+        self.assertTrue(result["exit_after_reconnect"])
+        self.assertFalse(result["exit_on_reconnect"])
 
     def test_incomplete_or_moving_connection_cannot_sell(self):
         for field in ("connection_epoch", "connection_start_utc"):

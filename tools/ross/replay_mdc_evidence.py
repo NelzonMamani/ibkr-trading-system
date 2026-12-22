@@ -536,13 +536,135 @@ def recent_activity(journal, review, book):
                 execution_allowed=False)
 
 
+def research_path(book, review, trigger, combined, epoch):
+    """Isolated counterfactual only. Original gate verdict stays in callback_books."""
+    from src.market_data.candidate_identity import CandidateIdentity
+    from src.strategies.ross_momentum.observation_replay import usable
+    from src.strategies.ross_momentum.observation_management import (
+        Plan,
+        Selection,
+        _bound,
+        compare_exits,
+    )
+
+    info = dict(
+        lane="INDEPENDENT_FOCUS_SIM",
+        execution_allowed=False,
+        selection_verified=False,
+        one_share_fixture=True,
+        broker_fill=False,
+        state="NO_BOUND_ENTRY",
+    )
+    start = stamp(book["frozen_utc"])
+    closed = stamp(trigger["bar_close_utc"])
+    finished = stamp(review["finished_utc"])
+    if not closed <= finished <= start < closed + timedelta(seconds=10) or review["risk_off"]:
+        return info
+    stock = CandidateIdentity(review["symbol"], con_id=review["con_id"], currency="USD")
+    connection = datetime.fromtimestamp(epoch // 10**9, ZoneInfo("UTC")).replace(
+        microsecond=epoch % 10**9 // 10**6 * 1000
+    )
+    path = []
+    requested = None
+    interruption = None
+    for at in sorted(combined):
+        if at < start:
+            continue
+        if at > start + timedelta(seconds=150):
+            break
+        candidates = []
+        for row in combined[at]:
+            if (
+                row.get("symbol"),
+                row.get("con_id"),
+                row.get("stream_id"),
+                row.get("connection_epoch"),
+            ) != (stock.symbol, stock.con_id, book["quote_id"], epoch):
+                continue
+            if row.get("broker_error") or row.get("feed_conflict") or row.get("market_data_type") != 1:
+                interruption = "INTERRUPTED_BOOK"
+                break
+            if requested is not None and row["requested_utc"] != requested:
+                interruption = "SUBSCRIPTION_CHANGED"
+                break
+            q = dict(
+                row,
+                request_id=len(path) + 1,
+                frozen_utc=row["time_utc"],
+                connection_start_utc=connection.isoformat(),
+            )
+            try:
+                quote = usable(dict(q, direct_quote=q), direct=True)
+                if quote and quote[0] == at and _bound(stock, quote):
+                    candidates.append(quote)
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                continue
+        if interruption:
+            break
+        if not candidates:
+            if at == start:
+                return info
+            continue
+        if len({(x[1], x[2], x[3]["requested_utc"]) for x in candidates}) != 1:
+            interruption = "AMBIGUOUS_BOOK"
+            break
+        tick = candidates[0]
+        if at == start:
+            if (
+                tick[1:3] != (book["bid_cents"], book["ask_cents"])
+                or min(stamp(tick[3][k + "_received_utc"]) for k in ("bid", "ask", "last_trade_epoch"))
+                < finished
+            ):
+                return info
+            requested = tick[3]["requested_utc"]
+        if requested is None:
+            return info
+        path.append(tick)
+    # A later interruption censors open policies. Preserve earlier observed exits.
+    if interruption:
+        info["path_end_reason"] = interruption
+    if not path:
+        return dict(info, state=interruption or info["state"])
+    selection = Selection()
+    selection.refresh([stock])
+    plan = Plan(
+        stock,
+        trigger["event_id"],
+        selection.sources(stock),
+        int(closed.timestamp()),
+        int(closed.timestamp()) + 10,
+        trigger["trigger_cents"],
+        trigger["stop_cents"],
+        book["ask_cents"],
+        1,
+        family=trigger["family"],
+    )
+    study = compare_exits(stock, path, plan)
+    return dict(info, state=study["state"], comparison=study)
+
+
+def check_capture(m):
+    """Only replay ordinary, order-disabled windows with complete callback tapes."""
+    version = m.get("collector_version")
+    if (
+        m.get("execution_allowed") is not False
+        or version not in ("6.0", "7.0")
+        or type(m.get("quote_events_dropped")) is not int
+        or m["quote_events_dropped"] != 0
+    ):
+        raise ValueError("incomplete or incompatible recording")
+    if version == "7.0" and (
+        m.get("research_mode") != "ROSS_READ_ONLY" or m.get("phase") not in ("PRE", "RTH", "AH")
+    ):
+        raise ValueError("raw or unsupported V7 window cannot supply Ross decisions")
+
+
 def audit(path, prior):
     with ZipFile(path) as z:
         if len(set(z.namelist())) != len(z.namelist()):
             raise ValueError("ambiguous ZIP")
         m = json.loads(z.read("metadata.json"))
-        if m["execution_allowed"] is not False or m["collector_version"] != "6.0" or m["quote_events_dropped"]:
-            raise ValueError("incomplete or incompatible recording")
+        check_capture(m)
         epoch = m["connection_epoch"]
         history = [row for row in json.loads(z.read("history.json"))
                    if row.get("connection_epoch", epoch) == epoch]
@@ -625,6 +747,17 @@ def audit(path, prior):
                 events = bids[r["symbol"], r["con_id"], book["quote_id"]]
                 result["observed_path"] = quote_path(book, trigger, events)
                 result["recent_activity"] = recent_activity(journal, r, book)
+                if (
+                    m["collector_version"] == "7.0"
+                    and trigger["bar_close_utc"] == r["bar_close_utc"]
+                    and "research_sim" not in result
+                ):
+                    try:
+                        result["research_sim"] = research_path(book, r, trigger, combined, epoch)
+                    except (ValueError, TypeError, KeyError, ArithmeticError, RuntimeError) as exc:
+                        result["research_sim"] = dict(
+                            state="UNAVAILABLE", issue=type(exc).__name__, execution_allowed=False
+                        )
         exits = []
         for t in trades:
             identity = t["symbol"], t["con_id"]

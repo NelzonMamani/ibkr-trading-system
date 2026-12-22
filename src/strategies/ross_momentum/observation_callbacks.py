@@ -21,7 +21,7 @@ def callback_quality(archive, meta, symbol, con_id):
     copies = archive.namelist().count(name)
     if not copies:
         expected = ("quote_events" in meta or "quote_events_dropped" in meta
-                    or meta.get("collector_version") == "6.0")
+                    or meta.get("collector_version") in ("6.0", "7.0"))
         return dict(result, status="MISSING" if expected else "UNAVAILABLE")
     if copies != 1:
         return dict(result, reason="duplicate tape")

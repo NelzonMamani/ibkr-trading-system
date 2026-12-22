@@ -289,6 +289,9 @@ def summarize(path, *, candidates=None, coverage=None):
         triggers = summary.get("trigger_count")
         # V5 can finish writing the report after a replay worker times out.
         analysis = meta.get("analysis")
+        if meta.get("collector_version") == "7.0" and (
+                meta.get("phase") in ("CLOSED", "ON_PROBE") or meta.get("research_mode") == "RAW_ONLY"):
+            analysis = "RAW_ONLY"
         if replay_issues:
             counters["replay issues by interval"].update(sorted(replay_issues))
             if analysis == "COMPLETED":
@@ -297,19 +300,20 @@ def summarize(path, *, candidates=None, coverage=None):
             triggers = None
         counters["ranked states"].update(stats)
         counters["IB codes"].update(map(str, meta.get("ib_error_codes", [])))
-        if meta.get("collector_version") == "6.0":
+        if meta.get("collector_version") in ("6.0", "7.0"):
+            producer = "MDC V" + meta["collector_version"][0]
             imports = meta.get("research_imports") or {}
             for name in ("yfinance", "requests", "feedparser"):
                 state = imports.get(name, "NOT_RECORDED")
-                counters["MDC V6 research imports by interval"][name + " / " + str(state)] += 1
-            if meta.get("phase") != "CLOSED":
+                counters[producer + " research imports by interval"][name + " / " + str(state)] += 1
+            if meta.get("phase") not in ("CLOSED", "ON_PROBE") and meta.get("research_mode") != "RAW_ONLY":
                 for lane in ("float", "news"):
                     jobs = [j for j in meta.get("external_evidence", [])
                             if j.get("lane") == lane and j.get("offline") is False]
                     if not jobs:
-                        counters["MDC V6 research coverage"][lane + " / NO_ONLINE_ATTEMPT"] += 1
+                        counters[producer + " research coverage"][lane + " / NO_ONLINE_ATTEMPT"] += 1
                     elif not any(j.get("state") == "RETURNED" for j in jobs):
-                        counters["MDC V6 research coverage"][lane + " / NO_RETURN"] += 1
+                        counters[producer + " research coverage"][lane + " / NO_RETURN"] += 1
         for job in meta.get("external_evidence", []):
             if (not isinstance(job, dict) or job.get("execution_allowed") is not False
                     or job.get("connection_epoch") != meta.get("connection_epoch")
@@ -356,7 +360,7 @@ def summarize(path, *, candidates=None, coverage=None):
 def report(paths, *, float_provider=None):
     candidates = defaultdict(lambda: defaultdict(set))
     totals = defaultdict(Counter)
-    lines = ["Ross V5 / MDC V6 data quality report | times in UTC | only completed ZIP files",
+    lines = ["Ross V5 / MDC V6 data quality report (including V7) | times in UTC | only completed ZIP files",
              "Window start | seconds | unique ranked contracts | replay | triggers | ranked LIVE / all rows"]
     coverage, seen = defaultdict(list), set()
     loaded = reported = triggers = 0
