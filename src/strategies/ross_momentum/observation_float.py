@@ -15,10 +15,13 @@ def _bounds(row, symbol, cid):
             or not re.fullmatch("[a-f0-9]{64}", row["page_sha256"])):
         return None
     urls = {"FMP": "https://financialmodelingprep.com/stable/shares-float?symbol=" + symbol,
-            "FINVIZ": "https://finviz.com/quote.ashx?t=" + symbol,
+            "FINVIZ": "https://finviz.com/stock?t=" + symbol,
             "STOCKANALYSIS": f"https://stockanalysis.com/stocks/{symbol.lower()}/statistics/",
             "YAHOO": f"https://finance.yahoo.com/quote/{symbol}/key-statistics/"}
     provider, display = row.get("provider"), row.get("display")
+    # Accept original V5 receipts only for the exact legacy endpoint and ticker.
+    if provider == "FINVIZ" and row.get("url") == "https://finviz.com/quote.ashx?t=" + symbol:
+        urls["FINVIZ"] = row["url"]
     if (not isinstance(provider, str) or provider not in urls or row.get("url") != urls[provider]
             or not isinstance(display, str) or len(display) > 40):
         return None

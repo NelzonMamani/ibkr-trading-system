@@ -19,6 +19,7 @@ class FocusBars:
         self.last_timely = {}
         self.seq, self.next_send = 800000, 0
         self.events, self.pending, self.waiting = [], {}, {}
+        self.book_checks = {}
         self.lock = Lock()
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RossChart")
 
@@ -174,10 +175,19 @@ class FocusBars:
             # A single callback batch may serve multiple simultaneous setups.
             rows = tuple(rows)
             for event_id, (stream, trigger, finished) in list(self.waiting.items()):
+                checks = self.book_checks.setdefault(event_id, {})
+
+                def count(issue):
+                    checks[issue] = checks.get(issue, 0) + 1
+
                 close = stamp(trigger["bar_close_utc"])
                 if (stream.request_id not in self.active or stream.request_id in self.retry
                         or (at - close).total_seconds() >= 10):
-                    self.record("NO_FRESH_BOOK", stream, event_id=event_id, received_utc=at.isoformat())
+                    self.record("NO_FRESH_BOOK", stream, event_id=event_id, received_utc=at.isoformat(),
+                                book_checks=self.book_checks.pop(event_id),
+                                admission_block=_admission_block(checks),
+                                terminal_reason=("STREAM_LOST" if stream.request_id not in self.active
+                                                 or stream.request_id in self.retry else "WINDOW_EXPIRED"))
                     del self.waiting[event_id]
                     continue
                 books, prices, conflicts = [], {}, set()
@@ -189,10 +199,12 @@ class FocusBars:
                         # consume this trigger, even on a protective breach.
                         epoch = row.get("connection_epoch", stream.epoch)
                         if type(epoch) is not int or epoch != stream.epoch:
+                            count("WRONG_CONNECTION")
                             continue
                         q = dict(row, request_id=row["stream_id"], frozen_utc=row["time_utc"])
                         quote = usable(dict(q, direct_quote=q), direct=True)
                         if not quote:
+                            count(_book_issue(q))
                             continue
                         frozen, bid, ask, _ = quote
                         requested = stamp(q["requested_utc"])
@@ -206,8 +218,10 @@ class FocusBars:
                                 or requested < connected or int(q["last_trade_epoch"]) < connected.timestamp()
                                 or any(stamp(q[k+"_received_utc"]) < max(close, requested, stamp(finished))
                                        for k in ("bid", "ask", "last_trade_epoch"))):
+                            count("OUTSIDE_DECISION_OR_CONNECTION")
                             continue
                     except (AttributeError, TypeError, KeyError, ValueError, ArithmeticError, OSError):
+                        count("INVALID_RECEIPT")
                         continue
                     if prices.setdefault(frozen, (bid, ask)) != (bid, ask):
                         conflicts.add(frozen)
@@ -219,6 +233,7 @@ class FocusBars:
                     if bid <= trigger["stop_cents"]:
                         kind = "STOP_ALREADY_BREACHED"
                     elif frozen in conflicts:
+                        count("CONFLICTING_BOOK")
                         # No reliable ordering for disagreeing prices. Wait
                         # for the next distinct snapshot before promotion.
                         continue
@@ -230,12 +245,17 @@ class FocusBars:
                         kind = "BOOK_WAIT_SAMPLE"
                     else:
                         kind = "FRESH_BOOK_STUDY"
+                    sample_issue = _sample_issue(row) if kind == "BOOK_WAIT_SAMPLE" else None
+                    count(sample_issue or kind)
                     self.record(kind, stream, event_id=event_id, quote_id=stream_id,
+                                book_checks=dict(checks), sample_issue=sample_issue,
+                                sample_clocks=_sample_clocks(row) if sample_issue else None,
                                 bid_cents=bid, ask_cents=ask, ask_above_trigger=ask > trigger["trigger_cents"],
                                 frozen_utc=frozen.isoformat(), lag_seconds=(frozen-close).total_seconds())
                     # An ask below the breakout can improve before expiry.
                     # A breached protective level retires this occurrence.
                     if kind not in ("ASK_NOT_ABOVE_TRIGGER", "BOOK_WAIT_SAMPLE"):
+                        self.book_checks.pop(event_id, None)
                         del self.waiting[event_id]
                         break
 
@@ -256,9 +276,72 @@ class FocusBars:
             for key, (stream, _, _) in self.waiting.items():
                 self.record("SESSION_ENDED", stream, event_id=key, received_utc=utc())
             self.waiting.clear()
+            self.book_checks.clear()
         for rid in ids:
             try:
                 self.api.cancelRealTimeBars(rid)
             except Exception:
                 pass  # Parent closes the entire socket in its finally block.
         self.worker.shutdown(wait=True)
+
+
+def _book_issue(q):
+    """Diagnostic only. usable() remains the sole book validator."""
+    from src.strategies.ross_momentum.observation_replay import stamp
+    if q.get("broker_error") or q.get("feed_conflict") or q.get("market_data_type") != 1:
+        return "FEED_UNAVAILABLE"
+    frozen = stamp(q["frozen_utc"])
+    for field in ("bid", "ask", "last_trade_epoch"):
+        receipt = q.get(field + "_received_utc")
+        if not receipt or q.get(field) is None:
+            return "MISSING_" + field.upper()
+        if not 0 <= (frozen - stamp(receipt)).total_seconds() <= 2:
+            return "OUTDATED_OR_FUTURE_" + field.upper()
+    if not 0 <= frozen.timestamp() - int(q["last_trade_epoch"]) <= 2:
+        return "TRADE_CLOCK"
+    return "INVALID_PRICE_OR_IDENTITY"
+
+
+def _sample_issue(row):
+    """Distinguish incomplete selection evidence from an absent book."""
+    from src.strategies.ross_momentum.observation_replay import stamp
+    try:
+        trade = int(row["last_trade_epoch"])
+        frozen = stamp(row["time_utc"])
+        for field in ("raw_volume", "last"):
+            if not row.get(field) or not row.get(field + "_received_utc"):
+                return "MISSING_" + field.upper()
+            when = stamp(row[field + "_received_utc"])
+            if not trade <= when.timestamp() <= frozen.timestamp():
+                return "UNALIGNED_" + field.upper()
+    except (TypeError, ValueError, KeyError, ArithmeticError, AttributeError, OSError):
+        return "INVALID_SAMPLE"
+    return "INCOMPLETE_SAMPLE"
+
+
+def _admission_block(checks):
+    """Most advanced phase reached before expiry, never a new approval path."""
+    if any(k in checks for k in ("UNALIGNED_RAW_VOLUME", "MISSING_RAW_VOLUME",
+                                 "UNALIGNED_LAST", "MISSING_LAST", "INVALID_SAMPLE", "INCOMPLETE_SAMPLE")):
+        return "PRICE_READY_SAMPLE_INCOMPLETE"
+    if "ASK_NOT_ABOVE_TRIGGER" in checks:
+        return "BREAKOUT_NOT_CONFIRMED"
+    return "NO_USABLE_BOOK" if checks else "NO_MATCHING_SNAPSHOT"
+
+
+def _sample_clocks(row):
+    """Signed offsets diagnose alignment without accepting a stale numerator."""
+    from src.strategies.ross_momentum.observation_replay import stamp
+    try:
+        at = stamp(row["time_utc"])
+        tick = int(row["last_trade_epoch"])
+        result = {}
+        for field in ("last", "raw_volume"):
+            received = row.get(field + "_received_utc")
+            if received:
+                when = stamp(received)
+                result[field + "_age_ms"] = round((at-when).total_seconds()*1000, 3)
+                result[field + "_minus_trade_second_ms"] = round((when.timestamp()-tick)*1000, 3)
+        return result
+    except (ValueError, TypeError, AttributeError, KeyError, ArithmeticError, OSError):
+        return {}

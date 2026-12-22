@@ -88,3 +88,55 @@ def _measure(rows, meta, symbol, con_id):
     return dict(status=status, segment_events=seen, segment_drops=drops,
                 trailing_drops=count + drops - last_seq, target_streams=len(target),
                 rejected_quotes=rejected, sides=sides)
+
+
+class QuoteJournal:
+    """One segment, one connection. All mutations happen under the feed lock.
+
+    Buffer only scalar market fields. Drain under the lock and write outside
+    it so disk latency cannot stall incoming quotes. Gaps disable replay.
+    """
+    def __init__(self, epoch, limit=50000):
+        self.epoch = epoch
+        self.limit = limit
+        self.sequence = self.dropped = 0
+        self.pending = []
+
+    def record(self, item, field, value, at):
+        self.sequence += 1
+        if (len(self.pending) >= self.limit or not item.get("symbol") or not item.get("con_id")
+                or not item.get("stream_id") or not item.get("requested_utc")):
+            self.dropped += 1
+            return
+        self.pending.append((self.sequence, at.isoformat(), self.epoch, item["stream_id"],
+                             item["symbol"], item["con_id"], item["requested_utc"], field, value,
+                             item.get("market_data_type"), item.get("feed_conflict"), item.get("broker_error")))
+
+    def drain(self):
+        rows, self.pending = self.pending, []
+        return rows
+
+    def summary(self):
+        return dict(quote_events=self.sequence-self.dropped, quote_events_dropped=self.dropped)
+
+
+def append_review(path, previous_day):
+    """Finish the offline diagnostic inside a private ZIP before CRC and rename."""
+    from zipfile import ZipFile, ZIP_DEFLATED
+    import json
+    try:
+        from .replay_mdc_evidence import audit
+        from .audit_abcd_lifecycle import audit_lifecycle
+        review = audit(path, previous_day)
+        with ZipFile(path) as archive:
+            review["abcd_within_window"] = audit_lifecycle(map(json.loads, archive.open("focus_bars.jsonl")))
+        review["status"] = "REPLAYED"
+        payload = json.dumps(review, allow_nan=False)
+    except Exception as exc:
+        # A malformed chart or incomplete callback stream must never erase
+        # the original recording or appear as a successful analysis.
+        payload = json.dumps(dict(status="INCOMPLETE", issue=type(exc).__name__, execution_allowed=False))
+    with ZipFile(path, "a", ZIP_DEFLATED) as archive:
+        if "decision_evidence.json" in archive.namelist():
+            raise ValueError("duplicate MDC review")
+        archive.writestr("decision_evidence.json", payload)

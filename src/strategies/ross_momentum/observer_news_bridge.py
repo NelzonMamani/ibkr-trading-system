@@ -39,6 +39,63 @@ def _broker_links(articles, at):
                 distinct_ids=len(signatures))
 
 
+def _headline_route(title):
+    """Route a broker title for review without replacing issuer-event policy."""
+    from html import unescape
+    body = re.sub(r"^\{[^}]{1,120}\}\s*\*?\s*", "", unescape(title).strip())
+    body = " ".join(body.casefold().split())
+    if re.search(r"\b(?:paused due to volatility|halted due to|trading (?:halted|resumed)|resumed trading)\b", body):
+        return "MARKET_STATUS"
+    if re.search(r"\s-\d+-$", body):
+        return "CONTINUATION_FRAGMENT"
+    if re.search(r"\b(?:law firm|class action|securities law violations|investors have opportunity)\b", body):
+        return "LEGAL_REVIEW"
+    if re.search(r"\b(?:stocks to watch|insider review|afternoon report|price target|"
+                 r"initiated at|is maintained at|inst holders|shares continue sliding|rises after)\b", body):
+        return "MARKET_COMMENTARY"
+    # An offering moratorium, repurchase or an issuance warrants manual review.
+    # None proves dilution, a changed float or its direction.
+    if re.search(r"\b(?:equity offerings?|unregistered equity sales|issuance of shares|"
+                 r"share repurchase|issue common equity|reverse (?:stock )?split|"
+                 r"registered direct offering|public offering)\b", body):
+        return "CAPITAL_STRUCTURE_REVIEW"
+    if re.search(r"\b(?:files 8-?k|regain(?:s|ed) compliance|signs? definitive agreement|"
+                 r"selected for award|contract ceiling|strategic (?:partnership|cooperation)|"
+                 r"to acquire|financial results|reports (?:revenue|record|cumulative)|"
+                 r"submission completed|completed nda submission|launches|"
+                 r"approve business combination|announces expansion|closes .{1,50} deal)\b", body):
+        return "CORPORATE_REVIEW"
+    return "UNRESOLVED"
+
+
+def broker_triage(articles, at):
+    """One research row per broker ID in the supplied point-in-time candidate batch."""
+    articles = list(articles)
+    links = _broker_links(articles, at)
+    conflict = set(links["conflicting_ids"])
+    eligible = set(links["eligible_ids"])
+    rows = {}
+    for article in articles:
+        if not isinstance(article, dict):
+            continue
+        key = article.get("article_sha256")
+        if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{64}", key) or key in rows:
+            continue
+        title = article.get("headline")
+        intact = (isinstance(title, str) and bool(title.strip()) and
+                  sha256(title.encode("utf-8", errors="replace")).hexdigest() == article.get("headline_sha256"))
+        if key in conflict:
+            route, status = "UNRESOLVED", "CONFLICT"
+        elif not intact:
+            route, status = "UNRESOLVED", "INVALID_TITLE"
+        else:
+            route = _headline_route(title)
+            status = "LINK_ELIGIBLE" if key in eligible else "UNVERIFIED_OR_STALE"
+        rows[key] = dict(route=route, evidence_state=status, qualified=False, execution_allowed=False)
+    links["triage_by_id"] = rows
+    return links
+
+
 def collect(candidates, *, network_allowed=True):
     """Collect one bounded batch. The caller owns the outer process deadline."""
     from src.news.batch_rss_adapter import (
@@ -122,7 +179,7 @@ def collect(candidates, *, network_allowed=True):
         # Broker titles alone establish neither publication time nor issuer attribution.
         ibkr_events = []
         articles = original.get("ibkr_headlines") or ()
-        links = _broker_links(articles, reviewed)
+        links = broker_triage(articles, reviewed)
         for article in articles:
             if not isinstance(article, dict) or not isinstance(article.get("headline"), str):
                 continue

@@ -276,6 +276,10 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
     if candle_exit is None and mode != "TRAIL_1R":
         result["target_cents"] = ask + 2 * risk
     previous = at
+    timed = candle_exit is None and abcd_closes is None
+    deadline = at + timedelta(seconds=120)
+    if timed:
+        result["timeout_due_utc"] = deadline.isoformat()
 
     def receipt_key(sample):
         return sample.get("connection_epoch"), sample["request_id"], sample.get("receipt_kind") == "direct"
@@ -363,16 +367,18 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
             result.update(bar_start_utc=opened.isoformat(), bar_close_cents=float(close))
         elif bid <= active:
             reason = "BREAKEVEN_STOP" if mode == "BREAKEVEN_2R" else "TRAILING_STOP"
-        elif (later-at).total_seconds() >= 120:
+        elif bid_at >= deadline:
             # The timed decision did not exist when a pre-deadline bid
             # arrived. Never price it retroactively from a later snapshot.
             # Existing protection and trails above still take precedence.
-            if bid_at < at + timedelta(seconds=120):
-                continue
-            result["timeout_to_bid_s"] = (bid_at - at - timedelta(seconds=120)).total_seconds()
+            result["timeout_to_bid_s"] = (bid_at - deadline).total_seconds()
             reason = "TEST_TIMEOUT"
         elif mode != "TRAIL_1R" and bid >= result["target_cents"]:
             reason = "TARGET_2R"
+        elif later >= deadline:
+            # An existing target remains eligible on a pre-deadline bid.
+            # Never initiate a new software trail after the deadline.
+            continue
         elif mode == "FIXED_2R":
             continue
         elif mode == "BREAKEVEN_2R":
@@ -398,6 +404,12 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
         if reason in ("TRAILING_STOP", "BREAKEVEN_STOP"):
             trigger = active
         shortfall = trigger - bid if trigger is not None else None
+        if trigger is not None:
+            # A gap through both thresholds is one exit. Keep the distance
+            # below the raised trail separate from protective fill shortfall.
+            result.update(crossed_both_stops=active > plan.stop and bid <= plan.stop,
+                          below_active_stop_cents=active - bid,
+                          stop_shortfall_r=shortfall / risk)
         events.append(dict(kind=reason, utc=later.isoformat(), request_id=request,
                            bid_cents=bid, stop_cents=trigger, active_stop_cents=active,
                            stop_shortfall_cents=shortfall))
@@ -408,4 +420,10 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
                       exit_after_reconnect=reconnected,
                       exit_id=request, bid_cents=bid, gross_cents=bid-ask)
         break
+    if result["state"] == "OPEN_NO_OBSERVED_EXIT" and timed:
+        # Never infer a fill or coverage from rejected samples or archive end.
+        result["open_reason"] = (
+            "AWAITING_POST_DEADLINE_BID" if previous >= deadline else
+            "ENTRY_ONLY" if previous == at else "LAST_SAMPLE_BEFORE_DEADLINE"
+        )
     return result
