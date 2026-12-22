@@ -281,6 +281,22 @@ def _build(source, output):
             if len(bars)!=len(h['items']): continue""",
             """            from src.strategies.ross_momentum.observer_volume import calibration_bars
             bars=calibration_bars(h['items'])""")
+    # Volume is independently useful even when no ADV20 denominator is verified.
+    replace("    dates=prior_sessions(ny.date())", """    from src.strategies.ross_momentum.observer_volume import whole_live_shares
+    dates=prior_sessions(ny.date())""")
+    replace("            if cal and out['quote_valid'] and meta['status']=='SAMPLED'",
+            """            live_shares=whole_live_shares(q.get('raw_volume'))
+            if live_shares is not None and cal and out['quote_valid'] and meta['status']=='SAMPLED'""")
+    replace(" and Decimal(q['raw_volume'])==int(Decimal(q['raw_volume']))):",
+            "):")
+    replace("out.update(volume_status='TWS_CALIBRATED',calibration_id=cal['id'])",
+            "out.update(volume_status='TWS_CALIBRATED',calibration_id=cal['id'],volume=live_shares)")
+    replace("calibration_id=cal['id'],total_shares=int(total),volume=int(raw))",
+            "total_shares=int(total))")
+    replace("    scope_ids={}", """    from src.strategies.ross_momentum.observer_volume import calibration_history_valid
+    scope_ids={}""")
+    replace("        if h['kind']!='daily' or h['state']!='COMPLETE' or h['duration']!='35 D': continue",
+            "        if not calibration_history_valid(h,meta['connection_epoch']): continue")
     # The ordinary queue retains its three-second pacing and four-request limit.
     replace("""                elif DISPLAY and self.round==2 and self.targets.get(c.conId)==c.symbol:
                     # One later daily request to allow another independent witness.
@@ -354,6 +370,10 @@ def _build(source, output):
     compile(code, APPLICATION, "exec")
     data = code.encode()
     (output / APPLICATION).write_bytes(data)
+    # Exercise the actual generated collector and packaged Engine 1 in isolation.
+    import subprocess
+    subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("check_mdc_volume.py").resolve()),
+                    str((output / APPLICATION).resolve())], check=True, timeout=30, stdin=subprocess.DEVNULL)
     launcher = shell.replace(BASE.upper().encode(), digest(data).upper().encode())
     if launcher == shell:
         raise ValueError("missing launcher digest")

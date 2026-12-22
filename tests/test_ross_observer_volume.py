@@ -152,3 +152,32 @@ class ArchiveTimingTest(unittest.TestCase):
                             (2, "PRECEDING_WITHIN_2S")):
             clocks["XYZ", "42"].append(self.at - timedelta(seconds=age))
             self.assertEqual(self.align(record, clocks), status)
+
+
+class CalibrationSourceTest(unittest.TestCase):
+    def test_daily_receipt_must_be_for_this_connection_and_basis(self):
+        from src.strategies.ross_momentum.observer_volume import calibration_history_valid
+        at = datetime(2026, 12, 21, 15, tzinfo=timezone.utc)
+        epoch = int(at.timestamp()) * 10**9
+        stamp = at.isoformat()
+        history = dict(kind="daily", state="COMPLETE", duration="35 D", bar_size="1 day",
+                       what="TRADES", use_rth=1, format_date=1, requested_utc=stamp,
+                       ended_utc=stamp, items=[dict(received_utc=stamp)])
+        self.assertTrue(calibration_history_valid(history, epoch))
+        self.assertTrue(calibration_history_valid(dict(history, connection_epoch=epoch), epoch))
+        for key, bad in (("kind", "minute"), ("bar_size", "1 min"), ("use_rth", True),
+                         ("use_rth", 0), ("format_date", 2), ("what", "MIDPOINT"),
+                         ("duration", "1 D"), ("connection_epoch", epoch-1),
+                         ("requested_utc", (at-timedelta(seconds=1)).isoformat()),
+                         ("ended_utc", "invalid"), ("state", "PENDING"), ("items", []),
+                         ("items", [dict(received_utc=(at+timedelta(milliseconds=1)).isoformat())])):
+            with self.subTest(key=key, value=bad):
+                self.assertFalse(calibration_history_valid(dict(history, **{key: bad}), epoch))
+
+    def test_live_share_units_are_exact_and_bounded(self):
+        from src.strategies.ross_momentum.observer_volume import whole_live_shares
+        for value in (True, False, 123.0, None, "0", "-1", "1e3", "0.99", "1.001", 10**18):
+            self.assertIsNone(whole_live_shares(value))
+        for value in (1, 12345, 10**18-1):
+            self.assertEqual(whole_live_shares(value), value)
+            self.assertEqual(whole_live_shares(f"{value}.000"), value)
