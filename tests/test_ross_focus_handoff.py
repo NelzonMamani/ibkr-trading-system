@@ -323,3 +323,34 @@ class HandoffTest(TestCase):
         self.assertEqual(probe["state"], "CLOSED_ABOVE")
         self.assertNotIn("entry_id", probe)
         self.assertFalse(probe["execution_allowed"])
+
+    def test_cost_comparison_matches_one_entry_and_preserves_incomplete_paths(self):
+        import csv
+        import json
+        from src.strategies.ross_momentum.observation_reports import trigger_files
+        from src.strategies.ross_momentum.observation_handoff import _paired_review
+
+        incomplete = self.volume_case(120, 10)
+        self.assertEqual(incomplete["exit_review"]["status"], "INCOMPLETE")
+        self.assertFalse(incomplete["exit_review"]["policies"])
+        base = self.quotes[1]["direct_quote"]
+        self.quotes = self.quotes[:1]
+        for t in range(2, 33):
+            bid = 3.28 if t == 32 else 3.30 if t >= 31 else 3.31
+            q = dict(base, bid=bid, request_id=t, last_trade_epoch=NOW+t,
+                     frozen_utc=iso(t), bid_received_utc=iso(t),
+                     ask_received_utc=iso(t), last_trade_epoch_received_utc=iso(t))
+            self.quotes.append(dict(q, direct_quote=q, first_complete=None))
+        trade, = self.run_stream()
+        result = trade["exit_review"]
+        self.assertEqual(result["status"], "MATCHED", result)
+        self.assertEqual(result["volume_minus_close_r"], 0.25)
+        self.assertEqual(result["extra_hold_seconds"], -5)
+        red = result["policies"]["RED_CLOSE_OR_TAIL"]
+        self.assertEqual((red["giveback_r"], red["one_cent_worse_r"]), (.25, -.75))
+        table = trigger_files(json.dumps(trade))["engine3_paired_exits.csv"]
+        rows = list(csv.DictReader(table.splitlines()))
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(sum(bool(r["volume_minus_close_r"]) for r in rows), 1)
+        trade["red_volume_study"]["entry_id"] += 1
+        self.assertEqual(_paired_review(trade)["status"], "DIFFERENT_ENTRY")

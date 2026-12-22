@@ -95,6 +95,13 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
                     yield dict(lane="E2_PULLBACK_STUDY", symbol=symbol, con_id=cid,
                                connection_epoch=epoch, request_id=rid, execution_allowed=False,
                                probe=receipt["first_pullback_probe"], state=receipt["pullback_at_10s"],
+                               reversal_study=receipt.get("reversal_study"),
+                               evaluated_utc=receipt["received_utc"])
+                elif include_probes and receipt and receipt.get("reversal_study"):
+                    yield dict(lane="E2_REVERSAL_STUDY", symbol=symbol, con_id=cid,
+                               connection_epoch=epoch, request_id=rid, execution_allowed=False,
+                               state=receipt["reversal_study"]["status"],
+                               reversal_study=receipt["reversal_study"],
                                evaluated_utc=receipt["received_utc"])
             except (KeyError, ValueError, TypeError, ArithmeticError, OverflowError):
                 # Capture journals raw callbacks before validation. Only a conflict
@@ -174,6 +181,7 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
                     r["state"] == "FLAT" and not r["missing_observation_seconds"]
                     and not r["reconnect_count"] and r["coverage"] == "OBSERVED"
                     and not r.get("no_reference") for r in studies)
+                outcome["exit_review"] = _paired_review(outcome)
             yield dict(audit, **outcome)
 
 
@@ -286,3 +294,31 @@ def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False):
         result["gross_r"] = result["gross_cents"] / result["initial_risk_cents"]
         result["hold_seconds"] = (stamp(result["exit_utc"]) - entry).total_seconds()
     return dict(result, **info)
+
+
+def _paired_review(outcome):
+    """Only compare exits from one complete protected entry. No policy election."""
+    result = dict(execution_allowed=False, status="INCOMPLETE", policies={})
+    if not outcome["candle_pair_complete"] or outcome["exit_comparison"]["state"] != "MATCHED":
+        return result
+    paths = dict(outcome["exit_comparison"]["outcomes"],
+                 RED_CLOSE_OR_TAIL=outcome["candle_exit_study"],
+                 RED_VOLUME_OR_TAIL=outcome["red_volume_study"])
+    keys = ("entry_id", "entry_utc", "entry_connection_epoch", "ask_cents", "stop_cents",
+            "initial_risk_cents", "shares")
+    if any(any(r.get(k) != outcome.get(k) for k in keys) for r in paths.values()):
+        return dict(result, status="DIFFERENT_ENTRY")
+    risk = outcome["initial_risk_cents"]
+    for mode, row in paths.items():
+        peak = row["highest_bid_cents"]
+        gross = row["bid_cents"] - row["ask_cents"]
+        result["policies"][mode] = dict(
+            exit_reason=row["exit_reason"],
+            hold_seconds=(stamp(row["exit_utc"]) - stamp(row["entry_utc"])).total_seconds(),
+            gross_r=gross/risk, giveback_r=(peak-row["bid_cents"])/risk,
+            adverse_r=max(0, row["ask_cents"]-row["lowest_bid_cents"])/risk,
+            one_cent_worse_r=(gross-1)/risk)
+    left, right = paths["RED_CLOSE_OR_TAIL"], paths["RED_VOLUME_OR_TAIL"]
+    return dict(result, status="MATCHED",
+                volume_minus_close_r=(right["bid_cents"]-left["bid_cents"])/risk,
+                extra_hold_seconds=(stamp(right["exit_utc"])-stamp(left["exit_utc"])).total_seconds())
