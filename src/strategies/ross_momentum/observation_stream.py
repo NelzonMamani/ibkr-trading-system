@@ -128,12 +128,15 @@ class ClosedTradeStream:
         self._last = self._received = self._close = self._closed_received = self._seed_at = None
         self._conflict = False
         self._minute_slots = deque(maxlen=6)
+        # Keep the last twelve accepted halves, including idle intervals.
+        self._recent_halves = deque(maxlen=12)
 
     def snapshot(self):
         """Detach worker queues while sharing immutable bar tuples and timestamps."""
         detached = copy(self)
         detached._bars = {size: bars.copy() for size, bars in self._bars.items()}
         detached._minute_slots = self._minute_slots.copy()
+        detached._recent_halves = self._recent_halves.copy()
         return detached
 
     @property
@@ -244,10 +247,14 @@ class ClosedTradeStream:
         row = (start, prices, int(volume))
         prior, prior_at = self._last, self._received
         if prior and start <= prior[0]:
-            if row == prior:
+            # A repeated half can arrive after its pair closed. Only an
+            # exact match is idempotent. Do not advance clocks, rebuild a
+            # candle, or silently fill a previously observed gap.
+            if row in self._recent_halves:
                 return None
             self._conflict = True
             raise ValueError("conflicting or out-of-order receipt")
+        self._recent_halves.append(row)
         self._last, self._received = row, now
         if start % 10 == 0 or not prior or prior[0] != start - 5:
             return None
