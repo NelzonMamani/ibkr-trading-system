@@ -232,6 +232,19 @@ def summarize(path, *, candidates=None, coverage=None):
             triggers = None
         counters["ranked states"].update(stats)
         counters["IB codes"].update(map(str, meta.get("ib_error_codes", [])))
+        if meta.get("collector_version") == "6.0":
+            imports = meta.get("research_imports") or {}
+            for name in ("yfinance", "requests", "feedparser"):
+                state = imports.get(name, "NOT_RECORDED")
+                counters["MDC V6 research imports by interval"][name + " / " + str(state)] += 1
+            if meta.get("phase") != "CLOSED":
+                for lane in ("float", "news"):
+                    jobs = [j for j in meta.get("external_evidence", [])
+                            if j.get("lane") == lane and j.get("offline") is False]
+                    if not jobs:
+                        counters["MDC V6 research coverage"][lane + " / NO_ONLINE_ATTEMPT"] += 1
+                    elif not any(j.get("state") == "RETURNED" for j in jobs):
+                        counters["MDC V6 research coverage"][lane + " / NO_RETURN"] += 1
         for job in meta.get("external_evidence", []):
             if (not isinstance(job, dict) or job.get("execution_allowed") is not False
                     or job.get("connection_epoch") != meta.get("connection_epoch")
@@ -278,7 +291,7 @@ def summarize(path, *, candidates=None, coverage=None):
 def report(paths, *, float_provider=None):
     candidates = defaultdict(lambda: defaultdict(set))
     totals = defaultdict(Counter)
-    lines = ["Ross V5 offline summary | times in UTC | only completed ZIP files",
+    lines = ["Ross V5 / MDC V6 data quality report | times in UTC | only completed ZIP files",
              "Window start | seconds | unique ranked contracts | replay | triggers | ranked LIVE / all rows"]
     coverage, seen = defaultdict(list), set()
     loaded = reported = triggers = 0

@@ -24,6 +24,11 @@ def _bound(stock, quote):
     try:
         at, bid, ask, sample = quote
         _subscription(sample)
+        # A clean outer wrapper cannot clear a fault on the actual receipt.
+        # Accept the CSV spelling of a false conflict alongside legacy tuples.
+        if (sample.get("broker_error") or sample.get("feed_conflict") not in (None, "", False, "False")
+                or ("market_data_type_received_utc" in sample and "market_data_type" not in sample)):
+            return False
         if ("connection_epoch" in sample) != ("connection_start_utc" in sample):
             return False
         if "connection_epoch" in sample:
@@ -223,6 +228,10 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False):
     def receipt_key(sample):
         return sample.get("connection_epoch"), sample["request_id"], sample.get("receipt_kind") == "direct"
 
+    # Older archives lack some callback clocks. Once the price path supplies
+    # them, a partial sample cannot downgrade that evidence on resubscription.
+    provenance = {"market_data_type", "market_data_type_received_utc", "last_trade_epoch_received_utc"}
+    required = provenance.intersection(q)
     seen = {receipt_key(q)}
     for quote in quotes[1:]:
         if not _bound(stock, quote):
@@ -234,6 +243,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False):
         # legacy observations into a session with connection evidence.
         if ((connection is None) != (current is None)
                 or (connection is not None and current < connection)
+                or not required.issubset(sample)
                 or receipt_key(sample) in seen or later <= previous
                 or datetime.fromisoformat(sample["bid_received_utc"]) <= previous
                 or int(sample["last_trade_epoch"]) <= at.timestamp()):
@@ -269,6 +279,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False):
         result["max_observation_gap_s"] = max(result["max_observation_gap_s"], elapsed)
         previous = later
         seen.add(receipt_key(sample))
+        required.update(provenance.intersection(sample))
         if explain:
             result["lowest_bid_cents"] = min(result["lowest_bid_cents"], bid)
             result["highest_bid_cents"] = max(result["highest_bid_cents"], bid)
