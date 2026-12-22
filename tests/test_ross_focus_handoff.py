@@ -276,3 +276,50 @@ class HandoffTest(TestCase):
                 study = self.candle_case([3.32, 3.33, 3.30, 3.31], after=kind)
                 self.assertEqual(study["coverage"], "INTERRUPTED")
                 self.assertNotIn("exit_id", study)
+
+    def volume_case(self, first, second, bid_time=31, cancel=False):
+        for t, volume in ((10, 50), (15, 50), (20, first), (25, second)):
+            prices = [3.30, 3.33, 3.30, 3.33] if t < 20 else [3.33, 3.33, 3.30, 3.31]
+            self.journal.append(dict(self.journal[0], kind="TRADES_5S", start=str(NOW+t),
+                                     ohlc=prices, volume=str(volume), received_utc=iso(t+5)))
+            if cancel and t == 20:
+                self.journal.append(dict(self.journal[0], kind="CANCEL", received_utc=iso(25.5)))
+        q = dict(self.quotes[1]["direct_quote"], bid=3.31, request_id=bid_time,
+                 last_trade_epoch=NOW+bid_time, frozen_utc=iso(bid_time), bid_received_utc=iso(bid_time),
+                 ask_received_utc=iso(bid_time), last_trade_epoch_received_utc=iso(bid_time))
+        self.quotes[1] = dict(q, direct_quote=q, first_complete=None)
+        return self.run_stream()[0]
+
+    def test_early_red_at_threshold(self):
+        study = self.volume_case(120, 0, 26)["red_volume_study"]
+        self.assertEqual(study["exit_reason"], "HEAVY_RED_5S")
+        self.assertEqual(study["reference_green_volume"], 100)
+        self.assertFalse(study["execution_allowed"])
+
+    def test_early_red_cancelled_before_bid(self):
+        study = self.volume_case(130, 0, 26, True)["red_volume_study"]
+        self.assertEqual(study["coverage"], "INTERRUPTED")
+        self.assertNotIn("exit_id", study)
+
+    def test_closed_red_volume(self):
+        study = self.volume_case(55, 65)["red_volume_study"]
+        self.assertEqual(study["exit_reason"], "HEAVY_RED_10S")
+
+    def test_light_red_does_not_force_volume_exit(self):
+        trade = self.volume_case(60, 59)
+        self.assertEqual(trade["candle_exit_study"]["exit_reason"], "RED_CLOSE")
+        self.assertNotIn("exit_id", trade["red_volume_study"])
+        self.assertEqual(trade["red_volume_study"]["light_red_held"], 1)
+
+    def test_study_exports_distinct_probe_without_trade(self):
+        rows = [self.journal[0]]
+        for i, candle in enumerate(([3, 4, 3, 4], [4, 4, 3.5, 3.6], [3.6, 4.1, 3.6, 4.1])):
+            for half in (0, 5):
+                t = i * 10 + half
+                rows.append(dict(rows[0], kind="TRADES_5S", start=str(NOW+t),
+                                 ohlc=candle, volume="100", received_utc=iso(t+5)))
+        probe, = stream_outcomes("XYZ", 42, rows, [], [], [], "20261218", include_probes=True)
+        self.assertEqual(probe["lane"], "E2_PULLBACK_STUDY")
+        self.assertEqual(probe["state"], "CLOSED_ABOVE")
+        self.assertNotIn("entry_id", probe)
+        self.assertFalse(probe["execution_allowed"])

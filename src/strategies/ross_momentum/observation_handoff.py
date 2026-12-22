@@ -43,7 +43,7 @@ def _focus_quote(stock, sample, *, direct):
         return None
 
 
-def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_day):
+def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_day, *, include_probes=False):
     """Consume replay_windows' scoped rows. Rebuild candles instead of trusting saved levels."""
     stock = CandidateIdentity(symbol, con_id=cid, currency="USD")
     direct, complete, facts = [], {}, {}
@@ -89,8 +89,13 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
             active[ident] = None
         elif kind == "TRADES_5S":
             try:
-                stream.push(rid, epoch, int(row["start"]), *map(float, row["ohlc"]),
-                            Decimal(row["volume"]), row["received_utc"])
+                receipt = stream.push(rid, epoch, int(row["start"]), *map(float, row["ohlc"]),
+                                      Decimal(row["volume"]), row["received_utc"])
+                if include_probes and receipt and receipt.get("first_pullback_probe"):
+                    yield dict(lane="E2_PULLBACK_STUDY", symbol=symbol, con_id=cid,
+                               connection_epoch=epoch, request_id=rid, execution_allowed=False,
+                               probe=receipt["first_pullback_probe"], state=receipt["pullback_at_10s"],
+                               evaluated_utc=receipt["received_utc"])
             except (KeyError, ValueError, TypeError, ArithmeticError, OverflowError):
                 # Capture journals raw callbacks before validation. Only a conflict
                 # poisons the subscription. A rejected bar still leaves a gap.
@@ -160,16 +165,33 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
             if outcome.get("entry_id") is not None:
                 admitted.add(event["event_id"])
                 from itertools import islice
-                outcome["candle_exit_study"] = _candle_study(
-                    stock, path, matches[0], stream.snapshot(), islice(journal, index + 1, None))
+                for field, volume_mode in (("candle_exit_study", False), ("red_volume_study", True)):
+                    outcome[field] = _candle_study(
+                        stock, path, matches[0], stream.snapshot(), islice(journal, index + 1, None),
+                        volume_mode=volume_mode)
+                studies = [outcome[k] for k in ("candle_exit_study", "red_volume_study")]
+                outcome["candle_pair_complete"] = all(
+                    r["state"] == "FLAT" and not r["missing_observation_seconds"]
+                    and not r["reconnect_count"] and r["coverage"] == "OBSERVED"
+                    and not r.get("no_reference") for r in studies)
             yield dict(audit, **outcome)
 
 
-def _candle_study(stock, path, plan, stream, rows):
+def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False):
     """Independent closed 10s hypothesis. No inferred depth, timed exit or 2R cap."""
+    from collections import deque
+    from .strategy_policy import POLICY_V2
+    policy = POLICY_V2.momentum_weakness_and_exit.volume_dominance
+    threshold = Decimal(str(policy.red_vs_impulse_green_volume_bail_ratio))
+    # Use the largest green of the previous six complete post-entry slots.
+    # Never extrapolate the first five seconds to a full candle.
+    greens = deque(maxlen=6)
     entry = path[0][0]
     info = dict(execution_allowed=False, depth="UNAVAILABLE", wick_threshold=0.5,
                 timeframe="10s", evaluated=0, coverage="NO_COMPLETE_BAR")
+    if volume_mode:
+        info.update(policy="RED_VOLUME_OR_TAIL", ratio_threshold=float(threshold),
+                    no_reference=0, light_red_held=0)
     pending = None
     expected = ((int(entry.timestamp()) + 9) // 10) * 10
     if expected < entry.timestamp():
@@ -220,19 +242,44 @@ def _candle_study(stock, path, plan, stream, rows):
             except (KeyError, TypeError, ArithmeticError, ValueError, OverflowError):
                 info["coverage"] = "INTERRUPTED"
                 return
-            if not bar or candidate:
+            if candidate:
                 continue
-            o, h, l, c = map(lambda x: Decimal(str(x)), bar["ohlc"])
+            early = start % 10 == 0
+            if early and not volume_mode:
+                continue
+            if not early and not bar:
+                greens.append(0)
+                continue
+            volume = int(Decimal(row["volume"])) if early else bar["volume"]
+            if not volume:
+                continue
+            prices = row["ohlc"] if early else bar["ohlc"]
+            o, h, l, c = (Decimal(str(value)) for value in prices)
             wick = (h - max(o, c)) / (h - l) if h > l else Decimal(0)
-            info["evaluated"] += 1
-            info["coverage"] = "OBSERVED"
-            if c < o or wick >= Decimal("0.5"):
+            reference = max(greens, default=0)
+            if not early:
+                greens.append(volume if c > o else 0)
+                info["evaluated"] += 1
+                info["coverage"] = "OBSERVED"
+            reason = None
+            if c < o and not volume_mode:
+                reason = "RED_CLOSE"
+            elif c < o and reference and volume >= threshold * reference:
+                reason = "HEAVY_RED_5S" if early else "HEAVY_RED_10S"
+            elif not early and wick >= Decimal("0.5"):
+                reason = "TOPPING_TAIL"
+            elif c < o and not early:
+                info["light_red_held" if reference else "no_reference"] += 1
+            if reason:
                 if later.timestamp() - (start + 5) >= 10:
                     info["coverage"] = "GAP"
                     return
-                candidate = dict(candle_reason="RED_CLOSE" if c < o else "TOPPING_TAIL",
-                            upper_wick_ratio=float(wick), red_close=c < o,
-                            signal_received_utc=received.isoformat(), bar_close_utc=bar["bar_close_utc"])
+                info["coverage"] = "OBSERVED"
+                candidate = dict(candle_reason=reason, upper_wick_ratio=float(wick),
+                                 signal_received_utc=received.isoformat(),
+                                 signal_volume=volume, reference_green_volume=reference or None,
+                                 red_close=c < o, signal_interval_seconds=5 if early else 10,
+                                 bar_close_utc=None if early else bar["bar_close_utc"])
 
     result = _manage(stock, path, plan, None, "CANDLE", explain=True, candle_exit=check)
     if result["state"] == "FLAT":

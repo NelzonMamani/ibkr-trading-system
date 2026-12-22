@@ -247,7 +247,8 @@ def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False
                                capture_windows=intervals, compare_direct=True))
     if journal:
         from src.strategies.ross_momentum.observation_handoff import stream_outcomes
-        results.extend(stream_outcomes(symbol, con_id, journal, quotes, context, evidence, previous_day))
+        results.extend(stream_outcomes(symbol, con_id, journal, quotes, context, evidence, previous_day,
+                                       include_probes=True))
     raw = "".join(json.dumps(r, allow_nan=False)+"\n" for r in results)
     return dict(trigger_files(raw), **{"ross_tests.jsonl": raw,
                 "windows.json": json.dumps(sources, indent=2)})

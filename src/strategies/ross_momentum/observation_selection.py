@@ -252,6 +252,41 @@ _AMBIGUOUS = re.compile(r"\b(NOT|NO|SEEKS?|SEEKING|DENIES|DENIED|PENDING|AWAITIN
                         r"NEGATIVE|FAILED|REJECTED|CANCELLED|CANCELED|POTENTIAL)\b")
 
 
+def _empty_news_receipt(context, identity, at, epoch, connected):
+    """MDC marks an empty callback EMPTY and omits it from completed receipt IDs.
+
+    Absence is local to one query, never proof that no catalyst exists. Only
+    the latest request already started for this contract can supply evidence.
+    """
+    if epoch is None or connected is None:
+        return None
+    candidates = []
+    for row in context:
+        if (not isinstance(row, dict) or row.get("kind") != "news"
+                or type(row.get("con_id")) is not int
+                or (row.get("symbol"), row["con_id"]) != identity
+                or type(row.get("connection_epoch")) is not int
+                or row["connection_epoch"] != epoch):
+            continue
+        start = _time(row.get("requested_utc"))
+        if start is None:
+            return None
+        if connected <= start <= at:
+            candidates.append((start, row))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    start, row = candidates[-1]
+    end, rid = _time(row.get("ended_utc")), row.get("request_id")
+    if (len(candidates) > 1 and candidates[-2][0] == start
+            or type(rid) is not int or rid <= 0
+            or sum(r.get("request_id") == rid for _, r in candidates) != 1
+            or row.get("state") != "EMPTY" or row.get("items") != []
+            or row.get("invalid") or end is None or not start <= end <= at):
+        return None
+    return dict(request_id=rid, ended_utc=end.isoformat(), age_seconds=(at-end).total_seconds())
+
+
 def select(q, e, context, previous_day, at):
     """Assess one frozen quote and all its pillars, even when a manual pin has no rank."""
     rank = q.get("rank")
@@ -427,5 +462,19 @@ def select(q, e, context, previous_day, at):
         float_rotation=volume/shares if usable_float and calibrated else None,
         rvol_by_bars=comparison or None,
     )
+    # HCAI / WFF research. Absolute volume is a separate liquidity check,
+    # never an extra vote that can substitute for one of the five pillars.
+    if (ranked and catalyst == "UNKNOWN" and all(
+            pillars[k]["status"] == "PASS" for k in ("price", "gain_pct", "rvol", "float_shares", "volume"))):
+        empty = None
+        if (not headlines and news.get("article_ids", []) == []
+                and isinstance(refs, dict) and "news" not in refs):
+            empty = _empty_news_receipt(context, (symbol, cid), at, epoch, connected)
+        preferences["four_of_five"] = dict(
+            execution_allowed=False, unresolved="catalyst",
+            coverage="EMPTY_QUERY" if empty else "UNQUALIFIED_HEADLINES" if headlines else "UNKNOWN",
+            empty_receipt=empty,
+            supporting_context=[k for k in ("top_three", "preferred_gain", "preferred_price")
+                                if preferences[k] is True])
     return dict(state=state, gain_pct=gain_pct, volume=volume, rvol=rvol, float_shares=shares,
                 pillars=pillars, reasons=reasons, ross_preferences=preferences)
