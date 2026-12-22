@@ -178,7 +178,9 @@ def test_installed_yahoo_and_finviz_paths_keep_parsing_and_request_contract(monk
     assert provider.provider_yahoo("FIXTURE") == (12345, "OK")
     assert calls == []  # Yahoo success does not select Finviz.
     assert provider.provider_finviz("FIXTURE") == (12500000, "OK")
-    assert calls == [("https://finviz.com/quote.ashx?t=FIXTURE", {"headers":{"User-Agent":"Mozilla/5.0"}, "timeout":8})]
+    assert calls == [("https://finviz.com/stock?t=FIXTURE", {
+        "headers": {"User-Agent": "Mozilla/5.0"}, "timeout": 8, "allow_redirects": False,
+    })]
 
 
 @pytest.mark.parametrize("source", ["AUTO", "IBKR"])
@@ -200,7 +202,7 @@ def test_real_scanner_selection_preserves_owned_provider_connect(monkeypatch, so
 
 
 @pytest.mark.parametrize("status,expected", [
-    (429, "RATE_LIMITED"), (403, "ACCESS_DENIED"), (503, "HTTP_ERROR"),
+    (302, "HTTP_ERROR"), (429, "RATE_LIMITED"), (403, "ACCESS_DENIED"), (503, "HTTP_ERROR"),
 ])
 def test_finviz_rejects_error_pages_before_parsing(monkeypatch, status, expected):
     import requests

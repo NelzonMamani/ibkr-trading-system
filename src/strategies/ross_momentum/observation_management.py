@@ -268,7 +268,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
     subscription = _subscription(q)
     connection = q.get("connection_epoch")
     connected_at = datetime.fromisoformat(q["connection_start_utc"]) if connection is not None else None
-    result.update(reconnect_count=0, exit_after_reconnect=False,
+    result.update(reconnect_count=0, exit_after_reconnect=False, exit_on_reconnect=False,
                   entry_connection_epoch=connection, last_connection_epoch=connection)
     if abcd_closes is not None:
         result.update(target_cents=int(target), trigger_cents=plan.trigger, observed_bars=0)
@@ -419,6 +419,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
         result.update(state="FLAT", exit_reason=reason, exit_utc=later.isoformat(),
                       # A quiet first quote after recovery must not hide the gap.
                       exit_after_reconnect=result["reconnect_count"] > 0,
+                      exit_on_reconnect=reconnected,
                       exit_id=request, bid_cents=bid, gross_cents=bid-ask)
         break
     if result["state"] == "OPEN_NO_OBSERVED_EXIT" and timed:
