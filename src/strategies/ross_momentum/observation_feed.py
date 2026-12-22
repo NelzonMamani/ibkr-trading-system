@@ -184,7 +184,8 @@ class FocusBars:
                     try:
                         # A late callback from an earlier connection cannot
                         # consume this trigger, even on a protective breach.
-                        if row.get("connection_epoch", stream.epoch) != stream.epoch:
+                        epoch = row.get("connection_epoch", stream.epoch)
+                        if type(epoch) is not int or epoch != stream.epoch:
                             continue
                         q = dict(row, request_id=row["stream_id"], frozen_utc=row["time_utc"])
                         quote = usable(dict(q, direct_quote=q), direct=True)
@@ -192,13 +193,18 @@ class FocusBars:
                             continue
                         frozen, bid, ask, _ = quote
                         requested = stamp(q["requested_utc"])
+                        connected = datetime.fromtimestamp(stream.epoch / 1e9, timezone.utc)
+                        if "connection_start_utc" in q:
+                            connected = max(connected, stamp(q["connection_start_utc"]))
+                        # A new callback can carry a cached pre-connection trade.
+                        # Keep waiting for a usable sample, including on stop vetoes.
                         if (frozen < stamp(finished) or frozen > at or (at-frozen).total_seconds() > 1
                                 or not requested <= stamp(q["market_data_type_received_utc"]) <= frozen
-                                or requested < datetime.fromtimestamp(stream.epoch / 1e9, timezone.utc)
+                                or requested < connected or int(q["last_trade_epoch"]) < connected.timestamp()
                                 or any(stamp(q[k+"_received_utc"]) < max(close, requested, stamp(finished))
                                        for k in ("bid", "ask", "last_trade_epoch"))):
                             continue
-                    except (TypeError, KeyError, ValueError, ArithmeticError, OSError):
+                    except (AttributeError, TypeError, KeyError, ValueError, ArithmeticError, OSError):
                         continue
                     if bid <= trigger["stop_cents"]:
                         kind = "STOP_ALREADY_BREACHED"

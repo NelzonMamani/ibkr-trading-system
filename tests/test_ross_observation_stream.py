@@ -402,3 +402,23 @@ class FeedTest(TestCase):
                          ["REQUEST", "BOOK_WAIT_SAMPLE", "STOP_ALREADY_BREACHED", "FRESH_BOOK_STUDY"])
         self.assertEqual(events[-1]["event_id"], "one")
         self.assertEqual(events[-1]["frozen_utc"], stamp(2))
+
+    def test_cached_trade_before_connection_neither_promotes_nor_vetoes(self):
+        self.api.epoch = NOW * 10**9 - 500_000_000
+        self.feed.step(self.group, 1)
+        stream = self.feed.active[800001]
+        trigger = dict(bar_close_utc=stamp(0), trigger_cents=310, stop_cents=303)
+        self.feed.waiting["one"] = (stream, trigger, stamp(.5))
+        row = dict(symbol="T1", con_id=1, stream_id=123, requested_utc=stamp(-.25),
+                   bid=3.10, ask=3.11, bid_received_utc=stamp(1), ask_received_utc=stamp(1),
+                   market_data_type=1, market_data_type_received_utc=stamp(0),
+                   last_trade_epoch=NOW+1, last_trade_epoch_received_utc=stamp(1), time_utc=stamp(1))
+        at = datetime.fromisoformat(stamp(1))
+        for change in (dict(last_trade_epoch=NOW-1), dict(last_trade_epoch=NOW-1, bid=3.01),
+                       dict(connection_start_utc=stamp(0)), dict(connection_start_utc=None),
+                       dict(connection_epoch=float(stream.epoch))):
+            self.feed.quotes([dict(row, **change)], at)
+            self.assertIn("one", self.feed.waiting)
+        self.feed.quotes([dict(row, connection_epoch=stream.epoch)], at)
+        self.assertEqual([r["kind"] for r in self.feed.drain()], ["REQUEST", "FRESH_BOOK_STUDY"])
+        self.assertFalse(self.feed.waiting)
