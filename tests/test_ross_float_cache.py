@@ -85,3 +85,45 @@ class CacheTests(TestCase):
             return self.item
         self.fetch.side_effect = fetch
         self.assertEqual(self.get()["issue"], "INVALIDATED")
+
+    def test_prep_prioritises_focus_and_does_not_refetch_during_capture(self):
+        from threading import Event
+        stop = Event()
+        def page(symbol, cid, name):
+            return [dict(self.item, provider=name)]
+        fetch = Mock(side_effect=page)
+        leaders = [(2, "XYZ", 42), (1, "ABC", 11), (3, "XYZ", 42), (None, "PIN", 32)]
+        batches = []
+        def review(batch):
+            batches.append(batch)
+            stop.set()
+        t = self.now.timestamp()
+        with patch.object(cache.time, "time", side_effect=(t+i*2 for i in range(50))):
+            cache.prepare(lambda: leaders, fetch, review, t+300, stop, clock=lambda: t)
+            self.assertEqual([c["symbol"] for c in batches[0]], ["ABC", "XYZ"])
+            for name in ("FINVIZ", "STOCKANALYSIS"):
+                self.assertTrue(cache.lookup(name, "XYZ", 42, self.fetch)["cached"])
+        self.fetch.assert_not_called()
+        self.assertEqual(fetch.call_count, 4)
+
+    def test_no_bulk_requests_after_cutoff_or_during_late_start(self):
+        from threading import Event
+        for seconds in (30, 0, -300):
+            leaders = Mock()
+            cache.prepare(leaders, self.fetch, Mock(), 300, Event(), clock=lambda: 300-seconds)
+            leaders.assert_not_called()
+        stop = Event()
+        stop.set()
+        cache.prepare(Mock(), self.fetch, Mock(), 300, stop, clock=lambda: 0)
+        self.fetch.assert_not_called()
+
+    def test_prep_refreshes_previous_days_expiring_success_only(self):
+        self.get()
+        t = self.now.timestamp()+86200
+        with patch.object(cache.time, "time", return_value=t):
+            self.fetch.return_value = dict(self.item, received_utc=datetime.fromtimestamp(t, timezone.utc).isoformat())
+            self.assertTrue(self.get()["cached"])
+            refreshed = cache.lookup("YAHOO", "XYZ", 42, self.fetch, preparing=lambda: True)
+            self.assertNotIn("cached", refreshed)
+            self.assertTrue(self.get()["cached"])
+        self.assertEqual(self.fetch.call_count, 2)

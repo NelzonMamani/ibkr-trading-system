@@ -35,7 +35,7 @@ def invalidate(symbol, cid, *, path=None):
         db.execute("DELETE FROM ross_float_receipts WHERE symbol=? AND cid=?", (symbol, cid))
 
 
-def lookup(provider, symbol, cid, fetch, *, path=None):
+def lookup(provider, symbol, cid, fetch, *, path=None, preparing=None):
     """Reserve before I/O. Concurrent callers never duplicate a request."""
     path = path or cache_path()
     key = provider, symbol, cid
@@ -55,9 +55,14 @@ def lookup(provider, symbol, cid, fetch, *, path=None):
                     value = json.loads(row[1])
                     if (value.get("provider"), value.get("symbol"), value.get("con_id")) != key:
                         return unavailable("CACHE_MISMATCH")
-                    return dict(value, cached=True)
+                    # Yesterday's warm-up can expire just before today's open.
+                    # Refresh only positive receipts near expiry, never bypass backoff.
+                    if not (preparing and value.get("shares") and row[0] <= now+600):
+                        return dict(value, cached=True)
                 pace = db.execute("SELECT resume,token FROM ross_float_pacing WHERE provider=?",
                                   (provider,)).fetchone()
+                if preparing and not preparing():
+                    return unavailable("PREP_ENDED")
                 if not pace or pace[0] <= now:
                     db.execute("INSERT OR REPLACE INTO ross_float_receipts VALUES (?,?,?,?,?,NULL)",
                                (*key, now+60, token))
@@ -105,3 +110,41 @@ def lookup(provider, symbol, cid, fetch, *, path=None):
         return item
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return unavailable("CACHE_UNAVAILABLE")
+
+
+def prepare(leaders, public_float, research, start, cancelled, *, clock=time.time):
+    """One background worker during verified scanner warm-up, never a trading gate."""
+    import re
+    def active():
+        return not cancelled.is_set() and start - clock() > 30
+
+    attempted = set()
+    batch = []
+    # Leave more than the existing 25s bridge timeout before recording.
+    while not cancelled.is_set() and start - clock() > 30 and len(attempted) < 50:
+        ranked = sorted((rank, symbol, cid) for rank, symbol, cid in leaders()
+                        if type(rank) is int and 1 <= rank <= 50
+                        and type(cid) is int and cid > 0 and isinstance(symbol, str)
+                        and re.fullmatch("[A-Z][A-Z0-9]{0,8}", symbol)
+                        and (symbol, cid) not in attempted)
+        if ranked and len(batch) < 5:
+            rank, symbol, cid = ranked[0]
+            attempted.add((symbol, cid))
+            receipts = []
+            for name in ("STOCKANALYSIS", "FINVIZ"):
+                if cancelled.is_set() or start - clock() <= 30:
+                    return
+                receipts.append(lookup(name, symbol, cid,
+                                       lambda: public_float(symbol, cid, name)[0], preparing=active))
+            batch.append(dict(symbol=symbol, con_id=cid, rank=rank, float_receipts=receipts))
+            if len(batch) < 5 and len(attempted) < 50:
+                continue
+        if batch and not cancelled.is_set() and start - clock() > 30:
+            try:
+                research(batch)
+            except Exception as exc:
+                # Research subprocess errors must not end the verified feed.
+                print("MDC float preparation incomplete", type(exc).__name__, flush=True)
+            batch = []
+        elif not ranked:
+            cancelled.wait(.5)
