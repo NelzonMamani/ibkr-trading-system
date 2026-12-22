@@ -422,3 +422,46 @@ class FeedTest(TestCase):
         self.feed.quotes([dict(row, connection_epoch=stream.epoch)], at)
         self.assertEqual([r["kind"] for r in self.feed.drain()], ["REQUEST", "FRESH_BOOK_STUDY"])
         self.assertFalse(self.feed.waiting)
+
+    def test_one_batch_preserves_wait_then_stop_or_completion_for_each_setup(self):
+        self.feed.step(self.group, 1)
+        stream = self.feed.active[800001]
+        for key, stop in (("tight", 305), ("wide", 300)):
+            trigger = dict(bar_close_utc=stamp(0), trigger_cents=310, stop_cents=stop)
+            self.feed.waiting[key] = (stream, trigger, stamp(.5))
+
+        def book(t, bid, ask, complete):
+            return dict(symbol="T1", con_id=1, stream_id=123, requested_utc=stamp(-5),
+                        bid=bid, ask=ask, bid_received_utc=stamp(t), ask_received_utc=stamp(t),
+                        market_data_type=1, market_data_type_received_utc=stamp(-3),
+                        last_trade_epoch=NOW+1, last_trade_epoch_received_utc=stamp(t),
+                        time_utc=stamp(t), complete=complete)
+
+        # The generator must serve both triggers. Later entry evidence must
+        # never replace an earlier stop on the tighter setup.
+        rows = [book(1, 3.10, 3.11, False), book(1.25, 3.05, 3.09, True),
+                book(1.5, 3.11, 3.12, True), book(2, 3.12, 3.13, True)]
+        self.feed.quotes(reversed(rows), datetime.fromisoformat(stamp(2)),
+                         complete_sample=lambda r: r["complete"])
+        events = self.feed.drain()[1:]
+        self.assertEqual([(r["event_id"], r["kind"]) for r in events], [
+            ("tight", "BOOK_WAIT_SAMPLE"), ("tight", "STOP_ALREADY_BREACHED"),
+            ("wide", "BOOK_WAIT_SAMPLE"), ("wide", "ASK_NOT_ABOVE_TRIGGER"),
+            ("wide", "FRESH_BOOK_STUDY")])
+        self.assertEqual(events[-1]["lag_seconds"], 1.5)
+        self.assertFalse(self.feed.waiting)
+        self.assertTrue(all(e["execution_allowed"] is False for e in events))
+
+        self.feed.waiting["tie"] = (stream, trigger, stamp(.5))
+        self.feed.quotes([rows[-1], book(2, 3.00, 3.12, True)], datetime.fromisoformat(stamp(2)))
+        event, = self.feed.drain()
+        self.assertEqual(event["kind"], "STOP_ALREADY_BREACHED")
+
+        self.feed.waiting["conflict"] = (stream, trigger, stamp(.5))
+        self.feed.quotes([rows[-1], book(2, 3.09, 3.10, True)], datetime.fromisoformat(stamp(2)))
+        self.assertIn("conflict", self.feed.waiting)
+        self.assertFalse(self.feed.drain())
+        self.feed.quotes([book(2.5, 3.12, 3.13, True)], datetime.fromisoformat(stamp(2.5)))
+        recovered, = self.feed.drain()
+        self.assertEqual(recovered["kind"], "FRESH_BOOK_STUDY")
+        self.assertEqual(recovered["lag_seconds"], 2.5)
