@@ -58,6 +58,38 @@ print(json.dumps(result))
     return result
 
 
+def verify_chart_bundle(folder):
+    """Exercise the shipped Engine 2 registry without the checkout, broker or web."""
+    import subprocess
+    probe = """
+import sys, zoneinfo
+from datetime import datetime, timezone
+def offline(event, args):
+    if event in ('socket.connect','socket.getaddrinfo','socket.sendto'):
+        raise PermissionError('offline chart preflight')
+sys.addaudithook(offline)
+zoneinfo.reset_tzpath([sys.argv[2]])
+sys.path.insert(0, sys.argv[1])
+from src.strategies.ross_momentum.observation_stream import ClosedTradeStream
+from src.strategies.ross_momentum.observation_replay import usable
+stream = ClosedTradeStream('XYZ', 42, 9, 71)
+start = int(datetime(2026,12,21,14,40,tzinfo=timezone.utc).timestamp())
+def stamp(t):
+    return datetime.fromtimestamp(start+t,timezone.utc).isoformat()
+for i in range(0,300,5):
+    stream.push(9,71,start+i,3,3.2,2.9,3.1,100,stamp(i+5))
+report = stream.review(stamp(301))
+if report.get('execution_allowed') is not False or report.get('bars') != {'10s':30,'1m':5,'5m':1}:
+    raise ValueError('invalid chart review')
+"""
+    try:
+        subprocess.run([sys.executable, "-I", "-c", probe, str((folder/"FocusBars.zip").resolve()),
+                        str((folder/"zones").resolve())], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, check=True, timeout=30)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise ValueError("isolated Engine 2 chart preflight failed") from None
+
+
 def verify_stream_sdk(load_sdk):
     """Verify the pinned SDK and MDC's actual call shapes without opening a socket."""
     from inspect import signature
@@ -130,8 +162,9 @@ def _build(source, output):
     prefix = "src/strategies/ross_momentum/"
     updated = [prefix + name + ".py" for name in (
         "observer_volume", "observer_float_cache", "observer_enrichment", "observation_float", "observation_stream", "observation_feed", "observation_replay",
-        "observation_management", "observation_selection", "sim_family_triggers", "three_engine_replay")]
+        "observation_structure", "observation_management", "observation_selection", "sim_family_triggers", "three_engine_replay")]
     updated.append("src/strategies/common/triggers/trigger_abcd_continuation.py")
+    updated.append(prefix + "observation_reports.py")
     bundle = output / "FocusBars.zip"
     with zipfile.ZipFile(output / "RossReplay.pyz") as old, zipfile.ZipFile(bundle, "x", zipfile.ZIP_DEFLATED) as new:
         for name in old.namelist():
@@ -139,6 +172,7 @@ def _build(source, output):
                 new.writestr(name, old.read(name))
         for name in updated:
             new.write(root / name, name)
+    verify_chart_bundle(output)
     deps[bundle.name] = digest(bundle.read_bytes())
 
     def replace(old, new):
