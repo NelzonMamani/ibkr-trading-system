@@ -276,6 +276,15 @@ class ClosedTradeStream:
                                 for r, t in ((prior, prior_at), (row, now))],
                     bars={k: len(self._bars[s]) for k, s in (("10s", 10), ("1m", 60), ("5m", 300))})
 
+    def minutes_at(self, at):
+        """Closed minute context while a new ten-second candle is in flight."""
+        from src.strategies.common.candles.candle_types import Candle
+        now = _clock(at)
+        if (self._conflict or self._received is None or now < self._received
+                or not self._bars[60] or self._bars[60][-1][0]+60 != int(now.timestamp())//60*60):
+            return ()
+        return tuple(Candle(*p, v, datetime.fromtimestamp(t, UTC)) for t, p, v in self._bars[60])
+
     def frames_at(self, at):
         """Reconstruct only the current completed bars available at this clock."""
         from src.strategies.common.candles.candle_types import Candle
@@ -311,5 +320,9 @@ class ClosedTradeStream:
                 if key in events and events[key] != event:
                     raise ValueError("conflicting stream trigger")
                 events[key] = event
+        # A slower cross can still exist in the full review but is not
+        # published again on an intervening ten-second close.
+        from .observation_structure import structure_study
+        report["structure_study"] = structure_study(stock, frames, list(events.values()), now)
         return dict(report, triggers=list(events.values()), execution_allowed=False, lane="E2_STREAM_STUDY", symbol=self.symbol,
                     con_id=self.con_id, decision_utc=now.isoformat(), bar_close_utc=_iso(self._close))

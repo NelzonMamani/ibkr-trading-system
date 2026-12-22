@@ -1,10 +1,61 @@
 """Isolated one-share P01 experiments. No broker or runtime order authority."""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from src.strategies.ross_momentum.three_engine_replay import (
     ActiveTrading, ExitFill, ExitReceipt, Plan, Selection, Snapshot,
 )
+
+
+def minute_macd(bars, at):
+    """Closed contiguous 1m context from frames_at. Separate zero and signal crosses."""
+    from .patterns.pattern_inputs import _macd
+
+    out = dict(timeframe="1m", parameters=[12, 26, 9], execution_allowed=False,
+               status="UNAVAILABLE")
+    if not isinstance(at, datetime) or at.utcoffset() is None:
+        return out
+    end = at.astimezone(timezone.utc).replace(second=0, microsecond=0)
+    values = []
+    for bar in reversed(bars):
+        when = bar.timestamp
+        if (not isinstance(when, datetime) or when.utcoffset() is None
+                or when != end - timedelta(minutes=len(values) + 1)
+                or type(bar.close) not in (int, float) or not 0 < bar.close < 10**10
+                or type(bar.volume) not in (int, float) or not 0 < bar.volume < 10**15):
+            break
+        values.append(float(bar.close))
+    out.update(consecutive_bars=len(values))
+    if len(values) < 34:
+        return out
+    values.reverse()
+    line, signal, histogram = _macd(values)
+    previous = _macd(values[:-1]) if len(values) >= 35 else None
+    cross = None
+    if previous is not None:
+        cross = ("BEARISH" if previous[0] >= previous[1] and line < signal else
+                 "BULLISH" if previous[0] <= previous[1] and line > signal else "NONE")
+    return dict(out, status="MEASURED", last_close_utc=end.isoformat(),
+                line=line, signal=signal, histogram=histogram,
+                above_zero=line > 0, above_signal=line > signal, signal_cross=cross)
+
+
+def _progress(checks, result, seconds, bid):
+    """Update only after quote validation. A later bid cannot backfill an earlier price."""
+    ask, risk = result["ask_cents"], result["initial_risk_cents"]
+    for limit in (30, 60):
+        row = checks[str(limit)]
+        if row["status"] != "CENSORED":
+            continue
+        if seconds <= limit:
+            row.update(last_s=seconds, last_bid_cents=bid, last_r=(bid-ask)/risk)
+            row["peak_bid_cents"] = max(bid, row.get("peak_bid_cents", bid))
+            if bid > ask:
+                row.setdefault("first_favourable_s", seconds)
+        if seconds >= limit:
+            gap = (result["missing_observation_seconds"] or result["reconnect_count"]
+                   or limit - row.get("last_s", 0) > 1)
+            row["status"] = "GAPPED" if gap else "MEASURED"
 
 
 def _subscription(sample):
@@ -210,6 +261,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
                   initial_risk_cents=risk, active_stop_cents=active, stop_events=events,
                   valid_observations=1, last_observed_utc=at.isoformat(),
                   missing_observation_seconds=0, max_observation_gap_s=0.0)
+    result["progress_seconds"] = {s: dict(status="CENSORED") for s in ("30", "60")}
     if explain:
         result.update(explanation)
         result.update(lowest_bid_cents=bid, highest_bid_cents=bid)
@@ -283,6 +335,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
         if explain:
             result["lowest_bid_cents"] = min(result["lowest_bid_cents"], bid)
             result["highest_bid_cents"] = max(result["highest_bid_cents"], bid)
+        _progress(result["progress_seconds"], result, (later - at).total_seconds(), bid)
         if bid <= plan.stop:
             reason = "SAMPLED_STOP"
         elif candle_exit is not None:

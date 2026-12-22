@@ -11,6 +11,7 @@ from src.strategies.ross_momentum.three_engine_replay import (
 
 from src.strategies.ross_momentum.observation_management import manage as simulate
 from src.strategies.ross_momentum.observation_selection import RotationStudy, select
+from src.strategies.ross_momentum.observation_structure import structure_study
 
 UTC = timezone.utc
 
@@ -213,7 +214,8 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
         rows.append(dict(id="P_MICRO_PULLBACK", trigger_error=type(error).__name__))
     context = observation[0].liquidity_context
     liquidity = dict(spread=context.spread, rvol=context.rvol, float_millions=context.float_millions)
-    return dict(phase=phase, triggers=events, risk_off=risk_off, liquidity=liquidity, bars={k: len(v) for k, v in frames.items()}, patterns=rows), plans
+    return dict(phase=phase, triggers=events, risk_off=risk_off, liquidity=liquidity,
+                structure_study=structure_study(stock, frames, events, at), bars={k: len(v) for k, v in frames.items()}, patterns=rows), plans
 
 
 def usable(row, direct=False):
