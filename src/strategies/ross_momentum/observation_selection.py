@@ -22,6 +22,79 @@ def _time(value):
         return None
 
 
+def fresh_last(q, at):
+    """Verify LAST independently of the volume tick, never as an order quote."""
+    if (q.get("broker_error") or q.get("feed_conflict") not in (None, "", False, "False")
+            or type(q.get("market_data_type")) is not int or q["market_data_type"] != 1
+            or not (_number(q.get("last")) or 0) > 0):
+        return False
+    tick = q.get("last_trade_epoch")
+    if type(tick) not in (int, str) or not re.fullmatch(r"[0-9]{1,12}", str(tick)):
+        return False
+    try:
+        trade = datetime.fromtimestamp(int(tick), timezone.utc)
+        request, feed, last, stamp = (_time(q.get(k)) for k in
+            ("requested_utc", "market_data_type_received_utc", "last_received_utc", "last_trade_epoch_received_utc"))
+        return (_time(q.get("frozen_utc")) == at and request <= feed <= at
+                and 0 <= (at - trade).total_seconds() <= 2
+                and max(request, trade) <= min(last, stamp) <= max(last, stamp) <= at)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return False
+
+
+def _rth_daily(row):
+    return (row.get("bar_size") == "1 day" and row.get("what") == "TRADES"
+            and all(type(row.get(k)) is int and row[k] == 1 for k in ("use_rth", "format_date")))
+
+
+def remember_closes(cache, history, previous_day, at, epoch):
+    """Keep one price-only witness per contract for the same connection and session."""
+    session = at.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    if type(epoch) is not int or epoch <= 0:
+        cache.clear()
+        return
+    for key in list(cache):
+        if key[:3] != (epoch, session, previous_day):
+            del cache[key]
+    connected = datetime.fromtimestamp(epoch // 10**9, timezone.utc).replace(
+        microsecond=epoch % 10**9 // 10**6 * 1000)
+    for row in history:
+        if (row.get("kind") != "daily" or row.get("state") != "COMPLETE"
+                or row.get("connection_epoch", epoch) != epoch or not _rth_daily(row)):
+            continue
+        identity = row.get("symbol"), row.get("con_id")
+        key = (epoch, session, previous_day, *identity)
+        if not _daily_reference([dict(row, connection_epoch=epoch)], identity,
+                                row.get("request_id"), previous_day, at, epoch, connected):
+            cache.pop(key, None)
+            continue
+        bar = next(b for b in row["items"] if b["date"] == previous_day)
+        cache[key] = dict(row, kind="previous_close", source_epoch=epoch, session_date=session,
+                          items=[{k: bar[k] for k in ("date", "ohlc", "received_utc")}])
+        cache[key].pop("connection_epoch", None)
+
+
+def _cached_close(context, identity, rid, previous_day, at, epoch):
+    if type(epoch) is not int or epoch <= 0 or type(rid) is not int or rid <= 0:
+        return None
+    matches = [r for r in context if isinstance(r, dict) and r.get("request_id") == rid]
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    if (row.get("kind") != "previous_close" or type(row.get("source_epoch")) is not int
+            or row["source_epoch"] != epoch or not _rth_daily(row)
+            or row.get("session_date") != at.astimezone(ZoneInfo("America/New_York")).date().isoformat()):
+        return None
+    try:
+        connected = datetime.fromtimestamp(epoch // 10**9, timezone.utc).replace(
+            microsecond=epoch % 10**9 // 10**6 * 1000)
+    except (ValueError, OverflowError, OSError):
+        return None
+    pair = _daily_reference([dict(row, kind="daily", connection_epoch=epoch)], identity,
+                            rid, previous_day, at, epoch, connected)
+    return pair[0] if pair else None
+
+
 def _volume_matches_sample(q, shares, at):
     """When V5 supplies raw fields, recheck the numerator and its observation clock."""
     if type(shares) is not int or not 0 < shares < 10**18:
@@ -435,14 +508,22 @@ def select(q, e, context, previous_day, at, *, rotation=None):
 
     price = _number(q.get("last"))
     price_valid = valid and (not detailed or "last_received_utc" in q)
+    if bound and clock_ok and detailed and ("price_valid" in e or e.get("volume_status") == "STALE_OR_INVALID"):
+        price_valid = (e.get("price_valid", True) is True and fresh_last(q, at)
+                       and (e.get("quote_valid") is True or e.get("volume_status") == "STALE_OR_INVALID"))
     record("price", price, price_valid, price is not None and 1 <= price <= 20,
            "PRICE_UNVERIFIED", "PRICE_OUTSIDE_1_20")
     refs = e.get("receipt_ids")
     daily = refs.get("daily") if isinstance(refs, dict) else None
     reference = _daily_reference(context, (symbol, cid), daily, previous_day, at, epoch, connected) if clock_ok else None
     close, receipt = reference or (None, None)
+    if receipt and detailed and not _rth_daily(receipt):
+        close = receipt = None
+    if clock_ok and isinstance(refs, dict) and "daily" not in refs:
+        close = _cached_close(context, (symbol, cid), refs.get("previous_close"),
+                              previous_day, at, e.get("connection_epoch"))
     gain = None
-    if close is not None and price is not None:
+    if close is not None and price is not None and price > 0:
         gain = (Decimal(str(price)) / Decimal(str(close)) - 1) * 100
         if not isfinite(float(gain)):
             gain = None

@@ -104,6 +104,48 @@ def check(app):
             failures[case] = actual
     if failures:
         raise ValueError(f"MDC synthetic volume checks failed: {failures}")
+    # Price-only recovery cannot turn the synthetic stale volume into authority.
+    from src.strategies.ross_momentum.observation_selection import remember_closes
+    from threading import RLock
+    from zipfile import ZipFile
+    source = "src/strategies/ross_momentum/observation_selection.py"
+    with ZipFile(app.parent / "RossReplay.pyz") as replay, ZipFile(app.parent / "FocusBars.zip") as stream:
+        if replay.read(source) != stream.read(source):
+            raise ValueError("mismatched Engine 1 modules")
+    capture = g["ContextCapture"]()
+    capture.context_id, capture.lock, capture.fault = 50000, RLock(), None
+    requests = []
+    capture.reqHistoricalData = lambda *args: requests.append(args)
+    leaders = [(i, SimpleNamespace(symbol=f"X{i}", conId=i)) for i in range(1, 8)]
+    for tick in range(16):
+        capture.advance_context(leaders, tick, clock(0), preparing=True)
+    if len(requests) != 4:
+        raise ValueError("preparation exceeded historical pacing cap")
+    capture.context[50001]["state"] = "EMPTY"
+    for tick in range(16, 30):
+        capture.advance_context(leaders, tick, clock(0), preparing=True)
+    if ([r[1].conId for r in requests] != [1, 2, 3, 4, 5]
+            or any(r[3:8] != ("35 D", "1 day", "TRADES", 1, 1) for r in requests)):
+        raise ValueError("previous-close preparation mismatch")
+    cache = {}
+    daily = dict(identity, kind="daily", state="COMPLETE", duration="35 D", request_id=45,
+                 requested_utc=clock(-1), ended_utc=clock(0), bar_size="1 day", format_date=1,
+                 use_rth=1, what="TRADES", items=[dict(date=days[0], ohlc=[4]*4,
+                                                      volume="200000", received_utc=clock(0))])
+    remember_closes(cache, [daily], days[0], at, epoch)
+    cached, = cache.values()
+    sample = quote(2)
+    sample["first_complete"]["raw_volume_received_utc"] = clock(-1)
+    meta = dict(status="SAMPLED", server_version=190, connection_epoch=epoch,
+                calibrations={}, float_receipts=[], capture_start_utc=clock(1))
+    line, = g["evidence_rows"]([sample], [cached], meta, at)
+    evidence = json.loads(line)
+    result = select(sample["first_complete"], evidence, [cached], days[0], at + timedelta(seconds=2))
+    if (evidence.get("price_valid") is not True or evidence["quote_valid"]
+            or result["pillars"]["gain_pct"] != dict(status="PASS", value=25.0, reason=None)
+            or result["state"] == "SELECTED" or result["pillars"]["volume"]["status"] != "UNKNOWN"
+            or result["pillars"]["rvol"]["status"] != "UNKNOWN"):
+        raise ValueError("price and volume independence check failed")
     print(f"MDC synthetic volume and RVOL checks passed: {len(expected)}")
 
 

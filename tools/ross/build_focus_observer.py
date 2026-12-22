@@ -156,7 +156,7 @@ def _build(source, output):
         dest = output / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-    # Keep V5's legacy replay and its self-test intact. The stream worker
+    # Keep the V5 input package immutable. The stream worker
     # loads a separate copy with the current chart and trigger implementation.
     root = Path(__file__).resolve().parents[2]
     prefix = "src/strategies/ross_momentum/"
@@ -172,6 +172,17 @@ def _build(source, output):
                 new.writestr(name, old.read(name))
         for name in updated:
             new.write(root / name, name)
+    # Refresh only the packaged selection code, retaining V5's replay driver and tests.
+    selection = prefix + "observation_selection.py"
+    replay = output / "RossReplay.pyz"
+    replacement = output / "updated.pyz"
+    with zipfile.ZipFile(replay) as old, zipfile.ZipFile(replacement, "x", zipfile.ZIP_DEFLATED) as new:
+        if old.namelist().count(selection) != 1:
+            raise ValueError("missing unique selection module")
+        for name in old.namelist():
+            new.writestr(name, (root / selection).read_bytes() if name == selection else old.read(name))
+    replacement.replace(replay)
+    deps[replay.name] = digest(replay.read_bytes())
     verify_chart_bundle(output)
     deps[bundle.name] = digest(bundle.read_bytes())
 
@@ -367,6 +378,51 @@ def _build(source, output):
             "Client 71 is reserved. Wait for the existing collector to finish.")
     replace("Offline replay tests passed", "Market Data Collector (MDC) V6 offline replay tests passed")
     replace("    print('V5 READ ONLY.", "    print('Market Data Collector (MDC) V6 READ ONLY.")
+    replace("    from src.strategies.ross_momentum.observer_volume import whole_live_shares",
+            """    from src.strategies.ross_momentum.observer_volume import whole_live_shares
+    from src.strategies.ross_momentum.observation_selection import fresh_last""")
+    replace("            out['quote_valid']=fresh_volume(row,q)", """            out['price_valid']=bool(not row.get('broker_error') and not row.get('feed_conflict') and fresh_last(q,at))
+            out['quote_valid']=fresh_volume(row,q)""")
+    replace('in ("news","daily","issuer")', 'in ("news","daily","issuer","previous_close")')
+    replace("        self.display_symbols=set(); self.display_reader=None", """        self.display_symbols=set(); self.display_reader=None
+        self.close_cache={}; self.prep_ids=set()""")
+    replace("    def advance_context(self,leaders,elapsed,scan_at):", """    def advance_context(self,leaders,elapsed,scan_at,preparing=False):""")
+    replace("        if self.round<4 and elapsed>=", """        if preparing:
+            if not self.pending:
+                for rank,c in leaders:
+                    if len(self.prep_ids)>=5: break
+                    if rank is not None and 1<=rank<=5 and c.conId not in self.prep_ids:
+                        self.prep_ids.add(c.conId)
+                        self.pending.append(('daily',c,rank,scan_at))
+                        break
+        elif self.round<4 and elapsed>=""")
+    replace("        if self.display_reader and len(self.display_symbols)<3:", "        if not preparing and self.display_reader and len(self.display_symbols)<3:")
+    replace("        if self.display_reader:\n            from src.strategies", "        if not preparing and self.display_reader:\n            from src.strategies")
+    replace("            index=next_context_index(", "            index=0 if preparing else next_context_index(")
+    replace("            if kind=='daily':\n                self.daily_queued.pop", "            if kind=='daily' and not preparing:\n                self.daily_queued.pop")
+    replace("            streams.step(group,t)", """            streams.step(group,t)
+            # Prepare at most five ordinary daily histories in the final minute.
+            # Same IBKR pacing and outstanding-request cap as during capture.
+            until=(start-now()).total_seconds()
+            if not closed and 20<until<=60 and now().astimezone(NY).date()==start.astimezone(NY).date():
+                api.advance_context(list(group.values()),60-until,api.scan_at or stamp(),preparing=True)""")
+    replace("            api.context={};api.float_results=[]", """            api.float_results=[]
+            # Preserve pre-start requests and their original IDs, including in-flight callbacks.
+            # A pre-start history cannot certify the timing of a later TWS comparison.
+            # Keep the normal daily request when independent comparison is configured.
+            if api.display_reader is None:
+                api.display_symbols={r['con_id'] for r in api.context.values()
+                    if r['kind']=='daily' and r['state']=='COMPLETE'
+                    and not (ROOT/'TWS_comparisons'/(str(r['con_id'])+'.json')).is_file()}
+            scope=(api.epoch,day.isoformat(),prior_sessions(day)[0])
+            for key,record in api.close_cache.items():
+                if key[:3]==scope:
+                    api.context[record['request_id']]=record""")
+    replace("        from src.strategies.ross_momentum.observer_volume import record_volume_coverage", """        from src.strategies.ross_momentum.observation_selection import remember_closes
+        closed_at=now()
+        remember_closes(api.close_cache,history,prior_sessions(date.fromisoformat(self.meta['ny_date']))[0],
+                        closed_at,api.epoch)
+        from src.strategies.ross_momentum.observer_volume import record_volume_coverage""")
     compile(code, APPLICATION, "exec")
     data = code.encode()
     (output / APPLICATION).write_bytes(data)
