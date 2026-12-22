@@ -209,6 +209,7 @@ def summarize(path, *, candidates=None, coverage=None):
         for record in json.loads(z.read("context.json")):
             if record["kind"] in ("daily", "minute", "ten_second", "news"):
                 counters["history"][record["kind"]+"/"+record["state"]] += 1
+        replay_issues = set(meta.get("replay_issues") or [])
         if "ross_tests.jsonl" in z.namelist():
             with z.open("ross_tests.jsonl") as raw:
                 for line in raw:
@@ -220,6 +221,8 @@ def summarize(path, *, candidates=None, coverage=None):
                     if lane == "E1_SELECTION":
                         counters["selection reasons"].update(row.get("reasons", []))
                     if lane == "E2_COVERAGE":
+                        if state == "INCOMPLETE":
+                            replay_issues.add(row.get("issue") or "unknown")
                         counters["chart checks"]["evaluated closes"] += row.get("evaluated_closes", 0)
                         counters["chart checks"]["failed attempts"] += row.get("failed_attempts", 0)
                     if lane in ("E2_SYMBOL", "E2_HISTORICAL_ONLY"):
@@ -228,7 +231,13 @@ def summarize(path, *, candidates=None, coverage=None):
                                 counters["detections including repeats"][pattern["id"]] += 1
         summary = meta.get("trigger_summary", {})
         triggers = summary.get("trigger_count")
-        if meta.get("analysis") != "COMPLETED" or type(triggers) is not int:
+        # V5 can finish writing the report after a replay worker times out.
+        analysis = meta.get("analysis")
+        if replay_issues:
+            counters["replay issues by interval"].update(sorted(replay_issues))
+            if analysis == "COMPLETED":
+                analysis = "INCOMPLETE_REPLAY"
+        if analysis != "COMPLETED" or type(triggers) is not int:
             triggers = None
         counters["ranked states"].update(stats)
         counters["IB codes"].update(map(str, meta.get("ib_error_codes", [])))
@@ -285,7 +294,7 @@ def summarize(path, *, candidates=None, coverage=None):
             run, start, seconds = receipt
             coverage[run].append((start, seconds))
         return (meta["window_start"], meta.get("recorded_seconds"), len(contracts),
-                meta.get("analysis"), triggers, counters)
+                analysis, triggers, counters)
 
 
 def report(paths, *, float_provider=None):

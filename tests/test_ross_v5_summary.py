@@ -39,6 +39,25 @@ class SummaryTest(unittest.TestCase):
             self.assertIn("float / NO_ONLINE_ATTEMPT = 2", result)
             self.assertNotIn("news / NO_ONLINE_ATTEMPT", result)
 
+    def test_incomplete_replay_overrides_completed_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for i in range(3):
+                with ZipFile(folder/f"{i}.zip", "w") as z:
+                    z.writestr("observation.json", json.dumps(dict(
+                        version="5.0", execution_allowed=False, window_start=f"09:0{i}",
+                        analysis="COMPLETED", trigger_summary=dict(trigger_count=i),
+                        replay_issues=["TimeoutExpired"] if i else [])))
+                    z.writestr("seconds.csv", "rank,con_id,state\n")
+                    z.writestr("context.json", "[]")
+                    if i < 2:
+                        z.writestr("ross_tests.jsonl", json.dumps(dict(
+                            lane="E2_COVERAGE", state="INCOMPLETE", issue="TimeoutExpired")))
+            result = report(folder.glob("*.zip"))
+            self.assertEqual(result.count("INCOMPLETE_REPLAY | unknown"), 3)
+            self.assertIn("TimeoutExpired = 3", result)
+            self.assertIn("Trigger counts available for 0", result)
+
     def test_float_misses_are_deduplicated_and_review_only(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as tmp:
