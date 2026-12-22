@@ -1,11 +1,15 @@
 """Offline counts from an operator ZIP. Reads only terminal/stdout.log."""
 import argparse
+from contextlib import nullcontext, redirect_stdout
 from collections import Counter
 import json
 import re
 from zipfile import ZipFile
 
-from src.strategies.ross_momentum.policy.contextual_selection import compare, PillarStatus, EVENT_REASONS
+# Keep CLI output machine-readable and exclude the runtime configuration dump.
+# Library importers own their stdout and may already have active worker threads.
+with redirect_stdout(None) if __name__ == "__main__" else nullcontext():
+    from src.strategies.ross_momentum.policy.contextual_selection import compare, PillarStatus, EVENT_REASONS
 
 
 PILLARS = ("price", "gain", "rvol", "float", "catalyst")
@@ -17,6 +21,106 @@ def _unique(items):
     if len(result) != len(items):
         raise ValueError("duplicate key")
     return result
+
+
+def _validate_replay(data, statuses, stage):
+    review = data.get("technical_review", False)
+    if type(review) is not bool:
+        raise ValueError("invalid review flag")
+    if "replay_status" not in data:
+        if review:
+            raise ValueError("review without replay")
+        return
+    status = data["replay_status"]
+    if stage != "WATCH_ONLY" or status not in ("MISSING_INPUTS", "INVALID_INPUTS", "EVALUATED", "ERROR"):
+        raise ValueError("invalid watch replay")
+    if type(data["technical_review"]) is not bool or type(data["shadow_focus"]) is not bool:
+        raise ValueError("missing replay flags")
+    chart = data["chart"]
+    if status != "EVALUATED":
+        if chart is not None or review or data["shadow_focus"]:
+            raise ValueError("chart evidence without evaluation")
+        return
+    checks = ("trend", "higher_lows", "breakout", "volume_expansion", "room_after_costs")
+    if not isinstance(chart, dict) or any(type(chart.get(key)) is not bool for key in checks):
+        raise ValueError("invalid chart evidence")
+    if review and (
+        data["decision"] != "RECOVER_DATA" or data["shadow_focus"]
+        or data["missing"] != ["catalyst"] or data["failed"]
+        or statuses["catalyst"] not in ("UNKNOWN", "UNAVAILABLE")
+        or data["pillars"]["catalyst"].get("value") not in (None, "UNKNOWN", "DATA_UNAVAILABLE", "UNAVAILABLE")
+        or not all(data.get(key) is True for key in ("leader", "above_vwap", "tight_spread"))
+        or not all(chart[key] for key in checks) or chart.get("trend_5m") == "DOWN"
+    ):
+        raise ValueError("inconsistent technical review")
+
+
+def _validate_pattern_review(data):
+    if "pattern_review" not in data:
+        return
+    report = data["pattern_review"]
+    if (data.get("replay_status") != "EVALUATED" or not isinstance(report, dict)
+            or report.get("execution_allowed") is not False
+            or report.get("status") not in ("EVALUATED", "INELIGIBLE", "ERROR")):
+        raise ValueError("invalid observational pattern report")
+    if report["status"] != "EVALUATED":
+        if report.get("trigger_candidates") or report.get("detected"):
+            raise ValueError("candidates without review")
+        return
+    basis = report["cost_basis"]
+    decision = data
+    if basis == "OFFLINE_MODEL":
+        scenarios = data["cost_scenarios"]
+        if not isinstance(scenarios, dict) or set(scenarios) != {"FIXED", "TIERED_FIRST"}:
+            raise ValueError("incomplete cost comparison")
+        for model in scenarios.values():
+            if (not isinstance(model, dict) or model.get("source") != "OFFLINE_MODEL"
+                    or type(model.get("round_trip_cost")) not in (int, float)
+                    or not 0 < model["round_trip_cost"] < 1e9):
+                raise ValueError("invalid model estimate")
+        decision = data["modeled_review"]
+        if (not isinstance(decision, dict) or decision.get("round_trip_cost") !=
+                max(v["round_trip_cost"] for v in scenarios.values())):
+            raise ValueError("cost comparison mismatch")
+    elif basis != "SUPPLIED":
+        raise ValueError("missing cost basis")
+    if not (decision.get("technical_review") is True or decision.get("shadow_focus") is True):
+        raise ValueError("no selection for review")
+    if basis == "OFFLINE_MODEL":
+        _validate_replay(dict(data, technical_review=decision["technical_review"],
+            shadow_focus=decision["shadow_focus"],
+            chart=dict(data["chart"], room_after_costs=decision["room_after_costs"])),
+            {k: v["status"] for k, v in data["pillars"].items()}, "WATCH_ONLY")
+    if (decision.get("room_after_costs", data["chart"]["room_after_costs"]) is not True
+            or data["pillars"]["rvol"]["status"] != "PASS"
+            or not isinstance(report["trigger_candidates"], list)
+            or not isinstance(report["detected"], list)):
+        raise ValueError("invalid pattern eligibility")
+    seen = set()
+    for candidate in report["trigger_candidates"]:
+        if (not isinstance(candidate, dict) or not isinstance(candidate.get("setup_id"), str)
+                or candidate["setup_id"] not in report["detected"] or candidate["setup_id"] in seen
+                or any(type(candidate.get(k)) not in (int, float) or not 0 < candidate[k] < 1e9
+                       for k in ("trigger_level", "stop_level", "invalidation_level"))):
+            raise ValueError("invalid trigger candidate")
+        if "trigger_review" in candidate:
+            trigger = candidate["trigger_review"]
+            if (not isinstance(trigger, dict) or trigger.get("execution_allowed") is not False
+                    or trigger.get("timeframe") != "10s"
+                    or trigger.get("status") not in ("MISSING_EVIDENCE", "CONFIRMED", "NOT_CONFIRMED", "BLOCKED")):
+                raise ValueError("invalid observational trigger review")
+        if "entry_review" in candidate:
+            entry = candidate["entry_review"]
+            confirmed = candidate.get("trigger_review", {}).get("status") == "CONFIRMED"
+            if (not isinstance(entry, dict) or "trigger_review" not in candidate
+                    or entry.get("execution_allowed") is not False
+                    or entry.get("status") not in ("SHADOW_ELIGIBLE", "BLOCKED")
+                    or entry.get("reason") not in ("TRIGGER_UNCONFIRMED", "MISSING_PRICE_OR_COST",
+                        "INVALID_ENTRY_GEOMETRY", "INSUFFICIENT_ROOM", "COST_ADJUSTED_ROOM")
+                    or (entry["status"] == "SHADOW_ELIGIBLE") != (entry["reason"] == "COST_ADJUSTED_ROOM")
+                    or confirmed == (entry["reason"] == "TRIGGER_UNCONFIRMED")):
+                raise ValueError("invalid observational entry review")
+        seen.add(candidate["setup_id"])
 
 
 def _parse(line):
@@ -47,6 +151,8 @@ def _parse(line):
                 any(not isinstance(v, str) or v not in EVENT_REASONS for v in reasons)
                 or len(set(reasons)) != len(reasons) or ("NO_DECISION" in reasons and len(reasons) > 1)):
             raise ValueError("invalid event reasons")
+    _validate_replay(data, statuses, stage)
+    _validate_pattern_review(data)
     return data, statuses, stage, symbol.strip().upper(), cycle
 
 
@@ -124,8 +230,65 @@ class _Scans:
             self.markers[f"{stage}_markers_{reason}"] += 1
 
 
-def summarize(lines):
+def _watch_evidence(output, symbol, data, unit_reason):
+    """Count watch observations only. A replay trigger is never an operational intent."""
+    if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", symbol):
+        return
+    record = output.setdefault(symbol, dict(
+        shadow_decisions=Counter(), failed_pillars=Counter(), unmet_chart_checks=Counter(),
+        entry_reasons_by_cost_basis={"SUPPLIED": Counter(), "OFFLINE_MODEL": Counter()},
+        watch_rows=0, actual_focus_drops=Counter(), missing_pillars=Counter(),
+        unverified_volume_units=Counter(), chart_replay=Counter(), evidence_needed=Counter(),
+        pattern_review=Counter(), trigger_reviews_by_cost_basis={"SUPPLIED": Counter(), "OFFLINE_MODEL": Counter()},
+    ))
+    record["watch_rows"] += 1
+    drop = data.get("actual_drop")
+    if drop not in ("DROP_NO_CATALYST", "DROP_CATALYST_UNAVAILABLE", "DROP_CATALYST_UNKNOWN",
+                    "DROP_PCT_CHANGE_FOCUS", "DROP_MISSING_RVOL", "DROP_RVOL_FOCUS",
+                    "DROP_FLOAT_UNKNOWN", "DROP_FLOAT_MAX", "DROP_SPREAD",
+                    "DROP_MISSING_SPREAD", "DROP_STALE_MARKET_DATA"):
+        drop = "OTHER_OR_UNRECORDED"
+    record["actual_focus_drops"][drop] += 1
+    record["missing_pillars"].update(data["missing"])
+    record["shadow_decisions"][data["decision"]] += 1
+    record["failed_pillars"].update(data["failed"])
+    if data.get("replay_status") == "EVALUATED":
+        record["unmet_chart_checks"].update(
+            key for key in ("trend", "higher_lows", "breakout", "volume_expansion", "room_after_costs")
+            if data["chart"][key] is False)
+    gaps = record["evidence_needed"]
+    rvol = data["pillars"]["rvol"]
+    if rvol.get("volume_issue", rvol.get("reason")) == "UNVERIFIED_UNITS":
+        record["unverified_volume_units"][unit_reason or "NOT_RECORDED"] += 1
+        gaps["VERIFY_SAME_CONTRACT_VOLUME_UNITS"] += 1
+    elif "rvol" in data["missing"]:
+        gaps["CHECK_RVOL_SOURCE_AND_BASELINE"] += 1
+    if rvol.get("baseline_review") is True or rvol.get("reason") == "BASELINE_REVIEW":
+        gaps["REVIEW_SMALL_RVOL_BASELINE"] += 1
+    if "float" in data["missing"]:
+        gaps["CHECK_FLOAT_SOURCE_AND_TIME"] += 1
+    if "catalyst" in data["missing"]:
+        gaps["CHECK_ISSUER_COVERAGE"] += 1
+    status = data.get("replay_status", "NOT_RECORDED")
+    record["chart_replay"][status] += 1
+    if status != "EVALUATED":
+        gaps["CHECK_COMPLETED_1M_INPUTS"] += 1
+    review = data.get("pattern_review", {})
+    record["pattern_review"][review.get("status", "NOT_RECORDED")] += 1
+    if review.get("status") == "EVALUATED":
+        counts = record["trigger_reviews_by_cost_basis"][review["cost_basis"]]
+        for item in review["trigger_candidates"]:
+            entries = record["entry_reasons_by_cost_basis"][review["cost_basis"]]
+            entries[item.get("entry_review", {}).get("reason", "NOT_RECORDED")] += 1
+            counts[item.get("trigger_review", {}).get("status", "NOT_RECORDED")] += 1
+        if any(item.get("trigger_review", {}).get("status") == "MISSING_EVIDENCE"
+               for item in review["trigger_candidates"]):
+            gaps["CHECK_10S_TRIGGER_EVIDENCE"] += 1
+
+
+def summarize(lines, *, include_symbols=False):
     scans = _Scans()
+    by_symbol = {}
     live, legacy, issues, failures = Counter(), Counter(), Counter(), Counter()
     stages = {k: Counter() for k in ("OUTSIDE", "WATCH_ONLY", "FOCUS", "UNRECORDED")}
     evidence = {k: Counter() for k in PILLARS}
@@ -134,6 +297,10 @@ def summarize(lines):
     event_counts = {k: Counter() for k in stages}
     attempts = Counter()
     acquisition = Counter()
+    watch_replays, watch_missing = Counter(), Counter()
+    review_count = 0
+    candidate_counts = {"OFFLINE_MODEL": Counter(), "SUPPLIED": Counter()}
+    unit_reasons = Counter()
     volume_reasons = {k: Counter() for k in stages}
     malformed_news = 0
     shadow_seen = False
@@ -164,6 +331,22 @@ def summarize(lines):
             issues.update(result["missing"])
             failures.update(result["failed"])
             stages[stage][result["decision"]] += 1
+            if stage == "WATCH_ONLY":
+                watch_replays[result.get("replay_status", "NOT_RECORDED")] += 1
+                combination = "+".join(k for k in PILLARS if k in result["missing"])
+                watch_missing[combination or "NONE"] += 1
+                review_count += int(result.get("technical_review") is True)
+                review = result.get("pattern_review", {})
+                if review.get("status") == "EVALUATED":
+                    candidate_counts[review["cost_basis"]].update(
+                        item["setup_id"] for item in review["trigger_candidates"])
+                reason = result["pillars"]["rvol"].get("unit_unverified_reason")
+                if isinstance(reason, str) and re.fullmatch(r"ROSS_VOLUME_[A-Z0-9_]{1,68}", reason):
+                    unit_reasons[reason] += 1
+                else:
+                    reason = None
+                if include_symbols:
+                    _watch_evidence(by_symbol, symbol, result, reason)
             # Older stale rows lost their underlying volume reason. Don't infer it.
             rvol = result["pillars"]["rvol"]
             reason = rvol.get("volume_issue", rvol.get("reason"))
@@ -190,22 +373,33 @@ def summarize(lines):
             row = dict(last_price=fields.get("price"), pct_change=fields.get("pct_change"),
                        float_shares=fields.get("float"), catalyst_status=fields.get("catalyst_status"))
             legacy[compare(row, fields)["decision"]] += 1
-    return dict(source="SHADOW_V1" if shadow_seen else "LEGACY_FOCUS_ONLY" if legacy else "NO_ROWS",
+    summary = dict(source="SHADOW_V1" if shadow_seen else "LEGACY_FOCUS_ONLY" if legacy else "NO_ROWS",
                 decisions=dict(live if shadow_seen else legacy), missing=dict(issues), errors=errors,
                 failed=dict(failures), distinct_symbols=len(symbols), distinct_cycles=len(cycles),
                 distinct_cycle_symbols=len(seen), duplicate_cycle_rows=duplicates,
                 pillar_status=evidence, actual_stage=stages, event_reasons_by_stage=event_counts,
+                watch_only_replay_status=watch_replays, watch_only_missing_combinations=watch_missing,
+                watch_only_trigger_candidates_by_cost_basis=candidate_counts,
+                watch_only_unverified_unit_reasons=unit_reasons,
+                watch_only_technical_review_occurrences=review_count,
                 paired_scans_by_session=scans.sessions, unpaired_ross_starts=scans.started - scans.completed,
                 focus_acquisition_occurrences=acquisition, volume_issues_by_stage=volume_reasons,
                 news_diagnostic_errors=malformed_news,
                 source_attempts={group: {code: count for (g, code), count in attempts.items() if g == group}
                                  for group in sorted({g for g, _ in attempts})},
                 legacy_focus_rows=sum(legacy.values()))
+    if include_symbols:
+        summary["watch_only_evidence_by_symbol"] = by_symbol
+    return summary
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive")
-    with ZipFile(parser.parse_args().archive) as archive:
+    parser.add_argument("--include-symbols", action="store_true",
+                        help="Include local per-ticker watch diagnostics. Default output omits symbols.")
+    args = parser.parse_args()
+    with ZipFile(args.archive) as archive:
         with archive.open("terminal/stdout.log") as stream:
-            print(json.dumps(summarize(line.decode("utf-8", "replace") for line in stream)))
+            print(json.dumps(summarize((line.decode("utf-8", "replace") for line in stream),
+                                       include_symbols=args.include_symbols)))

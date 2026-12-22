@@ -161,7 +161,8 @@ def _base_payload(
     }
 
 def _emit(family: str, payload: dict[str, Any]) -> dict[str, Any]:
-    print(f"[TRIGGER][{family}] state={payload['trigger_state']} reason={payload['trigger_reason']}")
+    if (payload.get("execution_stream") or {}).get("observation_only") is not True:
+        print(f"[TRIGGER][{family}] state={payload['trigger_state']} reason={payload['trigger_reason']}")
     return payload
 
 def _terminal(

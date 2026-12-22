@@ -336,3 +336,36 @@ def test_explicit_partial_refresh_keeps_full_query_acquisition(monkeypatch,tmp_p
     assert set(calls)==expected_research_urls(ISSUERS[:2])
     assert len(calls)==len(set(calls))==23
     assert set(result.diagnostics.diagnostics['refresh_symbols'])=={'JPM','IRON'}
+
+
+@pytest.mark.parametrize('metadata,venue', [
+    ({'primary_exchange': 'NASDAQ'}, 'NASDAQ'),
+    ({'primaryExchange': ' nyse '}, 'NYSE'),
+    ({'primary_exchange': 'AMEX', 'primaryExchange': 'amex'}, 'AMEX'),
+    ({'primary_exchange': 'AMEX', 'primaryExchange': 'NYSE'}, None),
+    ({'primary_exchange': 'BATS'}, None),
+    ({'primary_exchange': ['NASDAQ']}, None),
+    ({'primary_exchange': 'NYSE" OR "OTHER'}, None),
+    ({}, None),
+])
+def test_smart_route_uses_supported_primary_without_extra_lookup(metadata, venue):
+    from src.news.issuer_rss_queries import operational_queries
+    candidate = NewsCandidate('EXMP', company_name='Example Ltd', exchange='SMART', metadata=metadata)
+    rows = operational_queries((candidate, candidate))
+    assert len(rows) == 1 and rows[0]['query_issuers'] == ['EXMP']
+    term = f' OR "{venue}:EXMP"' if venue else ''
+    assert parse_qs(urlsplit(rows[0]['source_id']).query)['q'] == [f'("Example Ltd" OR "$EXMP"{term})']
+
+
+def test_listing_correction_changes_query_cache_and_queue_key():
+    from src.news.issuer_rss_queries import OPERATIONAL_GROUPS
+    from src.news.maintenance import identity, request_key
+    request = NewsRequest(strategy_id='ross_momentum')
+    policy = RetrievalPolicy(source_groups=OPERATIONAL_GROUPS, metadata={'ross_issuer_query': True})
+    base = replace(ISSUERS[0], exchange='SMART')
+    updated = replace(base, metadata={'primary_exchange': 'NYSE'})
+    equivalent = replace(base, metadata={'primaryExchange': 'nyse'})
+    assert identity(base) == identity(updated)
+    assert request_key(base, request, policy) != request_key(updated, request, policy)
+    assert request_key(updated, request, policy) == request_key(equivalent, request, policy)
+    assert _acquisition_profile(base, request, policy) != _acquisition_profile(updated, request, policy)

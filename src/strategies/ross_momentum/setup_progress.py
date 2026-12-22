@@ -1,0 +1,117 @@
+"""Post-event P01 chart diagnostics only. No entry, exit or reset authority."""
+
+from collections import Counter, defaultdict
+from decimal import Decimal, InvalidOperation
+import json
+
+from .natural_review import _clock
+
+
+def _sample(row, start):
+    try:
+        received = _clock(row["received_utc"])
+        values = tuple(Decimal(str(v)) * 100 for v in row["ohlc"])
+        volume = Decimal(row["volume"])
+        if not all(x.is_finite() for x in (*values, volume)):
+            return None
+        op, hi, lo, close = values
+        if not (
+            0 < lo <= min(op, close) <= max(op, close) <= hi
+            and volume >= 0
+            and received.timestamp() >= start + 5
+        ):
+            return None
+        return values, volume, received
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        return None
+
+
+def _trace(samples, edge, trigger, end):
+    level, stop = trigger["trigger_cents"], trigger["stop_cents"]
+    if type(level) is not int or type(stop) is not int or not 0 < stop < level:
+        return dict(state="INVALID_LEVELS")
+    result = dict(
+        state="COMPLETE",
+        observed_10s=0,
+        traded_10s=0,
+        first_stop_touch_s=None,
+        first_back_below_s=None,
+        first_reclaim_s=None,
+    )
+    prior = None
+    for offset in range(0, 60, 10):
+        pair = []
+        for start in (edge + offset, edge + offset + 5):
+            if start not in samples:
+                result["state"] = "WINDOW_END" if start + 5 > end else "GAP"
+                return result
+            sample = samples[start]
+            if not sample or sample[2].timestamp() > end:
+                result["state"] = "UNVERIFIED_BAR"
+                return result
+            pair.append(sample)
+        result["observed_10s"] += 1
+        trades = [bar for bar, volume, _ in pair if volume > 0]
+        if not trades:
+            continue
+        result["traded_10s"] += 1
+        close = trades[-1][-1]
+        if result["first_stop_touch_s"] is None and min(t[2] for t in trades) <= stop:
+            result["first_stop_touch_s"] = offset + 10
+        if close <= level and result["first_back_below_s"] is None:
+            result["first_back_below_s"] = offset + 10
+        if prior is not None and prior <= level < close and result["first_reclaim_s"] is None:
+            result["first_reclaim_s"] = offset + 10
+        prior = close
+    if not result["traded_10s"]:
+        result["state"] = "NO_TRADES"
+    return result
+
+
+def review(z):
+    """Track the next minute on chart time. Values in seconds denote bin ends, never fill times."""
+    meta = json.loads(z.read("metadata.json"))
+    if meta.get("execution_allowed") is not False:
+        raise ValueError("requires research archive")
+    epoch = meta["connection_epoch"]
+    begin, end = (_clock(meta[k]).timestamp() for k in ("capture_start_utc", "capture_end_utc"))
+    streams = defaultdict(dict)
+    events = {}
+    for line in z.open("focus_bars.jsonl"):
+        r = json.loads(line)
+        if (
+            r["kind"] not in ("TRADES_5S", "CHART_REVIEW")
+            or r.get("execution_allowed") is not False
+            or r.get("connection_epoch") != epoch
+        ):
+            continue
+        scope = r["symbol"], r["con_id"], r["request_id"]
+        if r["kind"] == "TRADES_5S":
+            start = int(r["start"])
+            if start % 5:
+                continue
+            samples = streams[scope]
+            sample = _sample(r, start)
+            if start not in samples:
+                samples[start] = sample
+            elif samples[start] and (not sample or samples[start][:2] != sample[:2]):
+                samples[start] = None
+            continue
+        if r["risk_off"]:
+            continue
+        for trigger in r["triggers"]:
+            if trigger["bar_close_utc"] != r["bar_close_utc"]:
+                continue
+            edge = _clock(r["bar_close_utc"]).timestamp()
+            decision = _clock(r["decision_utc"]).timestamp()
+            if edge % 10 or not begin <= decision <= end or decision < edge:
+                raise ValueError("invalid setup chronology")
+            key = trigger["event_id"]
+            if key in events:
+                raise ValueError("duplicate setup event")
+            events[key] = (scope, int(edge), trigger)
+    rows = [
+        dict(event_id=k, symbol=scope[0], family=t["family"], **_trace(streams[scope], edge, t, end))
+        for k, (scope, edge, t) in events.items()
+    ]
+    return dict(execution_allowed=False, counts=dict(Counter(r["state"] for r in rows)), events=rows)

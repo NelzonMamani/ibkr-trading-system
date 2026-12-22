@@ -1,0 +1,321 @@
+"""P01 offline volume reconciliation. Historical bars cannot certify native shares."""
+
+from collections import defaultdict, Counter
+from datetime import date, datetime, time, timezone
+from decimal import Decimal, localcontext
+import json
+import re
+from zoneinfo import ZoneInfo
+
+from .observation_replay import stamp
+from .observation_selection import _daily_volumes
+from .observer_volume import calibration_history_valid
+
+NY = ZoneInfo("America/New_York")
+
+
+def _basis(row, day):
+    # This is the most recent twenty observed completed dates, not a claim
+    # that an exchange calendar or a corporate action was independently checked.
+    keys = [i["date"] for i in row["items"]]
+    if len(set(keys)) != len(keys) or any(not re.fullmatch(r"[0-9]{8}", k) for k in keys):
+        return None
+    prior = max((k for k in keys if k < day.strftime("%Y%m%d")), default="")
+    values = _daily_volumes(row, prior, 20, research=True)
+    return tuple(values) if values else None
+
+
+def _minute(row, day, phase, close):
+    if (row["what"], row["bar_size"], row["format_date"], row["use_rth"]) != ("TRADES", "1 min", 2, 0):
+        return None
+    start, end = stamp(row["requested_utc"]), stamp(row["ended_utc"])
+    # Use the observed session only and never carry an RTH total into AH.
+    opened = datetime.combine(day, {"PRE": time(4), "RTH": time(9, 30), "AH": close}[phase], NY)
+    until = datetime.combine(
+        day, {"PRE": time(9, 30), "RTH": close, "AH": time(close.hour + 4)}[phase], NY
+    )
+    if not opened <= start < until or end < start:
+        return None
+    first = int(opened.timestamp())
+    cutoff = int(start.timestamp()) // 60 * 60
+    values = {}
+    for bar in row["items"]:
+        if not start <= stamp(bar["received_utc"]) <= end:
+            return None
+        key = int(bar["date"])
+        if first <= key < cutoff:
+            raw = str(bar["volume"])
+            if key % 60 or key in values or not re.fullmatch(r"[0-9]{1,18}(?:[.][0-9]{1,12})?", raw):
+                return None
+            values[key] = Decimal(raw)
+    count = (cutoff - first) // 60
+    if not count or count != len(values):
+        return None
+    return cutoff, count, sum(values.values())
+
+
+def review(archive):
+    """Return causal phase totals and exact decimal comparisons, never execution evidence."""
+    meta = json.loads(archive.read("metadata.json"))
+    phase = meta["phase"]
+    out = dict(
+        phase=phase,
+        points=[],
+        minute_witnesses=[],
+        reasons={},
+        execution_allowed=False,
+        native_tick8_verified=False,
+        same_clock_verified=False,
+        recorded_calibrations=len(meta.get("calibrations") or {}),
+    )
+    if phase not in ("PRE", "RTH", "AH") or meta.get("execution_allowed") is not False:
+        out["reasons"] = {"UNSUPPORTED_WINDOW": 1}
+        return out
+    out["verified_contracts"] = calibrated_contracts(meta)
+    out["native_tick8_verified"] = bool(out["verified_contracts"])
+    day = date.fromisoformat(meta["ny_date"])
+    epoch = meta["connection_epoch"]
+    if type(epoch) is not int or epoch <= 0 or day.weekday() >= 5:
+        raise ValueError("Invalid volume scope")
+    connected = datetime.fromtimestamp(epoch // 10**9, timezone.utc).replace(
+        microsecond=epoch % 10**9 // 10**6 * 1000
+    )
+    begin, finish = stamp(meta["capture_start_utc"]), stamp(meta["capture_end_utc"])
+    if not connected <= begin <= finish:
+        raise ValueError("Invalid capture clocks")
+    # The recorder's AH label before 16:00 can only identify an early close
+    # when the window starts in the 13:00-16:00 range. Later ambiguous AH
+    # clocks require a supplied closing time, so use nominal clock labels.
+    close = time(13) if phase == "AH" and begin.astimezone(NY).hour < 16 else time(16)
+    out["clock_basis"] = "NOMINAL_NY_" + close.strftime("%H%M")
+    counts = Counter()
+    rows = defaultdict(list)
+    for r in json.loads(archive.read("history.json")):
+        if r.get("kind") not in ("minute", "daily") or r.get("state") != "COMPLETE":
+            continue
+        try:
+            start, end = stamp(r["requested_utc"]), stamp(r["ended_utc"])
+            if (
+                not connected <= start <= end <= finish
+                or start.astimezone(NY).date() != day
+                or end.astimezone(NY).date() != day
+                or r.get("connection_epoch", epoch) != epoch
+                or type(r["con_id"]) is not int
+                or r["con_id"] <= 0
+                or not r["symbol"]
+            ):
+                counts["SCOPE_OR_CLOCK"] += 1
+                continue
+            rows[r["symbol"], r["con_id"]].append((end, r))
+        except (KeyError, ValueError, TypeError):
+            counts["INVALID_RECEIPT"] += 1
+    with localcontext() as ctx:
+        ctx.prec = 45
+        for (symbol, cid), history in sorted(rows.items()):
+            bases = {}
+            snapshots = defaultdict(dict)
+            for end, r in sorted(history, key=lambda p: p[0]):
+                try:
+                    if r["kind"] == "daily":
+                        basis = _basis(r, day) if calibration_history_valid(r, epoch) else None
+                        if basis:
+                            bases.setdefault(basis, end)
+                        else:
+                            counts["INCOMPLETE_ADV20"] += 1
+                    else:
+                        observation = _minute(r, day, phase, close)
+                        if observation:
+                            cutoff, n, total = observation
+                            for bar in r["items"]:
+                                t = int(bar["date"])
+                                if max(cutoff - n * 60, int(begin.timestamp()) - 60) <= t < cutoff:
+                                    out["minute_witnesses"].append((symbol, cid, t, str(bar["volume"])))
+                            snapshots[cutoff].setdefault((n, total), end)
+                        else:
+                            counts["NO_COMPLETE_PHASE_PREFIX"] += 1
+                except (KeyError, ValueError, ArithmeticError, TypeError, OverflowError):
+                    counts["INVALID_BAR"] += 1
+            for cutoff, values in sorted(snapshots.items()):
+                if len(values) != 1:
+                    counts["CONFLICTING_MINUTES"] += 1
+                    continue
+                (n, total), at = next(iter(values.items()))
+                point = dict(
+                    symbol=symbol,
+                    con_id=cid,
+                    closed_minutes=n,
+                    phase_volume=str(total),
+                    through_utc=datetime.fromtimestamp(cutoff, timezone.utc).isoformat(),
+                    phase_available_utc=at.isoformat(),
+                    available_utc=at.isoformat(),
+                    rvol=None,
+                )
+                if len(bases) == 1:
+                    basis, available = next(iter(bases.items()))
+                    denominator = sum(v for _, v in basis)
+                    point.update(
+                        adv20=str(denominator / 20),
+                        prior_dates=[k for k, v in basis],
+                        available_utc=max(at, available).isoformat(),
+                    )
+                    if phase == "RTH":
+                        point.update(
+                            rvol=str(total * 20 / denominator),
+                            at_least_5x=total * 20 >= 5 * denominator,
+                            basis="CLOSED_RTH_OVER_OBSERVED_FULL_DAY_ADV20",
+                        )
+                else:
+                    counts["CONFLICTING_ADV20" if bases else "NO_ADV20"] += 1
+                out["points"].append(point)
+    out["reasons"] = dict(counts)
+    return out
+
+
+def calibrated_contracts(meta):
+    """Run the same historical witness checks as the three-engine replay."""
+    from .observation_windows import _volume_bound
+
+    contracts = []
+    for cid, cal in (meta.get("calibrations") or {}).items():
+        try:
+            tick = dict(
+                con_id=int(cid),
+                symbol=cal["symbol"],
+                primary_exchange=cal["primary_exchange"],
+                frozen_utc=meta["capture_end_utc"],
+            )
+            if _volume_bound(
+                meta, {"calibration_id": cal["id"]}, tick, stamp(meta["capture_start_utc"])
+            ):
+                contracts.append(
+                    dict(
+                        con_id=int(cid),
+                        symbol=cal["symbol"],
+                        available_utc=cal["available_utc"],
+                        calibration_id=cal["id"],
+                    )
+                )
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+    return contracts
+
+
+def compare_phase_history(segments):
+    """Research-only volume ratio at identical elapsed minutes on 20 recorded prior dates.
+    No filling missing days and no assumption of corporate-action comparability.
+    """
+    history = defaultdict(lambda: defaultdict(set))
+    counts = Counter()
+    for segment in segments:
+        phase = segment["phase"]
+        day = segment["day"].replace("-", "")
+        for point in segment.get("volume", {}).get("points", []):
+            key = (point["symbol"], point["con_id"], phase, point["closed_minutes"])
+            by_day = history[key]
+            prior = point.get("prior_dates", [])
+            point["matched_phase_ratio"] = None
+            if len(prior) != 20 or len(set(prior)) != 20 or any(d >= day for d in prior):
+                counts["NO_PRIOR_CALENDAR"] += 1
+            elif any(len(by_day.get(d, ())) != 1 for d in prior):
+                counts["MISSING_OR_CONFLICTING_MINUTES"] += 1
+            else:
+                with localcontext() as ctx:
+                    ctx.prec = 45
+                    total = sum(next(iter(by_day[d])) for d in prior)
+                    if total:
+                        point["matched_phase_ratio"] = str(Decimal(point["phase_volume"]) * 20 / total)
+                        counts["RESEARCH_ONLY"] += 1
+                    else:
+                        counts["ZERO_DENOMINATOR"] += 1
+            by_day[day].add(Decimal(point["phase_volume"]))
+    return dict(counts)
+
+
+def reconcile_minutes(segments):
+    """Join twelve closed 5s bars with 1m history, even across ZIPs. Retrospective only."""
+    streams = defaultdict(lambda: defaultdict(set))
+    history = defaultdict(set)
+    for s in segments:
+        scope = (s["day"], s["phase"])
+        for a in s.get("activity", []):
+            if a["end"] % 60:
+                continue
+            key = scope + (a["symbol"], a["con_id"], a["end"] - 60)
+            streams[key][s["connection_epoch"], a["request_id"]].add(a["previous"] + a["current"])
+        for symbol, cid, start, volume in s.get("volume", {}).get("minute_witnesses", []):
+            history[scope + (symbol, cid, start)].add(Decimal(volume))
+    counts = Counter()
+    rows = []
+    conflicts = []
+    for key, by_stream in sorted(streams.items()):
+        values = set().union(*by_stream.values())
+        historical = history.get(key, set())
+        if len(values) != 1 or len(historical) > 1:
+            counts["conflict"] += 1
+            conflicts.append(
+                dict(
+                    day=key[0],
+                    phase=key[1],
+                    symbol=key[2],
+                    con_id=key[3],
+                    start=key[4],
+                    streamed=sorted(values),
+                    historical=[str(v) for v in sorted(historical)],
+                )
+            )
+            continue
+        if not historical:
+            counts["no_history"] += 1
+            continue
+        v = next(iter(values))
+        h = next(iter(historical))
+        state = "both_zero" if v == h == 0 else "equal_positive" if v == h else "different"
+        counts[state] += 1
+        with localcontext() as ctx:
+            ctx.prec = 45
+            rows.append(
+                dict(
+                    day=key[0],
+                    phase=key[1],
+                    symbol=key[2],
+                    con_id=key[3],
+                    start=key[4],
+                    streamed=v,
+                    historical=str(h),
+                    difference=str(v - h),
+                    state=state,
+                )
+            )
+    return dict(execution_allowed=False, counts=dict(counts), comparisons=rows, conflicts=conflicts)
+
+
+def evidence_at(points, event, at):
+    """Keep phase totals and ADV clocks independent. No use of future denominators."""
+    eligible = [
+        p
+        for p in points
+        if (p["symbol"], p["con_id"]) == (event["symbol"], event["con_id"])
+        and stamp(p["through_utc"]) <= stamp(p.get("phase_available_utc", p["available_utc"])) <= at
+    ]
+    if not eligible:
+        return None
+    p = max(eligible, key=lambda row: stamp(row["through_utc"]))
+    result = dict(
+        symbol=p["symbol"],
+        con_id=p["con_id"],
+        closed_minutes=p["closed_minutes"],
+        phase_volume=p["phase_volume"],
+        through_utc=p["through_utc"],
+        available_utc=p.get("phase_available_utc", p["available_utc"]),
+        phase_age_s=(at - stamp(p["through_utc"])).total_seconds(),
+        rvol=None,
+    )
+    if stamp(p["available_utc"]) <= at:
+        result.update(
+            {
+                k: p[k]
+                for k in ("adv20", "prior_dates", "basis", "rvol", "at_least_5x", "available_utc")
+                if k in p
+            }
+        )
+    return result

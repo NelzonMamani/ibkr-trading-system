@@ -1300,6 +1300,9 @@ def _resolve_reference_snapshot(
         "identity": identity,
         "qualified_identity": result.qualified_identity,
         "prev_close": result.reference_price,
+        "completed_pct": getattr(result, "completed_pct", None),
+        "completed_rvol": getattr(result, "completed_rvol", None),
+        "completed_date": getattr(result, "completed_date", None),
         "average_daily_volume_20d": result.avg_volume_20d,
         "average_daily_volume_window_days": result.average_daily_volume_window_days,
         "historical_outcome": result.historical_outcome,
@@ -1901,8 +1904,8 @@ def _populate_pct_change(
     context["reference_quality_tier"] = reference_snapshot.get("reference_quality_tier")
     context["continuity_usable_reference"] = reference_snapshot.get("continuity_usable_reference")
     context["qualification_usable_reference"] = reference_snapshot.get("qualification_usable_reference")
-    context["pct_change_qualification_usable"] = bool(reference_snapshot.get("qualification_usable_reference")) and metrics_context.pct_change is not None
-    context["pct_change_execution_usable"] = bool(reference_snapshot.get("execution_usable_reference")) and metrics_context.pct_change is not None
+    context["pct_change_qualification_usable"] = metrics_context.session_phase not in {"OVN", "HOLIDAY", "WEEKEND"} and bool(reference_snapshot.get("qualification_usable_reference")) and metrics_context.pct_change is not None
+    context["pct_change_execution_usable"] = metrics_context.session_phase not in {"OVN", "HOLIDAY", "WEEKEND"} and bool(reference_snapshot.get("execution_usable_reference")) and metrics_context.pct_change is not None
     context["pct_change_source_quality"] = reference_snapshot.get("reference_quality_tier")
     context["pct_change_degraded"] = metrics_context.pct_change is not None and str(reference_snapshot.get("reference_quality_tier") or "NONE") in {"SECONDARY", "WEAK", "DEGRADED_SYNTHETIC"}
     context["pct_change_synthetic"] = bool(reference_snapshot.get("reference_synthetic")) and metrics_context.pct_change is not None
@@ -1974,6 +1977,8 @@ def _missingness_map(drop_reason: str, context: Dict[str, Any]) -> Dict[str, boo
 
 def _resolve_rvol_for_focus_gate(context: Dict[str, Any]) -> tuple[str, Optional[float]]:
     """Return canonical RVOL input for FOCUS promotion with provenance."""
+    if context.get("session") and normalize_session_label(str(context["session"])) in {"OVN", "HOLIDAY", "WEEKEND"}:
+        return "closed_session", None
     scanner_rvol = _safe_float(context.get("scanner_rvol"), None)
     if scanner_rvol is not None:
         return "scanner_rvol", scanner_rvol
@@ -2424,6 +2429,8 @@ def _evaluate_focus_gates(
     premarket_volume = _safe_float(context.get("premarket_volume"), None)
     dollar_volume = _safe_float(context.get("dollar_volume"), None)
     session = normalize_session_label(str(context.get("session") or ""))
+    if thresholds.ross_daily_volume and session in {"OVN", "HOLIDAY", "WEEKEND"}:
+        return "DROP_MISSING_RVOL"
     if thresholds.ross_paper_volume_required:
         volume_evidence = context.get("volume_evidence")
         source_rejection = native_stock_volume_rejection(
@@ -4759,6 +4766,10 @@ def _build_symbol_context(
         ibkr_change_pct=ibkr_change_pct,
         persisted_pct_change=_safe_float(getattr(quote, "persisted_pct_change", None), None),
     )
+    saved_pct = _safe_float(getattr(quote, "persisted_pct_change", None), None)
+    if reference_snapshot.get("completed_date"):
+        saved_pct = reference_snapshot.get("completed_pct")
+        persisted_rvol = reference_snapshot.get("completed_rvol")
     prev_close = session_close if session_close is not None else reference_snapshot.get("prev_close")
     avg_volume_20d = avg_volume_20d if avg_volume_20d is not None else reference_snapshot.get("average_daily_volume_20d")
     avg_volume_window_days = avg_volume_window_days if avg_volume_window_days is not None else reference_snapshot.get("average_daily_volume_window_days")
@@ -4786,7 +4797,7 @@ def _build_symbol_context(
         rth_open_price=session_open,
         rth_close_price=session_close,
         ibkr_change_pct=ibkr_change_pct,
-        persisted_pct_change=_safe_float(getattr(quote, "persisted_pct_change", None), None),
+        persisted_pct_change=saved_pct,
         persisted_rvol=persisted_rvol,
         float_shares=_safe_float(float_shares, None),
         reference_source=str(reference_snapshot.get("reference_source") or "UNRESOLVED"),
@@ -4802,7 +4813,7 @@ def _build_symbol_context(
     rvol_discovery = metrics_context.rvol
     rvol_phase = metrics_context.rvol
     scanner_rvol = metrics_context.rvol
-    pct_change_qualification_usable = bool(reference_snapshot.get("qualification_usable_reference")) and pct_change is not None
+    pct_change_qualification_usable = metrics_context.session_phase not in {"OVN", "HOLIDAY", "WEEKEND"} and bool(reference_snapshot.get("qualification_usable_reference")) and pct_change is not None
     pct_change_source_quality = str(reference_snapshot.get("reference_quality_tier") or "NONE")
     pct_change_degraded = pct_change is not None and pct_change_source_quality in {"SECONDARY", "WEAK"}
     print(
@@ -4912,7 +4923,7 @@ def _build_symbol_context(
         "pct_change": pct_change,
         "pct_change_resolved": pct_change,
         "pct_change_qualification_usable": pct_change_qualification_usable,
-        "pct_change_execution_usable": bool(reference_snapshot.get("execution_usable_reference")) and pct_change is not None,
+        "pct_change_execution_usable": metrics_context.session_phase not in {"OVN", "HOLIDAY", "WEEKEND"} and bool(reference_snapshot.get("execution_usable_reference")) and pct_change is not None,
         "pct_change_source_quality": pct_change_source_quality,
         "pct_change_degraded": pct_change_degraded,
         "pct_change_synthetic": bool(reference_snapshot.get("reference_synthetic")) and pct_change is not None,
@@ -4925,7 +4936,8 @@ def _build_symbol_context(
         "execution_ready": execution_ready,
         "prep_only": prep_only,
         "hod_pct": hod_pct,
-        "persisted_pct_change": _safe_float(getattr(quote, "persisted_pct_change", None), None),
+        "persisted_pct_change": saved_pct,
+        "completed_date": reference_snapshot.get("completed_date"),
         "persisted_rvol": persisted_rvol,
         "ibkr_change_pct": ibkr_change_pct,
         "volume": volume,
