@@ -171,6 +171,8 @@ class FocusBars:
             if not self.waiting:
                 return
             from src.strategies.ross_momentum.observation_replay import usable, stamp
+            # A single callback batch may serve multiple simultaneous setups.
+            rows = tuple(rows)
             for event_id, (stream, trigger, finished) in list(self.waiting.items()):
                 close = stamp(trigger["bar_close_utc"])
                 if (stream.request_id not in self.active or stream.request_id in self.retry
@@ -178,6 +180,7 @@ class FocusBars:
                     self.record("NO_FRESH_BOOK", stream, event_id=event_id, received_utc=at.isoformat())
                     del self.waiting[event_id]
                     continue
+                books, prices, conflicts = [], {}, set()
                 for row in rows:
                     if (row.get("symbol"), row.get("con_id")) != (stream.symbol, stream.con_id):
                         continue
@@ -206,8 +209,19 @@ class FocusBars:
                             continue
                     except (AttributeError, TypeError, KeyError, ValueError, ArithmeticError, OSError):
                         continue
+                    if prices.setdefault(frozen, (bid, ask)) != (bid, ask):
+                        conflicts.add(frozen)
+                    books.append((frozen, bid, ask, q["stream_id"], row))
+                # Replay in receipt order even if the caller grouped by source.
+                # A stop at the same instant takes precedence over a breakout.
+                books.sort(key=lambda book: (book[0], book[1]))
+                for frozen, bid, ask, stream_id, row in books:
                     if bid <= trigger["stop_cents"]:
                         kind = "STOP_ALREADY_BREACHED"
+                    elif frozen in conflicts:
+                        # No reliable ordering for disagreeing prices. Wait
+                        # for the next distinct snapshot before promotion.
+                        continue
                     elif ask <= trigger["trigger_cents"]:
                         kind = "ASK_NOT_ABOVE_TRIGGER"
                     elif complete_sample is not None and not complete_sample(row):
@@ -216,14 +230,14 @@ class FocusBars:
                         kind = "BOOK_WAIT_SAMPLE"
                     else:
                         kind = "FRESH_BOOK_STUDY"
-                    self.record(kind, stream, event_id=event_id, quote_id=q["stream_id"],
+                    self.record(kind, stream, event_id=event_id, quote_id=stream_id,
                                 bid_cents=bid, ask_cents=ask, ask_above_trigger=ask > trigger["trigger_cents"],
                                 frozen_utc=frozen.isoformat(), lag_seconds=(frozen-close).total_seconds())
                     # An ask below the breakout can improve before expiry.
                     # A breached protective level retires this occurrence.
                     if kind not in ("ASK_NOT_ABOVE_TRIGGER", "BOOK_WAIT_SAMPLE"):
                         del self.waiting[event_id]
-                    break
+                        break
 
     def drain(self):
         with self.lock:
