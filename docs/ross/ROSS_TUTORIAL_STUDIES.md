@@ -135,3 +135,9 @@ New tutorial evidence:
 6. Validate the alternatives on natural triggers with intact executable quotes.
 7. Interrupted SIM exits are tested. Real broker reconciliation remains open.
 8. No broker permission. PAPER_READY = NO and LIVE_READY = NO.
+
+### Timing an observed exit
+
+In engine3_tutorial_exits.csv, bar_delivery_s measures the interval from the end of the triggering bar to callback receipt. signal_to_bid_s measures time from that receipt to the subsequent accepted bid. bid_to_snapshot_s measures time from bid receipt to the frozen snapshot. These are replay observations. They exclude broker routing and fills.
+
+For example, a bar ending at second 15 and arriving at 17.25 with the next accepted bid at 18 incurred 2.25 seconds of delivery delay and 0.75 seconds of bid delay. A conflicting repeat before that bid invalidates the candle study. An identical repeat does not create another signal. An interrupted candidate contributes no exit MACD or latency fields. Protective stops retain precedence.

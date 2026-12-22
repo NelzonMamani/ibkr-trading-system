@@ -45,6 +45,7 @@ def trigger_files(results):
     exits = csv.writer(tutorial)
     study_fields = ("state", "exit_reason", "observed_exit", "coverage", "comparison_ready",
                     "signal_received_utc", "signal_interval_seconds", "signal_volume",
+                    "bar_delivery_s", "signal_to_bid_s", "bid_to_snapshot_s",
                     "reference_green_volume", "prior_low", "upper_wick_ratio", "hold_seconds",
                     "exit_utc", "bid_cents", "gross_r", "missing_observation_seconds", "reconnect_count")
     exits.writerow(["decision_uk", "symbol", "con_id", "event_id", "family", "policy", *study_fields])
