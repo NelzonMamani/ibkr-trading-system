@@ -79,3 +79,76 @@ class CalibrationBarsTest(unittest.TestCase):
                     *(dict(date="20261218", volume=v) for v in ("NaN", True, "-1", "1e24", "1.0.1"))):
             with self.assertRaises(ValueError):
                 calibration_bars([first, bad])
+
+
+class ContextTimingTest(unittest.TestCase):
+    def setUp(self):
+        self.at = datetime(2026, 12, 21, 15, tzinfo=timezone.utc)
+        self.stock = SimpleNamespace(symbol="ABC", conId=42)
+        self.pending = [("daily", self.stock, 1, "scan")]
+        self.queued = {}
+        self.sample = dict(symbol="ABC", con_id=42, raw_volume_received_utc=self.at.isoformat())
+
+    def pick(self, elapsed, sample=None, ready=()):
+        from src.strategies.ross_momentum.observer_volume import next_context_index
+        witnesses = {42: [dict(first_complete=sample)]} if sample else {}
+        return next_context_index(self.pending, witnesses, ready, elapsed, self.at, self.queued)
+
+    def test_late_addition_does_not_stall_news_or_candles(self):
+        for kind in ("news", "minute", "ten_second", "issuer"):
+            self.pending[1:] = [(kind, self.stock, 1, "scan")]
+            self.assertEqual(self.pick(295), 1)
+        self.assertEqual(self.pick(296, self.sample), 0)
+        self.assertEqual(self.pick(325), 0)
+
+    def test_deadline_and_segment_end(self):
+        for begin, deadline in ((0, 95), (295, 325), (590, 620), (810, 820)):
+            self.queued.clear()
+            self.assertIsNone(self.pick(begin))
+            self.assertIsNone(self.pick(deadline - 1))
+            self.assertEqual(self.pick(deadline), 0)
+
+    def test_wrong_or_stale_tick_cannot_jump_queue(self):
+        self.pending.append(("minute", self.stock, 1, "scan"))
+        for change in (dict(con_id=41), dict(symbol="BAD"), dict(raw_volume_received_utc="bad"),
+                       *(dict(raw_volume_received_utc=(self.at + timedelta(seconds=i)).isoformat())
+                         for i in (-3, 1))):
+            self.assertEqual(self.pick(295, dict(self.sample, **change), {42}), 1)
+        self.pending.pop()
+        self.assertEqual(self.pick(295, ready={42}), 0)
+
+
+class ArchiveTimingTest(unittest.TestCase):
+    def setUp(self):
+        from tools.ross.Ross_V5_Summary import _volume_clock, _daily_alignment
+        self.check, self.align = _volume_clock, _daily_alignment
+        self.at = datetime(2026, 12, 21, 15, tzinfo=timezone.utc)
+        self.row = dict(state="LIVE", raw_volume="100.0", market_data_type="1",
+                        requested_utc=self.at.isoformat(), time_utc=self.at.isoformat(),
+                        last_trade_epoch=str(int(self.at.timestamp())),
+                        raw_volume_received_utc=self.at.isoformat(),
+                        last_trade_epoch_received_utc=self.at.isoformat())
+
+    def test_reject_inconsistent_clocks(self):
+        self.assertEqual(self.check(self.row), ("TIMING_ELIGIBLE", self.at))
+        for key, value, reason in (
+                ("last_trade_epoch", "broken", "INVALID_CLOCK"),
+                ("raw_volume", "100.5", "NOT_POSITIVE_WHOLE"),
+                ("market_data_type", "3", "FEED_UNUSABLE"),
+                ("time_utc", self.at.replace(tzinfo=None).isoformat(), "INVALID_CLOCK"),
+                ("time_utc", (self.at + timedelta(seconds=3)).isoformat(), "TRADE_TOO_OLD")):
+            self.assertEqual(self.check(dict(self.row, **{key: value})), (reason, None))
+        earlier = (self.at - timedelta(milliseconds=1)).isoformat()
+        self.assertEqual(self.check(dict(self.row, requested_utc=earlier, raw_volume_received_utc=earlier)),
+                         ("VOLUME_BEFORE_TRADE", None))
+
+    def test_no_cross_contract_or_future_evidence(self):
+        record = dict(symbol="XYZ", con_id=42, requested_utc=self.at.isoformat(), ended_utc=self.at.isoformat())
+        clocks = {("XYZ", "43"): [self.at], ("ABC", "42"): [self.at]}
+        self.assertEqual(self.align(record, clocks), "NO_TIMING_ELIGIBLE_SAMPLE")
+        clocks["XYZ", "42"] = [(self.at + timedelta(milliseconds=1))]
+        self.assertEqual(self.align(record, clocks), "ONLY_AFTER_COMPLETION")
+        for age, status in ((31, "PRECEDING_OVER_30S"), (30, "PRECEDING_2_TO_30S"),
+                            (2, "PRECEDING_WITHIN_2S")):
+            clocks["XYZ", "42"].append(self.at - timedelta(seconds=age))
+            self.assertEqual(self.align(record, clocks), status)

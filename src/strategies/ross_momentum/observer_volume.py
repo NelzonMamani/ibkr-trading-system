@@ -94,3 +94,30 @@ def calibration_bars(items):
         # preserves the API display and cannot be rounded into a match.
         bars.append([day, int(value) if value == int(value) else raw])
     return bars
+
+
+def next_context_index(pending, witnesses, ready, elapsed, at, queued):
+    """Use an existing pacing slot. Give late additions a bounded first-tick window."""
+    fallback = None
+    for i, (kind, contract, _, _) in enumerate(pending):
+        if kind != "daily":
+            return i
+        cid = contract.conId
+        key = (contract.symbol, cid)
+        since = queued.setdefault(key, elapsed)
+        try:
+            sample = witnesses[cid][-1]["first_complete"]
+            received = datetime.fromisoformat(sample["raw_volume_received_utc"])
+            if ((sample["symbol"], sample["con_id"]) == key
+                    and 0 <= (at - received).total_seconds() <= 2):
+                return i
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+            pass
+        # Preserve the original first-round deadline. Later additions get up to
+        # 30 seconds, with time reserved for callbacks before the segment ends.
+        deadline = min(820, max(95, since + 30))
+        if elapsed >= deadline:
+            return i
+        if cid in ready and fallback is None:
+            fallback = i
+    return fallback

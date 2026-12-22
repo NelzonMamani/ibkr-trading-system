@@ -297,6 +297,26 @@ def _build(source, output):
             """        self.n=0;self.counts=Counter();self.last=None;self.missed=0;self.witness={}
         api.volume_witnesses=self.witness
         api.volume_meta=self.meta""")
+    replace("        api.volume_meta=self.meta", """        api.volume_meta=self.meta
+        api.daily_queued={}""")
+    replace("""            index=next((i for i,(kind,c,_,_) in enumerate(self.pending)
+                        if kind!='daily' or c.conId in self.witness_ready or elapsed>=95),None)""",
+            """            from src.strategies.ross_momentum.observer_volume import next_context_index
+            index=next_context_index(self.pending,self.volume_witnesses,self.witness_ready,
+                                     elapsed,now(),self.daily_queued)""")
+    replace("            kind,c,rank,scan=self.pending.pop(index)", """            kind,c,rank,scan=self.pending.pop(index)
+            if kind=='daily':
+                self.daily_queued.pop((c.symbol,c.conId),None)""")
+    replace("    scope_ids={}\n    for sample in quotes:", """    scope_ids={}
+    by_contract={}
+    for sample in quotes:""")
+    replace("        if 'symbol' in ident: scope_ids.setdefault(ident['symbol'],set()).add(ident['con_id'])",
+            """        if 'symbol' in ident:
+            scope_ids.setdefault(ident['symbol'],set()).add(ident['con_id'])
+            by_contract.setdefault((ident['symbol'],ident['con_id']),[]).append(sample)""")
+    replace("            for row in quotes:\n                q=row.get('first_complete')",
+            """            for row in by_contract.get((h['symbol'],h['con_id']),()):
+                q=row.get('first_complete')""")
     replace("        self.meta.update(capture_end_utc=stamp()", """        from src.strategies.ross_momentum.observer_volume import record_volume_coverage
         record_volume_coverage(self.meta,history,self.witness,api.display_reader is not None)
         self.meta.update(capture_end_utc=stamp()""")

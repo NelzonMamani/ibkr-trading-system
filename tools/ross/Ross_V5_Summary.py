@@ -187,6 +187,49 @@ def _coverage_lines(coverage):
             yield f"  Observed bounds UTC {utc(observed[0])} to {utc(observed[-1]+1)} (end excluded)"
 
 
+def _volume_clock(row):
+    """Classify LIVE samples by receipt time only. Never infer units from clocks."""
+    if row.get("state") != "LIVE":
+        return None, None
+    if not row.get("raw_volume"):
+        return "NO_VOLUME", None
+    if row.get("market_data_type") != "1" or row.get("broker_error") or row.get("feed_conflict"):
+        return "FEED_UNUSABLE", None
+    try:
+        if not re.fullmatch(r"[0-9]{1,20}(?:[.]0+)?", row["raw_volume"]) or not int(row["raw_volume"].split(".")[0]):
+            return "NOT_POSITIVE_WHOLE", None
+        trade = datetime.fromtimestamp(int(row["last_trade_epoch"]), timezone.utc)
+        request, received, last, frozen = (datetime.fromisoformat(row[key]) for key in
+            ("requested_utc", "raw_volume_received_utc", "last_trade_epoch_received_utc", "time_utc"))
+        if not (request <= received <= frozen and trade <= last <= frozen):
+            return "CLOCK_ORDER", None
+        if not 0 <= (frozen - trade).total_seconds() <= 2:
+            return "TRADE_TOO_OLD", None
+        if received < trade:
+            return "VOLUME_BEFORE_TRADE", None
+        return "TIMING_ELIGIBLE", frozen
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return "INVALID_CLOCK", None
+
+
+def _daily_alignment(record, clocks):
+    """One outcome per completed 35-day request in the same archive and contract."""
+    try:
+        end = datetime.fromisoformat(record["ended_utc"])
+        if end.utcoffset() is None or datetime.fromisoformat(record["requested_utc"]) > end:
+            return "INVALID_HISTORY_CLOCK"
+        samples = clocks.get((record["symbol"], str(record["con_id"])), ())
+        if not samples:
+            return "NO_TIMING_ELIGIBLE_SAMPLE"
+        before = max((t for t in samples if t <= end), default=None)
+        if before is None:
+            return "ONLY_AFTER_COMPLETION"
+        age = (end - before).total_seconds()
+        return "PRECEDING_WITHIN_2S" if age <= 2 else "PRECEDING_2_TO_30S" if age <= 30 else "PRECEDING_OVER_30S"
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return "INVALID_HISTORY_CLOCK"
+
+
 def summarize(path, *, candidates=None, coverage=None):
     with zipfile.ZipFile(path) as z:
         if len(set(z.namelist())) != len(z.namelist()):
@@ -198,8 +241,14 @@ def summarize(path, *, candidates=None, coverage=None):
         stats = Counter()
         contracts = set()
         counters = defaultdict(Counter)
+        clocks = defaultdict(list)
         with z.open("seconds.csv") as raw:
             for row in csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8-sig")):
+                reason, frozen = _volume_clock(row)
+                if reason:
+                    counters["LIVE volume timing (all symbols)"][reason] += 1
+                if frozen and row.get("symbol") and row.get("con_id"):
+                    clocks[row["symbol"], row["con_id"]].append(frozen)
                 if row.get("symbol") in ("SPY", "QQQ"):
                     counters["benchmark samples"][row["symbol"]+"/"+row["state"]] += 1
                 if not row.get("rank"):
@@ -211,6 +260,9 @@ def summarize(path, *, candidates=None, coverage=None):
                 if row.get("last_updates") and int(row["last_updates"]) > 0:
                     counters["ranked callback rows"]["last"] += 1
         for record in json.loads(z.read("context.json")):
+            if (record["kind"] == "daily" and record.get("state") == "COMPLETE"
+                    and record.get("duration") == "35 D"):
+                counters["daily volume timing (not calibration)"][_daily_alignment(record, clocks)] += 1
             if record["kind"] in ("daily", "minute", "ten_second", "news"):
                 counters["history"][record["kind"]+"/"+record["state"]] += 1
         replay_issues = set(meta.get("replay_issues") or [])
