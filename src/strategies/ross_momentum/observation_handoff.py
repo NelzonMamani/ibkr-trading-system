@@ -2,7 +2,7 @@
 from decimal import Decimal
 
 from src.market_data.candidate_identity import CandidateIdentity
-from src.strategies.ross_momentum.observation_management import _bound, _manage, compare_exits
+from src.strategies.ross_momentum.observation_management import _bound, _manage, compare_exits, minute_macd
 from src.strategies.ross_momentum.observation_replay import review, stamp, usable
 from src.strategies.ross_momentum.observation_selection import select
 from src.strategies.ross_momentum.observation_stream import ClosedTradeStream
@@ -167,6 +167,8 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
             outcome = dict(comparison["outcomes"]["TRAIL_1R"])
             outcome["exit_comparison"] = comparison
             outcome["entry_context"] = _entry_context(frames["10s"])
+            outcome["structure_study"] = report["structure_study"]
+            outcome["entry_context"]["minute_macd"] = minute_macd(frames.get("1m", ()), at)
             # A trigger identifies the contract, family, timeframe and close.
             # Changing subscriptions or reconnecting does not create a new cross.
             if outcome.get("entry_id") is not None:
@@ -176,6 +178,11 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
                     outcome[field] = _candle_study(
                         stock, path, matches[0], stream.snapshot(), islice(journal, index + 1, None),
                         volume_mode=volume_mode)
+                outcome["tutorial_exits"] = {
+                    mode: _candle_study(stock, path, matches[0], stream.snapshot(),
+                                        islice(journal, index + 1, None), tutorial=mode)
+                    for mode in ("FAILED_BREAK", "LOWER_LOW", "PREVIOUS_GREEN", "DEVELOPING_TAIL",
+                                 "GREEN_SLOWDOWN")}
                 studies = [outcome[k] for k in ("candle_exit_study", "red_volume_study")]
                 outcome["candle_pair_complete"] = all(
                     r["state"] == "FLAT" and not r["missing_observation_seconds"]
@@ -185,8 +192,8 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
             yield dict(audit, **outcome)
 
 
-def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False):
-    """Independent closed 10s hypothesis. No inferred depth, timed exit or 2R cap."""
+def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False, tutorial=None):
+    """Independent 5s/10s replay hypothesis. No inferred depth, timed exit or 2R cap."""
     from collections import deque
     from .strategy_policy import POLICY_V2
     policy = POLICY_V2.momentum_weakness_and_exit.volume_dominance
@@ -200,13 +207,22 @@ def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False):
     if volume_mode:
         info.update(policy="RED_VOLUME_OR_TAIL", ratio_threshold=float(threshold),
                     no_reference=0, light_red_held=0)
+    green_run = deque(maxlen=3)
+    previous_low = None
+    if tutorial:
+        info.update(policy=tutorial, no_reference=0)
     pending = None
     expected = ((int(entry.timestamp()) + 9) // 10) * 10
     if expected < entry.timestamp():
         expected += 10
 
+    if tutorial == "FAILED_BREAK":
+        # The first complete 5s interval can start before the first full 10s.
+        from math import ceil
+        expected = ceil(entry.timestamp()/5)*5
+
     def check(later, sample):
-        nonlocal pending, expected
+        nonlocal pending, expected, previous_low
         if info["coverage"] in ("INTERRUPTED", "GAP"):
             return
         if sample["connection_epoch"] != stream.epoch:
@@ -252,11 +268,13 @@ def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False):
                 return
             if candidate:
                 continue
-            early = start % 10 == 0
-            if early and not volume_mode:
+            early = start % 10 == 0 or tutorial == "FAILED_BREAK"
+            if early and not (volume_mode or tutorial):
                 continue
             if not early and not bar:
                 greens.append(0)
+                green_run.clear()
+                previous_low = None
                 continue
             volume = int(Decimal(row["volume"])) if early else bar["volume"]
             if not volume:
@@ -265,12 +283,49 @@ def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False):
             o, h, l, c = (Decimal(str(value)) for value in prices)
             wick = (h - max(o, c)) / (h - l) if h > l else Decimal(0)
             reference = max(greens, default=0)
+            prior_low = previous_low
+            if tutorial == "PREVIOUS_GREEN":
+                reference = next((v for v in reversed(greens) if v), 0)
             if not early:
+                previous_low = l
                 greens.append(volume if c > o else 0)
                 info["evaluated"] += 1
                 info["coverage"] = "OBSERVED"
             reason = None
-            if c < o and not volume_mode:
+            if tutorial:
+                info["coverage"] = "OBSERVED"
+                info["samples"] = info.get("samples", 0) + 1
+                if tutorial == "FAILED_BREAK":
+                    # A confirmed entry ask already exceeded the trigger. Require
+                    # an actual traded push before calling a rejection.
+                    level = Decimal(plan.trigger) / 100
+                    if start + 5 - entry.timestamp() <= 15:
+                        if h > level:
+                            info["traded_above"] = True
+                        if info.get("traded_above") and c <= level:
+                            reason = "FAILED_BREAK"
+                elif tutorial == "LOWER_LOW":
+                    if prior_low is not None and l < prior_low:
+                        reason = "LOWER_LOW"
+                elif tutorial == "PREVIOUS_GREEN" and c < o:
+                    if reference and volume > reference:
+                        reason = "PREVIOUS_GREEN"
+                    elif not reference and not early:
+                        info["no_reference"] += 1
+                elif tutorial == "GREEN_SLOWDOWN" and not early:
+                    # Study only. Shrinking bodies during rising closes.
+                    if c > o:
+                        green_run.append((c-o, c))
+                    else:
+                        green_run.clear()
+                    if len(green_run) == 3:
+                        a, b, d = green_run
+                        if a[0] > b[0] > d[0] and a[1] < b[1] < d[1]:
+                            reason = "GREEN_SLOWDOWN"
+                            info["green_bodies"] = [float(body) for body, _ in green_run]
+                elif tutorial == "DEVELOPING_TAIL" and wick >= Decimal("0.5"):
+                    reason = "DEVELOPING_TAIL"
+            elif c < o and not volume_mode:
                 reason = "RED_CLOSE"
             elif c < o and reference and volume >= threshold * reference:
                 reason = "HEAVY_RED_5S" if early else "HEAVY_RED_10S"
@@ -283,13 +338,24 @@ def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False):
                     info["coverage"] = "GAP"
                     return
                 info["coverage"] = "OBSERVED"
+                if tutorial:
+                    # Snapshot at signal receipt, before examining any later journal row.
+                    minutes = stream.minutes_at(received.isoformat())
+                    info["signal_minute_macd"] = minute_macd(minutes, received)
                 candidate = dict(candle_reason=reason, upper_wick_ratio=float(wick),
+                                 prior_low=float(prior_low) if prior_low is not None else None,
+                                 trigger_cents=plan.trigger,
                                  signal_received_utc=received.isoformat(),
                                  signal_volume=volume, reference_green_volume=reference or None,
                                  red_close=c < o, signal_interval_seconds=5 if early else 10,
                                  bar_close_utc=None if early else bar["bar_close_utc"])
 
     result = _manage(stock, path, plan, None, "CANDLE", explain=True, candle_exit=check)
+    if tutorial:
+        info["observed_exit"] = bool(result.get("exit_reason") == tutorial)
+        info["comparison_ready"] = bool(result["state"] == "FLAT"
+            and info["coverage"] == "OBSERVED" and not info["no_reference"]
+            and not result["missing_observation_seconds"] and not result["reconnect_count"])
     if result["state"] == "FLAT":
         result["gross_r"] = result["gross_cents"] / result["initial_risk_cents"]
         result["hold_seconds"] = (stamp(result["exit_utc"]) - entry).total_seconds()

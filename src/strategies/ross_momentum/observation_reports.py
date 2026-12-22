@@ -41,6 +41,13 @@ def trigger_files(results):
                          "state", "entry_uk", "ask_cents", "initial_stop_cents", "active_stop_cents",
                          "trail_raises", "exit_uk", "exit_reason", "bid_cents", "gross_cents",
                          "exit_stop_cents", "stop_shortfall_cents", *coverage_fields])
+    tutorial = io.StringIO(newline="")
+    exits = csv.writer(tutorial)
+    study_fields = ("state", "exit_reason", "observed_exit", "coverage", "comparison_ready",
+                    "signal_received_utc", "signal_interval_seconds", "signal_volume",
+                    "reference_green_volume", "prior_low", "upper_wick_ratio", "hold_seconds",
+                    "exit_utc", "bid_cents", "gross_r", "missing_observation_seconds", "reconnect_count")
+    exits.writerow(["decision_uk", "symbol", "con_id", "event_id", "family", "policy", *study_fields])
     paired = io.StringIO(newline="")
     reviews = csv.writer(paired)
     review_fields = ("exit_reason", "hold_seconds", "gross_r", "giveback_r", "adverse_r", "one_cent_worse_r")
@@ -128,6 +135,10 @@ def trigger_files(results):
                 " | ".join(row.get("reasons", ())), " | ".join(detected),
                 " | ".join(e["event_id"] for e in row.get("triggers", ())),
                 " | ".join(row.get("risk_off", ())), row.get("issue")]])
+        if lane == "FOCUS_STREAM_SIM":
+            for mode, study in row.get("tutorial_exits", {}).items():
+                exits.writerow([cell(v) for v in [*identity, key, row.get("family"), mode,
+                                                 *(study.get(k) for k in study_fields)]])
         if lane == "FOCUS_STREAM_SIM" and "exit_review" in row:
             review = row["exit_review"]
             for mode, metrics in (review["policies"] or {"": {}}).items():
@@ -258,6 +269,7 @@ def trigger_files(results):
             "engine3_abcd_comparison.csv": comparison.getvalue(),
             "engine3_decisions.csv": audit.getvalue(),
             "engine3_paired_exits.csv": paired.getvalue(),
+            "engine3_tutorial_exits.csv": tutorial.getvalue(),
             "engine3_management.csv": e3.getvalue(),
             "engine2_coverage.csv": coverage_csv.getvalue(),
             "engine2_triggers.csv": output.getvalue(),

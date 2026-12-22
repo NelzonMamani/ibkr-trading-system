@@ -354,3 +354,81 @@ class HandoffTest(TestCase):
         self.assertEqual(sum(bool(r["volume_minus_close_r"]) for r in rows), 1)
         trade["red_volume_study"]["entry_id"] += 1
         self.assertEqual(_paired_review(trade)["status"], "DIFFERENT_ENTRY")
+
+    def tutorial_case(self, bars, end, *, interruption=None, bid=3.31):
+        for t, candle, volume in bars:
+            self.journal.append(dict(self.journal[0], kind="TRADES_5S", start=str(NOW+t),
+                                     ohlc=candle, volume=str(volume), received_utc=iso(t+5)))
+        if interruption:
+            self.journal.append(dict(self.journal[0], kind="IB_ERROR", received_utc=iso(interruption)))
+        base = self.quotes[1]["direct_quote"]
+        self.quotes = self.quotes[:1]
+        for t in range(2, end+1):
+            q = dict(base, bid=bid if t == end else 3.31, request_id=t, last_trade_epoch=NOW+t,
+                     frozen_utc=iso(t), bid_received_utc=iso(t),
+                     ask_received_utc=iso(t), last_trade_epoch_received_utc=iso(t))
+            self.quotes.append(dict(q, direct_quote=q, first_complete=None))
+        return self.run_stream()[0]
+
+    def test_failed_break_needs_traded_push_and_later_quote(self):
+        trade = self.tutorial_case([(5, [3.30,3.34,3.29,3.30], 80)], 11)
+        study = trade["tutorial_exits"]["FAILED_BREAK"]
+        self.assertEqual((study["exit_reason"], study["exit_id"]), ("FAILED_BREAK", 11))
+        self.assertTrue(study["comparison_ready"])
+        self.assertFalse(study["execution_allowed"])
+        self.assertEqual(trade["entry_context"]["minute_macd"]["status"], "UNAVAILABLE")
+
+    def test_touch_does_not_prove_break(self):
+        trade = self.tutorial_case([(5, [3.30,3.30,3.29,3.30], 80)], 11)
+        self.assertFalse(trade["tutorial_exits"]["FAILED_BREAK"]["observed_exit"])
+
+    def test_developing_tail_and_interruption(self):
+        for cancel in (None, 15.5):
+            self.setUp()
+            trade = self.tutorial_case([(10, [3.30,3.39,3.30,3.32], 80)], 16, interruption=cancel)
+            study = trade["tutorial_exits"]["DEVELOPING_TAIL"]
+            self.assertEqual(study["observed_exit"], cancel is None)
+            if not cancel:
+                self.assertEqual(study["signal_interval_seconds"], 5)
+
+    def test_red_does_not_imply_lower_low(self):
+        bars = [(10,[3.30,3.36,3.29,3.35],50),(15,[3.35,3.36,3.34,3.36],50),
+                (20,[3.36,3.36,3.29,3.32],101),(25,[3.32,3.32,3.28,3.30],1)]
+        trade = self.tutorial_case(bars, 31)
+        a = trade["tutorial_exits"]
+        self.assertEqual(a["PREVIOUS_GREEN"]["exit_id"], 26)
+        self.assertEqual(a["LOWER_LOW"]["exit_id"], 31)
+        self.assertAlmostEqual(a["LOWER_LOW"]["prior_low"], 3.29)
+        self.assertFalse(trade["red_volume_study"].get("exit_id"))
+
+    def test_three_shrinking_green_bodies_and_report(self):
+        import csv
+        import json
+        from src.strategies.ross_momentum.observation_reports import trigger_files
+        bars = [(10+i*10+j,candle,50) for i,candle in enumerate(
+            ([3.30,3.36,3.30,3.36],[3.36,3.39,3.36,3.39],[3.39,3.40,3.39,3.40])) for j in (0,5)]
+        trade = self.tutorial_case(bars, 41)
+        study = trade["tutorial_exits"]["GREEN_SLOWDOWN"]
+        self.assertEqual(study["green_bodies"], [.06,.03,.01])
+        self.assertTrue(study["observed_exit"])
+        rows = trigger_files(json.dumps(trade))["engine3_tutorial_exits.csv"]
+        self.assertEqual(len(list(csv.DictReader(rows.splitlines()))), 5)
+
+    def test_protection_preempts_developing_tail(self):
+        trade = self.tutorial_case([(10,[3.30,3.39,3.30,3.32],80)], 16, bid=3.27)
+        for study in trade["tutorial_exits"].values():
+            self.assertEqual(study["exit_reason"], "SAMPLED_STOP")
+            self.assertFalse(study["observed_exit"])
+
+    def test_failed_break_does_not_use_pre_entry_bar_or_late_failure(self):
+        rows = [(0,[3.31,3.35,3.29,3.29],100)]
+        rows += [(t,[3.31,3.33,3.31,3.32],100) for t in (5,10)]
+        rows.append((15,[3.31,3.34,3.29,3.29],100))
+        result = self.tutorial_case(rows, 21)["tutorial_exits"]["FAILED_BREAK"]
+        self.assertFalse(result["observed_exit"])
+
+    def test_exits_never_use_a_future_minute(self):
+        trade = self.tutorial_case([(10,[3.30,3.39,3.30,3.32],80)],16)
+        signal = trade["tutorial_exits"]["DEVELOPING_TAIL"]
+        self.assertEqual(signal["signal_minute_macd"]["status"], "UNAVAILABLE")
+        self.assertEqual(signal["signal_minute_macd"]["consecutive_bars"], 30)

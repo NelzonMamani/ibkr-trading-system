@@ -287,6 +287,57 @@ def _empty_news_receipt(context, identity, at, epoch, connected):
     return dict(request_id=rid, ended_utc=end.isoformat(), age_seconds=(at-end).total_seconds())
 
 
+def _clock_comparison(q, evidence, at):
+    """Use the existing native tick verifier, never infer missing intraday shares.
+
+    same_clock contains current and history native volume receipts. Each carries
+    the same share_basis_id for corporate-action comparability. Daily dates
+    were already reconciled to the 35 D receipt. Replay remaps row request IDs,
+    so bind the native tick to the original subscription instead.
+    """
+    bundle = evidence.get("same_clock")
+    if not isinstance(bundle, dict):
+        return None
+    current, history = bundle.get("current"), bundle.get("history")
+    if not isinstance(current, dict) or not isinstance(history, list) or len(history) != 20:
+        return None
+    basis = current.get("share_basis_id")
+    if (not isinstance(basis, str) or not basis.strip()
+            or any(not isinstance(r, dict) or r.get("share_basis_id") != basis
+                   or type(r.get("shares")) is not int or not 0 <= r["shares"] < 10**18
+                   or not isinstance(r.get("scanner_session"), str)
+                   or not isinstance(r.get("calibration_id"), str) or not r["calibration_id"].strip()
+                   for r in [current, *history])):
+        return None
+    from src.market_data.market_metrics_context import matched_clock_rvol
+    from src.market_data.session_pct_change import previous_valid_trading_day
+    try:
+        market = _time(current.get("market_timestamp_utc"))
+        if (not market or market.timestamp() != int(q["last_trade_epoch"])
+                or _time(current.get("received_at_utc")) != _time(q["raw_volume_received_utc"])
+                or str(current.get("request_id")) != str(q.get("stream_id"))
+                or current.get("connection_epoch") != q.get("connection_epoch")
+                or current.get("symbol") != q["symbol"] or current.get("con_id") != q["con_id"]
+                or current.get("shares") != evidence["volume"]
+                or current.get("calibration_id") != evidence["calibration_id"]):
+            return None
+        dates = [date.fromisoformat(x[:4]+"-"+x[4:6]+"-"+x[6:]) for x in evidence["selected_dates"]]
+        cursor = at
+        for day in dates:
+            if previous_valid_trading_day(cursor) != day:
+                return None
+            cursor = datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc)
+        ratio = matched_clock_rvol(current, history, prior_dates=dates)
+    except (ValueError, TypeError, KeyError, OverflowError, OSError):
+        return None
+    if ratio is None:
+        return None
+    total = sum(row["shares"] for row in history)
+    return dict(ratio=ratio, prior_total=total, sessions=20, phase=current["scanner_session"],
+                market_minute_ny=market.astimezone(ZoneInfo("America/New_York")).strftime("%H:%M"),
+                at_least_5x=current["shares"] * 20 >= 5 * total)
+
+
 class RotationStudy:
     """One ordered contract stream. Rates use callback clocks, never exchange latency."""
 
@@ -500,6 +551,21 @@ def select(q, e, context, previous_day, at, *, rotation=None):
         float_rotation=volume/shares if usable_float and calibrated else None,
         rvol_by_bars=comparison or None,
     )
+    # A quiet prior session and today's minimum liquidity are independent.
+    # Headline mentions are review flags, never verified effective dates or
+    # adjusted floats. Missing data offers no evidence of inactivity.
+    prior = _daily_volumes(receipt, previous_day, 1) if verified and "selected_dates" in e else None
+    preferences["prior_rth"] = (dict(date=previous_day, shares=prior[0][1],
+                                     quiet=prior[0][1] < 100000) if prior else None)
+    preferences["corporate_action_mentions"] = {
+        kind: sorted(article for article, title in headlines.items() if re.search(pattern, title))
+        for kind, pattern in (("reverse_split", r"\bREVERSE (?:STOCK |SHARE )?SPLIT\b"),
+                              ("ipo", r"\b(?:IPO|INITIAL PUBLIC OFFERING)\b"))
+    } if detailed and headlines else None
+    preferences["matched_clock_rvol"] = (
+        _clock_comparison(q, e, at) if prior and "calibration_id" in e
+        and epoch is not None and not q.get("broker_error")
+        and q.get("feed_conflict") in (None, "", False, "False") else None)
     # HCAI / WFF research. Absolute volume is a separate liquidity check,
     # never an extra vote that can substitute for one of the five pillars.
     if (ranked and catalyst == "UNKNOWN" and all(
