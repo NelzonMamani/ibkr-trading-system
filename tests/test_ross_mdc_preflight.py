@@ -13,6 +13,17 @@ preflight = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools" / "
 
 
 class ResearchPreflightTest(unittest.TestCase):
+    def test_broken_chart_bundle_blocks_release_offline(self):
+        verify = preflight.__globals__["verify_chart_bundle"]
+        with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "probe")) as run:
+            with self.assertRaisesRegex(ValueError, "Engine 2"):
+                verify(Path("bundle"))
+        command = run.call_args.args[0]
+        self.assertEqual(command[1:3], ["-I", "-c"])
+        self.assertIn("sys.addaudithook", command[3])
+        self.assertEqual(Path(command[4]), Path("bundle/FocusBars.zip").resolve())
+        self.assertTrue(run.call_args.kwargs["check"])
+
     profile = dict(root="project", python="research-python")
 
     def test_runs_in_worker_interpreter_and_reports_partial_coverage(self):

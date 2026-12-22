@@ -72,3 +72,85 @@ def record_volume_coverage(meta, history, witnesses, display_enabled):
         outcomes[str(cid)] = dict(symbol=row["symbol"], last_daily_request_id=row["request_id"],
                                   state=state, execution_allowed=False)
     meta["volume_coverage"] = outcomes
+
+
+def calibration_bars(items):
+    """Keep all dates. Only an exact whole-share value can match a TWS witness."""
+    from datetime import date
+    from decimal import Decimal
+    import re
+
+    bars, seen = [], set()
+    for item in items:
+        day, raw = item["date"], item["volume"]
+        if (not isinstance(day, str) or not re.fullmatch("[0-9]{8}", day)
+                or day in seen or type(raw) not in (str, int)
+                or not re.fullmatch(r"[0-9]{1,18}(?:[.][0-9]{1,12})?", str(raw))):
+            raise ValueError("invalid daily volume receipt")
+        date.fromisoformat(day)
+        seen.add(day)
+        value = Decimal(raw)
+        # The exact comparator accepts numbers only. A fractional string
+        # preserves the API display and cannot be rounded into a match.
+        bars.append([day, int(value) if value == int(value) else raw])
+    return bars
+
+
+def next_context_index(pending, witnesses, ready, elapsed, at, queued):
+    """Use an existing pacing slot. Give late additions a bounded first-tick window."""
+    fallback = None
+    for i, (kind, contract, _, _) in enumerate(pending):
+        if kind != "daily":
+            return i
+        cid = contract.conId
+        key = (contract.symbol, cid)
+        since = queued.setdefault(key, elapsed)
+        try:
+            sample = witnesses[cid][-1]["first_complete"]
+            received = datetime.fromisoformat(sample["raw_volume_received_utc"])
+            if ((sample["symbol"], sample["con_id"]) == key
+                    and 0 <= (at - received).total_seconds() <= 2):
+                return i
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+            pass
+        # Preserve the original first-round deadline. Later additions get up to
+        # 30 seconds, with time reserved for callbacks before the segment ends.
+        deadline = min(820, max(95, since + 30))
+        if elapsed >= deadline:
+            return i
+        if cid in ready and fallback is None:
+            fallback = i
+    return fallback
+
+
+def calibration_history_valid(history, epoch):
+    """Require the actual RTH daily request before assigning its basis to a probe."""
+    try:
+        if (history["kind"] != "daily" or history["state"] != "COMPLETE"
+                or history["duration"] != "35 D" or history["bar_size"] != "1 day"
+                or history["what"] != "TRADES" or not history["items"]
+                or type(epoch) is not int or epoch <= 0
+                or any(type(history[k]) is not int or history[k] != 1 for k in ("use_rth", "format_date"))
+                or ("connection_epoch" in history and (type(history["connection_epoch"]) is not int
+                                                       or history["connection_epoch"] != epoch))):
+            return False
+        from datetime import timezone
+        # Collector timestamps have millisecond precision.
+        connected = datetime.fromtimestamp(epoch // 10**9, timezone.utc).replace(
+            microsecond=epoch % 10**9 // 10**6 * 1000)
+        start = datetime.fromisoformat(history["requested_utc"])
+        end = datetime.fromisoformat(history["ended_utc"])
+        return connected <= start <= end and all(
+            start <= datetime.fromisoformat(item["received_utc"]) <= end for item in history["items"])
+    except (ValueError, TypeError, KeyError, OverflowError, OSError):
+        return False
+
+
+def whole_live_shares(value):
+    """Match the Engine 1 native share range without rounding or implicit scaling."""
+    from decimal import Decimal
+    import re
+    if type(value) not in (str, int) or not re.fullmatch(r"[0-9]{1,20}(?:[.]0+)?", str(value)):
+        return None
+    shares = int(Decimal(value))
+    return shares if 0 < shares < 10**18 else None

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic_ns
 import argparse
 import json
 import os
@@ -21,17 +22,19 @@ def _now():
 
 def _fetch(provider, name, symbol):
     start = _now()
+    started_ns = monotonic_ns()
     try:
         method = provider.provider_yahoo if name == "YAHOO" else provider.provider_finviz
         shares, status = method(symbol)
     except Exception as exc:
         shares, status = None, type(exc).__name__
+    elapsed_ms = (monotonic_ns() - started_ns) / 1_000_000
     if status != "OK" or type(shares) is not int or not 0 < shares < 10**13:
         shares = None
         if not isinstance(status, str) or not status or status == "OK":
             status = "INVALID_RESULT"
     return dict(provider=name, requested_utc=start.isoformat(), received_utc=_now().isoformat(),
-                shares=shares, status=status, scope="SYMBOL_ONLY")
+                shares=shares, status=status, scope="SYMBOL_ONLY", provider_elapsed_ms=elapsed_ms)
 
 
 def _captured(row, symbol, cid, now):
@@ -63,6 +66,10 @@ def _review(symbol, cid, receipts, provider, persistent=False):
                 continue
             observation = (lookup(name, symbol, cid, lambda: _fetch(provider, name, symbol))
                            if persistent else _fetch(provider, name, symbol))
+            if observation.get("cached"):
+                # The original measurement belongs to the initial acquisition.
+                observation = dict(observation)
+                observation.pop("provider_elapsed_ms", None)
             result["observations"].append(observation)
         key = os.environ.get("ROSS_FMP_API_KEY", "").strip()
         if (persistent and key and not any(o.get("shares") for o in result["observations"])

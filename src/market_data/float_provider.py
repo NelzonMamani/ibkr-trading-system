@@ -222,7 +222,10 @@ class FloatProvider:
             return None, "BEAUTIFULSOUP_UNAVAILABLE"
         BeautifulSoup = bs4.BeautifulSoup
 
-        url = f"https://finviz.com/quote.ashx?t={symbol}"
+        # Use the canonical stock route directly and never forward to another host.
+        if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9.-]{0,15}", symbol):
+            return None, "INVALID_SYMBOL"
+        url = f"https://finviz.com/stock?t={symbol}"
 
         try:
 
@@ -230,6 +233,7 @@ class FloatProvider:
                 url,
                 headers={"User-Agent": "Mozilla/5.0"},
                 timeout=8,
+                allow_redirects=False,
             )
 
             status = getattr(response, "status_code", 200)

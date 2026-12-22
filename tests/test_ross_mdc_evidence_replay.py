@@ -4,7 +4,16 @@ from unittest import TestCase
 
 from src.strategies.ross_momentum.observation_reports import exit_review
 from src.strategies.ross_momentum.observation_stream import ClosedTradeStream
-from tools.ross.replay_mdc_evidence import bar_units, bid_warning, event_samples, replay_books, tick_intervals, volume_point
+from pathlib import Path
+from runpy import run_path
+
+replay = run_path(str(Path(__file__).resolve().parents[1] / "tools/ross/replay_mdc_evidence.py"))
+bar_units = replay["bar_units"]
+bid_warning = replay["bid_warning"]
+event_samples = replay["event_samples"]
+replay_books = replay["replay_books"]
+tick_intervals = replay["tick_intervals"]
+volume_point = replay["volume_point"]
 
 OPEN = datetime(2026, 12, 22, 14, 30, tzinfo=timezone.utc)
 BASE = int(OPEN.timestamp())

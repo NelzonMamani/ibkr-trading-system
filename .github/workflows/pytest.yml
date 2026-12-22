@@ -6,6 +6,12 @@ on:
     branches:
       - main
 
+# Keep each Ross PR independent. Main, manual reruns and unrelated branches
+# receive unique groups so they cannot displace a current PR check.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' && startsWith(github.head_ref, 'codex/ross-') && format('pytest-ross-pr-{0}', github.event.pull_request.number) || format('pytest-run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' && startsWith(github.head_ref, 'codex/ross-') }}
+
 jobs:
   verification-scope:
     runs-on: ubuntu-latest
@@ -290,4 +296,3 @@ jobs:
           if needs['windows-controlled-process'].get('result') != 'success':
               raise SystemExit('Required Windows controlled-process gates did not complete.')
           print('All required Windows gates completed for verified harness_only=' + harness_only)
-

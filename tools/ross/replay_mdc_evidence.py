@@ -111,7 +111,7 @@ def replay_books(journal, snapshots, epoch):
                     result["block"] = event["admission_block"]
                 if event["kind"] in ("BOOK_WAIT_SAMPLE", "FRESH_BOOK_STUDY"):
                     result.setdefault("first_price_ready", {k: event[k] for k in
-                                      ("frozen_utc", "lag_seconds", "bid_cents", "ask_cents", "sample_issue")})
+                                      ("frozen_utc", "lag_seconds", "bid_cents", "ask_cents", "quote_id", "sample_issue")})
                 if event["kind"] not in ("BOOK_WAIT_SAMPLE", "ASK_NOT_ABOVE_TRIGGER"):
                     result["state"] = event["kind"]
         for _, trigger, review in pending:
@@ -275,6 +275,97 @@ def tick_intervals(ticks, history):
     return output
 
 
+def quote_path(book, trigger, events):
+    """Observe a price path without opening a position or assuming a fill."""
+    start = stamp(book["frozen_utc"])
+    ask, bid = book["ask_cents"], book["bid_cents"]
+    stop = trigger["stop_cents"]
+    if not 0 < stop < bid <= ask or ask <= trigger["trigger_cents"]:
+        raise ValueError("invalid price-ready observation")
+    risk = ask - stop
+    target = ask + 2*risk
+    result = dict(status="NO_LATER_BID", spread_cents=ask-bid, risk_cents=risk,
+                  spread_r=(ask-bid)/risk, extension_cents=ask-trigger["trigger_cents"],
+                  target_cents=target, stop_cents=stop, bid_count=0, execution_allowed=False)
+    previous = start
+    for at, price in events:
+        if at <= start:
+            continue
+        age = (at-start).total_seconds()
+        if age > 120:
+            break
+        if at < previous or not 0 < price < 10**12:
+            raise ValueError("invalid bid path")
+        result["bid_count"] += 1
+        result["max_bid_interval_s"] = max(result.get("max_bid_interval_s", 0), (at-previous).total_seconds())
+        result["last_bid_after_s"] = age
+        previous = at
+        if price <= stop or price >= target:
+            result.update(status="STOP_OBSERVED" if price <= stop else "TWO_R_OBSERVED",
+                          observed_bid_cents=str(price))
+            break
+        result["status"] = "NO_BOUNDARY_OBSERVED"
+    return result
+
+
+def exit_evidence(trade, entry_stream, exit_row, events):
+    """Require a matching bid callback before calling a sampled exit corroborated."""
+    if not trade.get("exit_utc"):
+        return "OPEN_SAMPLE"
+    if not entry_stream or not exit_row or not exit_row.get("bid_received_utc"):
+        return "NO_EXIT_SNAPSHOT"
+    if int(exit_row["stream_id"]) != entry_stream:
+        return "SUBSCRIPTION_CHANGED"
+    at = stamp(exit_row["bid_received_utc"])
+    if not stamp(trade["entry_utc"]) < at <= stamp(trade["exit_utc"]):
+        return "OUTSIDE_POSITION"
+    if (exit_row.get("broker_error") or exit_row.get("feed_conflict") not in ("", "False")
+            or exit_row.get("market_data_type") != "1"
+            or Decimal(exit_row["bid"])*100 != trade["bid_cents"]):
+        return "INVALID_SNAPSHOT"
+    same_ms = {price for when, price in events if when.isoformat(timespec="milliseconds")
+               == at.isoformat(timespec="milliseconds") and when <= stamp(trade["exit_utc"])}
+    if not same_ms:
+        return "NO_MATCHING_CALLBACK"
+    return "MATCHED_BID" if same_ms == {trade["bid_cents"]} else "AMBIGUOUS_BID"
+
+
+def continuity(journal, history):
+    starts, counts = {}, defaultdict(int)
+    minutes = defaultdict(list)
+    for item in history:
+        if (item["kind"], item["state"], item.get("bar_size"), item.get("what"),
+                item.get("use_rth"), item.get("format_date")) != ("minute", "COMPLETE", "1 min", "TRADES", 0, 2):
+            continue
+        requested, ended = stamp(item["requested_utc"]), stamp(item["ended_utc"])
+        for bar in item["items"]:
+            start = int(bar["date"])
+            if (start+60 <= requested.timestamp() and requested <= stamp(bar["received_utc"]) <= ended
+                    and Decimal(str(bar["volume"])) > 0):
+                minutes[item["symbol"], item["con_id"], start].append(ended)
+    for row in journal:
+        key = row["connection_epoch"], row["request_id"], row["con_id"]
+        if row["kind"] == "TRADES_5S":
+            starts.setdefault(key, int(row["start"]))
+        elif row["kind"] == "REVIEW_BLOCKED" and row.get("detail") == "missing current 1m":
+            close = stamp(row["bar_close_utc"]).timestamp()
+            previous = int(close//60)*60-60
+            available = minutes.get((row["symbol"], row["con_id"], previous), ())
+            finished = stamp(row["finished_utc"])
+            if available and min(available).timestamp() <= close:
+                counts["minute_received_before_close"] += 1
+            elif available and min(available) <= finished:
+                counts["minute_received_during_review"] += 1
+            else:
+                counts["no_minute_by_review"] += 1
+            elapsed = close-starts[key] if key in starts else None
+            if elapsed is None or elapsed < 0:
+                counts["unknown"] += 1
+            else:
+                counts["first_120s_observed" if elapsed < 120 else "later"] += 1
+    return dict(counts)
+
+
 def audit(path, prior):
     with ZipFile(path) as z:
         if len(set(z.namelist())) != len(z.namelist()):
@@ -304,6 +395,8 @@ def audit(path, prior):
         contracts = {(r["symbol"], r["con_id"]) for r in reviews + trades}
         groups = defaultdict(list)
         entries = {}
+        exit_rows = {}
+        ends = {(t["symbol"], t["con_id"], stamp(t["exit_utc"])) for t in trades if t.get("exit_utc")}
         for r in csv.DictReader(TextIOWrapper(z.open("seconds.csv"))):
             identity = r["symbol"], int(r["con_id"])
             if identity not in contracts or not r["stream_id"]:
@@ -313,6 +406,8 @@ def audit(path, prior):
             if identity + (at,) in entries:
                 raise ValueError("ambiguous snapshot")
             entries[identity + (at,)] = stream
+            if identity + (at,) in ends:
+                exit_rows[identity + (at,)] = r
             groups[at].append(dict(r, connection_epoch=epoch, con_id=identity[1], stream_id=stream,
                                    market_data_type=int(r["market_data_type"] or 0)))
         books = replay_books(reviews, sorted(groups.items()), epoch)
@@ -351,16 +446,27 @@ def audit(path, prior):
         for at, rows in event_samples(sorted(groups.items()), updates):
             combined[at].extend(rows)
         callback_books = replay_books(reviews, sorted(combined.items()), epoch)
+        for r in reviews:
+            for trigger in r["triggers"]:
+                result = callback_books.get(trigger["event_id"])
+                if not result or "first_price_ready" not in result:
+                    continue
+                book = result["first_price_ready"]
+                events = bids[r["symbol"], r["con_id"], book["quote_id"]]
+                result["observed_path"] = quote_path(book, trigger, events)
         exits = []
         for t in trades:
             identity = t["symbol"], t["con_id"]
             stream = entries.get(identity + (stamp(t["entry_utc"]),))
-            warning = bid_warning(t, bids[identity + (stream,)]) if stream else None
+            events = bids[identity + (stream,)]
+            warning = bid_warning(t, events) if stream else None
+            end = exit_rows.get(identity + (stamp(t["exit_utc"]),)) if t.get("exit_utc") else None
+            evidence = exit_evidence(t, stream, end, events)
             exits.append(dict(symbol=t["symbol"], entry=t["entry_utc"], stream=stream,
-                              review=exit_review(t), first_adverse_bid=warning))
+                              review=exit_review(t), first_adverse_bid=warning, exit_evidence=evidence))
         return dict(window=m["window_start"], volume=list(points.values()), bar_units=scales,
                     tick_intervals=tick_intervals(ticks, history), books=books,
-                    callback_books=callback_books, exits=exits, execution_allowed=False)
+                    callback_books=callback_books, exits=exits, continuity=continuity(journal, history), execution_allowed=False)
 
 
 if __name__ == "__main__":
