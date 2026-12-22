@@ -171,6 +171,7 @@ class FloatStudyTest(TestCase):
                 patch("http.client.HTTPSConnection") as client:
             response = client.return_value.getresponse.return_value
             response.status = status
+            response.getheader.return_value = "7200"
             response.read.return_value = json.dumps([data]).encode()
             capture(api, api.float_results, "XYZ", 42, Mock(side_effect=[primary, yahoo or []]))
             result, = api.float_comparisons
@@ -197,5 +198,6 @@ class FloatStudyTest(TestCase):
             result, client = self.fmp_capture(status=status)
             self.assertEqual(result["state"], "UNAVAILABLE")
             client.return_value.request.assert_called_once()
+            self.assertEqual(result["alternative"]["retry_after_s"], 7200)
         self.assertEqual(self.fmp_capture(dict(floatShares=10_000_000))[0]["state"], "CONFLICT")
         self.fmp_capture(enabled=False)[1].assert_not_called()
