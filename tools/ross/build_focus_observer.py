@@ -218,6 +218,21 @@ def _build(source, output):
     replace("            with self.lock:\n                if reqId in self.pin_matches:",
             "            self.focus.error(reqId,code)\n            with self.lock:\n                if reqId in self.pin_matches:")
     replace("    segment=reader=display=None", "    api.focus=FocusBars(api,FOCUS_STARTS)\n    api.research=ResearchCapture(RESEARCH_PROFILE,api.epoch)\n    segment=reader=display=None")
+    replace("    api.focus=FocusBars(api,FOCUS_STARTS)", """    prep_stop=threading.Event()
+    api.focus=FocusBars(api,FOCUS_STARTS)""")
+    replace("        streams=Streams(api)", """        streams=Streams(api)
+        if not closed and (start-now()).total_seconds()>30:
+            from src.strategies.ross_momentum.observer_float_cache import prepare
+            from src.strategies.ross_momentum.observer_enrichment import invoke
+            def prep_leaders():
+                with api.lock:
+                    return [(rank,c.symbol,c.conId) for rank,c in api.leaders[:50]]
+            threading.Thread(target=prepare, name='RossFloatPrep', daemon=True,
+                args=(prep_leaders,public_float,lambda batch: invoke(RESEARCH_PROFILE,'float',batch),
+                      start.timestamp(),prep_stop)).start()""")
+    replace("            if display: display.close()\n            if segment:", """            prep_stop.set()
+            if display: display.close()
+            if segment:""")
     replace("                    api.advance_context(", "                    api.focus.step(group,t)\n                    api.advance_context(")
     replace("        self.scans=(self.base/", """        self.focus_file=(self.base/'focus_bars.jsonl').open('x',encoding='utf-8')
         # Identify the producer separately from the compatible V5 archive schema.

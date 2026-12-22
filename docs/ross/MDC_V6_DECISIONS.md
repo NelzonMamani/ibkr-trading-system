@@ -207,3 +207,9 @@ A positive result lasts 24 hours from receipt. A failed attempt suppresses retri
 Cached values remain visible as research evidence. The replay never treats them as a new independent page observation. After a confirmed change to share capital call observer_float_cache.invalidate(symbol, con_id) before refreshing. Automatic corporate action invalidation is pending. An optional ROSS_FMP_API_KEY enables an FMP check when the Yahoo worker cannot supply a value. No key is needed for ordinary cache operation.
 
 Rebuild the collector from the pinned V5 source and start it in a new session to apply these changes. Existing processes and archived recordings are unchanged.
+
+## Prepare float before recording
+
+After account verification and scanner subscription, the standard scheduled run uses its existing five-minute warm-up. One daemon worker reads current scanner ranks under a short lock and performs network and database work after releasing it. It prioritizes the highest ranks, considers at most 50 distinct ranked contracts, skips unranked pins, and sends research batches of up to five to the separate float bridge. The public-page cache refreshes positive entries within ten minutes of expiry during preparation. The normal provider cooldowns still apply.
+
+New prep work stops 30 seconds before the scheduled start. Already running calls may finish. A late launch skips bulk work. Recording never waits for the queue. The existing focus workers still perform demand lookups on a new contract, an expired or invalidated receipt, or a missed prep request. Preparation is best effort. The scanner may publish no names before premarket. Cache hits remain research evidence and do not grant selection or execution permission.
