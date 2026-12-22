@@ -31,8 +31,15 @@ def trigger_files(results):
     e1, e3 = io.StringIO(newline=""), io.StringIO(newline="")
     selection, management = csv.writer(e1), csv.writer(e3)
     keys = ("price", "gain_pct", "volume", "rvol", "float_shares", "catalyst")
+    timing = io.StringIO(newline="")
+    entries = csv.writer(timing)
+    stages = ("close_to_review_s", "review_s", "review_to_book_s", "book_to_snapshot_s",
+              "close_to_snapshot_s")
+    entries.writerow(["decision_uk", "symbol", "con_id", "event_id", "state", *stages])
+    clock_fields = ("phase", "market_minute_ny", "sessions", "prior_total", "ratio", "at_least_5x")
     selection.writerow(["decision_uk", "symbol", "con_id", "request_id", "rank", "state",
-                        *[col for k in keys for col in (k, k+"_status")], "reasons"])
+                        *[col for k in keys for col in (k, k+"_status")], "reasons",
+                        *["matched_clock_"+k for k in clock_fields]])
     coverage_fields = ("valid_observations", "last_observed_utc", "missing_observation_seconds",
                        "max_observation_gap_s", "exit_observation_gap_s", "missing_seconds_before_exit",
                        "reconnect_count", "exit_after_reconnect",
@@ -137,6 +144,8 @@ def trigger_files(results):
                 " | ".join(e["event_id"] for e in row.get("triggers", ())),
                 " | ".join(row.get("risk_off", ())), row.get("issue")]])
         if lane == "FOCUS_STREAM_SIM":
+            measured = row.get("entry_timing") or {}
+            entries.writerow([cell(v) for v in [*identity, key, state, *(measured.get(k) for k in stages)]])
             for mode, study in row.get("tutorial_exits", {}).items():
                 exits.writerow([cell(v) for v in [*identity, key, row.get("family"), mode,
                                                  *(study.get(k) for k in study_fields)]])
@@ -149,10 +158,12 @@ def trigger_files(results):
                     review.get("volume_minus_close_r") if mode == "RED_VOLUME_OR_TAIL" else None,
                     review.get("extra_hold_seconds") if mode == "RED_VOLUME_OR_TAIL" else None]])
         if lane == "E1_SELECTION":
+            clock = (row.get("ross_preferences") or {}).get("matched_clock_rvol") or {}
             fields = [row.get("pillars", {}).get(k, {}).get(field)
                       for k in keys for field in ("value", "status")]
             selection.writerow([cell(x) for x in [*identity, row.get("request_id"), row.get("rank"),
-                                                    state, *fields, " | ".join(row.get("reasons", []))]])
+                                                    state, *fields, " | ".join(row.get("reasons", [])),
+                                                    *(clock.get(k) for k in clock_fields)]])
         if lane in ("SEQUENTIAL_SIM", "E3_DIRECT_SIM", "FOCUS_STREAM_SIM"):
             if lane in ("E3_DIRECT_SIM", "FOCUS_STREAM_SIM"):
                 group = row.get("exit_comparison") or {}
@@ -266,6 +277,7 @@ def trigger_files(results):
                    replay_counts={f"{lane} / {state}": n for (lane, state), n in counts.items()},
                    execution_allowed=False)
     return {"engine1_selection.csv": e1.getvalue(),
+            "ross_entry_timing.csv": timing.getvalue(),
             "ross_handoff.csv": handoff.getvalue(),
             "engine3_abcd_comparison.csv": comparison.getvalue(),
             "engine3_decisions.csv": audit.getvalue(),

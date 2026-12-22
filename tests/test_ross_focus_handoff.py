@@ -68,6 +68,25 @@ class HandoffTest(TestCase):
         self.assertEqual(sum(context["directional_raw_volume"].values()), 9000)
         self.assertIsNotNone(context["window_vwap"])
 
+    def test_book_timing_uses_last_required_callback_and_keeps_rejections(self):
+        import csv
+        import json
+        from src.strategies.ross_momentum.observation_reports import trigger_files
+        q = self.quotes[0]["first_complete"]
+        q.update(ask_received_utc=iso(.4), bid_received_utc=iso(.6),
+                 last_trade_epoch=NOW, last_trade_epoch_received_utc=iso(.75))
+        self.facts.clear()
+        rejected, = self.run_stream()
+        self.assertNotIn("entry_id", rejected)
+        self.assertEqual(rejected["entry_timing"], dict(close_to_review_s=.1, review_s=.1,
+            review_to_book_s=.55, book_to_snapshot_s=.25, close_to_snapshot_s=1))
+        q["ask_received_utc"] = iso(.1)
+        invalid, = self.run_stream()
+        lines = trigger_files(json.dumps(rejected)+"\n"+json.dumps(invalid))["ross_entry_timing.csv"]
+        first, second = csv.DictReader(lines.splitlines())
+        self.assertEqual(first["review_to_book_s"], "0.55")
+        self.assertEqual(second["close_to_snapshot_s"], "")
+
     def test_gap_restarts_indicator_warmup(self):
         from src.strategies.common.candles.candle_types import Candle
         from src.strategies.ross_momentum.observation_handoff import _entry_context

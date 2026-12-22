@@ -77,3 +77,19 @@ class TutorialSelectionTest(TestCase):
         p = self.compare()
         self.assertIsNone(p["matched_clock_rvol"])
         self.assertIsNone(p["corporate_action_mentions"])
+
+    def test_clock_csv_distinguishes_daily_failure_from_missing_history(self):
+        import csv
+        import json
+        from src.strategies.ross_momentum.observation_reports import trigger_files
+        def sample():
+            result = select(self.q, self.e, self.context, "20260319", self.at)
+            return json.dumps(dict(result, lane="E1_SELECTION", symbol="XYZ", con_id=42))
+        first = sample()
+        self.history.pop()
+        output = trigger_files(first+"\n"+sample())["engine1_selection.csv"]
+        valid, missing = csv.DictReader(output.splitlines())
+        self.assertEqual(valid["rvol_status"], "FAIL")
+        self.assertEqual(valid["matched_clock_at_least_5x"], "True")
+        self.assertEqual(valid["matched_clock_sessions"], "20")
+        self.assertEqual(missing["matched_clock_ratio"], "")

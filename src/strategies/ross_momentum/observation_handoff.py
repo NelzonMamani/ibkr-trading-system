@@ -142,6 +142,15 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
                     or not stamp(q["requested_utc"]) <= stamp(q["market_data_type_received_utc"]) <= at):
                 yield dict(audit, state="BOOK_MISMATCH")
                 continue
+            # Measure only a bound book. Selection may still reject the symbol.
+            review_at = stamp(chart["decision_utc"])
+            complete_at = max(stamp(q[k+"_received_utc"]) for k in ("ask", "bid", "last_trade_epoch"))
+            audit["entry_timing"] = dict(
+                close_to_review_s=(review_at-close).total_seconds(),
+                review_s=(finished-review_at).total_seconds(),
+                review_to_book_s=(complete_at-finished).total_seconds(),
+                book_to_snapshot_s=(at-complete_at).total_seconds(),
+                close_to_snapshot_s=(at-close).total_seconds())
             decision = select(q, facts.get(q["request_id"], {}), context, previous_day, at)
             audit["ross_preferences"] = decision.get("ross_preferences")
             if decision["state"] != "SELECTED":
