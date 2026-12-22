@@ -289,7 +289,14 @@ def event_samples(snapshots, updates):
     for at, batch in groupby(updates, key=lambda u: u[0]):
         while head and head[0] < at:
             for row in head[1]:
-                latest[row["stream_id"]] = dict(row)
+                primary = dict(row)
+                # Incremental primary ticks cannot extend an atomic secondary quote.
+                if primary.get("book_source") == "TICK_BID_ASK":
+                    for key in ("bid", "ask", "bid_received_utc", "ask_received_utc"):
+                        primary[key] = row.get("primary_" + key)
+                    for key in ("book_source", "book_market_utc", "book_request_id", "bid_size", "ask_size"):
+                        primary.pop(key, None)
+                latest[row["stream_id"]] = primary
             head = next(source, None)
         changed, seen, conflict = set(), {}, set()
         for _, stream, symbol, cid, request, field, value, good in batch:

@@ -31,19 +31,23 @@ def prioritize_daily(leaders, pending, daily, witnesses, frames, meta, at, scan)
         if ((tick["symbol"], tick["con_id"]) != (symbol, cid)
                 or not 0 <= (at-received).total_seconds() <= 2):
             return
+        # Both queue promotion and retry consume a paced slot. A frame or
+        # native tick retained from the last segment cannot displace a minute bar.
+        start = None
+        if "capture_start_utc" in meta:
+            start = datetime.fromisoformat(meta["capture_start_utc"])
+            if start.tzinfo is None or received < start or before < start:
+                return
         # Schedule by identity and clocks only. Do not search for matching API values.
         for i, (kind, other, _, _) in enumerate(pending):
             if kind == "daily" and (other.symbol, other.conId) == (symbol, cid):
                 pending.insert(0, pending.pop(i))
                 return
         previous = [r for r in daily if r["con_id"] == cid]
-        if "capture_start_utc" in meta:
+        if start is not None:
             # Preparation history can supply a price reference but cannot
             # consume the current display-comparison retry. Scope by request
             # time, even if its reply arrived after the segment began.
-            start = datetime.fromisoformat(meta["capture_start_utc"])
-            if start.tzinfo is None or received < start or before < start:
-                return
             current_requests = []
             for record in previous:
                 requested = datetime.fromisoformat(record["requested_utc"])
@@ -161,6 +165,12 @@ def calibration_history_valid(history, epoch):
         if not connected <= start <= end:
             return False
         from zoneinfo import ZoneInfo
+        # A callback arriving after the open must not make a pre-open
+        # request eligible to witness today's partial RTH daily volume.
+        ny = ZoneInfo("America/New_York")
+        local = start.astimezone(ny)
+        if end.astimezone(ny).date() != local.date():
+            return False
         for item in history["items"]:
             received = datetime.fromisoformat(item["received_utc"])
             if not start <= received <= end:
@@ -168,7 +178,6 @@ def calibration_history_valid(history, epoch):
             # Undated clock-only probes cannot form bars in calibration_bars.
             if "date" in item:
                 day = datetime.strptime(item["date"], "%Y%m%d").date()
-                local = received.astimezone(ZoneInfo("America/New_York"))
                 if (day.strftime("%Y%m%d") != item["date"] or day.weekday() >= 5
                         or day > local.date()
                         or (day == local.date() and (local.hour, local.minute) < (9, 30))):

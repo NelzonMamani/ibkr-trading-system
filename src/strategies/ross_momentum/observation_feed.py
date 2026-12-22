@@ -213,7 +213,9 @@ class FocusBars:
                             connected = max(connected, stamp(q["connection_start_utc"]))
                         # A new callback can carry a cached pre-connection trade.
                         # Keep waiting for a usable sample, including on stop vetoes.
-                        if (frozen < stamp(finished) or frozen > at or (at-frozen).total_seconds() > 1
+                        if (frozen < stamp(finished) or frozen > at
+                                or (q.get("book_source") == "TICK_BID_ASK"
+                                    and stamp(q["book_market_utc"]) < stamp(finished)) or (at-frozen).total_seconds() > 1
                                 or not requested <= stamp(q["market_data_type_received_utc"]) <= frozen
                                 or requested < connected or int(q["last_trade_epoch"]) < connected.timestamp()
                                 or any(stamp(q[k+"_received_utc"]) < max(close, requested, stamp(finished))
