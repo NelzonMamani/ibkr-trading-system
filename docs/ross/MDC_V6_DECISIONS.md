@@ -169,3 +169,21 @@ partial trim or stop execution, and the conditions for another entry.
 Then reconstruct Engine 2's trigger and reset. Finally check Engine 1's
 selection facts and any exception. A later outcome cannot justify an
 earlier decision. Preserve disagreement between sources for review.
+
+## 22 December 2026 · readiness and quote recovery
+
+The SDK and research environments have different dependencies. Check the
+actual SDK interpreter before prompting for an account, and use the build
+interpreter for research. Allow preparation from the original application
+ZIP so the active collector can keep recording without file replacement.
+Keep optional research failures visible per archive. Do not fill absent
+float or news evidence with later observations.
+
+In Engine 3 replay reject a broker error or feed conflict attached to the
+quote itself even when its outer record looks clean. Once a path has supplied
+market type or callback timing evidence, require those fields on later
+samples including reconnects. A rejected sample must not consume a recovered
+request ID. This prevents a stale quote from appearing to be an exit or
+moving a simulated stop. Keep incomplete intervals visible and retain the
+existing live protective-order policy. A simulation cannot verify a broker
+position after disconnection.

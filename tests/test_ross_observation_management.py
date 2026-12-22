@@ -256,6 +256,37 @@ class ManagementTest(TestCase):
         result = manage(STOCK, [entry, recovered, stale, good])
         self.assertEqual((result["reconnect_count"], result["bid_cents"]), (1, 998))
 
+    def test_receipt_faults_cannot_start_or_close_a_comparison(self):
+        for fields in ({"broker_error": 354}, {"feed_conflict": True}, {"feed_conflict": "True"},
+                       {"market_data_type_received_utc": quote(1, 970)[0].isoformat()}):
+            with self.subTest(fields=fields):
+                invalid = quote(1, 970)
+                invalid[3].update(fields)
+                self.assertEqual(compare_exits(STOCK, [invalid])["state"], "ENTRY_BLOCKED")
+                good = quote(2, 985, request=2)
+                good[3]["feed_conflict"] = "False"
+                result = compare_exits(STOCK, [quote(0, 999), invalid, good])
+                self.assertEqual(result["state"], "GAPPED")
+                for row in result["outcomes"].values():
+                    self.assertEqual((row["bid_cents"], row["missing_observation_seconds"]), (985, 1))
+                    self.assertNotIn("observed_mfe_r", row)
+
+    def test_reconnect_cannot_drop_provenance_or_consume_first_recovered_id(self):
+        def timed(second, bid, epoch, start):
+            tick = self.subscribed(second, bid, 100001, start, 1, epoch=epoch, start=start)
+            tick[3].update(market_data_type=1, market_data_type_received_utc=tick[0].isoformat(),
+                           last_trade_epoch_received_utc=tick[0].isoformat())
+            return tick
+        for field in ("market_data_type", "market_data_type_received_utc", "last_trade_epoch_received_utc"):
+            with self.subTest(field=field):
+                partial = timed(1, 970, 12, 1)
+                del partial[3][field]
+                result = compare_exits(STOCK, [timed(0, 999, 11, 0), partial, timed(2, 989, 12, 1)])
+                self.assertEqual(result["state"], "GAPPED")
+                for row in result["outcomes"].values():
+                    self.assertEqual((row["bid_cents"], row["reconnect_count"]), (989, 1))
+                    self.assertTrue(row["exit_after_reconnect"])
+
     def test_stream_id_alone_cannot_authorize_entry(self):
         tick = self.connected(0, 999, 11, 0)
         tick[3]["stream_id"] = 100001

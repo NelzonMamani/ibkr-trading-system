@@ -58,7 +58,57 @@ print(json.dumps(result))
     return result
 
 
+def verify_stream_sdk(load_sdk):
+    """Verify the pinned SDK and MDC's actual call shapes without opening a socket."""
+    from inspect import signature
+    try:
+        feed = load_sdk()
+        # Unbound methods include self. Bind placeholders only, never call EClient.
+        for name, count in (("reqRealTimeBars", 7), ("cancelRealTimeBars", 2),
+                            ("realtimeBar", 10)):
+            method = getattr(feed, name)
+            if not callable(method):
+                raise TypeError(name)
+            signature(method).bind(*([None] * count))
+    except Exception as exc:
+        raise SystemExit("MDC V6 needs verified IB API 10.50.2, protobuf 5.29.5 "
+                         "and real-time bar support. No connection made.") from exc
+    print("MDC V6 SDK and bar interfaces verified offline.", flush=True)
+
+
+def prepare_launcher(shell):
+    """Allow the same Windows interpreter to be checked before any user input."""
+    start = b"    Write-Host 'Ross P01 Observer V5 - READ ONLY'"
+    if shell.count(start) != 1 or shell.count(b"& {") != 1:
+        raise ValueError("unexpected launcher preflight hook")
+    check = b"""    $checks = @('--sdk-self-test')
+    if ($CheckOnly) { $checks += '--self-test' }
+    & $python -I -u $observer @checks
+    if ($LASTEXITCODE -ne 0) { throw 'MDC SDK preflight failed. No connection made.' }
+    if ($CheckOnly) { return }
+"""
+    return shell.replace(b"& {", b"param([switch]$CheckOnly)\r\n& {").replace(
+        start, check.replace(b"\n", b"\r\n") + start)
+
+
 def build(source, output):
+    """Accept an extracted collector or its original ZIP without extracting over V5."""
+    if source.is_dir():
+        return _build(source, output)
+    with zipfile.ZipFile(source) as archive:
+        names = archive.namelist()
+        roots = [n for n in names if n.split("/")[-1] == "Ross_Observer_v5.py"]
+        if len(roots) != 1 or len(set(names)) != len(names):
+            raise ValueError("expected one unambiguous V5 application package")
+        if sum(item.file_size for item in archive.infolist()) > 32 * 1024 * 1024:
+            raise ValueError("unexpected V5 package size")
+        # The pinned script supplies the exact dependency list. Nothing
+        # from this ZIP is executed or used as a destination path.
+        root = zipfile.Path(archive, at=roots[0][:-len("Ross_Observer_v5.py")])
+        return _build(root, output)
+
+
+def _build(source, output):
     original = (source / "Ross_Observer_v5.py").read_bytes()
     shell = (source / "Start_Ross_Observer_v5.ps1").read_bytes()
     if digest(original) != BASE or digest(shell) != LAUNCHER:
@@ -116,7 +166,14 @@ def build(source, output):
             + "\nRESEARCH_IMPORTS={}\ndef replay(data=None):")
     replace("def replay(data=None):", "RESEARCH_PROFILE="+repr(profile)+"\ndef replay(data=None):")
     replace("def replay(data=None):", "DEPS=" + repr(deps) + "\nFOCUS_STARTS=deque()\ndef replay(data=None):")
-    replace("    replay()\n    if args.self_test:", """    replay()
+    replace("def main():", inspect.getsource(verify_stream_sdk) + "\ndef main():")
+    replace("    p.add_argument('--self-test',action='store_true')",
+            "    p.add_argument('--self-test',action='store_true')\n"
+            "    p.add_argument('--sdk-self-test',action='store_true')")
+    replace("    replay()\n    if args.self_test:", """    if args.sdk_self_test:
+        verify_stream_sdk(sdk)
+        if not args.self_test: return
+    replay()
     sys.path.insert(0, str(Path(__file__).resolve().parent/'FocusBars.zip'))
     # Only suppress the registry's verbose pattern traces from this worker.
     class Console:
@@ -207,7 +264,7 @@ def build(source, output):
     if launcher == shell:
         raise ValueError("missing launcher digest")
     (output / LAUNCHER_NAME).write_bytes(
-        launcher.replace(b"Ross_Observer_v5.py", APPLICATION.encode("ascii"))
+        prepare_launcher(launcher).replace(b"Ross_Observer_v5.py", APPLICATION.encode("ascii"))
         .replace(b"Ross P01 Observer V5", b"Market Data Collector (MDC) V6 - Ross P01")
         .replace(b"Observer file hash mismatch.", b"Collector file hash mismatch.")
         .replace(b"Observer stopped.", b"Collector stopped.")

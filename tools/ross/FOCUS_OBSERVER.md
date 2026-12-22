@@ -9,10 +9,37 @@ Keep TWS Read-Only API enabled. No account orders or execution authority are add
 
 ## Build and validate
 
-From the repository root, supply the original extracted V5 folder and a new destination.
+From the full repository root, use the Python environment containing the
+research dependencies. Supply the original V5 application ZIP or its
+extracted folder and a new destination. A recording ZIP is not an application.
+The example paths are placeholders. The builder reads only the pinned
+program and dependencies and never writes to the V5 folder.
 
     python tools/ross/build_focus_observer.py C:\Ross\V5 C:\Ross\FocusStudy
-    python -I C:\Ross\FocusStudy\Market_Data_Collector_v6.py --self-test
+    & C:\Ross\FocusStudy\Start_Market_Data_Collector_v6.ps1 -CheckOnly
+    python -I C:\Ross\FocusStudy\Market_Data_Collector_v6.py --preview 2026-12-22
+
+The PowerShell check uses the launcher's SDK interpreter. It validates the
+application hash, SDK and stream interfaces, replay bundle and research
+workers before requesting an account or opening a broker connection.
+It does not reserve client 71 or test market permissions. The Python-only
+--self-test checks replay and research without validating that Windows SDK.
+A successful replay test with DEGRADED imports still needs attention.
+
+The 22 December 2026 preview contains 64 quarter-hour windows from 09:00 UK
+through 01:00 on 23 December. Use the preview for the intended trading date.
+For calibration, retain an independent local comparison or configure the
+optional TWS full-share display regions. Never include private fields.
+After the first ZIP seals, run the following from the repository root.
+
+    python tools/ross/Ross_V5_Summary.py 20261222
+
+Check for five-second callbacks, ten-second closes, review delays,
+STREAM_STALLED, volume comparison states and provider errors. NO_ONLINE_ATTEMPT
+means the interval had no online job for that lane. NO_RETURN means none
+returned. Neither proves an absence of news or a failed provider. A returned
+worker may still report unavailable sources. Historical trigger counts and
+the live focus journal are separate.
 
 The launcher checks the new observer digest. The observer checks the original replay,
 time zones and separate focus code archive. Run Start_Market_Data_Collector_v6.ps1 only

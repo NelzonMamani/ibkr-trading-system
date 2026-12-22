@@ -18,7 +18,8 @@ class SummaryTest(unittest.TestCase):
                     z.writestr("observation.json", json.dumps(dict(version="5.0",
                         execution_allowed=False, window_start="09:00", recorded_seconds=1,
                         analysis=status, trigger_summary=dict(trigger_count=0), connection_epoch=71,
-                        external_evidence=[dict(lane="news", state="RETURNED", connection_epoch=71,
+                        collector_version="6.0", research_imports={"yfinance": "MISSING"},
+                        external_evidence=[dict(lane="news", state="RETURNED", connection_epoch=71, offline=False,
                             execution_allowed=False, rows=[dict(state="UNAVAILABLE", execution_allowed=False,
                             batch=dict(source_failures={"a":"DEPENDENCY_MISSING"}))]*2)])))
                     z.writestr("seconds.csv", "rank,con_id,state,quote_updates,last_updates\n"
@@ -34,6 +35,9 @@ class SummaryTest(unittest.TestCase):
             self.assertIn("evaluated closes = 8", result)
             self.assertIn("DEPENDENCY_MISSING = 2", result)
             self.assertIn("UNAVAILABLE = 4", result)
+            self.assertIn("yfinance / MISSING = 2", result)
+            self.assertIn("float / NO_ONLINE_ATTEMPT = 2", result)
+            self.assertNotIn("news / NO_ONLINE_ATTEMPT", result)
 
     def test_float_misses_are_deduplicated_and_review_only(self):
         from unittest.mock import Mock
