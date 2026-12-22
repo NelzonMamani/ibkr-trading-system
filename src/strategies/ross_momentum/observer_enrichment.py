@@ -65,7 +65,16 @@ def _join_headlines(candidates, rows):
     for row in rows:
         original = inputs[_identity(row)]
         known = {}
+        # Current bridge snapshots supply a point-in-time review. Preserve
+        # legacy title-only joins only for archived rows without worker clocks.
+        review = row.get("ibkr_link_review")
+        eligible = (review.get("eligible_ids", []) if isinstance(review, dict) else [])
+        strict = "received_utc" in row or "ibkr_link_review" in row
         for item in original.get("ibkr_headlines", []):
+            if not isinstance(item, dict):
+                continue
+            if strict and (not isinstance(eligible, list) or item.get("article_sha256") not in eligible):
+                continue
             name = item.get("headline")
             if (isinstance(name, str) and title(name) and item.get("article_sha256")
                     and hashlib.sha256(name.encode()).hexdigest() == item.get("headline_sha256")):

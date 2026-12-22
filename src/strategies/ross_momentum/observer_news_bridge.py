@@ -2,10 +2,41 @@
 import argparse
 import contextlib
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 import re
 import sys
+
+
+def _broker_links(articles, at):
+    """Only fresh immutable broker IDs may annotate an RSS title, never qualify it."""
+    from .observation_selection import _fresh_publication
+
+    signatures, conflicts, valid = {}, set(), set()
+    for article in articles:
+        if not isinstance(article, dict):
+            continue
+        key = article.get("article_sha256")
+        if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{64}", key):
+            continue
+        signature = tuple(article.get(k) for k in
+                          ("provider", "headline", "headline_sha256", "published_raw"))
+        if signatures.setdefault(key, signature) != signature:
+            conflicts.add(key)
+        provider, title, digest, _ = signature
+        if (not isinstance(provider, str) or not provider.strip()
+                or not isinstance(title, str) or not title.strip()
+                or sha256(title.encode("utf-8", errors="replace")).hexdigest() != digest):
+            continue
+        try:
+            if _fresh_publication(article, at):
+                valid.add(key)
+        except KeyError:
+            # The research interpreter may lack the New York timezone database.
+            continue
+    return dict(eligible_ids=sorted(valid - conflicts), conflicting_ids=sorted(conflicts),
+                distinct_ids=len(signatures))
 
 
 def collect(candidates, *, network_allowed=True):
@@ -69,7 +100,8 @@ def collect(candidates, *, network_allowed=True):
         result = service.get_news(tuple(batch), request, policy)
     finally:
         cleanup = lifecycle.wait_for_cleanup(1)
-    received = datetime.now(timezone.utc).isoformat()
+    reviewed = datetime.now(timezone.utc)
+    received = reviewed.isoformat()
     diagnostics = result.diagnostics
     rows = []
     for candidate, original in zip(batch, candidates):
@@ -89,7 +121,9 @@ def collect(candidates, *, network_allowed=True):
             headlines.append(record)
         # Broker titles alone establish neither publication time nor issuer attribution.
         ibkr_events = []
-        for article in original.get("ibkr_headlines") or ():
+        articles = original.get("ibkr_headlines") or ()
+        links = _broker_links(articles, reviewed)
+        for article in articles:
             if not isinstance(article, dict) or not isinstance(article.get("headline"), str):
                 continue
             title = article["headline"]
@@ -110,6 +144,7 @@ def collect(candidates, *, network_allowed=True):
             "symbol": symbol, "con_id": candidate.metadata["con_id"], "issuer": candidate.company_name,
             "rank": candidate.priority_rank, "received_utc": received, "state": state,
             "headlines": headlines, "ibkr_events": ibkr_events, "execution_allowed": False,
+            "ibkr_link_review": links,
             "retrieval_status": summary.retrieval_status if summary else diagnostics.retrieval_status,
             "batch": {
                 "provider_status": diagnostics.provider_status,
