@@ -71,8 +71,8 @@ def patch(source):
         """("realtimeBar", 10), ("reqTickByTickData", 6),
                             ("cancelTickByTickData", 2), ("tickByTickBidAsk", 8)""",
     )
-    replace("collector_version='7.0',", "collector_version='7.0',collector_build='7.1-focus',")
-    replace("Market Data Collector (MDC) V7 READ ONLY.", "Market Data Collector (MDC) V7.1 READ ONLY.")
+    replace("collector_version='7.0',", "collector_version='7.0',collector_build='7.2-focus',")
+    replace("Market Data Collector (MDC) V7 READ ONLY.", "Market Data Collector (MDC) V7.2 READ ONLY.")
     start = source.index("def trigger_files(results):")
     end = source.index("# Standalone observer subset", start)
     source = (
@@ -81,6 +81,41 @@ def patch(source):
         + "\n\n"
         + source[end:]
     )
+    replace("    def tick(self,at,rows,api):", """    def tick(self,at,rows,api):
+        record_focus_health(self.meta, rows)""")
+    replace("class Segment:", """def record_focus_health(meta, rows):
+    from src.market_data.ross_book_clock import book_rejection
+    totals = meta.setdefault('focus_clock_counts',dict(rows=0,live_trade=0,both_recent=0,joint=0,paired=0))
+    for row in rows:
+        if row.get('rank') not in (1,2,3,4,5):
+            continue
+        live = row.get('state') == 'LIVE'
+        both = not book_rejection(row.get('bid_received_utc'),row.get('ask_received_utc'),row.get('time_utc'))
+        totals['rows'] += 1
+        totals['live_trade'] += live
+        totals['both_recent'] += both
+        totals['joint'] += live and both
+        totals['paired'] += row.get('book_source') == 'TICK_BID_ASK'
+
+def retry_delay(attempt):
+    return (5,10,20,30)[min(3,attempt)]
+
+class Segment:""")
+    replace("theme+'_MDC7_'+run", "theme+'_From_'+at.astimezone(UK).strftime('%H%M%S')+'_UK_MDC7_'+run")
+    replace("samples=info['recorded_seconds'],status=info['status']", """samples=info['recorded_seconds'],status=info['status'],
+                         capture_start=info.get('capture_start_utc'),capture_end=info.get('capture_end_utc'),
+                         end_reason=info.get('end_reason'),focus_clock_counts=info.get('focus_clock_counts')""")
+    replace("            while now()<end:\n                if stop.exists(): return", """            failures=0
+            while now()<end:
+                attempt_started=time.monotonic()
+                if stop.exists(): return""")
+    replace("""                    print(code,'Retrying PAPER verification in 30 seconds.')
+                    for _ in range(30):""", """                    if time.monotonic()-attempt_started >= 120:
+                        failures=0
+                    delay=retry_delay(failures)
+                    failures+=1
+                    print(code,'Retrying PAPER verification in',delay,'seconds.')
+                    for _ in range(delay):""")
     return source
 
 
@@ -140,9 +175,9 @@ def build(path, destination):
     )
     if count != 1:
         raise ValueError("launcher mismatch")
-    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.1 - Ross")
+    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.2 - Ross")
     files["READ_ME_FIRST.txt"] += (
-        b"\r\nV7.1 adds optional paced BidAsk for up to five focus contracts during PRE/RTH/AH. Subscription errors leave primary collection active. Never run alongside another collector. No orders.\r\n"
+        b"\r\nV7.2 records focus_clock_counts in metadata, labels actual segment starts and retries connection failures after 5/10/20/30 seconds. It adds optional paced BidAsk for up to five focus contracts during PRE/RTH/AH. Subscription errors leave primary collection active. Never run alongside another collector. No orders.\r\n"
     )
     destination.mkdir(exist_ok=False)
     for name, content in files.items():
