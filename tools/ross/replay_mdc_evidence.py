@@ -38,7 +38,10 @@ def volume_point(daily, minute, prior):
     if (daily["symbol"], daily["con_id"]) != (minute["symbol"], minute["con_id"]):
         return None
     day = stamp(minute["requested_utc"]).astimezone(NY).date()
-    if (stamp(daily["requested_utc"]).astimezone(NY).date() != day
+    if (day.weekday() >= 5
+            or any(stamp(row["ended_utc"]).astimezone(NY).date() != day for row in (daily, minute))
+            or any(i["date"] > day.strftime("%Y%m%d") for i in daily["items"])
+            or stamp(daily["requested_utc"]).astimezone(NY).date() != day
             or not prior < day.strftime("%Y%m%d")):
         return None
     opened = int(datetime.combine(day, time(9, 30), NY).timestamp())
@@ -70,7 +73,10 @@ def volume_point(daily, minute, prior):
         if not partial.is_finite() or not 0 <= partial < 10**18:
             return None
         return dict(symbol=daily["symbol"], con_id=daily["con_id"], closed_minutes=len(values),
-                    available_utc=max(stamp(r["ended_utc"]) for r in (daily, minute)).isoformat(),
+                    available_utc=max(stamp(r["ended_utc"]) for r in (daily, minute)).astimezone(ZoneInfo("UTC")).isoformat(),
+                    closed_through_utc=datetime.fromtimestamp(cutoff, ZoneInfo("UTC")).isoformat(),
+                    daily_request_lag_s=stamp(daily["requested_utc"]).timestamp()-cutoff,
+                    minute_request_lag_s=stamp(minute["requested_utc"]).timestamp()-cutoff,
                     session=day.isoformat(), basis="RTH_CLOSED_MINUTES_OVER_FULL_DAY_ADV20",
                     prior_dates=[d for d, _ in history], adv20=str(baseline/20),
                     rth_volume=str(total), rvol=str(total*20/baseline), at_least_5x=total*20 >= 5*baseline,
@@ -201,10 +207,14 @@ def bar_units(journal, history, epoch):
         if (row["kind"], row["state"], row.get("what"), row.get("bar_size"),
                 row.get("format_date"), row.get("use_rth")) != ("minute", "COMPLETE", "TRADES", "1 min", 2, 0):
             continue
+        requested, ended = stamp(row["requested_utc"]), stamp(row["ended_utc"])
+        if requested > ended or row.get("connection_epoch", epoch) != epoch:
+            continue
         for i in row["items"]:
             t = int(i["date"])
             key = row["symbol"], row["con_id"], t
-            if key not in blocks or t + 60 > stamp(row["requested_utc"]).timestamp():
+            if (key not in blocks or t + 60 > requested.timestamp()
+                    or not requested <= stamp(i["received_utc"]) <= ended):
                 continue
             value = Decimal(str(i["volume"]))
             reference[key] = value if reference.get(key, value) == value else None
@@ -267,28 +277,47 @@ def tick_intervals(ticks, history):
     """
     latest = {}
     for (symbol, cid, stream), updates in ticks.items():
+        # Preserve callback order. A reset between the two edges invalidates
+        # the delta even when volume subsequently recovers above its old high.
+        edges = {}
+        previous = None
+        segment = 0
         for at, raw in updates:
+            if at.utcoffset() is None or not Decimal(raw).is_finite() or raw <= 0:
+                break
             when = at.timestamp()
+            if previous:
+                last, before = previous
+                if when < last or (when == last and raw != before):
+                    break
+                if raw < before:
+                    segment += 1
+            previous = when, raw
             edge = (int(when)//60 + int(when % 60 != 0))*60
             if 0 <= edge-when <= 2:
-                latest[symbol, cid, stream, edge] = (when, raw)
+                edges[symbol, cid, stream, edge] = (when, raw, segment)
+        else:
+            latest.update(edges)
     historical = {}
     for row in history:
         if (row["kind"], row["state"], row.get("what"), row.get("bar_size"),
                 row.get("format_date"), row.get("use_rth")) != ("minute", "COMPLETE", "TRADES", "1 min", 2, 0):
             continue
+        requested = stamp(row["requested_utc"])
+        if requested > stamp(row["ended_utc"]):
+            continue
         for bar in row["items"]:
             start = int(bar["date"])
-            if start+60 > stamp(row["requested_utc"]).timestamp():
+            if start+60 > requested.timestamp():
                 continue
             k = row["symbol"], row["con_id"], start
             v = Decimal(str(bar["volume"]))
             historical[k] = v if historical.get(k, v) == v else None
     output = []
-    for (symbol, cid, stream, start), (t, v) in latest.items():
+    for (symbol, cid, stream, start), (t, v, segment) in latest.items():
         end = latest.get((symbol, cid, stream, start+60))
         ref = historical.get((symbol, cid, start))
-        if not end or not ref or not ref.is_finite() or ref <= 0 or end[1] <= v:
+        if not end or end[2] != segment or not ref or not ref.is_finite() or ref <= 0 or end[1] <= v:
             continue
         local = datetime.fromtimestamp(start, NY)
         # Avoid pairing an opening reset with a receipt from the prior session.

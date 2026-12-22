@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 from threading import RLock
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 NY = ZoneInfo("America/New_York")
@@ -27,6 +28,9 @@ class RossPreparation:
         self._lock = RLock()
         self._phase = None
         self._rows = {}
+        self._dirty = False
+        self._retry_at = 0.0
+        self._retry_delay = 1.0
         try:
             rows = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -84,19 +88,32 @@ class RossPreparation:
                         row = (day, tier, rank)
                         self._rows[symbol] = min(row, prior) if prior and prior[0] == day else row
             self._rows = self._recent(day)
-            if old == self._rows:
-                return
-            temp = None
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                with NamedTemporaryFile("w", dir=self.path.parent, delete=False) as out:
-                    temp = Path(out.name)
-                    json.dump(self._rows, out, default=str)
-                temp.replace(self.path)
-            except OSError as exc:
-                print(f"[ROSS][PREP] continuity persistence failed {exc}")
-                if temp:
+            self._dirty |= old != self._rows
+            self._flush_locked()
+
+    def _flush_locked(self):
+        """Retry transient storage failures even when rankings stop changing."""
+        if not self._dirty or monotonic() < self._retry_at:
+            return
+        temp = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile("w", dir=self.path.parent, delete=False) as out:
+                temp = Path(out.name)
+                json.dump(self._rows, out, default=str)
+            temp.replace(self.path)
+        except OSError as exc:
+            self._retry_at = monotonic() + self._retry_delay
+            self._retry_delay = min(60.0, self._retry_delay * 2)
+            print(f"[ROSS][PREP] continuity persistence failed {exc}")
+            if temp:
+                try:
                     temp.unlink(missing_ok=True)
+                except OSError as cleanup:
+                    print(f"[ROSS][PREP] temporary cleanup failed {cleanup}")
+        else:
+            self._dirty = False
+            self._retry_delay = 1.0
 
     def prepare(self, now, configured, worker_factory):
         deadline = self._window(now)
@@ -104,6 +121,7 @@ class RossPreparation:
             return configured
         today = now.astimezone(NY).date()
         with self._lock:
+            self._flush_locked()
             rows = self._recent(today)
         names = list(dict.fromkeys([*rows, *(s for s in configured if _valid(s))]))[:150]
         if not names:

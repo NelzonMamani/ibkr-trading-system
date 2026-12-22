@@ -34,6 +34,42 @@ class VolumeSchedulingTest(unittest.TestCase):
         self.assertEqual(self.meta["calibrations"], {})
         self.assertEqual(self.meta["volume_rechecks"]["1"]["previous_request_id"], 10)
 
+    def test_preparation_does_not_hide_one_current_retry(self):
+        self.meta["capture_start_utc"] = self.ago(180).isoformat()
+        self.daily[0]["requested_utc"] = self.ago(125).isoformat()
+        prep = dict(self.daily[0], request_id=9, requested_utc=self.ago(190).isoformat(),
+                    ended_utc=self.ago(170).isoformat())
+        old = dict(prep, request_id=8, requested_utc=self.ago(1000).isoformat())
+        self.daily.extend([prep, old])
+        self.schedule()
+        self.assertEqual(self.queue.pop(0)[0], "daily")
+        self.assertEqual(self.meta["volume_rechecks"]["1"]["previous_request_id"], 10)
+        self.schedule()
+        self.assertEqual(len(self.queue), 1)
+        self.assertEqual(self.meta["calibrations"], {})
+
+    def test_preparation_alone_or_ambiguous_current_requests_cannot_retry(self):
+        for variant in ("old", "pending", "duplicate", "missing", "future", "inverted"):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.meta["capture_start_utc"] = self.ago(180).isoformat()
+                row = self.daily[0]
+                if variant != "missing":
+                    row["requested_utc"] = self.ago(125).isoformat()
+                if variant == "old":
+                    row["requested_utc"] = self.ago(190).isoformat()
+                elif variant == "pending":
+                    self.daily.append(dict(row, request_id=9, state="PENDING",
+                                           requested_utc=self.ago(190).isoformat()))
+                elif variant == "duplicate":
+                    self.daily.append(dict(row, request_id=11))
+                elif variant == "future":
+                    row["ended_utc"] = self.ago(-2).isoformat()
+                elif variant == "inverted":
+                    row["requested_utc"] = self.ago(100).isoformat()
+                self.schedule()
+                self.assertEqual(len(self.queue), 1)
+
     def test_promote_existing_daily_without_duplication(self):
         self.daily.clear()
         self.queue.append(("daily", self.contract, 2, "old"))

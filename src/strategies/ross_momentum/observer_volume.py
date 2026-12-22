@@ -37,6 +37,24 @@ def prioritize_daily(leaders, pending, daily, witnesses, frames, meta, at, scan)
                 pending.insert(0, pending.pop(i))
                 return
         previous = [r for r in daily if r["con_id"] == cid]
+        if "capture_start_utc" in meta:
+            # Preparation history can supply a price reference but cannot
+            # consume the current display-comparison retry. Scope by request
+            # time, even if its reply arrived after the segment began.
+            start = datetime.fromisoformat(meta["capture_start_utc"])
+            if start.tzinfo is None or received < start or before < start:
+                return
+            current_requests = []
+            for record in previous:
+                requested = datetime.fromisoformat(record["requested_utc"])
+                if record["state"] == "PENDING" or record["symbol"] != symbol:
+                    return
+                if requested < start:
+                    continue
+                if not requested <= datetime.fromisoformat(record["ended_utc"]) <= at:
+                    return
+                current_requests.append(record)
+            previous = current_requests
         if len(previous) != 1:
             return
         last = previous[0]
