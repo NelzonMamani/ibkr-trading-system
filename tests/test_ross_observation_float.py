@@ -2,7 +2,7 @@
 from threading import Lock
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from src.strategies.ross_momentum.observation_float import capture, comparison
 
@@ -19,6 +19,9 @@ def row(provider, shares, seconds):
 
 class FloatStudyTest(TestCase):
     def setUp(self):
+        env = patch.dict("os.environ", {"ROSS_FMP_API_KEY": ""})
+        env.start()
+        self.addCleanup(env.stop)
         self.primary = [dict(provider="FINVIZ", issue="HTTPError"), row("STOCKANALYSIS", 20_000_000, 1)]
         self.yahoo = row("YAHOO", 19_800_000, 3)
 
@@ -151,3 +154,48 @@ class FloatStudyTest(TestCase):
             capture(api, api.float_results, "XYZ", 42, fetch)
             self.assertEqual(api.float_results, self.primary)
             self.assertEqual(api.float_comparisons[-1]["state"], "AGREE_REVIEW_ONLY")
+
+    def fmp_capture(self, change=None, status=200, yahoo=None, enabled=True):
+        from datetime import datetime, timezone, timedelta
+        from zoneinfo import ZoneInfo
+        import json
+        now = datetime.now(timezone.utc)
+        today = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        data = dict(symbol="XYZ", date=today+" 00:00:00", floatShares=19_800_000,
+                    outstandingShares=30_000_000)
+        data.update(change or {})
+        primary = [self.primary[0], dict(self.primary[1], requested_utc=(now-timedelta(seconds=2)).isoformat(),
+                                        received_utc=(now-timedelta(seconds=1)).isoformat())]
+        api = SimpleNamespace(lock=Lock(), float_results=[], float_comparisons=[])
+        with patch.dict("os.environ", {"ROSS_FMP_API_KEY": "test-key" if enabled else ""}), \
+                patch("http.client.HTTPSConnection") as client:
+            response = client.return_value.getresponse.return_value
+            response.status = status
+            response.read.return_value = json.dumps([data]).encode()
+            capture(api, api.float_results, "XYZ", 42, Mock(side_effect=[primary, yahoo or []]))
+            result, = api.float_comparisons
+            self.assertFalse(result["execution_allowed"])
+            self.assertEqual(api.float_results, primary)
+            self.assertNotIn("test-key", str(result))
+            return result, client
+
+    def test_fmp_review_uses_header_and_only_float_shares(self):
+        result, client = self.fmp_capture()
+        self.assertEqual(result["state"], "AGREE_REVIEW_ONLY")
+        self.assertEqual(result["alternative"]["shares"], 19_800_000)
+        self.assertEqual(result["comparison_provider"], "FMP")
+        request = client.return_value.request.call_args
+        self.assertNotIn("test-key", request.args[1])
+        self.assertEqual(request.kwargs["headers"]["apikey"], "test-key")
+        client.return_value.close.assert_called_once()
+
+    def test_fmp_rejects_stale_mismatched_or_unavailable_results(self):
+        for change in (dict(date="2001-01-01"), dict(symbol="ABC"), dict(floatShares=None),
+                       dict(floatShares=True), dict(floatShares=31_000_000)):
+            self.assertEqual(self.fmp_capture(change)[0]["state"], "UNAVAILABLE")
+        for status in (302, 401, 429, 503):
+            result, client = self.fmp_capture(status=status)
+            self.assertEqual(result["state"], "UNAVAILABLE")
+            client.return_value.request.assert_called_once()
+        self.assertEqual(self.fmp_capture(dict(floatShares=10_000_000))[0]["state"], "CONFLICT")
+        self.fmp_capture(enabled=False)[1].assert_not_called()

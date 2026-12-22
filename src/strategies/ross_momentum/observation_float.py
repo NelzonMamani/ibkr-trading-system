@@ -1,5 +1,6 @@
 """Contemporaneous public-float comparison for a single read-only V5 capture."""
 from datetime import datetime
+import os
 import re
 
 
@@ -13,7 +14,8 @@ def _bounds(row, symbol, cid):
             or not isinstance(row.get("page_sha256"), str)
             or not re.fullmatch("[a-f0-9]{64}", row["page_sha256"])):
         return None
-    urls = {"FINVIZ": "https://finviz.com/quote.ashx?t=" + symbol,
+    urls = {"FMP": "https://financialmodelingprep.com/stable/shares-float?symbol=" + symbol,
+            "FINVIZ": "https://finviz.com/quote.ashx?t=" + symbol,
             "STOCKANALYSIS": f"https://stockanalysis.com/stocks/{symbol.lower()}/statistics/",
             "YAHOO": f"https://finance.yahoo.com/quote/{symbol}/key-statistics/"}
     provider, display = row.get("provider"), row.get("display")
@@ -48,6 +50,80 @@ def provider_pair_state(first, second, symbol, cid):
             or a[1] * 100 > b[0] * 102 or b[1] * 100 > a[0] * 102):
         return "PRECISION_UNCERTAIN"
     return "AGREE_REVIEW_ONLY"
+
+
+def _timely_pair(original, sample):
+    try:
+        stamps = [datetime.fromisoformat(row[key]) for row in (original, sample)
+                  for key in ("requested_utc", "received_utc")]
+        if (any(t.utcoffset() is None for t in stamps) or stamps != sorted(stamps)
+                or (stamps[-1] - stamps[0]).total_seconds() > 30):
+            return False
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return False
+    return True
+
+
+
+def _fmp_float(symbol, cid, key):
+    """Optional current-day snapshot. No redirects, secrets in URLs or response logging."""
+    from datetime import timezone
+    from hashlib import sha256
+    from http.client import HTTPSConnection, HTTPException
+    import json
+    from zoneinfo import ZoneInfo
+
+    route = "/stable/shares-float?symbol=" + symbol
+    result = dict(provider="FMP", symbol=symbol, con_id=cid,
+                  url="https://financialmodelingprep.com" + route,
+                  requested_utc=datetime.now(timezone.utc).isoformat())
+    connection = HTTPSConnection("financialmodelingprep.com", timeout=3)
+    try:
+        connection.request("GET", route, headers={"apikey": key, "Accept": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            return dict(result, issue=f"HTTP_{response.status}")
+        body = response.read(65537)
+        received = datetime.now(timezone.utc)
+        if len(body) > 65536:
+            return dict(result, issue="OVERSIZE")
+        rows = json.loads(body)
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            return dict(result, issue="INVALID_RESPONSE")
+        row = rows[0]
+        today = received.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        shares, outstanding = row.get("floatShares"), row.get("outstandingShares")
+        published = row.get("date")
+        if not isinstance(published, str) or not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2})?", published):
+            return dict(result, issue="INVALID_DATE")
+        if (row.get("symbol") != symbol or datetime.fromisoformat(published).date().isoformat() != today
+                or type(shares) is not int or type(outstanding) is not int
+                or not 0 < shares <= outstanding < 10**13):
+            return dict(result, issue="UNVERIFIED_FLOAT")
+        return dict(result, received_utc=received.isoformat(), as_of=published,
+                    shares=shares, display=str(shares), page_sha256=sha256(body).hexdigest())
+    except (OSError, HTTPException, ValueError, KeyError, RecursionError, OverflowError):
+        return dict(result, issue="REQUEST_OR_RESPONSE_ERROR")
+    finally:
+        connection.close()
+
+
+def _supplement(items, review, symbol, cid, key):
+    original = next(r for r in items if r["provider"] == review["source"])
+    sample = _fmp_float(symbol, cid, key)
+    if "alternative" in review:
+        review["yahoo_attempt"] = review.pop("alternative")
+    if "issue" in review:
+        review["yahoo_issue"] = review.pop("issue")
+    review["alternative"] = sample
+    review["comparison_provider"] = "FMP"
+    if sample.get("issue"):
+        return
+    state = provider_pair_state(original, sample, symbol, cid)
+    if state != "UNAVAILABLE" and _timely_pair(original, sample):
+        review.update(state=state, available_utc=sample["received_utc"],
+                      execution_allowed=False)
 
 
 def comparison(items, symbol, cid, fetch):
@@ -87,13 +163,7 @@ def comparison(items, symbol, cid, fetch):
     state = provider_pair_state(original, sample, symbol, cid)
     if state == "UNAVAILABLE" or sample.get("provider") != "YAHOO":
         return result
-    try:
-        stamps = [datetime.fromisoformat(row[key]) for row in (original, sample)
-                  for key in ("requested_utc", "received_utc")]
-        if (any(t.utcoffset() is None for t in stamps) or stamps != sorted(stamps)
-                or (stamps[-1] - stamps[0]).total_seconds() > 30):
-            return result
-    except (ValueError, TypeError, KeyError, OverflowError):
+    if not _timely_pair(original, sample):
         return result
     result.update(state=state, available_utc=sample["received_utc"])
     return result
@@ -127,6 +197,12 @@ def capture(api, bucket, symbol, con_id, fetch):
         bucket.extend(items)
     review = comparison(items, symbol, con_id, fetch)
     if review:
+        key = os.environ.get("ROSS_FMP_API_KEY", "").strip()
+        if key and review["state"] == "UNAVAILABLE":
+            with api.lock:
+                if api.float_results is not bucket:
+                    return
+            _supplement(items, review, symbol, con_id, key)
         with api.lock:
             if api.float_results is bucket:
                 api.float_comparisons.append(review)
