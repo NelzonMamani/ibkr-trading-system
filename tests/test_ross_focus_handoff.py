@@ -228,3 +228,98 @@ class HandoffTest(TestCase):
         self.assertEqual(trade["state"], "FLAT")
         self.assertEqual((trade["exit_reason"], trade["exit_utc"], trade["valid_observations"]),
                          ("SAMPLED_STOP", iso(3), 3))
+
+    def candle_case(self, prices, bid=3.31, received=20, interrupt=False, after=None):
+        common = self.journal[0]
+        if interrupt:
+            self.journal.append(dict(common, kind="CANCEL", received_utc=iso(11)))
+        for t in (10, 15):
+            self.journal.append(dict(common, kind="TRADES_5S", start=str(NOW+t),
+                                     ohlc=prices, volume="100", received_utc=iso(received)))
+        if after:
+            self.journal.append(dict(common, kind=after, received_utc=iso(20.5)))
+        q = dict(self.quotes[1]["direct_quote"], bid=bid, request_id=21, last_trade_epoch=NOW+21,
+                 frozen_utc=iso(21), bid_received_utc=iso(21), ask_received_utc=iso(21),
+                 last_trade_epoch_received_utc=iso(21))
+        self.quotes[1] = dict(q, direct_quote=q, first_complete=None)
+        return self.run_stream()[0]["candle_exit_study"]
+
+    def test_closed_red_at_later_bid(self):
+        study = self.candle_case([3.32, 3.33, 3.30, 3.31])
+        self.assertEqual(study["exit_reason"], "RED_CLOSE")
+        self.assertEqual((study["hold_seconds"], study["gross_cents"]), (20, -1))
+        self.assertGreater(study["missing_observation_seconds"], 0)
+        self.assertFalse(study["execution_allowed"])
+        self.assertEqual(study["depth"], "UNAVAILABLE")
+
+    def test_green_topping_tail(self):
+        study = self.candle_case([3.30, 3.40, 3.30, 3.32])
+        self.assertEqual(study["exit_reason"], "TOPPING_TAIL")
+        self.assertAlmostEqual(study["upper_wick_ratio"], .8)
+
+    def test_no_candle_exit_on_late_bar(self):
+        self.assertNotIn("exit_id", self.candle_case([3.32, 3.33, 3.30, 3.31], received=22))
+
+    def test_disconnected_stream_does_not_sell(self):
+        study = self.candle_case([3.32, 3.33, 3.30, 3.31], interrupt=True)
+        self.assertEqual(study["coverage"], "INTERRUPTED")
+        self.assertNotIn("exit_id", study)
+
+    def test_protection_precedes_candle(self):
+        study = self.candle_case([3.32, 3.33, 3.30, 3.31], bid=3.20)
+        self.assertEqual(study["exit_reason"], "SAMPLED_STOP")
+
+    def test_interrupted_between_signal_and_bid(self):
+        for kind in ("CANCEL", "IB_ERROR"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                study = self.candle_case([3.32, 3.33, 3.30, 3.31], after=kind)
+                self.assertEqual(study["coverage"], "INTERRUPTED")
+                self.assertNotIn("exit_id", study)
+
+    def volume_case(self, first, second, bid_time=31, cancel=False):
+        for t, volume in ((10, 50), (15, 50), (20, first), (25, second)):
+            prices = [3.30, 3.33, 3.30, 3.33] if t < 20 else [3.33, 3.33, 3.30, 3.31]
+            self.journal.append(dict(self.journal[0], kind="TRADES_5S", start=str(NOW+t),
+                                     ohlc=prices, volume=str(volume), received_utc=iso(t+5)))
+            if cancel and t == 20:
+                self.journal.append(dict(self.journal[0], kind="CANCEL", received_utc=iso(25.5)))
+        q = dict(self.quotes[1]["direct_quote"], bid=3.31, request_id=bid_time,
+                 last_trade_epoch=NOW+bid_time, frozen_utc=iso(bid_time), bid_received_utc=iso(bid_time),
+                 ask_received_utc=iso(bid_time), last_trade_epoch_received_utc=iso(bid_time))
+        self.quotes[1] = dict(q, direct_quote=q, first_complete=None)
+        return self.run_stream()[0]
+
+    def test_early_red_at_threshold(self):
+        study = self.volume_case(120, 0, 26)["red_volume_study"]
+        self.assertEqual(study["exit_reason"], "HEAVY_RED_5S")
+        self.assertEqual(study["reference_green_volume"], 100)
+        self.assertFalse(study["execution_allowed"])
+
+    def test_early_red_cancelled_before_bid(self):
+        study = self.volume_case(130, 0, 26, True)["red_volume_study"]
+        self.assertEqual(study["coverage"], "INTERRUPTED")
+        self.assertNotIn("exit_id", study)
+
+    def test_closed_red_volume(self):
+        study = self.volume_case(55, 65)["red_volume_study"]
+        self.assertEqual(study["exit_reason"], "HEAVY_RED_10S")
+
+    def test_light_red_does_not_force_volume_exit(self):
+        trade = self.volume_case(60, 59)
+        self.assertEqual(trade["candle_exit_study"]["exit_reason"], "RED_CLOSE")
+        self.assertNotIn("exit_id", trade["red_volume_study"])
+        self.assertEqual(trade["red_volume_study"]["light_red_held"], 1)
+
+    def test_study_exports_distinct_probe_without_trade(self):
+        rows = [self.journal[0]]
+        for i, candle in enumerate(([3, 4, 3, 4], [4, 4, 3.5, 3.6], [3.6, 4.1, 3.6, 4.1])):
+            for half in (0, 5):
+                t = i * 10 + half
+                rows.append(dict(rows[0], kind="TRADES_5S", start=str(NOW+t),
+                                 ohlc=candle, volume="100", received_utc=iso(t+5)))
+        probe, = stream_outcomes("XYZ", 42, rows, [], [], [], "20261218", include_probes=True)
+        self.assertEqual(probe["lane"], "E2_PULLBACK_STUDY")
+        self.assertEqual(probe["state"], "CLOSED_ABOVE")
+        self.assertNotIn("entry_id", probe)
+        self.assertFalse(probe["execution_allowed"])

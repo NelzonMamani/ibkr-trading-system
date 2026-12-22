@@ -2,7 +2,7 @@
 from decimal import Decimal
 
 from src.market_data.candidate_identity import CandidateIdentity
-from src.strategies.ross_momentum.observation_management import _bound, compare_exits
+from src.strategies.ross_momentum.observation_management import _bound, _manage, compare_exits
 from src.strategies.ross_momentum.observation_replay import review, stamp, usable
 from src.strategies.ross_momentum.observation_selection import select
 from src.strategies.ross_momentum.observation_stream import ClosedTradeStream
@@ -43,7 +43,7 @@ def _focus_quote(stock, sample, *, direct):
         return None
 
 
-def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_day):
+def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_day, *, include_probes=False):
     """Consume replay_windows' scoped rows. Rebuild candles instead of trusting saved levels."""
     stock = CandidateIdentity(symbol, con_id=cid, currency="USD")
     direct, complete, facts = [], {}, {}
@@ -68,7 +68,8 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
     direct.sort(key=lambda tick: tick[0])
     active, pending, consumed = {}, {}, set()
     admitted = set()
-    for row in journal:
+    journal = tuple(journal)
+    for index, row in enumerate(journal):
         epoch, rid = row["connection_epoch"], row["request_id"]
         ident = epoch, rid
         if (type(epoch) is not int or type(rid) is not int or type(row["con_id"]) is not int
@@ -88,8 +89,13 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
             active[ident] = None
         elif kind == "TRADES_5S":
             try:
-                stream.push(rid, epoch, int(row["start"]), *map(float, row["ohlc"]),
-                            Decimal(row["volume"]), row["received_utc"])
+                receipt = stream.push(rid, epoch, int(row["start"]), *map(float, row["ohlc"]),
+                                      Decimal(row["volume"]), row["received_utc"])
+                if include_probes and receipt and receipt.get("first_pullback_probe"):
+                    yield dict(lane="E2_PULLBACK_STUDY", symbol=symbol, con_id=cid,
+                               connection_epoch=epoch, request_id=rid, execution_allowed=False,
+                               probe=receipt["first_pullback_probe"], state=receipt["pullback_at_10s"],
+                               evaluated_utc=receipt["received_utc"])
             except (KeyError, ValueError, TypeError, ArithmeticError, OverflowError):
                 # Capture journals raw callbacks before validation. Only a conflict
                 # poisons the subscription. A rejected bar still leaves a gap.
@@ -130,6 +136,7 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
                 yield dict(audit, state="BOOK_MISMATCH")
                 continue
             decision = select(q, facts.get(q["request_id"], {}), context, previous_day, at)
+            audit["ross_preferences"] = decision.get("ross_preferences")
             if decision["state"] != "SELECTED":
                 yield dict(audit, state=decision["state"], reasons=decision["reasons"])
                 continue
@@ -148,7 +155,8 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
                     or not any(all(e[k] == event[k] for k in keys) for e in report["triggers"])):
                 yield dict(audit, state="SIGNAL_NOT_RECONFIRMED")
                 continue
-            comparison = compare_exits(stock, [book] + [tick for tick in direct if tick[0] > at], matches[0])
+            path = [book] + [tick for tick in direct if tick[0] > at]
+            comparison = compare_exits(stock, path, matches[0])
             outcome = dict(comparison["outcomes"]["TRAIL_1R"])
             outcome["exit_comparison"] = comparison
             outcome["entry_context"] = _entry_context(frames["10s"])
@@ -156,4 +164,125 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
             # Changing subscriptions or reconnecting does not create a new cross.
             if outcome.get("entry_id") is not None:
                 admitted.add(event["event_id"])
+                from itertools import islice
+                for field, volume_mode in (("candle_exit_study", False), ("red_volume_study", True)):
+                    outcome[field] = _candle_study(
+                        stock, path, matches[0], stream.snapshot(), islice(journal, index + 1, None),
+                        volume_mode=volume_mode)
+                studies = [outcome[k] for k in ("candle_exit_study", "red_volume_study")]
+                outcome["candle_pair_complete"] = all(
+                    r["state"] == "FLAT" and not r["missing_observation_seconds"]
+                    and not r["reconnect_count"] and r["coverage"] == "OBSERVED"
+                    and not r.get("no_reference") for r in studies)
             yield dict(audit, **outcome)
+
+
+def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False):
+    """Independent closed 10s hypothesis. No inferred depth, timed exit or 2R cap."""
+    from collections import deque
+    from .strategy_policy import POLICY_V2
+    policy = POLICY_V2.momentum_weakness_and_exit.volume_dominance
+    threshold = Decimal(str(policy.red_vs_impulse_green_volume_bail_ratio))
+    # Use the largest green of the previous six complete post-entry slots.
+    # Never extrapolate the first five seconds to a full candle.
+    greens = deque(maxlen=6)
+    entry = path[0][0]
+    info = dict(execution_allowed=False, depth="UNAVAILABLE", wick_threshold=0.5,
+                timeframe="10s", evaluated=0, coverage="NO_COMPLETE_BAR")
+    if volume_mode:
+        info.update(policy="RED_VOLUME_OR_TAIL", ratio_threshold=float(threshold),
+                    no_reference=0, light_red_held=0)
+    pending = None
+    expected = ((int(entry.timestamp()) + 9) // 10) * 10
+    if expected < entry.timestamp():
+        expected += 10
+
+    def check(later, sample):
+        nonlocal pending, expected
+        if info["coverage"] in ("INTERRUPTED", "GAP"):
+            return
+        if sample["connection_epoch"] != stream.epoch:
+            info["coverage"] = "INTERRUPTED"
+            return
+        bid_at = stamp(sample["bid_received_utc"])
+        candidate = None
+        while True:
+            if pending is None:
+                pending = next(rows, None)
+            if pending is None:
+                if candidate:
+                    return candidate
+                if later.timestamp() >= expected + 10:
+                    info["coverage"] = "GAP"
+                return
+            row = pending
+            if (row["connection_epoch"], row["request_id"]) != (stream.epoch, stream.request_id):
+                pending = None
+                continue
+            if row["kind"] not in ("TRADES_5S", "CANCEL", "IB_ERROR"):
+                pending = None
+                continue
+            try:
+                received = stamp(row["received_utc"])
+                if received > bid_at or (received == bid_at and row["kind"] == "TRADES_5S"):
+                    return candidate
+                pending = None
+                if row["kind"] != "TRADES_5S":
+                    info["coverage"] = "INTERRUPTED"
+                    return
+                start = int(row["start"])
+                if start < expected:
+                    continue
+                if start != expected:
+                    info["coverage"] = "GAP"
+                    return
+                bar = stream.push(stream.request_id, stream.epoch, start, *map(float, row["ohlc"]),
+                                  Decimal(row["volume"]), row["received_utc"])
+                expected += 5
+            except (KeyError, TypeError, ArithmeticError, ValueError, OverflowError):
+                info["coverage"] = "INTERRUPTED"
+                return
+            if candidate:
+                continue
+            early = start % 10 == 0
+            if early and not volume_mode:
+                continue
+            if not early and not bar:
+                greens.append(0)
+                continue
+            volume = int(Decimal(row["volume"])) if early else bar["volume"]
+            if not volume:
+                continue
+            prices = row["ohlc"] if early else bar["ohlc"]
+            o, h, l, c = (Decimal(str(value)) for value in prices)
+            wick = (h - max(o, c)) / (h - l) if h > l else Decimal(0)
+            reference = max(greens, default=0)
+            if not early:
+                greens.append(volume if c > o else 0)
+                info["evaluated"] += 1
+                info["coverage"] = "OBSERVED"
+            reason = None
+            if c < o and not volume_mode:
+                reason = "RED_CLOSE"
+            elif c < o and reference and volume >= threshold * reference:
+                reason = "HEAVY_RED_5S" if early else "HEAVY_RED_10S"
+            elif not early and wick >= Decimal("0.5"):
+                reason = "TOPPING_TAIL"
+            elif c < o and not early:
+                info["light_red_held" if reference else "no_reference"] += 1
+            if reason:
+                if later.timestamp() - (start + 5) >= 10:
+                    info["coverage"] = "GAP"
+                    return
+                info["coverage"] = "OBSERVED"
+                candidate = dict(candle_reason=reason, upper_wick_ratio=float(wick),
+                                 signal_received_utc=received.isoformat(),
+                                 signal_volume=volume, reference_green_volume=reference or None,
+                                 red_close=c < o, signal_interval_seconds=5 if early else 10,
+                                 bar_close_utc=None if early else bar["bar_close_utc"])
+
+    result = _manage(stock, path, plan, None, "CANDLE", explain=True, candle_exit=check)
+    if result["state"] == "FLAT":
+        result["gross_r"] = result["gross_cents"] / result["initial_risk_cents"]
+        result["hold_seconds"] = (stamp(result["exit_utc"]) - entry).total_seconds()
+    return dict(result, **info)

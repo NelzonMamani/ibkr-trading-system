@@ -41,6 +41,58 @@ def _combine(rows):
             sum(r[2] for r in active))
 
 
+def _retention(structure, micro, size, start, floor, red_high):
+    """Freeze structural anchors before the red leg. Never synthesize a pivot.
+
+    A candidate reset needs a confirmed higher low followed by a new high.
+    Report the exact half separately because the policy distinguishes
+    weakness at the boundary from a strictly deeper break.
+    """
+    from src.strategies.ross_momentum.policy_models import PivotConfirmationModelV2
+    policy = PivotConfirmationModelV2()
+    left, right = policy.pivot_left_bars, policy.pivot_right_bars
+    end = start // size * size
+    bars = [r for r in structure if r[0] < end]
+    suffix = [r for r in micro if end <= r[0] < start]
+    if (not bars or bars[-1][0] + size != end
+            or [r[0] for r in micro if r[0] >= start] != list(range(start, micro[-1][0]+10, 10))
+            or [r[0] for r in suffix] != list(range(end, start, 10))):
+        return dict(status="MISSING_COVERAGE")
+    lows = [b[1][2] for b in bars]
+    pivots = []
+    for i in range(len(bars) - right - 1, left - 1, -1):
+        if all(lows[i] < lows[j] for j in range(i-left, i+right+1) if i != j):
+            pivots.append(i)
+            if len(pivots) == 2:
+                break
+    if len(pivots) < 2:
+        return dict(status="MISSING_PIVOTS")
+    i, prior = pivots
+    if any(bars[j][0] - bars[j-1][0] != size for j in range(prior-left+1, len(bars))):
+        return dict(status="MISSING_COVERAGE")
+    if lows[i] <= lows[prior]:
+        return dict(status="NO_HIGHER_LOW")
+    confirmed = bars[i+right][0] + size
+    previous_high = max(b[1][1] for b in bars[prior:i+right+1])
+    expansion = bars[i+right+1:] + suffix
+    base = lows[i]
+    trace = dict(impulse_low=base, low_utc=_iso(bars[i][0]),
+                 confirmed_utc=_iso(confirmed), prior_high=previous_high)
+    if any(b[1][2] < base for b in expansion):
+        return dict(trace, status="PIVOT_BROKEN")
+    if not expansion or max(b[1][1] for b in expansion) <= previous_high:
+        return dict(trace, status="NO_FRESH_HIGH")
+    when, (_, peak, _, _), _ = max(expansion, key=lambda b: b[1][1])
+    if red_high > peak:
+        return dict(trace, status="HIGH_DURING_PULLBACK")
+    remaining = Decimal(str(floor)) - Decimal(str(base))
+    advance = Decimal(str(peak)) - Decimal(str(base))
+    status = ("PIVOT_BROKEN" if remaining < 0 else "BELOW_HALF" if 2*remaining < advance
+              else "AT_HALF" if 2*remaining == advance else "ABOVE_HALF")
+    return dict(trace, impulse_high=peak, high_utc=_iso(when), status=status,
+                retained_fraction=float(remaining / advance))
+
+
 class ClosedTradeStream:
     def __init__(self, symbol, con_id, request_id, connection_epoch):
         if (not isinstance(symbol, str) or not symbol.strip()
@@ -115,6 +167,41 @@ class ClosedTradeStream:
             if minute:
                 self._append(60, minute)
 
+    def _first_pullback_probe(self, half, available):
+        """Study the first half of a developing 10s candle using only TRADES.
+
+        A local green impulse and contiguous red pullback are a research
+        proxy. Neither first-of-session status nor exact tick time is known.
+        The second half must never influence this observation.
+        """
+        start, (opening, high, low, close), volume = half
+        bars = self._bars[10]
+        if (not volume or not bars or bars[-1][0] + 10 != start
+                or available.timestamp() >= start + 10):
+            return None
+        level = bars[-1][1][1]
+        # Starting above the level is a gap. A touch is not a break.
+        if not opening <= level < high:
+            return None
+        floor, reds, later_high = level, 0, level
+        for _, (o, h, l, c), _ in reversed(bars):
+            if c >= o:
+                if c == o or not reds or low < floor:
+                    return None  # ambiguous ordering if support also broke
+                leg = start - 10 * reds
+                retention = {name: _retention(self._bars[size], bars, size, leg, floor, later_high)
+                             for name, size in (("1m", 60), ("5m", 300))}
+                return dict(retention=retention, source="TRADES_5S", observed_utc=available.isoformat(),
+                            interval_start_utc=_iso(start), interval_end_utc=_iso(start + 5),
+                            reference_high=level, pullback_low=floor, red_bars=reds,
+                            held_above_at_5s=close > level, execution_allowed=False)
+            if later_high > h:
+                return None  # already broke a red high in this same leg
+            later_high = h
+            reds += 1
+            floor = min(floor, l)
+        return None
+
     def push(self, req_id, epoch, start, open_, high, low, close, volume, received_utc):
         """Consume a completed bar, returning a JSON receipt only at a traded 10s close."""
         if (self._conflict or type(req_id) is not int or type(epoch) is not int
@@ -138,9 +225,16 @@ class ClosedTradeStream:
         if start % 10 == 0 or not prior or prior[0] != start - 5:
             return None
         merged = _combine([prior, row])
+        probe = self._first_pullback_probe(prior, prior_at) if merged else None
         self._roll_minute(prior[0], merged)
         if not merged:
             return None
+        # Do not leak the second half into the earlier crossing observation.
+        outcome = None
+        if probe:
+            outcome = ("BASE_BROKEN" if merged[1][2] < probe["pullback_low"]
+                       else "CLOSED_ABOVE" if merged[1][3] > probe["reference_high"]
+                       else "REJECTED")
         self._append(10, merged)
         self._close = start + 5
         # An in-flight review uses the last completed pair. The next
@@ -149,7 +243,7 @@ class ClosedTradeStream:
         return dict(symbol=self.symbol, con_id=self.con_id, request_id=req_id, connection_epoch=epoch,
                     bar_close_utc=_iso(self._close), received_utc=now.isoformat(),
                     lag_seconds=now.timestamp()-self._close, execution_allowed=False,
-                    ohlc=merged[1], volume=merged[2], source="TRADES_5S",
+                    pullback_at_10s=outcome, first_pullback_probe=probe, ohlc=merged[1], volume=merged[2], source="TRADES_5S",
                     components=[dict(date=str(r[0]), ohlc=r[1], volume=r[2], received_utc=t.isoformat())
                                 for r, t in ((prior, prior_at), (row, now))],
                     bars={k: len(self._bars[s]) for k, s in (("10s", 10), ("1m", 60), ("5m", 300))})

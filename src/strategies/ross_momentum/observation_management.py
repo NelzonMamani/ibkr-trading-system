@@ -151,7 +151,7 @@ def compare_exits(stock, quotes, plan=None):
     return dict(state=state, execution_allowed=False, coverage_gap=gaps, outcomes=outcomes)
 
 
-def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False):
+def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exit=None):
     if not quotes or not _bound(stock, quotes[0]):
         return dict(state="ENTRY_BLOCKED")
     at, bid, ask, q = quotes[0]
@@ -221,7 +221,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False):
     if abcd_closes is not None:
         result.update(target_cents=int(target), trigger_cents=plan.trigger, observed_bars=0)
         evaluated = set()
-    if mode != "TRAIL_1R":
+    if candle_exit is None and mode != "TRAIL_1R":
         result["target_cents"] = ask + 2 * risk
     previous = at
 
@@ -285,6 +285,12 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False):
             result["highest_bid_cents"] = max(result["highest_bid_cents"], bid)
         if bid <= plan.stop:
             reason = "SAMPLED_STOP"
+        elif candle_exit is not None:
+            signal = candle_exit(later, sample)
+            if not signal:
+                continue
+            result.update(signal)
+            reason = signal["candle_reason"]
         elif abcd_closes is not None:
             # Independent comparison. No timeout or software trail. A close
             # is usable only when it was available by this bid observation.
