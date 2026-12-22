@@ -65,3 +65,30 @@ class TutorialTest(TestCase):
         row = manage(STOCK, path)["progress_seconds"]["30"]
         self.assertEqual(row["last_s"], 29)
         self.assertEqual(row["peak_bid_cents"], 999)
+
+    def test_multiple_reconnects_reused_ids_and_delayed_stop_callbacks(self):
+        from src.strategies.ross_momentum.observation_management import compare_exits
+
+        def received(t, bid, epoch, start):
+            tick = quote(t, bid, rid=1)
+            clock = (NOW + timedelta(seconds=start)).isoformat()
+            tick[3].update(connection_epoch=epoch, connection_start_utc=clock,
+                           requested_utc=clock, stream_id=7)
+            return tick
+
+        path = [received(0, 999, 71, -1), received(2, 1002, 72, 1),
+                received(3, 980, 71, -1), received(4, 985, 73, 3),
+                received(5, 979, 72, 1)]
+        # Make the late old-feed callback unique even within its original epoch.
+        path[2][3]["request_id"] = 2
+        result = compare_exits(STOCK, path)
+        self.assertEqual(result["state"], "GAPPED")
+        for outcome in result["outcomes"].values():
+            self.assertEqual(outcome["reconnect_count"], 2)
+            self.assertEqual(outcome["valid_observations"], 3)
+            self.assertEqual(outcome["last_connection_epoch"], 73)
+            self.assertEqual(outcome["exit_reason"], "SAMPLED_STOP")
+            self.assertEqual(outcome["stop_shortfall_cents"], 5)
+            self.assertEqual(outcome["bid_cents"], 985)
+            self.assertEqual(outcome["state"], "FLAT")
+            self.assertFalse(outcome["execution_allowed"])
