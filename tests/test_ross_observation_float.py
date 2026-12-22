@@ -99,3 +99,55 @@ class FloatStudyTest(TestCase):
         for invalid in (first, dict(second, display="6.04M"), dict(second, page_sha256=first["page_sha256"]),
                         dict(second, con_id=43), dict(second, url=first["url"]), None):
             self.assertEqual(provider_pair_state(first, invalid, "XYZ", 42), "UNAVAILABLE")
+
+    def test_missing_primary_receipt_only_produces_review_evidence(self):
+        for provider, missing in (("FINVIZ", "STOCKANALYSIS"), ("STOCKANALYSIS", "FINVIZ")):
+            api = SimpleNamespace(lock=Lock(), float_results=[], float_comparisons=[])
+            primary = [row(provider, 19_800_000, 1)]
+            fetch = Mock(side_effect=[primary, [self.yahoo]])
+            capture(api, api.float_results, "XYZ", 42, fetch)
+            self.assertEqual(api.float_results, primary)
+            review, = api.float_comparisons
+            self.assertEqual(review["state"], "AGREE_REVIEW_ONLY")
+            self.assertEqual(review["missing_provider"], missing)
+            self.assertEqual(review["primary_status"], "NO_RECEIPT")
+            self.assertFalse(review["execution_allowed"])
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_no_fallback_for_ambiguous_primary_identity(self):
+        fetch = Mock()
+        for other in (None, dict(provider=[]), dict(self.primary[0], con_id=77),
+                      dict(self.primary[0], symbol="ABC"), self.primary[1]):
+            self.assertIsNone(comparison([other, self.primary[1]], "XYZ", 42, fetch))
+        fetch.assert_not_called()
+
+    def test_fallback_transport_failure_preserves_primary_data(self):
+        for response in (TimeoutError("private detail"), None, [], [None]):
+            api = SimpleNamespace(lock=Lock(), float_results=[], float_comparisons=[])
+            capture(api, api.float_results, "XYZ", 42, Mock(side_effect=[self.primary, response]))
+            self.assertEqual(api.float_results, self.primary)
+            review, = api.float_comparisons
+            self.assertEqual(review["state"], "UNAVAILABLE")
+            self.assertFalse(review["execution_allowed"])
+            self.assertNotIn("private detail", str(review))
+            self.assertNotIn("available_utc", review)
+
+    def test_expired_queue_item_skips_network(self):
+        api = SimpleNamespace(lock=Lock(), float_results=[], float_comparisons=[])
+        fetch = Mock()
+        capture(api, [], "XYZ", 42, fetch)
+        fetch.assert_not_called()
+
+    def test_failed_primary_batch_does_not_poison_next_contract(self):
+        for response in (TimeoutError("private detail"), None, [], [None]):
+            api = SimpleNamespace(lock=Lock(), float_results=[], float_comparisons=[])
+            fetch = Mock(side_effect=[response, self.primary, [self.yahoo]])
+            capture(api, api.float_results, "ABC", 43, fetch)
+            self.assertFalse(api.float_results)
+            failure, = api.float_comparisons
+            self.assertEqual(failure["state"], "UNAVAILABLE")
+            self.assertFalse(failure["execution_allowed"])
+            self.assertNotIn("private detail", str(failure))
+            capture(api, api.float_results, "XYZ", 42, fetch)
+            self.assertEqual(api.float_results, self.primary)
+            self.assertEqual(api.float_comparisons[-1]["state"], "AGREE_REVIEW_ONLY")
