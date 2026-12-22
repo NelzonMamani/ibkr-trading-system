@@ -51,6 +51,12 @@ class SessionVolume(TestCase):
         self.assertFalse(p["tick8_verified"])
         self.assertFalse(p["execution_allowed"])
 
+    def test_lower_daily_total_is_visible_without_changing_denominator(self):
+        self.assertTrue(self.point()["daily_below_closed"])
+        self.d["items"][0]["volume"] = "501"
+        self.assertFalse(self.point()["daily_below_closed"])
+        self.assertEqual(self.point()["adv20"], "100.25")
+
     def test_gap_duplicate_and_late(self):
         prior = self.m["items"].pop(1)
         self.assertIsNone(self.point())
@@ -123,6 +129,28 @@ class DecisionEvidence(TestCase):
     def run_book(self):
         return replay_books([self.review], [(datetime.fromisoformat(iso(2)), [self.q]),
                                             (datetime.fromisoformat(iso(10)), [])], 3)["test"]
+
+    def test_receipt_diagnostics_do_not_join_two_stale_books(self):
+        samples = [(datetime.fromisoformat(iso(2)), [
+            dict(self.q, bid_received_utc=iso(-1)),
+            dict(self.q, ask_received_utc=iso(-1)),
+            dict(self.q, connection_epoch=4),
+            dict(self.q, feed_conflict=True)]),
+            (datetime.fromisoformat(iso(10)), [dict(self.q, time_utc=iso(10))])]
+        result = replay_books([self.review], samples, 3)["test"]
+        clocks = result["receipt_clocks"]
+        self.assertEqual((clocks["samples"], clocks["paired"], clocks["synchronized"]), (2, 0, 0))
+        self.assertEqual(clocks["ask"]["fresh"], 1)
+        self.assertEqual(clocks["bid"]["stale"], 1)
+        self.assertEqual(result["state"], "NO_FRESH_BOOK")
+
+    def test_receipt_ages_do_not_certify_prices(self):
+        self.q.update(bid_received_utc=iso(0), raw_volume_received_utc=iso(3))
+        stats = self.run_book()["receipt_clocks"]
+        self.assertEqual(stats["paired"], 1)
+        self.assertEqual(stats["synchronized"], 0)
+        self.assertEqual(stats["raw_volume"]["invalid"], 1)
+        self.assertEqual(stats["bid"]["min_age_s"], 2)
 
     def test_csv_false_is_clean_but_unknown_flags_block(self):
         self.q["raw_volume_received_utc"] = iso(1.2)
@@ -203,3 +231,33 @@ class DecisionEvidence(TestCase):
         self.assertEqual(exit_review(row), (9, -140/9, 131, "LOSS_BEYOND_1R"))
         self.assertIsNone(exit_review(dict(row, state="OPEN_NO_OBSERVED_EXIT"))[1])
         self.assertEqual(exit_review(dict(row, state="ENTRY_BLOCKED"))[-1], "ENTRY_BLOCKED")
+
+
+class OpenBidStudy(TestCase):
+    def test_coverage_stops_at_capture_and_never_assumes_exit(self):
+        study = replay["open_bid_coverage"]
+        trade = dict(entry_utc=iso(0))
+        def events(*times):
+            return [(datetime.fromisoformat(iso(t)), 100) for t in times]
+        self.assertEqual(study(trade, 5, events(120), iso(119)), "WINDOW_BEFORE_DEADLINE")
+        self.assertEqual(study(trade, 5, events(0, 151), iso(150)), "NO_POSITION_BID")
+        self.assertEqual(study(trade, 5, events(119), iso(150)), "ONLY_EARLY_BIDS")
+        self.assertEqual(study(trade, 5, events(120), iso(150)), "BID_AT_OR_AFTER_DEADLINE")
+        self.assertEqual(study(trade, None, events(120), iso(150)), "UNKNOWN_ENTRY_STREAM")
+        self.assertIsNone(study(dict(trade, exit_utc=iso(2)), 5, events(2), iso(150)))
+        self.assertNotIn("exit_utc", trade)
+
+
+class TickCohorts(TestCase):
+    def test_clock_and_benchmark_separation(self):
+        def row(symbol, cid, seconds, raw):
+            return dict(symbol=symbol, con_id=cid, start=BASE+seconds,
+                        raw_delta=raw, historical=10, raw_per_historical=str(raw/10))
+        groups = replay["tick_cohorts"]([row("SPY", 1, 60, 12), row("QQQ", 2, 60, 14),
+                                        row("XYZ", 3, 60, 10), row("XYZ", 3, -60, 0)])
+        self.assertEqual(len(groups), 3)
+        benchmark, = [g for g in groups if g["group"] == "SPY_QQQ"]
+        self.assertEqual(benchmark["median_raw_per_historical"], "1.3")
+        self.assertEqual(benchmark["contracts"], 2)
+        self.assertEqual(sum(g["exact"] for g in groups), 1)
+        self.assertFalse(any(g["tick8_verified"] or g["execution_allowed"] for g in groups))

@@ -80,7 +80,7 @@ def volume_point(daily, minute, prior):
                     session=day.isoformat(), basis="RTH_CLOSED_MINUTES_OVER_FULL_DAY_ADV20",
                     prior_dates=[d for d, _ in history], adv20=str(baseline/20),
                     rth_volume=str(total), rvol=str(total*20/baseline), at_least_5x=total*20 >= 5*baseline,
-                    partial_daily_minus_closed=str(partial-total), tick8_verified=False,
+                    daily_below_closed=partial < total, partial_daily_minus_closed=str(partial-total), tick8_verified=False,
                     execution_allowed=False)
 
 
@@ -89,6 +89,49 @@ def archive_snapshot(row, epoch):
     return dict(row, connection_epoch=epoch, con_id=int(row["con_id"]), stream_id=int(row["stream_id"]),
                 feed_conflict=row["feed_conflict"] not in ("", "False"),
                 market_data_type=int(row["market_data_type"] or 0))
+
+
+def receipt_clocks(report, feed, rows, at):
+    """Measure simultaneous freshness, without joining different snapshots or changing the gate."""
+    for key, (stream, trigger, finished) in feed.waiting.items():
+        if (stream.request_id not in feed.active or at < stamp(finished)
+                or at >= stamp(trigger["bar_close_utc"]) + timedelta(seconds=10)):
+            continue
+        for row in rows:
+            if ((row.get("symbol"), row.get("con_id")) != (stream.symbol, stream.con_id)
+                    or row.get("connection_epoch") != stream.epoch
+                    or row.get("market_data_type") != 1 or row.get("broker_error")
+                    or row.get("feed_conflict")):
+                continue
+            try:
+                if stamp(row["time_utc"]) != at:
+                    continue
+                requested = stamp(row["requested_utc"])
+            except (TypeError, KeyError, ValueError):
+                continue
+            stats = report[key].setdefault("receipt_clocks", dict(samples=0, paired=0, synchronized=0))
+            stats["samples"] += 1
+            fresh = set()
+            for field in ("bid", "ask", "last_trade_epoch", "raw_volume"):
+                counts = stats.setdefault(field, dict(fresh=0, stale=0, invalid=0))
+                try:
+                    received = stamp(row[field + "_received_utc"])
+                    if not requested <= received <= at or row.get(field) in ("", None):
+                        raise ValueError
+                    age = (at - received).total_seconds()
+                except (TypeError, KeyError, ValueError):
+                    counts["invalid"] += 1
+                    continue
+                counts["min_age_s"] = min(age, counts.get("min_age_s", age))
+                if age <= 2:
+                    fresh.add(field)
+                    counts["fresh"] += 1
+                else:
+                    counts["stale"] += 1
+            if {"bid", "ask"} <= fresh:
+                stats["paired"] += 1
+                if len(fresh) == 4:
+                    stats["synchronized"] += 1
 
 
 def replay_books(journal, snapshots, epoch):
@@ -134,6 +177,7 @@ def replay_books(journal, snapshots, epoch):
             for rid in tuple(feed.active):
                 if rid in retired and retired[rid] <= at:
                     del feed.active[rid]
+            receipt_clocks(report, feed, rows, at)
             feed.quotes(rows, at, complete_sample=complete_sample)
             for event in feed.drain():
                 result = report[event["event_id"]]
@@ -331,6 +375,28 @@ def tick_intervals(ticks, history):
     return output
 
 
+def tick_cohorts(intervals):
+    """Separate benchmark streams from other symbols. Never emit a correction factor."""
+    from statistics import median
+    groups = defaultdict(list)
+    for item in intervals:
+        label = "SPY_QQQ" if item["symbol"] in ("SPY", "QQQ") else "OTHER"
+        local = datetime.fromtimestamp(item["start"], NY)
+        # Wall-clock bins only. Do not assume an exchange calendar or normal close.
+        clock = "BEFORE_0930" if local.time() < time(9, 30) else (
+            "0930_TO_1600" if local.time() < time(16) else "AFTER_1600")
+        groups[local.date().isoformat(), clock, label].append(item)
+    output = []
+    for (day, clock, label), rows in sorted(groups.items()):
+        ratios = [Decimal(row["raw_per_historical"]) for row in rows]
+        output.append(dict(day=day, new_york_clock=clock, group=label, observations=len(rows),
+                           contracts=len({row["con_id"] for row in rows}),
+                           median_raw_per_historical=str(median(ratios)),
+                           exact=sum(Decimal(r["raw_delta"]) == Decimal(r["historical"]) for r in rows),
+                           tick8_verified=False, execution_allowed=False))
+    return output
+
+
 def quote_path(book, trigger, events):
     """Observe a price path without opening a position or assuming a fill."""
     start = stamp(book["frozen_utc"])
@@ -362,6 +428,25 @@ def quote_path(book, trigger, events):
             break
         result["status"] = "NO_BOUNDARY_OBSERVED"
     return result
+
+
+def open_bid_coverage(trade, stream, events, capture_end):
+    """Compare direct SIM evidence with the current 120-second policy horizon.
+    A callback is not an executable book. Never infer a sale from this comparison.
+    """
+    if trade.get("exit_utc"):
+        return None
+    if not stream:
+        return "UNKNOWN_ENTRY_STREAM"
+    start, end = stamp(trade["entry_utc"]), stamp(capture_end)
+    deadline = start + timedelta(seconds=120)
+    if end < deadline:
+        return "WINDOW_BEFORE_DEADLINE"
+    if any(deadline <= at <= end for at, _ in events):
+        return "BID_AT_OR_AFTER_DEADLINE"
+    if any(start < at < deadline for at, _ in events):
+        return "ONLY_EARLY_BIDS"
+    return "NO_POSITION_BID"
 
 
 def exit_evidence(trade, entry_stream, exit_row, events):
@@ -548,10 +633,19 @@ def audit(path, prior):
             warning = bid_warning(t, events) if stream else None
             end = exit_rows.get(identity + (stamp(t["exit_utc"]),)) if t.get("exit_utc") else None
             evidence = exit_evidence(t, stream, end, events)
-            exits.append(dict(symbol=t["symbol"], entry=t["entry_utc"], stream=stream,
+            # The sampled exit can be visible outside the callback recording scope.
+            # Do not substitute a nearby price or infer that a missing callback filled.
+            position_bids = None
+            if stream and t.get("exit_utc"):
+                start_at, end_at = stamp(t["entry_utc"]), stamp(t["exit_utc"])
+                position_bids = sum(start_at < when <= end_at for when, _ in events)
+            exits.append(dict(open_bid_coverage=open_bid_coverage(t, stream, events, m["capture_end_utc"]),
+                              position_bid_callbacks=position_bids, symbol=t["symbol"],
+                              entry=t["entry_utc"], stream=stream,
                               review=exit_review(t), first_adverse_bid=warning, exit_evidence=evidence))
+        intervals = tick_intervals(ticks, history)
         return dict(window=m["window_start"], volume=list(points.values()), bar_units=scales,
-                    tick_intervals=tick_intervals(ticks, history), books=books,
+                    tick_intervals=intervals, tick_cohorts=tick_cohorts(intervals), books=books,
                     callback_books=callback_books, exits=exits, continuity=continuity(journal, history), execution_allowed=False)
 
 
