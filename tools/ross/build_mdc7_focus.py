@@ -12,6 +12,60 @@ ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "src/strategies/ross_momentum/"
 
 
+DAILY_OUTPUT = r"""def capture_folder(parent, name):
+    path = parent / name
+    path.mkdir(exist_ok=True)
+    if path.is_symlink() or getattr(path, 'is_junction', lambda: False)():
+        raise ValueError('unsafe capture directory')
+    return path
+
+
+def daily_event(day, run, event, **fields):
+    '''Append small operator receipts. Sampling and archive integrity take priority.'''
+    try:
+        health = capture_folder(day, 'SystemHealth')
+        log = health / (run + '_events.jsonl')
+        if log.is_symlink():
+            raise ValueError('unsafe health path')
+        with log.open('a', encoding='utf-8') as output:
+            output.write(json.dumps(dict(utc=stamp(),event=event,**fields),allow_nan=False)+'\n')
+    except Exception as exc:
+        print('Health log unavailable', type(exc).__name__, flush=True)
+
+
+def daily_reports(target, meta):
+    '''Export research views only after the source archive passed CRC and was renamed.'''
+    day = target.parent
+    run = meta['run']
+    daily_event(day,run,'SEALED',archive=target.name,**{key:meta.get(key) for key in (
+        'window_start','capture_start_utc','capture_end_utc','end_reason','recorded_seconds',
+        'missed_between_samples','quote_events','quote_events_dropped','focus_clock_counts',
+        'ib_error_codes','research_imports','analysis','phase')})
+    try:
+        with zipfile.ZipFile(target) as archive:
+            for member in ('engine3_management.csv','independent_focus_sim.csv'):
+                if member not in archive.namelist():
+                    continue
+                with archive.open(member) as src:
+                    header = src.readline()
+                    first = src.readline()
+                    if not first.strip():
+                        continue
+                    dest = capture_folder(day,'Engine3_SIM')
+                    prefix = target.stem.rsplit('_',1)[-1]
+                    name = datetime.fromisoformat(meta['capture_start_utc']).astimezone(UK).strftime('%H%M%S')
+                    path = dest / (name+'_UK_'+run+'_'+prefix+'_'+member)
+                    with path.open('xb') as out:
+                        out.write(header)
+                        out.write(first)
+                        shutil.copyfileobj(src,out)
+    except Exception as exc:
+        daily_event(day,run,'SIM_EXPORT_FAILED',archive=target.name,error=type(exc).__name__)
+        print('SIM view unavailable. Original ZIP retained.',type(exc).__name__,flush=True)
+
+
+"""
+
 def patch(source):
     def replace(old, new):
         nonlocal source
@@ -71,8 +125,8 @@ def patch(source):
         """("realtimeBar", 10), ("reqTickByTickData", 6),
                             ("cancelTickByTickData", 2), ("tickByTickBidAsk", 8)""",
     )
-    replace("collector_version='7.0',", "collector_version='7.0',collector_build='7.2-focus',")
-    replace("Market Data Collector (MDC) V7 READ ONLY.", "Market Data Collector (MDC) V7.2 READ ONLY.")
+    replace("collector_version='7.0',", "collector_version='7.0',collector_build='7.3-focus',")
+    replace("Market Data Collector (MDC) V7 READ ONLY.", "Market Data Collector (MDC) V7.3 READ ONLY.")
     start = source.index("def trigger_files(results):")
     end = source.index("# Standalone observer subset", start)
     source = (
@@ -116,6 +170,21 @@ class Segment:""")
                     failures+=1
                     print(code,'Retrying PAPER verification in',delay,'seconds.')
                     for _ in range(delay):""")
+    replace("def save_block(target,meta):", DAILY_OUTPUT + "def save_block(target,meta):")
+    replace("dest=day.parent.parent/'Uploads_4h'", "dest=day/'Uploads_4h'")
+    replace("        tmp.rename(target)", "        tmp.rename(target)\n        daily_reports(target,meta)")
+    replace("    for name in ('Engine3_PAPER','SystemHealth'):\n        (ROOT/name).mkdir(exist_ok=True)", "")
+    replace("        self.base.mkdir()", """        self.base.mkdir()
+        daily_event(folder,run,'START',archive=self.base.with_suffix('.zip').name,
+                    phase=phase,capture_start_utc=at.isoformat(),connection_epoch=api.epoch)""")
+    replace("        self.counts.update(counts)", """        self.counts.update(counts)
+        if self.n == 1 or self.n % 60 == 0:
+            daily_event(self.base.parent,self.meta['run'],'HEARTBEAT',sample=at.isoformat(),
+                        streams=len(api.active),states=dict(counts),missed=self.missed,
+                        focus_clock_counts=self.meta.get('focus_clock_counts'))""")
+    replace("""                    with (folder/(run+'_interruptions.csv')).open('a',encoding='utf-8') as f:
+                        f.write(stamp()+','+code+'\\n')""", """                    day=capture_folder(folder,now().astimezone(UK).strftime('%Y%m%d'))
+                    daily_event(day,run,'INTERRUPTION',reason=code)""")
     return source
 
 
@@ -175,10 +244,24 @@ def build(path, destination):
     )
     if count != 1:
         raise ValueError("launcher mismatch")
-    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.2 - Ross")
+    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.3 - Ross")
     files["READ_ME_FIRST.txt"] += (
-        b"\r\nV7.2 records focus_clock_counts in metadata, labels actual segment starts and retries connection failures after 5/10/20/30 seconds. It adds optional paced BidAsk for up to five focus contracts during PRE/RTH/AH. Subscription errors leave primary collection active. Never run alongside another collector. No orders.\r\n"
+        b"\r\nV7.3 records focus_clock_counts in metadata, labels actual segment starts and retries connection failures after 5/10/20/30 seconds. It adds optional paced BidAsk for up to five focus contracts during PRE/RTH/AH. Subscription errors leave primary collection active. Never run alongside another collector. No orders.\r\n"
     )
+    guide = files["READ_ME_FIRST.txt"].decode().replace("\r\n","\n")
+    start = guide.index("Output under")
+    end = guide.index("Windows use UK")
+    guide = guide[:start] + r"""Output under %USERPROFILE%\RossObservationEvidence\P01_Samples\MarketData\YYYYMMDD
+The UK date contains original 15-minute ZIPs and these subfolders.
+SystemHealth contains per-run JSON lines with segment starts, first and every
+60th heartbeat, interruptions and sealed archive summaries.
+Engine3_SIM appears only when there are research rows. They include rejected
+experiments and open outcomes. These are never broker executions.
+Uploads_4h contains convenience bundles with coverage at UK four-hour boundaries.
+Send the original ZIPs or their bundles. Previous captures are untouched.
+
+""" + guide[end:]
+    files["READ_ME_FIRST.txt"] = guide.replace("after 30 seconds", "after 5/10/20/30 seconds").replace("V7 |","V7.3 |").encode()
     destination.mkdir(exist_ok=False)
     for name, content in files.items():
         target = destination / name
