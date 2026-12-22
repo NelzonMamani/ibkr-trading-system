@@ -291,13 +291,14 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
         later, bid, _, sample = quote
         request = sample["request_id"]
         current = sample.get("connection_epoch")
+        bid_at = datetime.fromisoformat(sample["bid_received_utc"])
         # V5 epochs use time_ns. Do not return to an old feed or mix untagged
         # legacy observations into a session with connection evidence.
         if ((connection is None) != (current is None)
                 or (connection is not None and current < connection)
                 or not required.issubset(sample)
                 or receipt_key(sample) in seen or later <= previous
-                or datetime.fromisoformat(sample["bid_received_utc"]) <= previous
+                or bid_at <= previous
                 or int(sample["last_trade_epoch"]) <= at.timestamp()):
             continue
         reconnected = current != connection
@@ -363,6 +364,12 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
         elif bid <= active:
             reason = "BREAKEVEN_STOP" if mode == "BREAKEVEN_2R" else "TRAILING_STOP"
         elif (later-at).total_seconds() >= 120:
+            # The timed decision did not exist when a pre-deadline bid
+            # arrived. Never price it retroactively from a later snapshot.
+            # Existing protection and trails above still take precedence.
+            if bid_at < at + timedelta(seconds=120):
+                continue
+            result["timeout_to_bid_s"] = (bid_at - at - timedelta(seconds=120)).total_seconds()
             reason = "TEST_TIMEOUT"
         elif mode != "TRAIL_1R" and bid >= result["target_cents"]:
             reason = "TARGET_2R"
@@ -395,6 +402,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
                            bid_cents=bid, stop_cents=trigger, active_stop_cents=active,
                            stop_shortfall_cents=shortfall))
         result.update(exit_stop_cents=trigger, stop_shortfall_cents=shortfall,
+                      exit_bid_to_snapshot_s=(later - bid_at).total_seconds(),
                       exit_observation_gap_s=elapsed, missing_seconds_before_exit=missing)
         result.update(state="FLAT", exit_reason=reason, exit_utc=later.isoformat(),
                       exit_after_reconnect=reconnected,
