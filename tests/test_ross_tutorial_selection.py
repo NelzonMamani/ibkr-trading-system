@@ -93,3 +93,52 @@ class TutorialSelectionTest(TestCase):
         self.assertEqual(valid["matched_clock_at_least_5x"], "True")
         self.assertEqual(valid["matched_clock_sessions"], "20")
         self.assertEqual(missing["matched_clock_ratio"], "")
+
+    def raw_study(self):
+        self.e.update(volume_status="UNCALIBRATED", rvol_status="UNVERIFIED_UNITS",
+                      review_ready=False)
+        for field in ("volume", "rvol_20d", "total_shares", "calibration_id"):
+            self.e.pop(field, None)
+        result = select(self.q, self.e, self.context, "20260319", self.at)
+        self.assertEqual(result["pillars"]["rvol"]["status"], "UNKNOWN")
+        self.assertNotEqual(result["state"], "SELECTED")
+        return result
+
+    def test_fractional_history_does_not_round_into_a_pass(self):
+        import csv
+        import json
+        from src.strategies.ross_momentum.observation_reports import trigger_files
+        rows = self.context[0]["items"]
+        for row in rows:
+            row["volume"] = "200000"
+        rows[0]["volume"] = "200000.000000000001"
+        self.e["raw_total"] = "4000000.000000000001"
+        self.e["raw_ratio"] = 9000
+        result = self.raw_study()
+        study = result["ross_preferences"]["raw_rvol_study"]
+        self.assertEqual(study["fractional_days"], 1)
+        self.assertEqual(study["raw_total"], self.e["raw_total"])
+        self.assertFalse(study["at_least_5x"])
+        self.assertFalse(study["execution_allowed"])
+        report = trigger_files(json.dumps(dict(result, lane="E1_SELECTION")))
+        entry, = csv.DictReader(report["engine1_selection.csv"].splitlines())
+        self.assertEqual(entry["rvol_study_raw_total"], self.e["raw_total"])
+        self.assertEqual(entry["rvol_status"], "UNKNOWN")
+        rows[0]["volume"] = "200000"
+        self.e["raw_total"] = "4000000"
+        self.assertTrue(self.raw_study()["ross_preferences"]["raw_rvol_study"]["at_least_5x"])
+
+    def test_raw_study_rejects_mismatches_and_stale_inputs(self):
+        self.assertIsNotNone(self.raw_study()["ross_preferences"]["raw_rvol_study"])
+        for target, field, value in ((self.e, "raw_total", "123"),
+                                     (self.e, "selected_dates", []),
+                                     (self.q, "broker_error", "10182"),
+                                     (self.q, "raw_volume_received_utc", "2026-03-19T00:00:00Z"),
+                                     (self.q, "market_data_type", 3),
+                                     (self.context[0], "con_id", 43),
+                                     (self.context[0]["items"][0], "volume", "NaN")):
+            with self.subTest(field=field):
+                old = target.get(field)
+                target[field] = value
+                self.assertIsNone(self.raw_study()["ross_preferences"]["raw_rvol_study"])
+                target[field] = old

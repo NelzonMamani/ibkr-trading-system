@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 from hashlib import sha256
 from html import unescape
 import re
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from math import isfinite
 from zoneinfo import ZoneInfo
 
@@ -122,7 +122,7 @@ def _daily_reference(context, identity, daily_id, previous_day, at, epoch, conne
     return (close, receipt) if low <= min(opening, close) <= max(opening, close) <= high else None
 
 
-def _daily_volumes(receipt, previous_day, count):
+def _daily_volumes(receipt, previous_day, count, *, research=False):
     """Newest completed RTH bars from an already time-bound daily reference."""
     if (not receipt or receipt.get("bar_size") != "1 day" or receipt.get("what") != "TRADES"
             or any(type(receipt.get(k)) is not int or receipt[k] != 1 for k in ("use_rth", "format_date"))):
@@ -137,13 +137,42 @@ def _daily_volumes(receipt, previous_day, count):
         if date(int(key[:4]), int(key[4:6]), int(key[6:])).weekday() >= 5:
             return None
         raw = item.get("volume")
-        if type(raw) not in (int, str) or not re.fullmatch(r"[0-9]{1,20}(?:[.]0+)?", str(raw)):
+        syntax = r"[0-9]{1,20}(?:[.][0-9]{1,12})?" if research else r"[0-9]{1,20}(?:[.]0+)?"
+        if type(raw) not in (int, str) or not re.fullmatch(syntax, str(raw)):
             return None
-        shares = int(Decimal(str(raw)))
+        shares = Decimal(str(raw)) if research else int(Decimal(str(raw)))
         if not 0 < shares < 10**18:
             return None
         rows.append((key, shares))
     return rows
+
+
+def _raw_rvol_study(q, evidence, receipt, previous_day, at):
+    """Reconcile V5 raw units without asserting live and historical share equivalence."""
+    if (not receipt or receipt.get("duration") != "35 D" or q.get("broker_error")
+            or q.get("feed_conflict") not in (None, "", False, "False")
+            or type(q.get("market_data_type")) is not int or q["market_data_type"] != 1
+            or "raw_volume_received_utc" not in q or evidence.get("quote_valid") is not True):
+        return None
+    raw, claimed = q.get("raw_volume"), evidence.get("raw_total")
+    if (type(raw) not in (int, str) or not re.fullmatch(r"[0-9]{1,18}(?:[.]0+)?", str(raw))
+            or not isinstance(claimed, str) or not re.fullmatch(r"[0-9]{1,20}(?:[.][0-9]{1,12})?", claimed)):
+        return None
+    current = int(Decimal(str(raw)))
+    if not _volume_matches_sample(q, current, at):
+        return None
+    rows = _daily_volumes(receipt, previous_day, 20, research=True)
+    if not rows or [day for day, _ in rows] != evidence.get("selected_dates"):
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 40
+        total = sum(value for _, value in rows)
+        if total != Decimal(claimed):
+            return None
+        return dict(raw_volume=current, raw_total=str(total), ratio=float(current*20/total),
+                    fractional_days=sum(v != int(v) for _, v in rows),
+                    at_least_5x=current*20 >= 5*total, execution_allowed=False,
+                    basis="RAW_UNITS_REVIEW_ONLY")
 
 
 def _daily_total_matches(e, receipt, previous_day):
@@ -550,6 +579,8 @@ def select(q, e, context, previous_day, at, *, rotation=None):
             if shares < threshold), "GE_20M") if usable_float else None,
         float_rotation=volume/shares if usable_float and calibrated else None,
         rvol_by_bars=comparison or None,
+        raw_rvol_study=(_raw_rvol_study(q, e, receipt, previous_day, at)
+                        if valid and epoch is not None and not verified else None),
     )
     # A quiet prior session and today's minimum liquidity are independent.
     # Headline mentions are review flags, never verified effective dates or
