@@ -221,6 +221,9 @@ def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False, tutoria
         from math import ceil
         expected = ceil(entry.timestamp()/5)*5
 
+    first_start = expected
+    accepted = {}
+
     def check(later, sample):
         nonlocal pending, expected, previous_low
         if info["coverage"] in ("INTERRUPTED", "GAP"):
@@ -255,13 +258,20 @@ def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False, tutoria
                     info["coverage"] = "INTERRUPTED"
                     return
                 start = int(row["start"])
+                if start < first_start:
+                    continue
+                signature = (tuple(Decimal(str(v)) for v in row["ohlc"]), Decimal(row["volume"]))
                 if start < expected:
+                    if accepted.get(start) != signature:
+                        info["coverage"] = "INTERRUPTED"
+                        return
                     continue
                 if start != expected:
                     info["coverage"] = "GAP"
                     return
                 bar = stream.push(stream.request_id, stream.epoch, start, *map(float, row["ohlc"]),
                                   Decimal(row["volume"]), row["received_utc"])
+                accepted[start] = signature
                 expected += 5
             except (KeyError, TypeError, ArithmeticError, ValueError, OverflowError):
                 info["coverage"] = "INTERRUPTED"
@@ -338,11 +348,15 @@ def _candle_study(stock, path, plan, stream, rows, *, volume_mode=False, tutoria
                     info["coverage"] = "GAP"
                     return
                 info["coverage"] = "OBSERVED"
+                details = {}
                 if tutorial:
                     # Snapshot at signal receipt, before examining any later journal row.
                     minutes = stream.minutes_at(received.isoformat())
-                    info["signal_minute_macd"] = minute_macd(minutes, received)
-                candidate = dict(candle_reason=reason, upper_wick_ratio=float(wick),
+                    details["signal_minute_macd"] = minute_macd(minutes, received)
+                    details["bar_delivery_s"] = received.timestamp() - (start + 5)
+                    details["signal_to_bid_s"] = (bid_at - received).total_seconds()
+                    details["bid_to_snapshot_s"] = (later - bid_at).total_seconds()
+                candidate = dict(**details, candle_reason=reason, upper_wick_ratio=float(wick),
                                  prior_low=float(prior_low) if prior_low is not None else None,
                                  trigger_cents=plan.trigger,
                                  signal_received_utc=received.isoformat(),

@@ -390,6 +390,31 @@ class HandoffTest(TestCase):
             self.assertEqual(study["observed_exit"], cancel is None)
             if not cancel:
                 self.assertEqual(study["signal_interval_seconds"], 5)
+                self.assertEqual(study["bar_delivery_s"], 0)
+                self.assertEqual(study["signal_to_bid_s"], 1)
+                self.assertEqual(study["bid_to_snapshot_s"], 0)
+            else:
+                self.assertNotIn("signal_minute_macd", study)
+                self.assertNotIn("signal_to_bid_s", study)
+
+    def test_delayed_candle_separates_transport_and_next_bid(self):
+        self.journal.append(dict(self.journal[0], kind="TRADES_5S", start=str(NOW+10),
+                                 ohlc=[3.30,3.39,3.30,3.32], volume="80", received_utc=iso(17.25)))
+        study = self.tutorial_case([], 18)["tutorial_exits"]["DEVELOPING_TAIL"]
+        self.assertEqual(study["exit_id"], 18)
+        self.assertEqual(study["bar_delivery_s"], 2.25)
+        self.assertEqual(study["signal_to_bid_s"], .75)
+
+    def test_conflicting_repeat_before_bid_invalidates_candidate(self):
+        for volume in (80, 81):
+            self.setUp()
+            bars = [(10, [3.30,3.39,3.30,3.32], v) for v in (80, volume)]
+            study = self.tutorial_case(bars, 16)["tutorial_exits"]["DEVELOPING_TAIL"]
+            self.assertEqual(study["observed_exit"], volume == 80)
+            self.assertEqual(study["comparison_ready"], volume == 80)
+            if volume == 81:
+                self.assertEqual(study["coverage"], "INTERRUPTED")
+                self.assertNotIn("signal_minute_macd", study)
 
     def test_red_does_not_imply_lower_low(self):
         bars = [(10,[3.30,3.36,3.29,3.35],50),(15,[3.35,3.36,3.34,3.36],50),
