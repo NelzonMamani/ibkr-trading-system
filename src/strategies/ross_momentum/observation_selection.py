@@ -122,35 +122,38 @@ def _daily_reference(context, identity, daily_id, previous_day, at, epoch, conne
     return (close, receipt) if low <= min(opening, close) <= max(opening, close) <= high else None
 
 
-def _daily_total_matches(e, receipt, previous_day):
-    """Reconcile V5's denominator with the exact receipt used for the price gap."""
-    if receipt is None:
-        return False
-    if (receipt.get("duration") != "35 D" or receipt.get("bar_size") != "1 day"
-            or receipt.get("what") != "TRADES"
+def _daily_volumes(receipt, previous_day, count):
+    """Newest completed RTH bars from an already time-bound daily reference."""
+    if (not receipt or receipt.get("bar_size") != "1 day" or receipt.get("what") != "TRADES"
             or any(type(receipt.get(k)) is not int or receipt[k] != 1 for k in ("use_rth", "format_date"))):
-        return False
-    dates = e.get("selected_dates")
-    if not isinstance(dates, list) or len(dates) != 20 or dates[0] != previous_day:
-        return False
-    # _daily_reference already checked canonical dates and callback bounds.
+        return None
     completed = [item for item in receipt["items"] if item["date"] <= previous_day]
     completed.sort(key=lambda row: row["date"], reverse=True)
-    if (len({item["date"] for item in completed}) != len(completed)
-            or dates != [item["date"] for item in completed[:20]]):
-        return False
-    total = 0
-    for item in completed[:20]:
+    if len(completed) < count or len({item["date"] for item in completed}) != len(completed):
+        return None
+    rows = []
+    for item in completed[:count]:
         key = item["date"]
         if date(int(key[:4]), int(key[4:6]), int(key[6:])).weekday() >= 5:
-            return False
+            return None
         raw = item.get("volume")
         if type(raw) not in (int, str) or not re.fullmatch(r"[0-9]{1,20}(?:[.]0+)?", str(raw)):
-            return False
+            return None
         shares = int(Decimal(str(raw)))
         if not 0 < shares < 10**18:
-            return False
-        total += shares
+            return None
+        rows.append((key, shares))
+    return rows
+
+
+def _daily_total_matches(e, receipt, previous_day):
+    """Reconcile V5's denominator with the exact receipt used for the price gap."""
+    if not receipt or receipt.get("duration") != "35 D":
+        return False
+    rows = _daily_volumes(receipt, previous_day, 20)
+    if not rows or e.get("selected_dates") != [key for key, _ in rows]:
+        return False
+    total = sum(shares for _, shares in rows)
     raw_total = e.get("raw_total")
     return (type(raw_total) is str and bool(re.fullmatch(r"[0-9]{1,20}(?:[.]0+)?", raw_total))
             and Decimal(raw_total) == total == e.get("total_shares"))
@@ -397,5 +400,32 @@ def select(q, e, context, previous_day, at):
         state = "SELECTION_THRESHOLDS"
     else:
         state = "SELECTED"
+    # Research only. A longer receipt never replaces V5's authoritative 35 D request.
+    comparison = {}
+    if (verified and "selected_dates" in e and isinstance(refs, dict) and "daily_50d" in refs
+            and refs["daily_50d"] != daily and "raw_volume_received_utc" in q):
+        extended = _daily_reference(context, (symbol, cid), refs["daily_50d"],
+                                    previous_day, at, epoch, connected)
+        if extended and extended[0] == close and extended[1].get("duration") == "3 M":
+            rows = _daily_volumes(extended[1], previous_day, 50)
+            if rows and rows[:20] == _daily_volumes(receipt, previous_day, 20):
+                for n in (20, 30, 50):
+                    denominator = sum(v for _, v in rows[:n])
+                    comparison[str(n)] = dict(total_shares=denominator,
+                                              oldest_date=rows[n-1][0],
+                                              ratio=volume*n/denominator,
+                                              at_least_5x=volume*n >= 5*denominator)
+    usable_float = corroborated and shares > 0
+    preferences = dict(
+        execution_allowed=False,
+        top_three=rank <= 3 if ranked and valid else None,
+        preferred_price=3 <= price <= 8 if price_valid and price is not None else None,
+        preferred_gain=gain >= 25 if price_valid and gain is not None else None,
+        float_band=next((label for threshold, label in (
+            (10**6, "LT_1M"), (5*10**6, "LT_5M"), (10**7, "LT_10M"), (2*10**7, "LT_20M"))
+            if shares < threshold), "GE_20M") if usable_float else None,
+        float_rotation=volume/shares if usable_float and calibrated else None,
+        rvol_by_bars=comparison or None,
+    )
     return dict(state=state, gain_pct=gain_pct, volume=volume, rvol=rvol, float_shares=shares,
-                pillars=pillars, reasons=reasons)
+                pillars=pillars, reasons=reasons, ross_preferences=preferences)

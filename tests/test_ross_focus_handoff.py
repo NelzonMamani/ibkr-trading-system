@@ -228,3 +228,41 @@ class HandoffTest(TestCase):
         self.assertEqual(trade["state"], "FLAT")
         self.assertEqual((trade["exit_reason"], trade["exit_utc"], trade["valid_observations"]),
                          ("SAMPLED_STOP", iso(3), 3))
+
+    def candle_case(self, prices, bid=3.31, received=20, interrupt=False):
+        common = self.journal[0]
+        if interrupt:
+            self.journal.append(dict(common, kind="CANCEL", received_utc=iso(11)))
+        for t in (10, 15):
+            self.journal.append(dict(common, kind="TRADES_5S", start=str(NOW+t),
+                                     ohlc=prices, volume="100", received_utc=iso(received)))
+        q = dict(self.quotes[1]["direct_quote"], bid=bid, request_id=21, last_trade_epoch=NOW+21,
+                 frozen_utc=iso(21), bid_received_utc=iso(21), ask_received_utc=iso(21),
+                 last_trade_epoch_received_utc=iso(21))
+        self.quotes[1] = dict(q, direct_quote=q, first_complete=None)
+        return self.run_stream()[0]["candle_exit_study"]
+
+    def test_closed_red_at_later_bid(self):
+        study = self.candle_case([3.32, 3.33, 3.30, 3.31])
+        self.assertEqual(study["exit_reason"], "RED_CLOSE")
+        self.assertEqual((study["hold_seconds"], study["gross_cents"]), (20, -1))
+        self.assertGreater(study["missing_observation_seconds"], 0)
+        self.assertFalse(study["execution_allowed"])
+        self.assertEqual(study["depth"], "UNAVAILABLE")
+
+    def test_green_topping_tail(self):
+        study = self.candle_case([3.30, 3.40, 3.30, 3.32])
+        self.assertEqual(study["exit_reason"], "TOPPING_TAIL")
+        self.assertAlmostEqual(study["upper_wick_ratio"], .8)
+
+    def test_no_candle_exit_on_late_bar(self):
+        self.assertNotIn("exit_id", self.candle_case([3.32, 3.33, 3.30, 3.31], received=22))
+
+    def test_disconnected_stream_does_not_sell(self):
+        study = self.candle_case([3.32, 3.33, 3.30, 3.31], interrupt=True)
+        self.assertEqual(study["coverage"], "INTERRUPTED")
+        self.assertNotIn("exit_id", study)
+
+    def test_protection_precedes_candle(self):
+        study = self.candle_case([3.32, 3.33, 3.30, 3.31], bid=3.20)
+        self.assertEqual(study["exit_reason"], "SAMPLED_STOP")
