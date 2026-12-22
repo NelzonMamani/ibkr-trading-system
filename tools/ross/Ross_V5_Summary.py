@@ -23,6 +23,10 @@ def _float_receipts(meta, counters, candidates):
         valid = type(shares) is int and 0 < shares < 10**13
         status = issue if issue in ("HTTPError", "ValueError", "TimeoutError", "URLError") else (
             "SHARES" if valid and not issue else "OTHER_ERROR")
+        if row.get("cached"):
+            status = "CACHE_HIT" if valid and not issue else "CACHED_FAILURE"
+        elif issue in ("IN_FLIGHT", "PROVIDER_BUSY", "PROVIDER_COOLDOWN", "CACHE_UNAVAILABLE"):
+            status = issue
         counters["float receipts"][name + "/" + status] += 1
         symbol, cid = row.get("symbol"), row.get("con_id")
         if (isinstance(symbol, str) and re.fullmatch("[A-Z][A-Z0-9]{0,8}", symbol)

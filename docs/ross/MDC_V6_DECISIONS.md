@@ -197,3 +197,13 @@ subscription. Silence may reflect unchanged prices. Receipt gaps cannot measure
 exchange latency or certify a fill. Legacy V5 files cannot reconstruct those
 callbacks. See [Ross video review](ROSS_VIDEO_REVIEW.md) for the decisions
 that still need chart, tape and commentary evidence.
+
+## Persistent public float receipts
+
+MDC V6 uses ~/RossObservationEvidence/float.sqlite3 by default. ROSS_FLOAT_DB can point both collector and research subprocess at a different local file. The research table stores the original timestamp and receipt per provider, symbol and IBKR contract. Scanner selection uses its existing separate symbol_fundamentals table. Research cannot overwrite it.
+
+A positive result lasts 24 hours from receipt. A failed attempt suppresses retries for 15 minutes. An explicit 401, 403 or 429 pauses the entire provider for an hour or longer when a larger integer Retry-After is available. Generic Yahoo request errors pause that provider for a minute. Calls to the same provider are spaced by at least one second after completion, with a 60-second crash lease. Busy workers defer after six seconds. No provider is called when the cache cannot be opened. These are initial operational defaults, not provider guarantees.
+
+Cached values remain visible as research evidence. The replay never treats them as a new independent page observation. After a confirmed change to share capital call observer_float_cache.invalidate(symbol, con_id) before refreshing. Automatic corporate action invalidation is pending. An optional ROSS_FMP_API_KEY enables an FMP check when the Yahoo worker cannot supply a value. No key is needed for ordinary cache operation.
+
+Rebuild the collector from the pinned V5 source and start it in a new session to apply these changes. Existing processes and archived recordings are unchanged.

@@ -82,6 +82,9 @@ def _fmp_float(symbol, cid, key):
         connection.request("GET", route, headers={"apikey": key, "Accept": "application/json"})
         response = connection.getresponse()
         if response.status != 200:
+            retry = response.getheader("Retry-After")
+            if isinstance(retry, str) and re.fullmatch(r"[0-9]{1,9}", retry.strip()):
+                result["retry_after_s"] = int(retry.strip())
             return dict(result, issue=f"HTTP_{response.status}")
         body = response.read(65537)
         received = datetime.now(timezone.utc)

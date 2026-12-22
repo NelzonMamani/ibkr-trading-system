@@ -129,7 +129,7 @@ def _build(source, output):
     root = Path(__file__).resolve().parents[2]
     prefix = "src/strategies/ross_momentum/"
     updated = [prefix + name + ".py" for name in (
-        "observer_volume", "observer_enrichment", "observation_float", "observation_stream", "observation_feed", "observation_replay",
+        "observer_volume", "observer_float_cache", "observer_enrichment", "observation_float", "observation_stream", "observation_feed", "observation_replay",
         "observation_management", "observation_selection", "sim_family_triggers", "three_engine_replay")]
     updated.append("src/strategies/common/triggers/trigger_abcd_continuation.py")
     bundle = output / "FocusBars.zip"
@@ -155,8 +155,28 @@ def _build(source, output):
     replace("        except Exception as exc: item['issue']=type(exc).__name__", """        except Exception as exc:
             item['issue']=type(exc).__name__
             if type(getattr(exc,'code',None)) is int: item['http_status']=exc.code
+            retry=str((getattr(exc,'headers',None) or {}).get('Retry-After',''))
+            if retry.isdigit() and len(retry)<=9: item['retry_after_s']=int(retry)
             if type(exc) is ValueError and str(exc) in ('size','identity','ambiguous','number','float'):
                 item['parse_failure']=str(exc)""")
+    replace("if (len(floats)==2 and set(out['float_sources'])",
+            "if (len(floats)==2 and not any(x.get('cached') for x in floats) and set(out['float_sources'])")
+    replace("                out['float_status']='SINGLE_SOURCE'",
+            """                out['float_status']='SINGLE_SOURCE'
+                if any(x.get('cached') for x in floats):
+                    out['float_status']='CACHED_REVIEW_ONLY'
+                    out['cached_float_by_source']={x['provider']:x['shares'] for x in floats if x.get('cached')}""")
+    replace("def public_float(symbol,con_id):", "def public_float(symbol,con_id,only):")
+    replace("        item=dict(provider=provider,url=url,requested_utc=stamp(),symbol=symbol,con_id=con_id)",
+            """        if provider!=only: continue
+        item=dict(provider=provider,url=url,requested_utc=stamp(),symbol=symbol,con_id=con_id)""")
+    replace("            items=public_float(symbol,con_id)", """            from src.strategies.ross_momentum.observer_float_cache import lookup
+            if not re.fullmatch('[A-Z][A-Z0-9]{0,8}',symbol): return
+            items=[]
+            for name in ('STOCKANALYSIS','FINVIZ'):
+                with api.lock:
+                    if api.float_results is not bucket: return
+                items.append(lookup(name,symbol,con_id,lambda: public_float(symbol,con_id,name)[0]))""")
     replace("    symbol,con_id=c.symbol,c.conId", """    symbol,con_id=c.symbol,c.conId
     bucket=api.float_results""")
     replace("            with api.lock: api.float_results.extend(items)", """            with api.lock:
