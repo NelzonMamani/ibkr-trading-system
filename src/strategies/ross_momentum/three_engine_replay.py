@@ -569,6 +569,11 @@ class ExitReceipt:
     status: str
     verified: bool = False
 
+    def conflicts_with_exit(self, trade):
+        """A repeated revision cannot clear evidence of a competing order."""
+        return bool(self.working_exit or self.status in ("WORKING", "FILLED")
+                    or (trade.exit_phase == "REVIEW" and self.protection_uncertain))
+
     @property
     def protection_uncertain(self):
         # A zero open-order counter cannot overrule covered inventory.
@@ -1221,12 +1226,11 @@ class ActiveTrading:
                     or type(receipt.working_stop) is not int or receipt.working_stop < 0):
                 return 0
             if receipt.revision == t.exit_revision:
-                # A replay cannot grant another sell. A conflicting report of
-                # activity at the rejection revision invalidates retry authority.
-                if (t.exit_phase == "REVIEW" and
-                        (receipt.working_exit or receipt.protection_uncertain
-                         or receipt.status in ("WORKING", "FILLED"))):
-                    t.exit_phase = "RACE"
+                # Split callbacks must fence the same contradictions as a
+                # mixed frame. No managed sell exists yet during DRAIN.
+                if t.exit_phase in {"DRAIN", "REVIEW"} and receipt.conflicts_with_exit(t):
+                    t.exit_phase = "RACE" if t.exit_attempt else "CONFLICT"
+                    self.reasons[key].add("EXIT_CONFLICTING_RECEIPTS")
                 return 0
             # Once a higher verified revision has been seen, a previously
             # queued CLEAR cannot override even a conflicting newer snapshot.
@@ -1594,8 +1598,7 @@ class RossSimSession:
                     # next CLEAR reuse a rejection preceding a possible live sell.
                     if (t.exit_phase in {"DRAIN", "WORKING", "REVIEW", "RACE"}
                             and any(positive(u.revision) and u.revision >= t.exit_revision
-                                    and (u.working_exit or u.status in ("WORKING", "FILLED")
-                                         or (t.exit_phase == "REVIEW" and u.protection_uncertain))
+                                    and u.conflicts_with_exit(t)
                                     for u in updates)):
                         t.exit_phase = "RACE" if t.exit_attempt else "CONFLICT"
                     t.exit_revision = max([t.exit_revision, *revisions])
