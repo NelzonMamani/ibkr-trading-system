@@ -56,16 +56,32 @@ def comparison(items, symbol, cid, fetch):
     Keep the result outside float_receipts. A rounded public display does
     not certify share units or confer selection authority.
     """
-    if len(items) != 2 or {row.get("provider") for row in items} != {"FINVIZ", "STOCKANALYSIS"}:
+    # A transport failure can omit a receipt entirely. Never use a
+    # malformed, duplicated or mismatched page to justify a third vote.
+    providers = {"FINVIZ", "STOCKANALYSIS"}
+    if (not isinstance(items, (list, tuple)) or len(items) not in (1, 2)
+            or any(not isinstance(row, dict) or not isinstance(row.get("provider"), str)
+                   or row["provider"] not in providers or row.get("symbol", symbol) != symbol
+                   or type(row.get("con_id", cid)) is not int or row.get("con_id", cid) != cid
+                   for row in items)
+            or len({row["provider"] for row in items}) != len(items)):
         return None
     valid = [row for row in items if _bounds(row, symbol, cid)]
-    if len(valid) != 1 or not any(row.get("issue") for row in items):
+    if len(valid) != 1 or (len(items) == 2 and not any(row.get("issue") for row in items)):
         return None
     original, = valid
     result = dict(symbol=symbol, con_id=cid, source=original["provider"],
                   execution_allowed=False, state="UNAVAILABLE")
-    responses = fetch(symbol, cid, yahoo_only=True)
-    if len(responses) != 1:
+    result["missing_provider"], = providers - {original["provider"]}
+    result["primary_status"] = "NO_RECEIPT" if len(items) == 1 else "PROVIDER_ERROR"
+    try:
+        responses = fetch(symbol, cid, yahoo_only=True)
+    except OSError as exc:
+        result["issue"] = type(exc).__name__
+        return result
+    if (not isinstance(responses, (list, tuple)) or len(responses) != 1
+            or not isinstance(responses[0], dict)):
+        result["issue"] = "INVALID_YAHOO_RESPONSE"
         return result
     sample = result["alternative"] = responses[0]
     state = provider_pair_state(original, sample, symbol, cid)
@@ -85,7 +101,26 @@ def comparison(items, symbol, cid, fetch):
 
 def capture(api, bucket, symbol, con_id, fetch):
     """Run in the existing float worker. Rotation retires the whole receipt list."""
-    items = fetch(symbol, con_id)
+    # A queued job can outlive its recording window. Avoid spending a
+    # provider request on a bucket that cannot accept the result.
+    with api.lock:
+        if api.float_results is not bucket:
+            return
+    issue = None
+    try:
+        items = fetch(symbol, con_id)
+    except OSError as exc:
+        items = []
+        issue = type(exc).__name__
+    if not isinstance(items, (tuple, list)) or not items or not all(isinstance(r, dict) for r in items):
+        # Do not fabricate primary receipts or let a broken batch poison
+        # the other contracts in this recording window.
+        with api.lock:
+            if api.float_results is bucket:
+                api.float_comparisons.append(dict(
+                    symbol=symbol, con_id=con_id, execution_allowed=False, state="UNAVAILABLE",
+                    issue=issue or "INVALID_PRIMARY_RESPONSE", primary_status="NO_USABLE_BATCH"))
+        return
     with api.lock:
         if api.float_results is not bucket:
             return
