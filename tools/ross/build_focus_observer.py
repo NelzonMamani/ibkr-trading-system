@@ -242,6 +242,11 @@ def _build(source, output):
         self.meta['research_imports']=dict(RESEARCH_IMPORTS)
         self.meta['research_modules']={k:RESEARCH_PROFILE[k] for k in ('float','news')}
         self.scans=(self.base/""")
+    replace("""            bars=[[b['date'],int(Decimal(b['volume']))] for b in h['items']
+                  if Decimal(b['volume']).is_finite() and Decimal(b['volume'])==int(Decimal(b['volume']))]
+            if len(bars)!=len(h['items']): continue""",
+            """            from src.strategies.ross_momentum.observer_volume import calibration_bars
+            bars=calibration_bars(h['items'])""")
     # The ordinary queue retains its three-second pacing and four-request limit.
     replace("""                elif DISPLAY and self.round==2 and self.targets.get(c.conId)==c.symbol:
                     # One later daily request to allow another independent witness.

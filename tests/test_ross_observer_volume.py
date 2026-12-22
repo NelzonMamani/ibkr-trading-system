@@ -63,3 +63,19 @@ class VolumeSchedulingTest(unittest.TestCase):
         self.assertFalse(self.meta["volume_coverage"]["1"]["execution_allowed"])
         record_volume_coverage(self.meta, self.daily, {}, True)
         self.assertEqual(self.meta["volume_coverage"]["1"]["state"], "NO_FRESH_NATIVE_SAMPLE")
+
+
+class CalibrationBarsTest(unittest.TestCase):
+    def test_unrelated_fraction_kept_without_rounding(self):
+        from src.strategies.ross_momentum.observer_volume import calibration_bars
+        self.assertEqual(calibration_bars([dict(date="20261217", volume="6851.716204"),
+                                           dict(date="20261218", volume="3500.00")]),
+                         [["20261217", "6851.716204"], ["20261218", 3500]])
+
+    def test_no_duplicate_or_damaged_history(self):
+        from src.strategies.ross_momentum.observer_volume import calibration_bars
+        first = dict(date="20261217", volume=500)
+        for bad in (dict(first, volume="500.1"), dict(date="20260230", volume=2),
+                    *(dict(date="20261218", volume=v) for v in ("NaN", True, "-1", "1e24", "1.0.1"))):
+            with self.assertRaises(ValueError):
+                calibration_bars([first, bad])

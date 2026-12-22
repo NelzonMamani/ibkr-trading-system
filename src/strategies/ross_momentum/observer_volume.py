@@ -72,3 +72,25 @@ def record_volume_coverage(meta, history, witnesses, display_enabled):
         outcomes[str(cid)] = dict(symbol=row["symbol"], last_daily_request_id=row["request_id"],
                                   state=state, execution_allowed=False)
     meta["volume_coverage"] = outcomes
+
+
+def calibration_bars(items):
+    """Keep all dates. Only an exact whole-share value can match a TWS witness."""
+    from datetime import date
+    from decimal import Decimal
+    import re
+
+    bars, seen = [], set()
+    for item in items:
+        day, raw = item["date"], item["volume"]
+        if (not isinstance(day, str) or not re.fullmatch("[0-9]{8}", day)
+                or day in seen or type(raw) not in (str, int)
+                or not re.fullmatch(r"[0-9]{1,18}(?:[.][0-9]{1,12})?", str(raw))):
+            raise ValueError("invalid daily volume receipt")
+        date.fromisoformat(day)
+        seen.add(day)
+        value = Decimal(raw)
+        # The exact comparator accepts numbers only. A fractional string
+        # preserves the API display and cannot be rounded into a match.
+        bars.append([day, int(value) if value == int(value) else raw])
+    return bars
