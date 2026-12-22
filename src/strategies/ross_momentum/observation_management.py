@@ -417,7 +417,8 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
                       exit_bid_to_snapshot_s=(later - bid_at).total_seconds(),
                       exit_observation_gap_s=elapsed, missing_seconds_before_exit=missing)
         result.update(state="FLAT", exit_reason=reason, exit_utc=later.isoformat(),
-                      exit_after_reconnect=reconnected,
+                      # A quiet first quote after recovery must not hide the gap.
+                      exit_after_reconnect=result["reconnect_count"] > 0,
                       exit_id=request, bid_cents=bid, gross_cents=bid-ask)
         break
     if result["state"] == "OPEN_NO_OBSERVED_EXIT" and timed:

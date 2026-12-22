@@ -53,3 +53,9 @@ The first price-ready observations in nine callback paths had a median cumulativ
 Exclude ambiguous counter resets and conflicting clocks from tick comparisons. This removed nine regular-session comparisons. Retained preparation receipts no longer consume the current capture's daily retry. Pending ambiguous requests remain blocked. Failed watchlist writes retain the latest rankings for bounded-backoff retry.
 
 In SIM, a bid reaching the target before the deadline remains eligible when processed after the deadline. Protective stops retain priority. A bid exactly at the deadline uses timeout semantics. Report unresolved exits separately and record when one bid crosses both raised and initial stops. These diagnostics do not establish broker fills.
+
+## Follow-up calibration and SIM controls
+
+Retain a flat positive counter across fresh endpoints as a measured zero against positive historical volume. Reject resets, reference bars outside the request clock and explicitly mismatched connection epochs. The 20-window rerun found no qualifying flat intervals. The 67 premarket and 464 RTH ratios and 44 reconstructed RVOL points were unchanged. Daily calibration rejects weekend, future and pre-open same-day regular-session dates using New York time. These checks do not validate exchange holidays or establish independent units.
+
+After a reconnect, a quiet quote followed by a later SIM exit retains the coverage gap for each comparison policy, even when no entire UTC second was missing. A sampled exit does not establish continuous protection.

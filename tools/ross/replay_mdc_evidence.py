@@ -308,7 +308,8 @@ def tick_intervals(ticks, history):
             continue
         for bar in row["items"]:
             start = int(bar["date"])
-            if start+60 > requested.timestamp():
+            if (start+60 > requested.timestamp() or not bar.get("received_utc")
+                    or not requested <= stamp(bar["received_utc"]) <= stamp(row["ended_utc"])):
                 continue
             k = row["symbol"], row["con_id"], start
             v = Decimal(str(bar["volume"]))
@@ -317,7 +318,7 @@ def tick_intervals(ticks, history):
     for (symbol, cid, stream, start), (t, v, segment) in latest.items():
         end = latest.get((symbol, cid, stream, start+60))
         ref = historical.get((symbol, cid, start))
-        if not end or end[2] != segment or not ref or not ref.is_finite() or ref <= 0 or end[1] <= v:
+        if not end or end[2] != segment or not ref or not ref.is_finite() or ref <= 0 or end[1] < v:
             continue
         local = datetime.fromtimestamp(start, NY)
         # Avoid pairing an opening reset with a receipt from the prior session.
@@ -325,7 +326,7 @@ def tick_intervals(ticks, history):
             continue
         output.append(dict(symbol=symbol, con_id=cid, stream=stream, start=start,
                            start_age_s=start-t, end_age_s=start+60-end[0],
-                           raw_delta=str(end[1]-v), historical=str(ref),
+                           raw_delta=str(end[1]-v), historical=str(ref), flat_counter=end[1] == v,
                            raw_per_historical=str((end[1]-v)/ref), tick8_verified=False))
     return output
 
@@ -458,7 +459,8 @@ def audit(path, prior):
         if m["execution_allowed"] is not False or m["collector_version"] != "6.0" or m["quote_events_dropped"]:
             raise ValueError("incomplete or incompatible recording")
         epoch = m["connection_epoch"]
-        history = json.loads(z.read("history.json"))
+        history = [row for row in json.loads(z.read("history.json"))
+                   if row.get("connection_epoch", epoch) == epoch]
         points = {}
         for d in history:
             if d["kind"] != "daily":

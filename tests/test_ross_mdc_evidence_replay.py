@@ -83,6 +83,8 @@ class SessionVolume(TestCase):
 
     def test_tick_difference_separate_streams_and_stale_clocks(self):
         self.m.update(requested_utc=iso(123), ended_utc=iso(127))
+        for item in self.m["items"]:
+            item["received_utc"] = iso(124)
         def tick(s, value):
             return datetime.fromisoformat(iso(s)), Decimal(value)
         ticks = {("ABC", 1, 3): [tick(59, 400)], ("ABC", 1, 4): [tick(119, 901)]}

@@ -58,3 +58,17 @@ class VolumeClocks(TestCase):
         self.assertIsNone(point(d, dict(h, ended_utc=at(86400).isoformat()), "20261221"))
         d["items"].append(dict(d["items"][0], date="20261223"))
         self.assertIsNone(point(d, h, "20261221"))
+
+    def test_flat_counter_is_mismatch_not_missing(self):
+        point, = self.intervals((59, 100), (119, 100))
+        self.assertTrue(point["flat_counter"])
+        self.assertEqual(point["raw_per_historical"], "0")
+        self.assertFalse(point["tick8_verified"])
+        self.assertFalse(self.intervals((59, 100), (75, 2), (119, 100)))
+
+    def test_tick_reference_received_outside_request(self):
+        for seconds in (180, 184):
+            h = history()
+            h["items"][1]["received_utc"] = at(seconds).isoformat()
+            ticks = {("ABC", 1, 2): [(at(59), 100), (at(119), 112)]}
+            self.assertFalse(replay["tick_intervals"](ticks, [h]))
