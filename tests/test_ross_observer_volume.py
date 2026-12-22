@@ -120,8 +120,11 @@ class ContextTimingTest(unittest.TestCase):
 
 class ArchiveTimingTest(unittest.TestCase):
     def setUp(self):
-        from tools.ross.Ross_V5_Summary import _volume_clock, _daily_alignment
-        self.check, self.align = _volume_clock, _daily_alignment
+        from pathlib import Path
+        from runpy import run_path
+        script = Path(__file__).resolve().parents[1] / "tools/ross/Ross_V5_Summary.py"
+        module = run_path(str(script))
+        self.check, self.align = module["_volume_clock"], module["_daily_alignment"]
         self.at = datetime(2026, 12, 21, 15, tzinfo=timezone.utc)
         self.row = dict(state="LIVE", raw_volume="100.0", market_data_type="1",
                         requested_utc=self.at.isoformat(), time_utc=self.at.isoformat(),
