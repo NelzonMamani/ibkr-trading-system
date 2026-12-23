@@ -231,9 +231,10 @@ class PaperRelease:
         if inventory_digest != os.environ.get("ROSS_PAPER_EXTERNAL_INVENTORY_SHA256"):
             raise RuntimeError("PAPER_RELEASE_EXTERNAL_INVENTORY_CHANGED")
         release = cls(account, entry_fee_ceiling=fee_ceiling, external_inventory=external_inventory)
-        from src.core.ross_paper_journal import PaperJournal
-        release.journal = PaperJournal(os.environ.get("ROSS_PAPER_RECORD_DIR") or
-                                       Path.home() / "RossObservationEvidence" / "Paper")
+        from src.core.ross_paper_journal import current_journal
+        release.journal = current_journal.get()
+        if os.environ.get("ROSS_PAPER_RECORD_DIR") and release.journal is None:
+            raise RuntimeError("PAPER_RELEASE_RECORDING_SCOPE_REQUIRED")
         return release
 
     def _observe(self, event):
@@ -478,7 +479,7 @@ class PaperRelease:
                     raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
                 if _paper_entry_terms(request, contract, order, self.expected_account) != entry_terms:
                     raise RuntimeError("PAPER_RELEASE_ENTRY_TERMS_CHANGED")
-                if self.journal is not None and self.journal.failed:
+                if self.journal is not None and (self.journal.failed or self.journal.closed):
                     raise RuntimeError("PAPER_RECORDING_UNAVAILABLE")
                 self._entry_con_id = con_id
                 self.attempted = True

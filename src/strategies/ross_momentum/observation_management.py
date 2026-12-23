@@ -173,7 +173,8 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
     return _manage(stock, quotes, plan, abcd_closes, "TRAIL_1R")
 
 
-def compare_exits(stock, quotes, plan=None, *, include_liquidity=False, pressure=None, include_3r=False):
+def compare_exits(stock, quotes, plan=None, *, include_liquidity=False, pressure=None, include_3r=False,
+                  direct_stop_cents=None):
     """Replay the same chronological one-share entry under three independent SIM policies.
 
     Optional SPREAD_2R tests an early exit on two consecutive independently
@@ -189,6 +190,9 @@ def compare_exits(stock, quotes, plan=None, *, include_liquidity=False, pressure
     only. The bid at entry captures the spread. Each policy stops observing
     at its own exit. Missing time, reconnects and stream replacements disqualify the group.
     """
+    if direct_stop_cents is not None and (plan is not None or type(direct_stop_cents) is not int
+                                          or direct_stop_cents <= 0):
+        raise ValueError("Only direct SIM may specify an independent stop")
     path = tuple(quotes)
     outcomes = {}
     modes = ("FIXED_2R", "BREAKEVEN_2R", "TRAIL_1R")
@@ -199,7 +203,7 @@ def compare_exits(stock, quotes, plan=None, *, include_liquidity=False, pressure
     if pressure is not None:
         modes += ("PRESSURE_2R", "PRESSURE_TRAIL")
     for mode in modes:
-        row = _manage(stock, path, plan, None, mode, explain=True,
+        row = _manage(stock, path, plan, None, mode, explain=True, direct_stop_cents=direct_stop_cents,
                       pressure=pressure if mode.startswith("PRESSURE_") else None)
         if row["state"] == "FLAT":
             row["gross_r"] = row["gross_cents"] / row["initial_risk_cents"]
@@ -240,7 +244,8 @@ def _open_sim(stock, plan, epoch, ask, direct):
     return account, key
 
 
-def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exit=None, pressure=None):
+def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exit=None, pressure=None,
+            direct_stop_cents=None):
     if not quotes or not _bound(stock, quotes[0]):
         return dict(state="ENTRY_BLOCKED")
     at, bid, ask, q = quotes[0]
@@ -248,7 +253,8 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
     direct = plan is None
     if direct:
         plan = Plan(stock, "observer-manual", frozenset(), epoch, epoch+10, ask,
-                    max(1, ask-max(1, ask//100)), ask, 1, family="MANUAL")
+                    direct_stop_cents if direct_stop_cents is not None else max(1, ask-max(1, ask//100)),
+                    ask, 1, family="MANUAL")
     if (plan.stock != stock or plan.size != 1 or type(plan.limit) is not int
             or plan.limit < ask):
         return dict(state="ENTRY_BLOCKED")

@@ -4,13 +4,21 @@ The supervised release remains standalone ABCD, MICRO, one share and one attempt
 
 ## Record
 
-The supervised operator writes ross-paper-<run>.jsonl next to decision-trace.jsonl in its private evidence directory. A directly constructed environment release defaults to RossObservationEvidence/Paper under the home directory. Keep recordings outside Git. The journal records the watchlist, evaluated focus and setup symbols when the strategy reaches evaluation. It records available signal fields, risk and submission events, management intents and observed callbacks on the entry contract. The run identifier identifies one release and cycle identifies one evaluation. Disabled releases do not create a journal.
+The supervised operator writes ross-paper-<run>.jsonl next to decision-trace.jsonl in its private evidence directory. The operator owns and closes the writer even if Core construction fails. Directly constructing a release outside that scope does not start a recorder. A configured recording directory without an active scope blocks release. Keep recordings outside Git. The journal records the watchlist, evaluated focus and setup symbols when the strategy reaches evaluation. It records available signal fields, risk and submission events, management intents and observed callbacks on the entry contract. The run identifier identifies one release and cycle identifies one evaluation. Disabled releases do not create a journal.
 
-After the initial release check attaches the recorder, each existing price and size callback retains its field receipt time, feed type, request and connection epoch. No additional subscription is opened. A management bar may still be forming. Do not label it a completed close. The operator and MDC both default to client 71. Keep those runs separate.
+After the initial release check attaches the recorder, each existing price, size and last-trade timestamp callback retains its field receipt time, feed type, request and connection epoch. No additional subscription is opened. A management bar may still be forming. Do not label it a completed close. The operator and MDC both default to client 71. Keep those runs separate.
 
 An entry review or submitted order is never proof of a fill. Match broker order IDs, executions, charges and terminal inventory to the independent owned order ledger. A commission received before its execution may be absent. Reject missing END, incomplete=true, absent receipts, duplicate executions or ambiguous ownership. A writer failure blocks new dispatch once detected. It cannot cancel an existing order. The journal is supplementary and is never restart authority.
 
-## Compare
+## Automatic comparison after verified shutdown
+
+The supervised operator writes a private ross-paper-<run>.experiments.json alongside its journal. This is an offline analysis of emitted Engine 2 intents, including those blocked by later risk checks. It never creates an order. A matched research result does not certify the corresponding broker trade.
+
+Each intent is joined to the evaluated Engine 1 focus in its cycle. The study requires a structural stop and one confirmed live book with fresh bid, ask and last-trade time within two seconds following the signal. A supplied entry price bounds the ask. The study does not stitch different requests together or open new subscriptions. If snapshot subscriptions end, incomplete paths remain visible. Signals are deduplicated by cycle, symbol, family and trigger. Counts across cycles are observations, not unique setups.
+
+All five policies use the same ask and initial stop. Only matched non-benchmark stock signals contribute to the mean gross R difference. Results show the number of signals separately from distinct contracts. Missing END or incomplete evidence invalidates the journal. A missing or failed review requires inspection of the original broker evidence before interpreting any position.
+
+## Archive comparison
 
 Run from the repository root on sealed research ZIPs. This command only reads archives and creates a new local report.
 
@@ -18,7 +26,7 @@ Run from the repository root on sealed research ZIPs. This command only reads ar
 python -m tools.ross.exit_scorecard --output "$HOME\RossObservationEvidence\score-001.json" .\window1.zip .\window2.zip
 ```
 
-The command deduplicates identical ZIPs, rejects overlapping entry identities and separates SPY and QQQ. It replays direct one-share SIM anchors with a synthetic stop, independent of the supervised broker trade. The existing natural handoff comparison also evaluates 3R using the setup stop. Neither lane simulates actual fills at the broker. Keep the PAPER journal and both SIM populations separate.
+The command deduplicates identical ZIPs, rejects overlapping entry identities and separates SPY and QQQ. It replays direct one-share SIM anchors with a synthetic stop, independent of the supervised broker trade. The legacy natural handoff and MDC archive report keep their original three-policy format. The automatic PAPER study and the direct SIM scorecard include 3R. Neither lane simulates actual fills at the broker. Keep the PAPER journal and both SIM populations separate.
 
 For direct SIM, compare fixed 2R, fixed 3R, breakeven after +1R with a 2R target, a 1R trail and spread deterioration. On each path use the same initial ask and risk. Exit at observed bids. Only complete MATCHED comparisons enter the mean gross difference against 2R. Missing seconds, reconnects and subscription changes disqualify paths. A null mean indicates no usable pairs. Inspect stop events, bid gaps and shortfall before interpreting performance.
 

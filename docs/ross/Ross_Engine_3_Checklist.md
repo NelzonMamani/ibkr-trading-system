@@ -97,3 +97,7 @@ Run all shadow policies on each eligible opportunity. The PAPER journal is local
 Do not mark a losing trade as a software failure just because it lost. Record the expected rule, observed action and first divergence. Exclude stale, incomplete and disconnected paths from policy comparisons.
 
 Run / date • IDs • outcome • evidence • next change
+
+## 23 December 2026 • Simulated integration
+
+3.34–3.35 • PASS for the offline journal lifecycle and five-policy comparison. Five interleaved synthetic stock paths yielded 25 policy outcomes. A separate test used the IBKR adapter callback methods with synthetic values. The writer stopped after both normal and exceptional exits. An interrupted journal could not produce a scored report. Evidence in tests/test_ross_paper_experiments.py. Broker fills and uninterrupted real-market comparisons remain unverified.

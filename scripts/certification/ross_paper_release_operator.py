@@ -422,12 +422,14 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
 
     stop = Timer(_DURATION_SECONDS, lambda: (evidence / "stop").touch())
     sys.argv = ["src.main", "--mode", "PAPER", "--strategy", "ross_momentum"]
-    stop.start()
-    try:
-        core = main()
-    finally:
-        stop.cancel()
-        stop.join()
+    from src.core.ross_paper_journal import supervised_recording
+    with supervised_recording(evidence) as journal:
+        stop.start()
+        try:
+            core = main()
+        finally:
+            stop.cancel()
+            stop.join()
     release = getattr(core, "_paper_release", None)
     if release is None:
         return "PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2
@@ -436,6 +438,14 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
         return "PAPER_RELEASE_NATIVE_STATE_REQUIRES_LOCAL_REVIEW", 2
     if not _shutdown_committed(core, evidence):
         return "PAPER_RELEASE_SHUTDOWN_INCOMPLETE", 2
+    # Only run offline comparisons after broker shutdown has been verified.
+    if journal.failed:
+        return "PAPER_RELEASE_RECORDING_INCOMPLETE", 2
+    try:
+        from tools.ross.paper_experiments import publish
+        publish(journal.path)
+    except Exception:
+        return "PAPER_RELEASE_EXPERIMENT_REVIEW_REQUIRED", 2
     if release.attempted:
         return "PAPER_RELEASE_ENTRY_ATTEMPT_REQUIRES_LOCAL_REVIEW", 0
     gate = release.last_gate

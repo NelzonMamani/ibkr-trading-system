@@ -65,3 +65,7 @@ The 32-window study contained 27,637 repeated focus observations. Those rows wer
 For two positive float estimates, log absolute difference divided by their mean as a percentage. Count threshold crossings separately. No new averaging policy was enabled.
 
 Run / date • IDs • outcome • evidence • next change
+
+## 23 December 2026 • Simulated integration
+
+1.12 • PASS for the offline focus join only. Five evaluated symbols retained separate contract paths. A signal outside the cycle’s evaluated list was excluded. The supervised broker check remains open. Evidence in tests/test_ross_paper_experiments.py.

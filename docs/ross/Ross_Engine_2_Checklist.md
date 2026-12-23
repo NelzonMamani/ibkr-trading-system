@@ -111,3 +111,7 @@ Trigger means a natural stock event was observed. Seen means a positive review o
 For each family, record unique setups, first crossings, quote coverage, trades, stop hits, target hits and timeouts. Compare results by session. Keep SPY and QQQ separate from stocks.
 
 Run / date • IDs • outcome • evidence • next change
+
+## 23 December 2026 • Simulated integration
+
+2.10–2.11 • PASS for the offline signal handoff. Interleaved quotes stayed separate. Duplicate, explicitly unready and unbound signals did not add matched trades. This does not verify natural setup recognition or selection eligibility. Evidence in tests/test_ross_paper_experiments.py.

@@ -4758,6 +4758,10 @@ class IbkrClient(EWrapper, EClient):
                 ticker.timestampInput = {}  # Diagnostic failure cannot reject a valid callback.
             _record_field_receipt(ticker, ["market_timestamp"])
             self._freeze_first_complete(ticker)
+            journal = getattr(self, "_ross_paper_journal", None)
+            if journal is not None:
+                journal.quote(ticker, self._position_connection_epoch, reqId, tickType,
+                              "market_timestamp", timestamp.isoformat())
         self._market_update_event.set()
 
     def historicalData(self, reqId: int, bar):  # type: ignore[override]

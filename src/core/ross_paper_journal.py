@@ -1,17 +1,41 @@
 """Local research telemetry only. No order methods or broker credentials."""
 import atexit
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Queue, Full
-from threading import Thread
+from threading import Thread, Lock
 from uuid import uuid4
+
+
+current_journal = ContextVar("ross_paper_journal", default=None)
+
+
+@contextmanager
+def supervised_recording(folder):
+    """One recorder owned by the operator, including failed Core construction."""
+    if current_journal.get() is not None:
+        raise RuntimeError("PAPER_RELEASE_RECORDING_ALREADY_ACTIVE")
+    journal = PaperJournal(folder)
+    token = current_journal.set(journal)
+    try:
+        yield journal
+    except BaseException:
+        journal.failed = True
+        raise
+    finally:
+        current_journal.reset(token)
+        journal.close()
 
 
 class PaperJournal:
     def __init__(self, folder):
         self.run = uuid4().hex
         self.failed = False
+        self.closed = False
+        self.enqueue = Lock()
         self.executions = set()
         self.queue = Queue(maxsize=8192)
         directory = Path(folder)
@@ -29,7 +53,10 @@ class PaperJournal:
                           allow_nan=False, default=str) + "\n"
 
     def record(self, kind, **data):
-        if not self.failed:
+        # Timestamp and enqueue atomically across the strategy and IB callback threads.
+        with self.enqueue:
+            if self.failed or self.closed:
+                return
             try:
                 self.queue.put_nowait(self.line(kind, data))
             except (Full, ValueError, TypeError, OverflowError):
@@ -48,6 +75,10 @@ class PaperJournal:
             self.failed = True
 
     def close(self):
+        with self.enqueue:
+            if self.closed:
+                return
+            self.closed = True
         atexit.unregister(self.close)
         while self.worker.is_alive():
             try:
@@ -56,7 +87,6 @@ class PaperJournal:
             except Full:
                 continue
         self.worker.join()
-        self.failed = True
 
     def observe(self, event, account, con_id):
         # Callback evidence is provisional until joined to owned broker orders.
