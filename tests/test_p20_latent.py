@@ -55,3 +55,17 @@ def test_malformed_input_fails_without_numeric_overflow(monkeypatch):
     model,now = sample(monkeypatch,0)
     assert classify([],model,as_of=now) is None
     assert classify("HMM_CALM_POSTERIOR",replace(model,calm_sigma=10**1000),as_of=now) is None
+
+
+@pytest.mark.parametrize(("contract_id", "alias"), [(900, 900.0), (1, True)])
+def test_latent_close_requires_literal_integer_contract_id(monkeypatch, contract_id, alias):
+    model, now = sample(monkeypatch, 0)
+    marks = tuple(replace(mark, con_id=contract_id) for mark in model.closes)
+    model = replace(model, con_id=contract_id, closes=marks)
+    method = "HMM_CALM_POSTERIOR"
+
+    assert classify(method, model, as_of=now) == "RISK_ON"
+    foreign = (*marks[:-1], replace(marks[-1], con_id=contract_id + 1))
+    assert classify(method, replace(model, closes=foreign), as_of=now) is None
+    malformed = (*marks[:-1], replace(marks[-1], con_id=alias))
+    assert classify(method, replace(model, closes=malformed), as_of=now) is None

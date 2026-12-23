@@ -57,7 +57,8 @@ def _returns(receipt, as_of):
             return ()
         if row.known_at > as_of:
             continue
-        if (row.con_id != receipt.con_id or not _aware(row.at) or row.at > row.known_at
+        if (type(row.con_id) is not int or row.con_id != receipt.con_id
+                or not _aware(row.at) or row.at > row.known_at
                 or not _number(row.adjusted_close) or row.adjusted_close <= 0):
             return ()
         known.append(row)
