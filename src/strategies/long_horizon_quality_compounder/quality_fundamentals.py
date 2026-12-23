@@ -1,4 +1,5 @@
 """Long-horizon operating company screens. Thresholds are project hypotheses."""
+from math import isfinite
 from statistics import pstdev
 
 METHODS = frozenset({
@@ -10,9 +11,12 @@ METHODS = frozenset({
 
 
 def _ratio(num, den):
-    if den <= 0:
-        raise ValueError('invalid denominator')
-    return num / den
+    if not isfinite(num) or not isfinite(den) or den <= 0:
+        raise ValueError('invalid ratio input')
+    ratio = num / den
+    if not isfinite(ratio):
+        raise ValueError('non-finite ratio')
+    return ratio
 
 
 def _piotroski(a, b, c):
@@ -69,9 +73,9 @@ def detect(method, filings):
                     return False
                 average = (old[key]+f[key])/2
                 if method == 'LOW_ACCRUALS':
-                    if f['net_income'] <= 0 or (f['net_income']-f['operating_cash_flow'])/average > .03:
+                    if f['net_income'] <= 0 or _ratio(f['net_income'] - f['operating_cash_flow'], average) > .03:
                         return False
-                elif f['net_income']/average < (.15 if key == 'common_equity' else .08):
+                elif _ratio(f['net_income'], average) < (.15 if key == 'common_equity' else .08):
                     return False
             return True
         if method == 'CASH_CONVERSION':
