@@ -173,8 +173,12 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
     return _manage(stock, quotes, plan, abcd_closes, "TRAIL_1R")
 
 
-def compare_exits(stock, quotes, plan=None):
+def compare_exits(stock, quotes, plan=None, *, include_liquidity=False, pressure=None):
     """Replay the same chronological one-share entry under three independent SIM policies.
+
+    Optional SPREAD_2R tests an early exit on two consecutive independently
+    refreshed wide books within two seconds, retaining FIXED_2R protection.
+    These are research hypotheses, not estimated execution prices.
 
     FIXED_2R holds the initial stop. BREAKEVEN_2R raises it to the entry
     ask after +1R. Both take the first observed bid at or above +2R before
@@ -187,8 +191,14 @@ def compare_exits(stock, quotes, plan=None):
     """
     path = tuple(quotes)
     outcomes = {}
-    for mode in ("FIXED_2R", "BREAKEVEN_2R", "TRAIL_1R"):
-        row = _manage(stock, path, plan, None, mode, explain=True)
+    modes = ("FIXED_2R", "BREAKEVEN_2R", "TRAIL_1R")
+    if include_liquidity:
+        modes += ("SPREAD_2R",)
+    if pressure is not None:
+        modes += ("PRESSURE_2R", "PRESSURE_TRAIL")
+    for mode in modes:
+        row = _manage(stock, path, plan, None, mode, explain=True,
+                      pressure=pressure if mode.startswith("PRESSURE_") else None)
         if row["state"] == "FLAT":
             row["gross_r"] = row["gross_cents"] / row["initial_risk_cents"]
         outcomes[mode] = dict(row, execution_allowed=False)
@@ -209,7 +219,7 @@ def compare_exits(stock, quotes, plan=None):
     return dict(state=state, execution_allowed=False, coverage_gap=gaps, outcomes=outcomes)
 
 
-def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exit=None):
+def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exit=None, pressure=None):
     if not quotes or not _bound(stock, quotes[0]):
         return dict(state="ENTRY_BLOCKED")
     at, bid, ask, q = quotes[0]
@@ -281,8 +291,12 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
     if abcd_closes is not None:
         result.update(target_cents=int(target), trigger_cents=plan.trigger, observed_bars=0)
         evaluated = set()
-    if candle_exit is None and mode != "TRAIL_1R":
+    if candle_exit is None and mode not in ("TRAIL_1R", "PRESSURE_TRAIL"):
         result["target_cents"] = ask + 2 * risk
+    wide_at = None
+    if mode == "SPREAD_2R":
+        # At least two ticks, twice entry spread and half the initial risk.
+        result["wide_threshold_cents"] = max(2, 2 * (ask - bid), (risk + 1) // 2)
     previous = at
     timed = candle_exit is None and abcd_closes is None
     deadline = at + timedelta(seconds=120)
@@ -300,7 +314,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
     for quote in quotes[1:]:
         if not _bound(stock, quote):
             continue
-        later, bid, _, sample = quote
+        later, bid, offer, sample = quote
         request = sample["request_id"]
         current = sample.get("connection_epoch")
         bid_at = datetime.fromisoformat(sample["bid_received_utc"])
@@ -335,6 +349,15 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
             connected_at = start
         # A validated replacement can supply a protective bid even when
         # switching feeds broke coverage within a single UTC second.
+        if mode == "SPREAD_2R":
+            # Do not combine a pre-entry side, a repeated price, or an old
+            # subscription with new evidence. A gap restarts confirmation.
+            if (reconnected or incoming != subscription or (later - previous).total_seconds() > 2
+                    or offer - bid < result["wide_threshold_cents"]
+                    or min(bid_at, datetime.fromisoformat(sample["ask_received_utc"])) <= previous):
+                wide_at = None
+            elif wide_at is None:
+                wide_at = later
         if not reconnected and subscription is not None and incoming != subscription:
             result["resubscription_count"] += 1
         subscription = incoming
@@ -388,13 +411,22 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
             # Existing protection and trails above still take precedence.
             result["timeout_to_bid_s"] = (bid_at - deadline).total_seconds()
             reason = "TEST_TIMEOUT"
-        elif mode != "TRAIL_1R" and bid >= result["target_cents"]:
+        elif mode not in ("TRAIL_1R", "PRESSURE_TRAIL") and bid >= result["target_cents"]:
             reason = "TARGET_2R"
         elif later >= deadline:
             # An existing target remains eligible on a pre-deadline bid.
             # Never initiate a new software trail after the deadline.
             continue
-        elif mode == "FIXED_2R":
+        elif (pressure is not None and not result["reconnect_count"]
+              and not result["resubscription_count"] and (signal := pressure(at, bid_at))):
+            result.update(signal)
+            reason = "RED_VOLUME_5S"
+        elif mode == "SPREAD_2R":
+            if wide_at is None or later <= wide_at:
+                continue
+            reason = "PERSISTENT_WIDE_SPREAD"
+            result.update(first_wide_utc=wide_at.isoformat(), exit_spread_cents=offer - bid)
+        elif mode in ("FIXED_2R", "PRESSURE_2R"):
             continue
         elif mode == "BREAKEVEN_2R":
             if bid >= ask + risk and active < ask:
@@ -443,4 +475,148 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
             "AWAITING_POST_DEADLINE_BID" if previous >= deadline else
             "ENTRY_ONLY" if previous == at else "LAST_SAMPLE_BEFORE_DEADLINE"
         )
+    return result
+
+
+def review_liquidity_exits(archive):
+    return _review_direct(archive)
+
+
+def _review_direct(archive, bars=None):
+    """Reprice archived direct SIM entries. Never promote them to natural trades."""
+    from collections import Counter, defaultdict
+    from csv import DictReader
+    from io import TextIOWrapper
+    import json
+
+    from src.market_data.candidate_identity import CandidateIdentity
+    from .observation_replay import usable, stamp
+
+    meta = json.loads(archive.read("metadata.json"))
+    if meta.get("execution_allowed") is not False:
+        raise ValueError("expected read-only recording")
+    anchors = {}
+    with archive.open("ross_tests.jsonl") as file:
+        for line in file:
+            entry = json.loads(line)
+            if entry.get("lane") != "E3_DIRECT_SIM" or not entry.get("entry_utc"):
+                continue
+            key = entry["symbol"], entry["con_id"]
+            if key in anchors or entry.get("execution_allowed") is not False or entry.get("shares") != 1:
+                raise ValueError("ambiguous direct SIM entry")
+            anchors[key] = entry
+    paths = defaultdict(list)
+    with TextIOWrapper(archive.open("seconds.csv")) as file:
+        for request, row in enumerate(DictReader(file), 1):
+            if row["state"] != "LIVE" or row["broker_error"] or row["feed_conflict"] not in ("", "False"):
+                continue
+            try:
+                key = row["symbol"], int(row["con_id"])
+                if key not in anchors or request < anchors[key]["entry_id"]:
+                    continue
+                q = dict(row, con_id=key[1], request_id=request, stream_id=int(row["stream_id"]),
+                         frozen_utc=row["time_utc"], market_data_type=int(row["market_data_type"]),
+                         feed_conflict=False)
+                quote = usable(dict(q, direct_quote=q), direct=True)
+                if quote:
+                    paths[key].append(quote)
+            except (ValueError, KeyError, TypeError, ArithmeticError, OSError):
+                continue
+    states = Counter()
+    rows = []
+    for key, anchor in anchors.items():
+        stock = CandidateIdentity(key[0], con_id=key[1], currency="USD")
+        path = paths[key]
+        if (not path or path[0][3]["request_id"] != anchor["entry_id"]
+                or path[0][0] != stamp(anchor["entry_utc"]) or path[0][2] != anchor["ask_cents"]
+                or anchor["stop_cents"] != max(1, path[0][2] - max(1, path[0][2] // 100))):
+            states["ENTRY_MISMATCH"] += 1
+            continue
+        pressure = None if bars is None else _pressure(bars.get(key, ()))
+        comparison = compare_exits(stock, path, include_liquidity=True, pressure=pressure)
+        states[comparison["state"]] += 1
+        outcomes = comparison["outcomes"]
+        rows.append(dict(symbol=key[0], con_id=key[1], entry_utc=anchor["entry_utc"],
+                         state=comparison["state"], policies={
+                             mode: {k: result[k] for k in ("state", "issue", "protection_reason", "spread_r", "exit_reason", "exit_utc",
+                                    "gross_cents", "gross_r", "initial_risk_cents", "observed_mfe_r", "observed_mae_r", "wide_threshold_cents", "signal_utc", "red_green_ratio") if k in result}
+                             for mode, result in outcomes.items()}))
+    return dict(lane="E3_DIRECT_SIM", execution_allowed=False, entries=len(anchors),
+                states=dict(states), comparisons=rows)
+
+
+def _pressure(events):
+    """Two completed green 5s bars then a red bar exceeding both volumes.
+
+    Research threshold only. At each bid inspect just the most recently
+    closed interval. Reject mixed subscriptions and conflicting revisions.
+    """
+    def signal(entry, bid_at):
+        end = int(bid_at.timestamp()) // 5 * 5
+        if end - 15 < entry.timestamp():
+            return None
+        window = {}
+        available = None
+        for received, start, stream, prices, volume in events:
+            if received >= bid_at:
+                break
+            if not end - 15 <= start < end:
+                continue
+            item = stream, prices, volume
+            if window.setdefault(start, item) != item:
+                return None
+            available = received
+        if len(window) != 3 or len({v[0] for v in window.values()}) != 1:
+            return None
+        a, b, c = (window[end - i] for i in (15, 10, 5))
+        if (a[1][3] > a[1][0] and b[1][3] > b[1][0] and c[1][3] < c[1][0]
+                and min(a[2], b[2]) > 0 and c[2] > max(a[2], b[2])):
+            return dict(signal_utc=available.isoformat(),
+                        red_green_ratio=float(c[2] / max(a[2], b[2])))
+    return signal
+
+
+def review_intrabar(archive):
+    """Direct SIM only. Keep pressure exits distinct from matched comparisons."""
+    import json
+    from collections import Counter, defaultdict
+
+    meta = json.loads(archive.read("metadata.json"))
+    epoch = meta.get("connection_epoch")
+    bars = defaultdict(list)
+    rejected = 0
+    if "focus_bars.jsonl" in archive.namelist():
+        with archive.open("focus_bars.jsonl") as source:
+            for line in source:
+                try:
+                    row = json.loads(line)
+                    if row["kind"] != "TRADES_5S":
+                        continue
+                    stream = row["request_id"]
+                    start = int(str(row["start"]))
+                    received = datetime.fromisoformat(row["received_utc"])
+                    prices = tuple(Decimal(str(x)) for x in row["ohlc"])
+                    o, high, low, close = prices
+                    volume = Decimal(str(row["volume"]))
+                    if (type(epoch) is not int or epoch <= 0 or row["connection_epoch"] != epoch
+                            or row["execution_allowed"] is not False
+                            or type(stream) is not int or stream <= 0
+                            or type(row["con_id"]) is not int or start % 5
+                            or received.utcoffset() is None or received.timestamp() < start + 5
+                            or not 0 < low <= min(o, close) <= max(o, close) <= high < 10**10
+                            or not 0 <= volume < 10**15 or volume != volume.to_integral_value()):
+                        raise ValueError
+                    bars[row["symbol"], row["con_id"]].append((received, start, stream, prices, volume))
+                except (KeyError, TypeError, ArithmeticError, ValueError, OverflowError, OSError):
+                    rejected += 1
+    for events in bars.values():
+        events.sort()
+    result = _review_direct(archive, bars)
+    counts = Counter()
+    for row in result["comparisons"]:
+        for mode, outcome in row["policies"].items():
+            if outcome.get("exit_reason") == "RED_VOLUME_5S":
+                counts[mode] += 1
+    result.update(pressure_exits=dict(counts), rejected_bars=rejected,
+                  valid_bars=sum(map(len, bars.values())))
     return result

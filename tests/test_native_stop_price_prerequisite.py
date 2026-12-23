@@ -1674,7 +1674,10 @@ def _pristine_native_cycle_facts(reassessment, monkeypatch, tmp_path, *, candida
         local_symbol=row['local_symbol'], client_id=999, connection_epoch=0,
     )
     row.update(volume_evidence=volume_evidence, adv20_volume_basis=adv20_basis)
-    metadata = scanner_runner._news_symbol_metadata_for_contexts([dict(symbol='JPM',**identity)])
+    # Seed the same listing-specific RSS profile that the child scanner consumes.
+    # SMART alone identifies the route and would trigger an unrelated refresh.
+    issuer = dict(identity, symbol='JPM', primary_exchange=row['primary_exchange'])
+    metadata = scanner_runner._news_symbol_metadata_for_contexts([issuer])
     candidates = scanner_runner._news_candidates_for_symbols(['JPM'],metadata)
     # Regenerate the receipt with the actual service and raw provider; do not
     # hand-author a profile matching the future consumer.

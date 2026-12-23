@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import isfinite
 from typing import Optional
 
 from src.market_data.session_pct_change import (
+    _pct_change,
+    SessionRelativeVolume,
     compute_phase_aware_rvol,
     compute_session_aligned_pct_change,
     compute_session_relative_volume_with_provenance,
@@ -41,14 +44,17 @@ class MarketMetricsContext:
     time_normalized_rvol: Optional[float]
     rvol_baseline: str
     rvol_method: str
+    opening_gap_pct: Optional[float] = None
+    after_hours_pct: Optional[float] = None
 
 
 def _to_float(value: object) -> Optional[float]:
     try:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
-        return float(value)
-    except (TypeError, ValueError):
+        parsed = float(value)
+        return parsed if isfinite(parsed) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -75,6 +81,7 @@ def build_market_metrics_context(
     reference_source: str = "UNRESOLVED",
 ) -> MarketMetricsContext:
     normalized_session = normalize_session_label(session_label)
+    closed = normalized_session in {"WEEKEND", "OVN", "HOLIDAY"}
     pct_payload = compute_session_aligned_pct_change(
         session_label=normalized_session,
         cur_last=_to_float(last_price),
@@ -84,29 +91,45 @@ def build_market_metrics_context(
         ibkr_change_pct=_to_float(ibkr_change_pct),
         persisted_pct_change=_to_float(persisted_pct_change),
     )
-    # Session-normalized RVOL retained as telemetry; phase-aware RVOL is authoritative gating value.
-    session_rvol_payload = compute_session_relative_volume_with_provenance(
-        session_label=normalized_session,
-        session_volume=_to_float(current_volume),
-        avg_volume_20d=_to_float(avg_volume_20d),
-        persisted_rvol=_to_float(persisted_rvol),
-        symbol=symbol,
-    )
-    phase_payload = compute_phase_aware_rvol(
-        session_label=normalized_session,
-        session_volume=_to_float(current_volume),
-        avg_volume_20d=_to_float(avg_volume_20d),
-    )
-    rvol = phase_payload.rvol_phase
-    rvol_source = "PHASE_MODEL"
-    expected_volume_source = f"PHASE_RATIO:{normalized_session}"
-    expected_volume = phase_payload.expected_phase_volume
+    if closed:
+        # Never pass a frozen cumulative tick through a premarket multiplier.
+        frozen_pct = _to_float(persisted_pct_change)
+        if frozen_pct is not None:
+            pct_payload = replace(pct_payload, final_pct=frozen_pct, pct_source="PERSISTED_LAST_SESSION")
+        elif normalized_session in {"WEEKEND", "HOLIDAY"}:
+            pct_payload = replace(pct_payload, final_pct=None, pct_source="NO_COMPLETED_PAIR")
+        rvol = _to_float(persisted_rvol)
+        if rvol is not None and rvol < 0:
+            rvol = None
+        rvol_source = "PERSISTED_RVOL" if rvol is not None else "DISABLED_FOR_SESSION"
+        expected_volume_source = "LAST_SESSION_REFERENCE"
+        expected_volume = None
+        session_rvol_payload = SessionRelativeVolume(
+            normalized_session, expected_volume_source, rvol_source, rvol)
+    else:
+        # Session-normalized RVOL retained as telemetry; phase-aware RVOL is authoritative gating value.
+        session_rvol_payload = compute_session_relative_volume_with_provenance(
+            session_label=normalized_session,
+            session_volume=_to_float(current_volume),
+            avg_volume_20d=_to_float(avg_volume_20d),
+            persisted_rvol=_to_float(persisted_rvol),
+            symbol=symbol,
+        )
+        phase_payload = compute_phase_aware_rvol(
+            session_label=normalized_session,
+            session_volume=_to_float(current_volume),
+            avg_volume_20d=_to_float(avg_volume_20d),
+        )
+        rvol = phase_payload.rvol_phase
+        rvol_source = "PHASE_MODEL"
+        expected_volume_source = f"PHASE_RATIO:{normalized_session}"
+        expected_volume = phase_payload.expected_phase_volume
 
-    if rvol is None:
-        rvol = session_rvol_payload.value
-        rvol_source = session_rvol_payload.method
-        expected_volume = session_rvol_payload.expected_volume
-        expected_volume_source = session_rvol_payload.baseline
+        if rvol is None:
+            rvol = session_rvol_payload.value
+            rvol_source = session_rvol_payload.method
+            expected_volume = session_rvol_payload.expected_volume
+            expected_volume_source = session_rvol_payload.baseline
 
     float_value = _to_float(float_shares)
     float_millions = round(float_value / 1_000_000.0, 4) if float_value not in {None, 0.0} else None
@@ -135,10 +158,14 @@ def build_market_metrics_context(
         expected_volume_source=expected_volume_source,
         rvol_source=rvol_source,
         pct_source=pct_payload.pct_source,
-        open_relative_pct_change=pct_payload.open_relative_pct_change,
-        time_normalized_rvol=session_rvol_payload.value,
+        open_relative_pct_change=None if closed else pct_payload.open_relative_pct_change,
+        time_normalized_rvol=None if closed else session_rvol_payload.value,
         rvol_baseline=session_rvol_payload.baseline,
         rvol_method=session_rvol_payload.method,
+        opening_gap_pct=(_pct_change(_to_float(rth_open_price), _to_float(last_rth_close))
+                         if normalized_session.startswith("RTH") else None),
+        after_hours_pct=(_pct_change(_to_float(last_price), _to_float(rth_close_price))
+                         if normalized_session == "AH" else None),
     )
 
 
