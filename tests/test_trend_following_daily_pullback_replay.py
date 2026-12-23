@@ -113,7 +113,8 @@ def test_p18_daily_pullback_has_only_sim_authority(daily_pullback, mode):
     assert _process(StrategyRunner(), replay, quote, now, mode) == []
 
 
-def test_p18_keeps_one_entry_with_weekly_priority_when_both_families_qualify(daily_pullback):
+@pytest.mark.parametrize("conflicting_weekly", [False, True])
+def test_p18_gives_weekly_proposals_priority_over_daily_pullback(daily_pullback, conflicting_weekly):
     replay, quote, now = daily_pullback
     monday = now - timedelta(days=1)
     minute_bars = tuple(replace(bar, timestamp=bar.timestamp - timedelta(days=1)) for bar in replay.history)
@@ -138,8 +139,14 @@ def test_p18_keeps_one_entry_with_weekly_priority_when_both_families_qualify(dai
     daily_intent, = _process(StrategyRunner(), daily_candidate, quote, monday)
     assert daily_intent.setup_family_id == "SF_DAILY_TREND_PULLBACK"
 
-    weekly_intent, = StrategyRunner().process(
-        strategy_key=STRATEGY_KEY, watchlist=[daily_candidate, weekly_candidate], snapshots={quote.symbol: quote},
+    watchlist = [daily_candidate, weekly_candidate]
+    if conflicting_weekly:
+        watchlist.append(replace(weekly_candidate, target_r=weekly_candidate.target_r + 1))
+    intents = StrategyRunner().process(
+        strategy_key=STRATEGY_KEY, watchlist=watchlist, snapshots={quote.symbol: quote},
         session_label="RTH", session_phase="RTH_OPEN", mode=RunMode.SIM, timestamp_utc=monday.isoformat(),
     )
-    assert weekly_intent.setup_family_id == "SF_WEEKLY_BASE_BREAKOUT"
+    if conflicting_weekly:
+        assert intents == []
+    else:
+        assert [intent.setup_family_id for intent in intents] == ["SF_WEEKLY_BASE_BREAKOUT"]

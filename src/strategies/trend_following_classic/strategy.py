@@ -133,15 +133,31 @@ class TrendFollowingClassicStrategy(BaseStrategy):
             self._replay_session = window.target_session
             self._replay_entries.clear()
 
-        intents = []
-        # Preserve weekly breakout priority when both hypotheses qualify for the same contract.
-        eligible = [row for row in watchlist if isinstance(row, WeeklyBreakoutReplayCandidate) and prior_week_closed]
-        eligible.extend(row for row in watchlist if type(row) is DailyPullbackReplayCandidate)
-        classic = (row for row in watchlist if isinstance(row, ClassicTrendReplayCandidate))
-        eligible.extend(sorted(classic, key=lambda row: (row.symbol, str(row.method), str(row.setup_family))))
-        for replay in eligible:
+        eligible = [
+            ((0,), row) for row in watchlist if isinstance(row, WeeklyBreakoutReplayCandidate) and prior_week_closed
+        ]
+        eligible.extend(((1,), row) for row in watchlist if type(row) is DailyPullbackReplayCandidate)
+        classic = (
+            ((2, row.symbol, str(row.method), str(row.setup_family)), row)
+            for row in watchlist if isinstance(row, ClassicTrendReplayCandidate)
+        )
+        eligible.extend(sorted(classic, key=lambda item: item[0]))
+        first_by_contract = {}
+        conflicting = set()
+        for priority, replay in eligible:
             intent = self._replay_entry(replay, snapshots.get(replay.symbol), assessed_at, window, previous_week_start)
-            if intent is not None:
+            if intent is None:
+                continue
+            con_id = replay.candidate.con_id
+            first_priority, first_intent = first_by_contract.setdefault(con_id, (priority, intent))
+            if priority == first_priority and (intent != first_intent or intent.entry_price != first_intent.entry_price):
+                conflicting.add(con_id)
+
+        # A lower-priority setup cannot resolve conflicting proposals at the winning priority.
+        intents = []
+        for con_id, (_, intent) in first_by_contract.items():
+            if con_id not in conflicting:
+                self._replay_entries.add(con_id)
                 intents.append(intent)
         return intents
 
@@ -161,10 +177,7 @@ class TrendFollowingClassicStrategy(BaseStrategy):
         if trigger_end is None or current.volume <= previous.volume:
             return None
         if isinstance(replay, ClassicTrendReplayCandidate):
-            intent = classic_entry(replay, quote, assessed_at, window, previous, current, trigger_end)
-            if intent is not None:
-                self._replay_entries.add(row.con_id)
-            return intent
+            return classic_entry(replay, quote, assessed_at, window, previous, current, trigger_end)
         if isinstance(replay, DailyPullbackReplayCandidate):
             return self._daily_pullback_entry(replay, quote, assessed_at, window, bars, trigger_end)
 
@@ -200,7 +213,6 @@ class TrendFollowingClassicStrategy(BaseStrategy):
         if not isfinite(target) or target <= quote.ask:
             return None
 
-        self._replay_entries.add(row.con_id)
         trigger_at = trigger_end.isoformat()
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=setup.confidence,
@@ -247,7 +259,6 @@ class TrendFollowingClassicStrategy(BaseStrategy):
         if not isfinite(target) or target <= quote.ask:
             return None
 
-        self._replay_entries.add(row.con_id)
         trigger_at = trigger_end.isoformat()
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=reclaim.confidence,
