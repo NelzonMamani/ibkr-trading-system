@@ -480,7 +480,7 @@ class RotationStudy:
 
 
 # Provisional watchlist bounds for offline calibration, never entry thresholds.
-_WATCH_LIMITS = dict(price=25, float_shares=50_000_000, rvol=2, gain_pct=None)
+_WATCH_LIMITS = dict(price=25, float_shares=50_000_000, rvol=2, gain_pct=5)
 
 
 def watchlist_review(pillars, *, valid, rank, adverse=False, limits=None, unavailable=None):

@@ -23,6 +23,7 @@ def evaluate(price=11, previous=10, shares=1_000_000, rvol=5, news="ISSUER_EVENT
 
 
 @pytest.mark.parametrize("change,key", [
+    (dict(price=10.50), "gain_pct"), (dict(price=10.99), "gain_pct"),
     (dict(price=25), "price"), (dict(shares=50_000_000), "float_shares"),
     (dict(rvol=2), "rvol"), (dict(news="UNKNOWN"), "catalyst")])
 def test_exactly_one_exception_for_observation(change, key):
@@ -36,7 +37,7 @@ def test_exactly_one_exception_for_observation(change, key):
     dict(price=25.01), dict(price=.99, previous=.8), dict(shares=50_000_001),
     dict(rvol=1.99), dict(rvol=2, news="UNKNOWN"), dict(shares=50_000_000, price=25),
     dict(news="VETO"), dict(news="UNKNOWN", volume=999999), dict(halted=True),
-    dict(broker_error=1), dict(rvol=None), dict(price=10.99)])
+    dict(broker_error=1), dict(rvol=None), dict(price=10.49), dict(price=10.50, rvol=2)])
 def test_exclusions(change):
     assert evaluate(**change)["ross_preferences"]["watchlist_review"]["tier"] == "EXCLUDED"
 
@@ -63,3 +64,9 @@ def test_only_explicit_absence_can_use_missing_input_rule(key):
     assert watchlist_review(pillars, valid=True, rank=1)["tier"] == "EXCLUDED"
     watch = watchlist_review(pillars, valid=True, rank=1, unavailable=key)
     assert watch["tier"] == "FLEX" and watch["reason"] == "MISSING_INPUT"
+
+
+def test_ten_percent_gain_remains_standard():
+    result = evaluate(price=11, previous=10)
+    assert result["ross_preferences"]["watchlist_review"]["tier"] == "STANDARD"
+    assert result["state"] == "SELECTED"
