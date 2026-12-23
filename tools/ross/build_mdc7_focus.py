@@ -12,6 +12,17 @@ ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "src/strategies/ross_momentum/"
 
 
+SPACE_CHECK = """def check_space(free, previous):
+    # Warn at 4 and 2 GiB. The original 1536 MiB reserve remains mandatory.
+    mib = free // (1024 ** 2)
+    level = next((limit for limit in (1536, 2048, 4096) if mib < limit), None)
+    if level is not None and level != previous:
+        print('MDC disk warning', mib, 'MiB free at', ROOT,
+              '- capture stops below 1536 MiB. Preserve existing recordings.', flush=True)
+    return level, mib >= 1536
+"""
+
+
 DAILY_OUTPUT = r"""def capture_folder(parent, name):
     path = parent / name
     path.mkdir(exist_ok=True)
@@ -53,7 +64,12 @@ def daily_reports(target, meta):
                         continue
                     dest = capture_folder(day,'Engine3_SIM')
                     prefix = target.stem.rsplit('_',1)[-1]
-                    name = datetime.fromisoformat(meta['capture_start_utc']).astimezone(UK).strftime('%H%M%S')
+                    start = datetime.fromisoformat(meta['capture_start_utc']).astimezone(UK)
+                    end = datetime.fromisoformat(meta['capture_end_utc']).astimezone(UK)
+                    name = start.strftime('%Y%m%d_%H-%M-%S') + '_to_' + end.strftime(
+                        '%H-%M-%S' if start.date() == end.date() else '%Y%m%d_%H-%M-%S')
+                    if meta.get('end_reason') == 'LOW_SPACE':
+                        name += '_LOW_SPACE'
                     path = dest / (name+'_UK_'+run+'_'+prefix+'_'+member)
                     with path.open('xb') as out:
                         out.write(header)
@@ -97,6 +113,19 @@ def drain_feed_notices(api):
 
 
 PROMOTION = """
+def stream_event(api, row, reason, rank=None):
+    # Called under api.lock. Records intent, never a broker acknowledgement.
+    audit = getattr(api, 'stream_audit', None)
+    if audit is None:
+        return
+    if len(audit['events']) >= 1024:
+        audit['dropped'] += 1
+        return
+    audit['events'].append(dict(utc=now().isoformat(), action=reason, rank=rank,
+        **{k: row.get(k) for k in ('stream_id','con_id','symbol','requested_utc',
+           'rt_requested','broker_error','bid_received_utc','ask_received_utc')}))
+
+
 def refresh_focus(streams, group, t):
     # Replace one plain subscription at a time. Never reuse its quote clocks.
     api = streams.api
@@ -112,6 +141,7 @@ def refresh_focus(streams, group, t):
             row = api.active.get(stream)
             if not row or row.get('broker_error') or row.get('rt_requested'):
                 continue
+            stream_event(api, row, 'PROMOTE_RT', rank)
             api.active.pop(stream)
             del streams.ids[cid]
         api.cancelMktData(stream)
@@ -142,7 +172,7 @@ def queue_focus_context(api, rank, contract, scan_at, *, standby=False):
 
 
 PROJECT_CHECK = r"""
-def project_issue(folder, profile):
+def project_issue(folder, profile, lanes=("news", "float")):
     if not folder:
         return "PROJECT_NOT_SUPPLIED"
     root = Path(folder)
@@ -151,7 +181,7 @@ def project_issue(folder, profile):
     try:
         if not (root / ".venv" / "Scripts" / "python.exe").is_file():
             return "PROJECT_PYTHON_MISSING"
-        for lane in ("news", "float"):
+        for lane in lanes:
             path = root / "src" / "strategies" / "ross_momentum" / ("observer_" + lane + "_bridge.py")
             if not path.is_file():
                 return lane.upper() + "_BRIDGE_MISSING"
@@ -160,6 +190,27 @@ def project_issue(folder, profile):
     except OSError:
         return "PROJECT_UNREADABLE"
     return None
+
+
+def worker_status(folder, profile):
+    return {lane: project_issue(folder, profile, (lane,)) or "VERIFIED" for lane in ("float", "news")}
+
+
+def connect_research():
+    folder = os.getenv("MDC7_PROJECT")
+    status = worker_status(folder, RESEARCH_PROFILE)
+    enabled = [lane for lane, state in status.items() if state == "VERIFIED"]
+    RESEARCH_PROFILE["enabled"] = enabled
+    for lane in status:
+        RESEARCH_IMPORTS[lane + "_bridge"] = status[lane]
+        print("Ross project", lane, status[lane], flush=True)
+    if not enabled:
+        RESEARCH_IMPORTS["project_issue"] = status["float"]
+        print("Standalone capture. Use -ProjectRoot with the trusted checkout.", flush=True)
+        return False
+    root = Path(folder)
+    RESEARCH_PROFILE.update(root=str(root), python=str(root/".venv"/"Scripts"/"python.exe"))
+    return True
 """
 
 
@@ -170,6 +221,12 @@ def patch(source):
             raise ValueError("unexpected collector source " + old)
         source = source.replace(old, new)
 
+    replace("def space(): return shutil.disk_usage(ROOT).free>=1536*1024**2",
+            SPACE_CHECK + "\ndef space(): return check_space(shutil.disk_usage(ROOT).free,None)[1]")
+    replace("        last_tick=None;last_check=0", "        last_tick=None;last_check=0;disk_level=None")
+    replace("                if not space(): raise RuntimeError('LOW_SPACE')",
+            """                disk_level, enough = check_space(shutil.disk_usage(ROOT).free,disk_level)
+                if not enough: raise RuntimeError('LOW_SPACE')""")
     replace("                segment.tick(at,rows,api)", """                if segment.meta['phase'] in ('PRE','RTH','AH'):
                     api.focus.step(group,t,observed_utc=at.isoformat())
                 segment.tick(at,rows,api)""")
@@ -195,12 +252,11 @@ def patch(source):
     replace("api.targets={};api.witness_ready", "api.targets={};api.prepared_ids=set();api.witness_ready")
     # Check project binding before the launcher asks for account information.
     replace("        if not args.self_test: return", """        if not args.self_test:
-            issue=project_issue(os.getenv("MDC7_PROJECT"),RESEARCH_PROFILE)
-            if issue:
-                print("Standalone capture. Project float/RSS unavailable",issue,
-                      "Use -ProjectRoot with the trusted checkout.",flush=True)
-            else:
-                print("Project interpreter and both worker files found. Imports pending.",flush=True)
+            status = worker_status(os.getenv("MDC7_PROJECT"), RESEARCH_PROFILE)
+            for lane, state in status.items():
+                print("Ross project", lane, state, flush=True)
+            if "VERIFIED" not in status.values():
+                print("Standalone capture. Use -ProjectRoot with the trusted checkout.", flush=True)
             return""")
     replace("        print('Market Data Collector (MDC) V7 offline replay tests passed')",
             """        print('Market Data Collector (MDC) V7 offline replay tests passed')
@@ -208,13 +264,15 @@ def patch(source):
     replace("        self.meta['research_imports']=dict(RESEARCH_IMPORTS)",
             """        self.meta['research_imports']=dict(RESEARCH_IMPORTS)
         self.meta['focus_context_revision']=2""")
-    # Retain the original checks even after the diagnostic passes.
-    replace("def connect_research():", PROJECT_CHECK + "def connect_research():")
-    replace("    linked=connect_research()", """    issue=project_issue(os.getenv("MDC7_PROJECT"), RESEARCH_PROFILE)
-    linked=not issue and connect_research()
-    if not linked:
-        RESEARCH_IMPORTS["project_issue"]=issue or "RECHECK_FAILED"
-        print("Standalone capture. Project float/RSS unavailable",RESEARCH_IMPORTS["project_issue"],flush=True)""")
+    # Hash each bridge independently and check its pin again in invoke().
+    bridge_start = source.index("def connect_research():")
+    source = source[:bridge_start] + PROJECT_CHECK + source[source.index("\nDEPS=", bridge_start):]
+    replace("        for lane in ('float','news'):\n            invoke(RESEARCH_PROFILE,lane,",
+            "        for lane in RESEARCH_PROFILE['enabled']:\n            invoke(RESEARCH_PROFILE,lane,")
+    replace("if not closed and RESEARCH_PROFILE['root'] and",
+            "if not closed and 'float' in RESEARCH_PROFILE['enabled'] and")
+    replace("'PASSED' if linked else 'SKIPPED'",
+            "'PASSED' if len(RESEARCH_PROFILE['enabled']) == 2 else ('PARTIAL' if linked else 'SKIPPED')")
     replace("            self.batch={}; self.leaders=[]; self.active={}; self.errors=set()",
             "            self.batch={}; self.leaders=[]; self.active={}; self.errors=set()\n            self.feed_notices=deque(maxlen=512); self.notice_overflow=0")
     replace("            if code in (2104,2106,2158,2107,2108): return",
@@ -364,6 +422,7 @@ class Segment:""")
     replace("            if cid not in group or err in", """            if err and cid not in self.rt_disabled and api.active[i].get('rt_requested'):
                 self.rt_disabled.add(cid)
                 if err in (321,10090,354,10089):
+                    with api.lock: stream_event(api, api.active[i], 'RT_FALLBACK')
                     api.cancelMktData(i)
                     with api.lock: api.active.pop(i,None)
                     del self.ids[cid]
@@ -371,7 +430,9 @@ class Segment:""")
                     return
             if cid not in group or err in""")
     replace("            api.reqMktData(i,obj,'',False,False,[])", """            extra='233' if rank in (1,2,3,4,5) and cid not in self.rt_disabled else ''
-            with api.lock: api.active[i]['rt_requested']=bool(extra)
+            with api.lock:
+                api.active[i]['rt_requested']=bool(extra)
+                stream_event(api, api.active[i], 'REQUEST', rank)
             api.reqMktData(i,obj,extra,False,False,[])""")
     replace("        self.journal=QuoteJournal(api.epoch)", """        from src.strategies.ross_momentum.observation_pulse import Pulse
         self.pulse=Pulse()
@@ -383,6 +444,36 @@ class Segment:""")
         self.meta['pulse']['invalid_prints_since_connect']=api.bad_prints""")
     replace("collector_build='7.3-focus'", "collector_build='7.6-pulse'")
     replace("V7.3 READ ONLY.", "V7.6 READ ONLY.")
+    replace("                api.cancelMktData(i)\n                with api.lock: api.active.pop(i,None)",
+            """                with api.lock: stream_event(api, api.active[i], 'ERROR_CANCEL' if err else 'LEFT_GROUP')
+                api.cancelMktData(i)
+                with api.lock: api.active.pop(i,None)""")
+    replace("        self.meta['focus_context_revision']=2", """        self.meta['focus_context_revision']=2
+        self.meta['collector_release']='7.6.1'
+        self.timing=self.meta['sampling_health']=dict(max_tick_interval_ms=None, free_mib_min=None)
+        self.last_tick_ns=None
+        with api.lock:
+            api.stream_audit=self.meta['stream_audit']=dict(events=[], dropped=0, epoch=api.epoch)
+            for row in api.active.values():
+                stream_event(api,row,'CARRIED_IN')""")
+    replace("        record_focus_health(self.meta, rows)", """        tick_ns=time.monotonic_ns()
+        if self.last_tick_ns is not None:
+            gap=(tick_ns-self.last_tick_ns)/1000000
+            self.timing['max_tick_interval_ms']=max(self.timing['max_tick_interval_ms'] or 0,gap)
+        self.last_tick_ns=tick_ns
+        free=getattr(api,'free_mib',None)
+        if free is not None:
+            self.timing['free_mib_min']=min(free,self.timing['free_mib_min'] if self.timing['free_mib_min'] is not None else free)
+        record_focus_health(self.meta, rows)""")
+    replace("                disk_level, enough = check_space(shutil.disk_usage(ROOT).free,disk_level)",
+            """                free_bytes=shutil.disk_usage(ROOT).free
+                api.free_mib=free_bytes//(1024**2)
+                disk_level, enough = check_space(free_bytes,disk_level)""")
+    replace("            if api.quote_journal is self.journal: api.quote_journal=None",
+            """            if api.stream_audit is self.meta['stream_audit']: api.stream_audit=None
+            self.timing['free_mib_last_check']=getattr(api,'free_mib',None)
+            if api.quote_journal is self.journal: api.quote_journal=None""")
+    replace("V7.6 READ ONLY.", "V7.6.1 READ ONLY.")
     return source
 
 
@@ -443,6 +534,12 @@ def build(path, destination):
         b"if ((Split-Path -Leaf $PWD.Path)",
         b"if ($ProjectRoot) { $env:MDC7_PROJECT = (Resolve-Path -LiteralPath $ProjectRoot).Path } elseif ((Split-Path -Leaf $PWD.Path)",
     )
+    files[launcher] = files[launcher].replace(
+        b"    $checks = @(",
+        b"    if (-not $env:MDC7_PROJECT -and $env:VIRTUAL_ENV -and "
+        b"(Split-Path -Leaf $env:VIRTUAL_ENV) -eq '.venv') {\r\n"
+        b"        $env:MDC7_PROJECT = Split-Path -Parent $env:VIRTUAL_ENV\r\n    }\r\n"
+        b"    $checks = @(")
     if files[launcher].count(b"$ProjectRoot") != 3:
         raise ValueError("project launcher mismatch")
     files[launcher], count = re.subn(
@@ -452,7 +549,7 @@ def build(path, destination):
     )
     if count != 1:
         raise ValueError("launcher mismatch")
-    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.6 - Ross")
+    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.6.1 - Ross")
     files["READ_ME_FIRST.txt"] += (
         b"\r\nV7.6 records tick 48 rejection reasons and bounded samples separately. No order authority. V7.6 keeps primary streams for up to 300s after focus when capacity permits. New and promoted top-five streams request RTVolume prints in raw units. Pulse counts are diagnostic only. V7.6 records focus_clock_counts in metadata, labels actual segment starts and retries connection failures after 5/10/20/30 seconds. It adds optional paced BidAsk for up to five focus contracts during PRE/RTH/AH. Subscription errors leave primary collection active. Never run alongside another collector. No orders.\r\n"
     )
@@ -469,7 +566,8 @@ Uploads_4h contains convenience bundles with coverage at UK four-hour boundaries
 Send the original ZIPs or their bundles. Previous captures are untouched.
 
 """ + guide[end:]
-    files["READ_ME_FIRST.txt"] = guide.replace("after 30 seconds", "after 5/10/20/30 seconds").replace("V7 |","V7.6 |").encode()
+    files["READ_ME_FIRST.txt"] = guide.replace("after 30 seconds", "after 5/10/20/30 seconds").replace("V7 |","V7.6.1 |").encode()
+    files["READ_ME_FIRST.txt"] += b"\r\nV7.6.1 uses V7.6 replay compatibility. Check stream_audit and sampling_health in metadata.json. Subscription intents are not receipts. SIM exports show UK start and end times. Workers are checked individually.\r\n"
     destination.mkdir(exist_ok=False)
     for name, content in files.items():
         target = destination / name

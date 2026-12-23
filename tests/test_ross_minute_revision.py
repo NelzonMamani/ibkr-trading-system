@@ -95,3 +95,16 @@ def test_invalid_time_arrays_fail_closed():
         bad["volume"]["minute_receipt_times"] = wrong
         with pytest.raises(ValueError):
             reconcile_minutes([bad])
+
+
+def test_eventual_positive_does_not_remove_original_conflict():
+    first = segment("90", 63)
+    correction = segment("80", 88)
+    result = reconcile_minutes([stream(), first, correction, correction])
+    assert result["retrospective_positive"] == dict(uncontested=0, corrected=1, total=1)
+    assert result["counts"] == {"conflict": 1} and not result["comparisons"]
+    later = segment("79", 89)  # The fixture retains only the preceding 30 seconds.
+    assert later["volume"]["minute_witnesses"]
+    revised_again = reconcile_minutes([stream(), first, correction, later])
+    assert revised_again["retrospective_positive"]["total"] == 0
+    assert reconcile_minutes([stream(), correction])["retrospective_positive"]["uncontested"] == 1

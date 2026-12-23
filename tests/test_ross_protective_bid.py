@@ -210,3 +210,66 @@ def test_sim_rebind_rejects_uncertain_streams(change):
                      field="market_data_type", value="1"), **change)
     w.on_callback(live, now=at(1))
     assert w.retired and not w.resume_sim_stream(live, now=at(1))
+
+
+@pytest.mark.parametrize("difference,expected", [
+    ("25.0", "HIGHER_BID"), ("0", "SAME_BID"), ("-2", "LOWER_BID")])
+def test_sampled_price_does_not_prove_callback_execution(difference, expected):
+    from src.strategies.ross_momentum.protective_bid import protection_audit
+    row = dict(valid_bid_callbacks=2, _last_valid_bid=at(3).isoformat(), _max_bid_gap=1.5,
+               stop_comparison=dict(callback_minus_sampled_cents=difference),
+               protective_signal=dict(received_utc=at(3).isoformat(),
+                                      recovery_state="AWAITING_VERIFIED_RECEIPT"))
+    anchor = dict(entry_utc=T.isoformat(), state="FLAT", exit_utc=at(86).isoformat())
+    result = protection_audit(row, anchor, dict(quote_events_dropped=0))
+    assert result["continuous"] and result["max_bid_silence_s"] == 1.5
+    assert result["comparison"] == expected and result["receipt_pending"]
+    assert not result["fill_inferred"] and not result["execution_allowed"]
+
+
+def test_open_sample_with_and_without_callback_warning():
+    from src.strategies.ross_momentum.protective_bid import protection_audit
+    meta = dict(capture_end_utc=at(36).isoformat(), quote_events_dropped=0)
+    entry = dict(entry_utc=T.isoformat(), state="OPEN_NO_OBSERVED_EXIT")
+    row = dict(valid_bid_callbacks=1, _last_valid_bid=at(1).isoformat(), _max_bid_gap=1)
+    open_review = protection_audit(row.copy(), entry, meta)
+    assert open_review["max_bid_silence_s"] == 35 and not open_review["continuous"]
+    assert open_review["comparison"] == "UNRESOLVED"
+    row["protective_signal"] = dict(received_utc=at(1).isoformat(),
+                                    recovery_state="AWAITING_VERIFIED_RECEIPT")
+    for changes in (dict(sim_rebindings=[{}]), dict(reconciliation={"issue":"stream"})):
+        warning = protection_audit(dict(row, **changes), entry, meta)
+        assert warning["comparison"] == "NO_SAMPLED_EXIT" and warning["receipt_pending"]
+        assert not warning["continuous"] and not warning["fill_inferred"]
+
+
+def test_independent_clock_cannot_suppress_stop_or_invent_fill():
+    w = arm()
+    assert w.supervision(T)["state"] == "AWAITING_FIRST_BID"
+    assert not w.on_callback(tick(1, value="8.70"), now=at(1))
+    assert w.supervision(at(3))["state"] == "MONITORING"
+    assert not w.on_callback(tick(4, sequence=2, field="ask", value="8.71"), now=at(4))
+    assert w.supervision(at(4))["state"] == "BID_SILENCE"
+    assert not w.trade.exiting and w.trade.covered == 1
+    assert w.on_callback(tick(5, sequence=3), now=at(5))
+    state = w.supervision(at(90))
+    assert state["receipt_pending"] and not state["fill_inferred"]
+    assert state["state"] == "AWAITING_VERIFIED_RECEIPT"
+    assert not w.on_callback(tick(91, sequence=4), now=at(91))
+    assert w.trade.exit_attempt == 0
+    with pytest.raises(ValueError):
+        w.supervision(at(2))
+
+
+def test_replacement_does_not_inherit_price_freshness():
+    w = arm()
+    assert not w.on_callback(tick(1, value="8.70"), now=at(1))
+    row = tick(2, sequence=2, stream_id=100005, requested_utc=at(1.5).isoformat(),
+               field="market_data_type", value="1")
+    assert w.on_callback(row, now=at(2)) is None
+    new = w.resume_sim_stream(row, now=at(2))
+    assert w.supervision(at(2))["state"] == "RETIRED"
+    assert new.supervision(at(2))["state"] == "AWAITING_FIRST_BID"
+    assert new.supervision(at(5))["state"] == "BID_SILENCE"
+    assert new.on_callback(tick(6, sequence=3, stream_id=100005,
+                                requested_utc=at(1.5).isoformat()), now=at(6))

@@ -36,6 +36,7 @@ RULES = tuple(f"fixed_{n:g}R" for n in TARGETS) + (
     "liquidity_decay",
     "liquidity_recovery",
     "confirmed_decay_trail",
+    "spread_aware_lock",
     "resistance_fade", "effort_fade", "extended_fade",
 )
 FLAGS = ("red_heavy", "wick", "ema_break", "macd_fade", "below_vwap", "stall")
@@ -333,6 +334,12 @@ def simulate(trial, history, rule):
         if rule == "projected_target" and not locked and "projected_r" in f and t <= 30:
             target = max(1, min(3, r + max(0, f["projected_r"])))
             locked = True
+        if rule == "spread_aware_lock" and gain >= .75 and gap <= 2:
+            spread = p["spread"]
+            if spread is not None and 0 < spread <= risk / 2:
+                fading = f.get("effort_fade") or f.get("confluence") or f.get("decay_cues")
+                distance = max(2 * spread, risk * (.35 if fading else .75))
+                candidate = min(peak - distance, bid - spread)
         if rule == "adaptive_runner" and gain >= 0.75:
             distance = 1 if f.get("accelerating") else 0.5
             if f.get("stall") or f.get("wick"):

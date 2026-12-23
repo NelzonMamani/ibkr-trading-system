@@ -93,3 +93,10 @@ def test_chart_history_requires_clean_adjacent_rotation():
         trial = dict(bars=[], entry=iso(1))
         chart_tail(dict(new, **change), journal, previous, {("XYZ", 1): trial})
         assert trial["bars"] == ([row] if accepted else [])
+
+
+def test_spread_aware_profit_lock_requires_observable_liquidity():
+    for offer, expected in [(111, .1), (None, -1.0), (116, -1.0)]:
+        mark = outcome([(1, 110, offer), (2, 101, None), (3, 90, None)], "spread_aware_lock")
+        assert mark["gross_r"] == expected
+    assert outcome([(1, 89, 90)], "spread_aware_lock")["reason"] == "STOP"

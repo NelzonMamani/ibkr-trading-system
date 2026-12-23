@@ -4,7 +4,7 @@ import json
 from collections import Counter
 from io import BytesIO
 from zipfile import ZipFile
-from tools.ross.review_sessions import segment, ordered_archives
+from tools.ross.review_sessions import segment, ordered_archives, receipt_context
 from src.strategies.ross_momentum.focus_bidask import instant
 
 
@@ -62,10 +62,11 @@ def chart_tail(meta, journal, previous, trials):
     previous.update(scope=scope, end=end, bars=tails)
 
 
-def capture(paths):
-    previous_pairs = {}
+def capture(paths, *, receipt_zip=None):
     previous_chart = {}
     archives = ordered_archives(paths)
+    previous_pairs = receipt_context(receipt_zip, archives)
+    context_hash = previous_pairs.get("context_sha256")
     seconds = set()
     trials = []
     counts = Counter()
@@ -152,6 +153,7 @@ def capture(paths):
             trials.extend(rows.values())
     return dict(
         execution_allowed=False,
+        receipt_context_sha256=context_hash,
         archives=len(archives),
         excluded=dict(counts),
         trials=sorted(trials, key=lambda r: r["entry"]),
@@ -237,6 +239,7 @@ def study(data):
                 comparisons.append(line)
     return dict(
         execution_allowed=False,
+        receipt_context_sha256=data.get("receipt_context_sha256"),
         archives=data["archives"],
         excluded=data["excluded"],
         comparisons=comparisons,
@@ -250,4 +253,6 @@ if __name__ == "__main__":
 
     p = ArgumentParser()
     p.add_argument("archives", type=Path, nargs="+")
-    print(json.dumps(study(capture(p.parse_args().archives)), allow_nan=False))
+    p.add_argument("--receipt-zip", type=Path)
+    args = p.parse_args()
+    print(json.dumps(study(capture(args.archives, receipt_zip=args.receipt_zip)), allow_nan=False))

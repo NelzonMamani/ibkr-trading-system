@@ -274,6 +274,13 @@ def aggregate(segments):
             for binding in comparison.get("sim_rebindings", []):
                 c["replacement_watches"] += 1
                 c["replacement_with_new_bid"] += int("first_bid_utc" in binding)
+            audit = comparison.get("protection_audit")
+            if audit:
+                kind = "control" if comparison["symbol"] in ("SPY", "QQQ") else "stock"
+                prefix = "protection_" + kind + "_"
+                c[prefix + audit["comparison"]] += 1
+                c[prefix + "continuous"] += int(audit["continuous"])
+                c[prefix + "over_2s"] += int(audit["max_bid_silence_s"] > 2)
             signal = comparison.get("protective_signal") or {}
             if (comparison.get("protection_review") == "EXIT_REQUESTED"
                     and signal.get("recovery_state") == "AWAITING_VERIFIED_RECEIPT"
@@ -371,10 +378,39 @@ def ordered_archives(paths):
     return sorted(archives)
 
 
-def review(paths, prior=None):
+def receipt_context(path, archives):
+    """Seed only raw paired receipts from one preceding ZIP. Never include its decisions."""
+    if path is None:
+        return {}
+    from tools.ross.print_review import audit
+
+    context = ordered_archives([path])
+    if len(context) != 1 or not archives:
+        raise ValueError("one preceding segment and a target are required")
+    start, digest, raw = context[0]
+    with ZipFile(BytesIO(raw)) as z, ZipFile(BytesIO(archives[0][2])) as target:
+        old = json.loads(z.read("metadata.json"))
+        new = json.loads(target.read("metadata.json"))
+        if (start >= archives[0][0] or old.get("end_reason") != "ROTATE"
+                or old.get("execution_allowed") is not False or old.get("quote_events_dropped") != 0
+                or abs((archives[0][0] - instant(old["capture_end_utc"])).total_seconds()) > .1
+                or any(not old.get(k) or old[k] != new.get(k) for k in
+                       ("run", "connection_epoch", "ny_date", "phase", "collector_build", "source_sha256"))
+                or len(z.namelist()) != len(set(z.namelist()))
+                or z.testzip() is not None or not audit(z, old)["complete"]):
+            raise ValueError("unrelated or incomplete receipt context")
+        previous = {}
+        focus_activity.rotate_pairs(focus_activity.paired_index(z, old), old, previous)
+        previous["context_sha256"] = digest
+        return previous
+
+
+def review(paths, prior=None, *, receipt_zip=None):
     results = []
-    previous_pairs = {}
-    for _, key, data in ordered_archives(paths):
+    archives = ordered_archives(paths)
+    previous_pairs = receipt_context(receipt_zip, archives)
+    context_hash = previous_pairs.get("context_sha256")
+    for _, key, data in archives:
         with ZipFile(BytesIO(data)) as z:
             m = json.loads(z.read("metadata.json"))
             result = segment(z, m, (prior or {}).get(m["ny_date"]), previous_pairs=previous_pairs)
@@ -390,6 +426,7 @@ def review(paths, prior=None):
     minutes = volume_review.reconcile_minutes(results)
     return dict(
         execution_allowed=False,
+        receipt_context_sha256=context_hash,
         policy_statistics=policy_statistics(results),
         volume_comparison=minutes,
         three_source_volume=triangulate(results, minutes),
@@ -409,12 +446,14 @@ if __name__ == "__main__":
         type=Path,
         help="JSON mapping NY date to verified prior trading date YYYYMMDD",
     )
+    p.add_argument("--receipt-zip", type=Path, help="Prior rotation for quote receipts only")
     a = p.parse_args()
     print(
         json.dumps(
             review(
                 a.archives,
                 json.loads(a.prior_sessions.read_text()) if a.prior_sessions else None,
+                receipt_zip=a.receipt_zip,
             ),
             allow_nan=False,
         )

@@ -124,3 +124,25 @@ def test_real_bar_windows_exclude_late_or_idle():
     assert "volume_ratio_30s" not in features(bars, now(12), 5)
     bars[-1] = bar(11, v=0)
     assert "volume_ratio_30s" not in features(bars, now(12), 5)
+
+
+def test_future_market_prints_remain_ineligible_despite_small_clock_lead():
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow("connection_epoch field received_utc value market_data_type broker_error feed_conflict".split())
+    for lead in [0, 100, 101, 250, 251, 500, 501]:
+        writer.writerow([1, "rt_volume", "2026-12-23T00:00:00+00:00",
+                         json.dumps(dict(market_ms=1797984000000 + lead)), 1, "", ""])
+    raw = io.BytesIO()
+    with ZipFile(raw, "w") as z:
+        z.writestr("quote_events.csv", buf.getvalue())
+    with ZipFile(raw) as z:
+        result = audit(z, dict(execution_allowed=False, connection_epoch=1, quote_events=7,
+                               quote_events_dropped=0, collector_build="7.6-pulse",
+                               pulse=dict(counts={"atomic_prints": 7}, complete_tape=True,
+                                          invalid_prints_since_connect=0)))
+    assert result["counts"]["future"] == 6 and result["counts"]["fresh"] == 1
+    clock = result["future_market_clock"]
+    assert clock["maximum_us"] == 501000 and not clock["timestamps_adjusted"]
+    assert clock["buckets"] == {"up_to_100ms": 1, "over_100_to_250ms": 2,
+                                "over_250_to_500ms": 2, "over_500ms": 1}

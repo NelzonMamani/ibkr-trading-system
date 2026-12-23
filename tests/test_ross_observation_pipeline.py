@@ -127,6 +127,8 @@ class ObservationPipelineTest(TestCase):
         self.assertEqual((selections[0]["rank"], selections[0]["rvol_status"]), ("1","PASS"))
         events = read("engine2_triggers.csv")
         trades = read("engine3_management.csv")
+        self.assertTrue({"entry_utc", "exit_utc", "timeout_due_utc", "open_reason",
+                         "exit_bid_to_snapshot_s", "timeout_to_bid_s"}.issubset(trades[0]))
         abc, = [t for t in trades if t["family"]=="ABCD"]
         self.assertEqual((abc["exit_stop_cents"], abc["stop_shortfall_cents"]), ("317", "7"))
         self.assertTrue(any(e["event_id"]==abc["event_id"] for e in events))
