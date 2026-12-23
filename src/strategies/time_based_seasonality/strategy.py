@@ -200,15 +200,22 @@ class TimeBasedSeasonalityStrategy(BaseStrategy):
                 except (ValueError, TypeError, AttributeError, OverflowError):
                     signal = None
                 if signal:
-                    ranked.append(signal)
+                    rank = signal.setup_metadata["adjusted_p"], signal.decision_id
+                    ranked.append((rank, signal))
             emitted = getattr(self, "_seasonal_expiries", {})
             emitted = {cid: end for cid, end in emitted.items() if end > now}
+            winners = {}
+            conflicts = set()
+            for rank, signal in sorted(ranked, key=lambda proposal: proposal[0]):
+                con_id = signal.setup_metadata["con_id"]
+                winning_rank, winner = winners.setdefault(con_id, (rank, signal))
+                if rank == winning_rank and signal != winner:
+                    conflicts.add(con_id)
             accepted = []
-            for signal in sorted(ranked, key=lambda idea: (idea.setup_metadata["adjusted_p"], idea.decision_id)):
-                facts = signal.setup_metadata
-                if facts["con_id"] not in emitted:
+            for con_id, (_, signal) in winners.items():
+                if con_id not in conflicts and con_id not in emitted:
                     accepted.append(signal)
-                    emitted[facts["con_id"]] = aware_time(facts["window_end"])
+                    emitted[con_id] = aware_time(signal.setup_metadata["window_end"])
             self._seasonal_expiries = emitted
             return accepted
         research = [entry for entry in watchlist if isinstance(entry, _SeasonalReplayCandidate)]
