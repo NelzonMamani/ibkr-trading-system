@@ -92,6 +92,12 @@ def volume_links(z, meta):
     counters = Counter()
     states = defaultdict(dict)
     pending = defaultdict(dict)
+    diagnostics = defaultdict(list)
+    generation = Counter()
+    last_state_change = {}
+    last_valid_callback = {}
+    state_change_gaps = defaultdict(list)
+    valid_callback_gaps = defaultdict(list)
     previous = None
     n = 0
     with TextIOWrapper(z.open("quote_events.csv"), encoding="utf-8") as f:
@@ -112,6 +118,9 @@ def volume_links(z, meta):
                 or row["feed_conflict"] not in ("", "False")
                 or field == "rt_rejected"
             ):
+                generation[key] += 1
+                last_state_change.pop(key, None)
+                last_valid_callback.pop(key, None)
                 states.pop(key, None)
                 pending.pop(key, None)
                 continue
@@ -123,28 +132,55 @@ def volume_links(z, meta):
             if field == "rt_volume":
                 data = validated_print(row["value"], at)
                 qty = Decimal(data["volume_raw"])
-                if field in old:
-                    counters[
-                        "size_matches_delta"
-                        if qty - old[field] == Decimal(data["size_raw"])
-                        else "size_differs"
-                    ] += 1
+                size = Decimal(data["size_raw"])
                 fresh = data["fresh"]
             else:
                 qty = Decimal(row["value"])
+                size = None
                 fresh = True
             if not qty.is_finite() or not 0 <= qty < 10**20:
                 raise ValueError("invalid volume")
-            if field in old and qty < old[field]:
+            prior = old.get(field)
+            if not fresh:
+                counters["stale_rt_volume"] += 1
+                generation[key] += 1
+                last_state_change.pop(key, None)
+                last_valid_callback.pop(key, None)
+                states.pop(key, None)
+                pending.pop(key, None)
+                continue
+            if prior is not None and qty < prior:
+                generation[key] += 1
+                last_state_change.pop(key, None)
+                last_valid_callback.pop(key, None)
                 pending.pop(key, None)
                 old.clear()
+                prior = None
                 counters["reset"] += 1
-            if old.get(field) == qty:
+            duplicate = prior == qty
+            scope = key, generation[key]
+            if field == "rt_volume":
+                if key in last_valid_callback:
+                    valid_callback_gaps[scope].append(
+                        (at - last_valid_callback[key]).total_seconds()
+                    )
+                last_valid_callback[key] = at
+            if duplicate:
+                if field == "rt_volume":
+                    counters["duplicate_rt_states"] += 1
                 continue
+            if field == "rt_volume" and prior is not None:
+                counters[
+                    "size_matches_delta" if qty - prior == size else "size_differs"
+                ] += 1
             old[field] = qty
-            if not fresh:
-                pending.pop(key, None)
-                continue
+            diagnostics[scope].append((at, field, qty))
+            if field == "rt_volume":
+                if key in last_state_change:
+                    state_change_gaps[scope].append(
+                        (at - last_state_change[key]).total_seconds()
+                    )
+                last_state_change[key] = at
             cache = pending[key]
             for x in list(cache):
                 if (at - cache[x][1]).total_seconds() > 2:
@@ -158,4 +194,67 @@ def volume_links(z, meta):
                 cache[qty] = field, at
     if n != meta["quote_events"]:
         raise ValueError("tape length")
-    return dict(counts=dict(counters), unit_verified=False, execution_allowed=False)
+    streams = []
+    for scope, records in diagnostics.items():
+        (_, symbol, cid, _), _ = scope
+        if any(field == "rt_volume" for _, field, _ in records):
+            streams.append(
+                dict(
+                    symbol=symbol,
+                    con_id=int(cid),
+                    stream_id=int(scope[0][0]),
+                    generation=scope[1],
+                    **state_delay(
+                        records,
+                        state_change_gaps[scope],
+                        valid_callback_gaps[scope],
+                    ),
+                )
+            )
+    return dict(
+        counts=dict(counters),
+        streams=streams,
+        unit_verified=False,
+        execution_allowed=False,
+    )
+
+
+def state_delay(records, state_gaps, callback_gaps=()):
+    """Retrospective only. Reserve exact pairs first. Never normalize a near match."""
+    from statistics import median
+
+    prints = {qty: at for at, field, qty in records if field == "rt_volume"}
+    native = [(at, qty) for at, field, qty in records if field == "raw_volume"]
+    exact = []
+    unmatched = []
+    for at, qty in native:
+        if qty in prints and abs((at - prints[qty]).total_seconds()) <= 30:
+            exact.append((at - prints.pop(qty)).total_seconds())
+        else:
+            unmatched.append((at, qty))
+    offsets = Counter()
+    candidates = {}
+    uses = Counter()
+    for at, qty in unmatched:
+        options = [
+            x
+            for x in (qty - 1, qty + 1)
+            if x in prints and abs((at - prints[x]).total_seconds()) <= 30
+        ]
+        candidates[qty] = options
+        uses.update(options)
+    for qty, options in candidates.items():
+        if len(options) == 1 and uses[options[0]] == 1:
+            offsets[int(qty - options[0])] += 1
+    return dict(
+        native_states=len(native),
+        exact_30s=len(exact),
+        exact_2s=sum(abs(x) <= 2 for x in exact),
+        native_minus_print_median_seconds=median(exact) if exact else None,
+        native_plus_one=offsets[1],
+        native_minus_one=offsets[-1],
+        state_change_gaps_over_2s=sum(x > 2 for x in state_gaps),
+        longest_state_change_gap_s=max(state_gaps, default=None),
+        valid_callback_gaps_over_2s=sum(x > 2 for x in callback_gaps),
+        longest_valid_callback_gap_s=max(callback_gaps, default=None),
+    )
