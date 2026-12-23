@@ -1,11 +1,28 @@
 from dataclasses import replace
 
+import pytest
+
 from src.config.config_resolver import set_config_overrides
 from src.scanner.scanner_contract import scanner_request_from_policy
 from src.scanner.scanner_runner import run_scanner_cycle
 from src.strategies.ross_momentum.strategy_policy import RossMomentumPolicy, select_watchlist
 from src.config.runtime_config import RunMode
 from src.strategies.ross_momentum_strategy_v1 import RossMomentumStrategyV1
+
+
+@pytest.fixture
+def mock_scanner(monkeypatch, tmp_path):
+    """Keep synthetic scans off public endpoints and retire workers before the next mode."""
+    from src.market_data.float_provider import FloatProvider
+    from src.scanner import scanner_runner
+
+    monkeypatch.setattr(scanner_runner, "_resolve_float_cache_path", lambda: tmp_path / "float.json")
+    for provider in ("provider_yahoo", "provider_finviz"):
+        monkeypatch.setattr(FloatProvider, provider, lambda self, symbol: (None, "NO_DATA"))
+    try:
+        yield
+    finally:
+        scanner_runner.reset_scanner_runtime_state(clear_persistent_provider=True)
 
 
 def test_ross_policy_to_scanner_request_contract() -> None:
@@ -17,7 +34,7 @@ def test_ross_policy_to_scanner_request_contract() -> None:
     assert request.requested_top_n == policy.top_gainers_n
 
 
-def test_ross_selector_preserves_top_k_deterministically() -> None:
+def test_ross_selector_preserves_top_k_deterministically(mock_scanner) -> None:
     set_config_overrides({"RUN_MODE": "SIM", "SCANNER_DATA_SOURCE": "MOCK"})
     try:
         stock_policy = replace(
@@ -37,7 +54,7 @@ def test_ross_selector_preserves_top_k_deterministically() -> None:
     assert watchlist_symbols == expected_symbols
 
 
-def test_ross_focus_is_subset_of_watchlist() -> None:
+def test_ross_focus_is_subset_of_watchlist(mock_scanner) -> None:
     set_config_overrides({"RUN_MODE": "PAPER", "SCANNER_DATA_SOURCE": "MOCK"})
     try:
         payload = run_scanner_cycle(mode="PAPER", policy=RossMomentumPolicy().stock_selection)
