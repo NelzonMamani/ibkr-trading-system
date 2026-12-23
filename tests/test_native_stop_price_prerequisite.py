@@ -3452,14 +3452,18 @@ def test_controlled_abcd_timed_shutdown_resolves_only_authoritative_owned_eviden
     facts['paper_pending_shutdown'] = outcome
     facts['paper_shutdown_fill'] = facts['paper_cycle_steps'][1]['executions'][0]
     facts['paper_cycle_steps'] = facts['paper_cycle_steps'][:1]
+    # Windows cold starts can exceed the default process budget under CI load.
+    # Only the outer supervisor changes. Keep all shutdown and callback deadlines.
+    import sys
+    child_timeout = 60 if sys.platform == "win32" else 20
     if official:
-        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+        report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, child_timeout=child_timeout)
     else:
         database = tmp_path / 'pending-shutdown.sqlite3'
         shutil.copyfile(runtime_schema_template, database)
         path = tmp_path / 'pending-shutdown.json'
         path.write_text(json.dumps(facts, default=str), encoding='utf-8')
-        report = run_native_core_cold_start(database, path, tmp_path / 'pending-shutdown-child')
+        report = run_native_core_cold_start(database, path, tmp_path / 'pending-shutdown-child', timeout=child_timeout)
     shutdown = require_native_child_section(report, 'pending_shutdown')
     entry, *protection = report['synthetic_memory_dispatches']
     assert entry['role'] == 'entry' and shutdown['cancel_calls'] == [entry['native_id']]

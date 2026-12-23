@@ -54,6 +54,9 @@ def _news(row, received):
         if article.get("assessment", {}).get("qualified") is True:
             qualified.add(key)
     return dict(worker_state=row["state"], provider_status=batch.get("provider_status"),
+                issuer=row["issuer"], veto_ids=sorted(vetoes), qualified_ids=sorted(qualified - vetoes),
+                incomplete=(batch.get("budget_exhausted") is True or batch.get("cleanup_complete") is False
+                            or bool(batch.get("source_failures")) or row["state"] == "UNAVAILABLE"),
                 attempted=batch.get("sources_attempted"), timeouts=batch.get("timeout_count"),
                 cluster_keys=sorted(seen), clusters=len(seen), qualified_clusters=len(qualified - vetoes), veto_clusters=len(vetoes),
                 excluded_articles=rejected)
@@ -155,4 +158,21 @@ def at_decision(report, event, at):
             latest[lane] = when, row
         elif when == latest[lane][0]:
             latest[lane] = when, None
-    return {k: dict(row, age_s=(at-when).total_seconds()) for k, (when, row) in latest.items() if row}
+    result = {k: dict(row, age_s=(at-when).total_seconds()) for k, (when, row) in latest.items() if row}
+
+    # Preserve adverse evidence across partial refreshes in this recording only.
+    if "news" in result:
+        news = result["news"]
+        history = [r for r in report["rows"] if r["lane"] == "news"
+                   and _identity(r) == _identity(event) and instant(r["available_utc"]) <= at]
+        if any(r["issuer"] != news["issuer"] for r in history):
+            del result["news"]
+        else:
+            veto = {key for r in history for key in r["veto_ids"]}
+            news["prior_or_current_veto_count"] = len(veto)
+            news["qualified_ids"] = sorted(set(news["qualified_ids"]) - veto)
+            news["qualified_clusters"] = len(news["qualified_ids"])
+            news["review"] = ("VETO_REVIEW" if veto else
+                              "QUALIFIED_REVIEW" if news["qualified_ids"] else
+                              "UNKNOWN_COVERAGE" if news["incomplete"] else "NO_QUALIFIED_EVIDENCE")
+    return result

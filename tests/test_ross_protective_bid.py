@@ -223,6 +223,7 @@ def test_sampled_price_does_not_prove_callback_execution(difference, expected):
     anchor = dict(entry_utc=T.isoformat(), state="FLAT", exit_utc=at(86).isoformat())
     result = protection_audit(row, anchor, dict(quote_events_dropped=0))
     assert result["continuous"] and result["max_bid_silence_s"] == 1.5
+    assert not result["ledger_backed_continuity"]
     assert result["comparison"] == expected and result["receipt_pending"]
     assert not result["fill_inferred"] and not result["execution_allowed"]
 
@@ -290,7 +291,13 @@ def test_cancellation_without_successor_blocks_continuity(kind):
 
     assert check()["stream_coverage"] == kind and not check()["continuous"]
     event["utc"] = at(1.1).isoformat()
-    assert check()["continuous"]
+    assert check()["continuous"] and check()["ledger_backed_continuity"]
+    for data, key, bad in [(ledger, "dropped", False), (ledger, "epoch", True),
+                           (meta, "quote_events_dropped", False)]:
+        prior = data[key]
+        data[key] = bad
+        assert not check()["ledger_backed_continuity"]
+        data[key] = prior
     ledger["events"] = []
     assert not check()["continuous"]
     ledger["events"] = [origin, event]

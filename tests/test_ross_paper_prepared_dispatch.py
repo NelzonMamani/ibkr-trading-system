@@ -116,3 +116,26 @@ def test_order_query_error_revokes_pending_dispatch(engine, clean_account_observ
     with pytest.raises(RuntimeError, match="CURRENT_CLIENT_ORDERS_UNAVAILABLE"):
         consume()
     assert not gate.attempted
+
+
+@pytest.mark.parametrize("stage", ["observe_account_orders", "collect_broker_position_snapshot"])
+def test_incomplete_refresh_invalidates_past_permission_only(engine, clean_account_observer, monkeypatch, stage):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    old = _prepare(gate, client, engine)
+
+    def interrupted(*args, **kwargs):
+        with pytest.raises(RuntimeError, match="REFRESH_IN_PROGRESS"):
+            old()
+        raise TimeoutError("interrupted")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(gate if stage == "observe_account_orders" else paper_release, stage, interrupted)
+        with pytest.raises(TimeoutError):
+            _prepare(gate, client, engine)
+    new = _prepare(gate, client, engine)
+    with pytest.raises(RuntimeError, match="REFRESH_FAILED"):
+        old()
+    assert not gate.attempted
+    new()
+    assert gate.attempted

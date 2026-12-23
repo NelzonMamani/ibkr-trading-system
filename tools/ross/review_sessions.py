@@ -123,6 +123,26 @@ def activity_at(windows, item, at):
                key=lambda a: a["end"], default=None)
 
 
+def _require_paired_receipts(result, archive, meta):
+    liquidity = result["liquidity"]
+    count = liquidity["metrics"].get("unverified_pairs", 0)
+    status = liquidity["validation"]
+    if not count and status not in ("COUNTER_MISMATCH", "INCOMPLETE_JOURNAL"):
+        return
+    # Diagnose boundary references, never synthesize or accept the missing raw events.
+    from csv import DictReader
+    from io import TextIOWrapper
+    start = instant(meta["capture_start_utc"])
+    prior_rows = 0
+    if count:
+        with TextIOWrapper(archive.open("seconds.csv")) as stream:
+            for sample in DictReader(stream):
+                if sample.get("book_source") == "TICK_BID_ASK" and sample.get("bid_received_utc"):
+                    prior_rows += int(instant(sample["bid_received_utc"]) < start)
+    raise ValueError(f"unverified paired quote in decision archive at {start.isoformat()} "
+                     f"validation={status} unverified={count} references_before_start={prior_rows}")
+
+
 def segment(z, meta, previous, *, observe=None, previous_pairs=None):
     if meta.get("execution_allowed") is not False or len(set(z.namelist())) != len(
         z.namelist()
@@ -184,15 +204,15 @@ def segment(z, meta, previous, *, observe=None, previous_pairs=None):
         result["native_volume_delta"] = compare_native(
             native_samples(z, meta), result["activity"]
         )
-        if result["liquidity"]["metrics"].get("unverified_pairs") or result[
-            "liquidity"
-        ]["validation"] in ("COUNTER_MISMATCH", "INCOMPLETE_JOURNAL"):
-            raise ValueError("unverified paired quote in decision archive")
+        _require_paired_receipts(result, z, meta)
         from tools.ross.trigger_diagnostics import diagnose
 
         diagnose(z, meta, result["natural"]["events"], previous)
         history = json.loads(z.read("history.json"))
         result["worker_review"] = workers(meta)
+        for comparison in result["exits"].get("comparisons", []):
+            comparison["workers_at_sim_entry"] = at_decision(
+                result["worker_review"], comparison, instant(comparison["entry_utc"]))
         result["broker_news_at_end"] = news_context(history, instant(result["end"]), result["connection_epoch"])
         for item in result["natural"]["events"]:
             decision = instant(item["decision_utc"])
@@ -220,6 +240,24 @@ def segment(z, meta, previous, *, observe=None, previous_pairs=None):
                     points, item, instant(price_time)
                 )
     return result
+
+
+def _worker_counts(counts, prefix, evidence):
+    """Count observation coverage only. Never imply a PAPER permission or broker receipt."""
+    counts[prefix + "_observations"] += 1
+    news = evidence.get("news")
+    if news is None:
+        counts[prefix + "_news_unknown"] += 1
+    else:
+        counts[prefix + "_news_" + news["review"].lower()] += 1
+        counts[prefix + "_news_incomplete"] += int(news["incomplete"])
+    shares = evidence.get("float", {})
+    if not shares.get("fresh_at_collection"):
+        counts[prefix + "_float_missing"] += 1
+    else:
+        counts[prefix + "_float_single"] += int(len(shares["fresh_at_collection"]) == 1)
+        counts[prefix + "_float_cache_dispute"] += int(any(
+            item["refresh_review"] for item in shares.get("cache_comparison", {}).values()))
 
 
 def aggregate(segments):
@@ -259,6 +297,10 @@ def aggregate(segments):
         c["triggers"] += r.get("natural", {}).get("triggers", 0)
         # Per-trigger windows can overlap. Count windows, never infer exchange downtime.
         for event in r.get("natural", {}).get("events", []):
+            if event.get("symbol") not in ("SPY", "QQQ"):
+                for step in ("decision", "handoff"):
+                    if "workers_at_" + step in event:
+                        _worker_counts(c, "stock_" + step, event["workers_at_" + step])
             c["pair_" + event.get("pair_diagnosis", "UNASSESSED")] += 1
             if "timing_checks" in event:
                 c["timing_reviewed"] += 1
@@ -276,6 +318,8 @@ def aggregate(segments):
                 for reason in {gap["reason"] for gap in gaps}:
                     c["bid_windows_with_" + reason] += 1
         for comparison in r.get("exits", {}).get("comparisons", []):
+            if comparison.get("symbol") not in ("SPY", "QQQ") and "workers_at_sim_entry" in comparison:
+                _worker_counts(c, "stock_sim_entry", comparison["workers_at_sim_entry"])
             if "protection_review" in comparison:
                 c["protective_" + comparison["protection_review"]] += 1
             for binding in comparison.get("sim_rebindings", []):
@@ -287,6 +331,7 @@ def aggregate(segments):
                 prefix = "protection_" + kind + "_"
                 c[prefix + audit["comparison"]] += 1
                 c[prefix + "continuous"] += int(audit["continuous"])
+                c[prefix + "ledger_backed"] += int(audit.get("ledger_backed_continuity") is True)
                 c[prefix + "over_2s"] += int(audit["max_bid_silence_s"] > 2)
             signal = comparison.get("protective_signal") or {}
             if (comparison.get("protection_review") == "EXIT_REQUESTED"

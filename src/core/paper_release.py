@@ -188,6 +188,8 @@ class PaperRelease:
         self.rejection = None
         self.last_gate = None
         self.lock = Lock()
+        self._refreshing = False
+        self._failed_refreshes = 0
         self.external_inventory = external_inventory
         self.position_revision = 0
         self._exclusive_position_revisions = {}
@@ -363,6 +365,24 @@ class PaperRelease:
         return scope
 
     def check_start(self, client, engine, now, *, require_recovery=True, final_entry=False):
+        # Do not hold the callback lock across broker reads.
+        with self.lock:
+            if self._refreshing:
+                raise RuntimeError("PAPER_RELEASE_REFRESH_IN_PROGRESS")
+            self._refreshing = True
+        complete = False
+        try:
+            result = self._read_start(client, engine, now, require_recovery=require_recovery,
+                                      final_entry=final_entry)
+            complete = True
+            return result
+        finally:
+            with self.lock:
+                if not complete:
+                    self._failed_refreshes += 1
+                self._refreshing = False
+
+    def _read_start(self, client, engine, now, *, require_recovery, final_entry):
         scope = self._check(client, engine, now, require_recovery=require_recovery)
         if self.scope is None:
             client.register_reconciliation_callback(self._observe)
@@ -415,6 +435,8 @@ class PaperRelease:
         entry_terms = _paper_entry_terms(request, contract, order, self.expected_account)
         if entry_terms is None:
             raise RuntimeError("PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE")
+        with self.lock:
+            failures = self._failed_refreshes
         positions = self.check_start(client, engine, now, final_entry=True)
         if _paper_entry_terms(request, contract, order, self.expected_account) != entry_terms:
             raise RuntimeError("PAPER_RELEASE_ENTRY_TERMS_CHANGED")
@@ -431,6 +453,10 @@ class PaperRelease:
             with self.lock:
                 checkpoint()
                 self._check(client, engine, datetime.now(timezone.utc))
+                if self._refreshing:
+                    raise RuntimeError("PAPER_RELEASE_REFRESH_IN_PROGRESS")
+                if failures != self._failed_refreshes:
+                    raise RuntimeError("PAPER_RELEASE_REFRESH_FAILED")
                 if not _fresh(orders_observed_at):
                     raise RuntimeError("PAPER_RELEASE_ALL_ORDERS_UNAVAILABLE")
                 if not _fresh(positions.completed_at):

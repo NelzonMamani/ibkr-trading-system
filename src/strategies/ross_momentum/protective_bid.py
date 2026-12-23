@@ -301,17 +301,20 @@ def stream_coverage(meta, row, start, through):
     if ledger is None and meta.get("collector_release") not in ("7.6.1", "7.6.2"):
         return "LEGACY_NO_LEDGER"
     try:
-        if (ledger["dropped"] != 0 or not meta.get("connection_epoch")
+        if (type(ledger["dropped"]) is not int or ledger["dropped"] != 0
+                or type(meta.get("connection_epoch")) is not int or meta["connection_epoch"] <= 0
+                or type(ledger["epoch"]) is not int
                 or ledger["epoch"] != meta["connection_epoch"] or not isinstance(ledger["events"], list)):
             return "UNVERIFIED"
         initial = _number(row["initial_stream_id"])
+        contract = _number(row["con_id"])
         bound = False
         last = None
         for event in ledger["events"]:
             when = instant(event["utc"])
             if when > through:
                 continue
-            if event["con_id"] != row["con_id"]:
+            if _number(event["con_id"]) != contract:
                 continue
             if last is not None and when < last:
                 return "UNVERIFIED"
@@ -352,11 +355,14 @@ def protection_audit(row, entry, meta):
     coverage = stream_coverage(meta, row, start, through)
     interrupted = bool(coverage not in ("LEGACY_NO_LEDGER", "NO_REPLACEMENT_RECORDED")
                        or row.get("sim_rebindings") or row.get("reconciliation")
+                       or type(meta.get("quote_events_dropped")) is not int
                        or meta.get("quote_events_dropped") != 0)
     audit = dict(execution_allowed=False, fill_inferred=False, through_utc=through.isoformat(),
                  sampled_state=entry["state"], sampled_reason=entry.get("exit_reason"),
                  max_bid_silence_s=gap, interrupted=interrupted, stream_coverage=coverage,
                  continuous=bool(valid and not interrupted and gap <= 2))
+    # Legacy tapes can show dense bids without certifying the subscription lifecycle.
+    audit["ledger_backed_continuity"] = audit["continuous"] and coverage == "NO_REPLACEMENT_RECORDED"
     if comparison:
         delta = Decimal(comparison["callback_minus_sampled_cents"])
         status = "HIGHER_BID" if delta > 0 else "LOWER_BID" if delta < 0 else "SAME_BID"

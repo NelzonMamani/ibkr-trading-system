@@ -97,3 +97,38 @@ def test_news_failures_count_once_per_job_and_missing_float_stays_visible():
     assert result["float_review"][0]["reasons"] == ["MISSING"]
     row["batch"]["source_failures"] = []
     assert report(job)["news_failed_jobs_by_host"] == {}
+
+
+def test_partial_news_refresh_cannot_erase_veto_or_leak_future_results():
+    def update(t, veto=False, empty=False):
+        job, row = batch("news")
+        job.update(received_utc=stamp(t))
+        article = dict(duplicate_cluster_id="A", published_at=stamp(-20), first_seen_at=stamp(2),
+                       fetched_at=stamp(3), assessment=dict(qualified=True), retained_veto=veto)
+        row.update(received_utc=stamp(t), headlines=[] if empty else [article],
+                   batch=dict(budget_exhausted=True))
+        return job
+
+    result = report(update(10), update(8, empty=True), update(7, veto=True), update(5))
+    def news(t):
+        return at_decision(result, stock, T+timedelta(seconds=t))["news"]
+    assert not at_decision(result, stock, T+timedelta(seconds=4))
+    assert news(5)["qualified_clusters"] == 1
+    assert news(8)["review"] == "VETO_REVIEW"
+    assert news(10)["qualified_clusters"] == 0
+    assert not news(10)["execution_allowed"]
+    assert not at_decision(result, dict(stock, con_id=43), T+timedelta(seconds=10))
+
+
+def test_separate_worker_coverage_by_stage_and_exclude_controls():
+    from tools.ross.review_sessions import aggregate
+    event = dict(stock, workers_at_decision={}, workers_at_handoff={"news": dict(
+        review="VETO_REVIEW", incomplete=True)})
+    comparison = dict(stock, workers_at_sim_entry={})
+    segment = dict(phase="RTH", build="test", seconds=10, liquidity=dict(clock={}, metrics={}),
+                   natural=dict(events=[event]), exits=dict(comparisons=[
+                       comparison, dict(comparison, symbol="SPY"), dict(comparison, symbol="QQQ")]))
+    totals, = aggregate([segment])
+    assert totals["stock_decision_news_unknown"] == 1
+    assert totals["stock_handoff_news_veto_review"] == totals["stock_handoff_news_incomplete"] == 1
+    assert totals["stock_sim_entry_news_unknown"] == totals["stock_sim_entry_float_missing"] == 1
