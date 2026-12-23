@@ -216,3 +216,31 @@ def test_callback_cadence_is_separate_from_changing_state_gap():
     assert stream["longest_state_change_gap_s"] == 3
     assert stream["valid_callback_gaps_over_2s"] == 0
     assert stream["longest_valid_callback_gap_s"] == 1
+
+
+def test_promotion_distinguishes_first_receipt_from_first_fresh_print():
+    from tools.ross.print_review import promotion_review
+    def at(s):
+        return (T + timedelta(seconds=s)).isoformat()
+    common = dict(symbol="XYZ", con_id=7, rank=4)
+    events = [dict(common, stream_id=9, action="PROMOTE_RT", utc=at(0)),
+              dict(common, stream_id=10, action="REQUEST", rt_requested=True, utc=at(.1), requested_utc=at(.1)),
+              dict(common, stream_id=10, action="LEFT_GROUP", utc=at(60))]
+    meta = dict(execution_allowed=False, connection_epoch=42, quote_events_dropped=0,
+                stream_audit=dict(epoch=42, dropped=0, events=events))
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow("symbol con_id stream_id requested_utc received_utc field value connection_epoch market_data_type broker_error feed_conflict".split())
+    for stream, sec, age in [(9, 1, 0), (10, 2, -.25), (10, 3, 3), (10, 58, .2), (10, 61, 0)]:
+        value = json.dumps(dict(market_ms=int((T.timestamp()+sec-age)*1000)))
+        w.writerow(["XYZ", 7, stream, at(.1), at(sec), "rt_volume", value, 42, 1, "", ""])
+    raw = io.BytesIO()
+    with ZipFile(raw, "w") as z:
+        z.writestr("quote_events.csv", buf.getvalue())
+    with ZipFile(raw) as z:
+        result, = promotion_review(z, meta)
+        assert result["first_print_s"] == 2 and result["first_fresh_print_s"] == 58
+        assert result["fresh"] == 1 and result["decoded"] == 3
+        assert result["future_before_first_fresh"] == result["stale_before_first_fresh"] == 1
+        meta["stream_audit"]["dropped"] = 1
+        assert promotion_review(z, meta)[0]["state"] == "INCOMPLETE"

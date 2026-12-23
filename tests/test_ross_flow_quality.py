@@ -146,3 +146,19 @@ def test_future_market_prints_remain_ineligible_despite_small_clock_lead():
     assert clock["maximum_us"] == 501000 and not clock["timestamps_adjusted"]
     assert clock["buckets"] == {"up_to_100ms": 1, "over_100_to_250ms": 2,
                                 "over_250_to_500ms": 2, "over_500ms": 1}
+
+
+def test_missing_time_matched_volume_is_grouped_by_contract_date_and_phase():
+    from src.strategies.ross_momentum.volume_review import prior_minute_gaps
+    point = dict(symbol="ABC", con_id=1, closed_minutes=15, phase_volume="42",
+                 prior_dates=[f"202610{d:02}" for d in range(1, 21)])
+    data = [dict(day="2026-10-22", phase="RTH", evidence_class="NATURAL_READ_ONLY", mode="READ_ONLY",
+                 volume=dict(clock_basis="NOMINAL_NY_1600", points=[point, dict(point), dict(point, closed_minutes=20)]))]
+    compare_phase_history(data)
+    gaps = prior_minute_gaps(data)
+    assert len(gaps["groups"]) == 20 and gaps["missing_intervals"] == 40
+    assert gaps["groups"][0]["missing_closed_minutes"] == [15, 20]
+    assert not gaps["execution_allowed"] and point["matched_phase_ratio"] is None
+    data[0]["volume"]["clock_basis"] = "UNKNOWN"
+    compare_phase_history(data)
+    assert prior_minute_gaps(data)["groups"] == []

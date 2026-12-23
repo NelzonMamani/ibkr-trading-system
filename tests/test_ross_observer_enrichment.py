@@ -121,3 +121,19 @@ def test_disabled_bridge_cannot_run_even_on_timeout_retry():
             worker.invoke(capture.profile, "float", [row])
     finally:
         capture.close()
+
+
+def test_query_slots_rotate_without_changing_stock_rank():
+    from src.strategies.ross_momentum.observer_news_bridge import collect
+    from src.news.issuer_rss_queries import operational_queries
+    from src.news.news_intelligence_contract import NewsCandidate
+    rows = [dict(symbol=f"T{i}", issuer=f"Issuer {i}", con_id=i, rank=i) for i in range(1, 8)]
+    history = {}
+    for seq, expected in enumerate(([1, 2, 3, 4], [1, 5, 6, 7], [1, 2, 3, 4])):
+        worker._schedule_queries(rows, history, seq)
+        got = collect(rows, network_allowed=False)
+        assert [r["rank"] for r in got] == list(range(1, 8))
+        assert all(not r["execution_allowed"] for r in got)
+        queries = operational_queries([NewsCandidate(symbol=r["symbol"], company_name=r["issuer"],
+                                      priority_rank=r["query_priority"]) for r in got])
+        assert [q["query_issuers"][0] for q in queries[:4]] == [f"T{i}" for i in expected]

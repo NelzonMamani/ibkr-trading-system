@@ -117,6 +117,9 @@ def collect(candidates, *, network_allowed=True):
     for row in candidates:
         symbol = str(row.get("symbol") or "").strip().upper()
         contract, rank, issuer = row.get("con_id"), row.get("rank"), row.get("issuer")
+        priority = row.get("query_priority", rank)
+        if (priority is not None and (type(priority) is not int or priority <= 0)):
+            raise ValueError("Invalid query priority")
         if (not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", symbol)
                 or type(contract) is not int or contract <= 0
                 or symbol in symbols or contract in contracts
@@ -127,7 +130,7 @@ def collect(candidates, *, network_allowed=True):
         symbols.add(symbol)
         contracts.add(contract)
         batch.append(NewsCandidate(symbol=symbol, company_name=(issuer or "").strip() or None,
-                                   priority_rank=rank, metadata={"con_id": contract}))
+                                   priority_rank=priority, metadata={"con_id": contract}))
     if not batch:
         return []
     request = NewsRequest(
@@ -199,7 +202,7 @@ def collect(candidates, *, network_allowed=True):
             state = "UNAVAILABLE"
         rows.append({
             "symbol": symbol, "con_id": candidate.metadata["con_id"], "issuer": candidate.company_name,
-            "rank": candidate.priority_rank, "received_utc": received, "state": state,
+            "rank": original.get("rank"), "query_priority": candidate.priority_rank, "received_utc": received, "state": state,
             "headlines": headlines, "ibkr_events": ibkr_events, "execution_allowed": False,
             "ibkr_link_review": links,
             "retrieval_status": summary.retrieval_status if summary else diagnostics.retrieval_status,

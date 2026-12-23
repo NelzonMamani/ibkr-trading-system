@@ -84,6 +84,16 @@ def _join_headlines(candidates, rows):
                 item["matching_ibkr_ids"] = sorted(known.get(title(item["headline"]), ()))
 
 
+def _schedule_queries(candidates, last_slot, sequence):
+    """Keep the leader and rotate remaining issuer searches by least recently scheduled."""
+    ordered = sorted(candidates, key=lambda c: (c["rank"] != 1, last_slot.get(_identity(c), -1),
+                                               c["rank"], c["symbol"]))
+    for priority, item in enumerate(ordered, 1):
+        item["query_priority"] = priority
+        if priority <= 4:
+            last_slot[_identity(item)] = sequence
+
+
 class ResearchCapture:
     """Each connection owns two independent jobs. Rotate by replacing the output bucket."""
 
@@ -98,6 +108,7 @@ class ResearchCapture:
         self.attempted = set()
         self.timeout_retry = {}
         self.retried = set()
+        self.last_query_slot = {}
         self.next_news = 0
         self.news_due = None
         self.next_poll = 0
@@ -197,6 +208,7 @@ class ResearchCapture:
                     continue
                 if now >= self.next_news:
                     self.next_news = now + 90
+                _schedule_queries(candidates, self.last_query_slot, len(self.records))
             for c in candidates:
                 retry = (lane, _identity(c))
                 if self.timeout_retry.pop(retry, None) is not None:

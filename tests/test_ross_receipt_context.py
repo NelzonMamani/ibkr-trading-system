@@ -37,3 +37,16 @@ def test_never_borrow_unrelated_receipts(tmp_path, change):
     b = archive(tmp_path/"b.zip", 15)
     with pytest.raises(ValueError):
         receipt_context(a, ordered_archives([b]))
+
+
+def test_pre_rotation_references_are_diagnostic_only(tmp_path):
+    from tools.ross.review_sessions import _require_paired_receipts
+    path = archive(tmp_path/"boundary.zip", 15)
+    with ZipFile(path, "a") as z:
+        z.writestr("seconds.csv", "book_source,bid_received_utc\n"
+                   "TICK_BID_ASK,2026-12-23T15:14:59+00:00\n"
+                   "TICK_BID_ASK,2026-12-23T15:15:01+00:00\n")
+    with ZipFile(path) as z:
+        result = dict(liquidity=dict(metrics=dict(unverified_pairs=2), validation="INCOMPLETE_JOURNAL"))
+        with pytest.raises(ValueError, match="unverified=2 references_before_start=1"):
+            _require_paired_receipts(result, z, dict(capture_start_utc="2026-12-23T15:15:00+00:00"))

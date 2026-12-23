@@ -223,6 +223,7 @@ def test_sampled_price_does_not_prove_callback_execution(difference, expected):
     anchor = dict(entry_utc=T.isoformat(), state="FLAT", exit_utc=at(86).isoformat())
     result = protection_audit(row, anchor, dict(quote_events_dropped=0))
     assert result["continuous"] and result["max_bid_silence_s"] == 1.5
+    assert not result["ledger_backed_continuity"]
     assert result["comparison"] == expected and result["receipt_pending"]
     assert not result["fill_inferred"] and not result["execution_allowed"]
 
@@ -273,3 +274,56 @@ def test_replacement_does_not_inherit_price_freshness():
     assert new.supervision(at(5))["state"] == "BID_SILENCE"
     assert new.on_callback(tick(6, sequence=3, stream_id=100005,
                                 requested_utc=at(1.5).isoformat()), now=at(6))
+
+
+@pytest.mark.parametrize("kind", ["PROMOTE_RT", "RT_FALLBACK", "ERROR_CANCEL", "LEFT_GROUP"])
+def test_cancellation_without_successor_blocks_continuity(kind):
+    from src.strategies.ross_momentum.protective_bid import protection_audit
+    entry = dict(entry_utc=T.isoformat(), state="FLAT", exit_utc=at(1).isoformat())
+    event = dict(action=kind, con_id=42, symbol="XYZ", stream_id=22, utc=at(.5).isoformat())
+    origin = dict(event, action="CARRIED_IN", utc=at(-1).isoformat())
+    ledger = dict(epoch=1, dropped=0, events=[origin, event])
+    meta = dict(quote_events_dropped=0, connection_epoch=1, collector_release="7.6.1", stream_audit=ledger)
+
+    def check():
+        return protection_audit(dict(valid_bid_callbacks=2, symbol="XYZ", con_id=42,
+                                     initial_stream_id=22, _last_valid_bid=at(.4).isoformat()), entry, meta)
+
+    assert check()["stream_coverage"] == kind and not check()["continuous"]
+    event["utc"] = at(1.1).isoformat()
+    assert check()["continuous"] and check()["ledger_backed_continuity"]
+    for data, key, bad in [(ledger, "dropped", False), (ledger, "epoch", True),
+                           (meta, "quote_events_dropped", False)]:
+        prior = data[key]
+        data[key] = bad
+        assert not check()["ledger_backed_continuity"]
+        data[key] = prior
+    ledger["events"] = []
+    assert not check()["continuous"]
+    ledger["events"] = [origin, event]
+    ledger["dropped"] = 1
+    assert not check()["continuous"]
+    del meta["stream_audit"]
+    assert not check()["continuous"]
+
+
+def test_timeout_bid_evidence_does_not_reprice_or_cross_streams():
+    from src.strategies.ross_momentum.protective_bid import _timeout_bid, _timeout_windows
+    key = ("USAX", 42)
+    anchor = dict(exit_reason="TEST_TIMEOUT", timeout_due_utc=T.isoformat(),
+                  exit_utc=at(34.987).isoformat(), exit_id=200)
+    paths = {key: [(at(34.987), 1698, 1701,
+                    dict(request_id=200, stream_id=55, requested_utc=at(-10).isoformat()))]}
+    row = dict(symbol="USAX", con_id=42)
+    window = _timeout_windows([row], {key:anchor}, paths, dict(connection_epoch=3, quote_events_dropped=0))[key]
+    tick = dict(field="bid", value="17.04", stream_id="55", connection_epoch="3",
+                requested_utc=at(-10).isoformat(), received_utc=at(.444157).isoformat(),
+                market_data_type="1", broker_error="", feed_conflict="")
+    for change in [dict(stream_id=54), dict(connection_epoch=2), dict(feed_conflict="True"),
+                   dict(received_utc=at(-.01).isoformat()), dict(received_utc=at(35).isoformat()),
+                   dict(requested_utc=at(-20).isoformat()), dict(value="NaN"), dict(field="bid_size")]:
+        _timeout_bid(dict(tick, **change), window)
+    _timeout_bid(tick, window)
+    report = row["timeout_bid_review"]
+    assert report["bid_callbacks"] == 1 and report["first_bid_after_due_s"] == .444157
+    assert report["sampled_delay_s"] == 34.987 and not report["fill_inferred"]

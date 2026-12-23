@@ -254,6 +254,7 @@ def compare_phase_history(segments):
             # A repeated comparison must never retain authority from an earlier,
             # now-invalid evidence set.
             point["matched_phase_ratio"] = None
+            point.pop("validated_phase_interval", None)
     # Index first so input ordering cannot change the prior-date denominator.
     # Never look across evidence classes, clock bases, phase boundaries or a
     # later NY date. Match both the NY start minute and elapsed length.
@@ -281,6 +282,7 @@ def compare_phase_history(segments):
                 counts["UNVERIFIED_EVIDENCE_OR_CLOCK"] += 1
                 continue
             key = (point["symbol"], point["con_id"], phase, interval)
+            point["validated_phase_interval"] = list(interval)
             by_day = history[key]
             prior = point.get("prior_dates", [])
             prior_keys = sorted({d for d in prior if d < day})
@@ -551,3 +553,33 @@ def evidence_at(points, event, at):
             }
         )
     return result
+
+
+def prior_minute_gaps(segments):
+    """Compact missing same-clock evidence after compare_phase_history. No acquisition or imputation."""
+    missing = defaultdict(set)
+    conflicts = defaultdict(set)
+    for segment in segments:
+        if (segment.get("evidence_class") != "NATURAL_READ_ONLY" or segment.get("mode") != "READ_ONLY"):
+            continue
+        volume = segment["volume"]
+        for point in volume["points"]:
+            prior = point.get("prior_dates") or []
+            if (len(set(prior)) != 20 or len(prior) != 20
+                    or any(d >= segment["day"].replace("-", "") for d in prior)):
+                continue
+            # Only accepted phase clocks are eligible for this inventory.
+            if not point.get("validated_phase_interval"):
+                continue
+            start, minutes = point["validated_phase_interval"]
+            for field, groups in (("missing_phase_dates", missing), ("conflicting_phase_dates", conflicts)):
+                for day in point[field]:
+                    groups[point["symbol"], point["con_id"], segment["phase"], start, day].add(minutes)
+    rows = []
+    for key in sorted(set(missing) | set(conflicts)):
+        symbol, cid, phase, start, day = key
+        rows.append(dict(symbol=symbol, con_id=cid, phase=phase, ny_start_minute=start, prior_date=day,
+                         missing_closed_minutes=sorted(missing[key] - conflicts[key]),
+                         conflicting_closed_minutes=sorted(conflicts[key])))
+    return dict(execution_allowed=False, groups=rows,
+                missing_intervals=sum(len(r["missing_closed_minutes"]) for r in rows))
