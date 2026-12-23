@@ -202,7 +202,10 @@ def breakout_signal(variant, bars):
         return None
     for b in bars:
         values = tuple(getattr(b, key, None) for key in ("open", "high", "low", "close"))
-        if any(type(v) not in (int, float) or not isfinite(v) or v <= 0 for v in values):
+        try:
+            if any(type(v) not in (int, float) or not isfinite(v) or v <= 0 for v in values):
+                return None
+        except OverflowError:
             return None
         if b.low > min(b.open, b.close) or b.high < max(b.open, b.close):
             return None
