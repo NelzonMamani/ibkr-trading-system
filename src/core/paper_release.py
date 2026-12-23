@@ -25,7 +25,7 @@ EXTERNAL_PAPER_INVENTORY_MAX_CHARS = 16_384
 
 
 def _fresh(completed_at):
-    return (completed_at is not None
+    return (isinstance(completed_at, datetime) and completed_at.utcoffset() is not None
             and 0 <= (datetime.now(timezone.utc) - completed_at).total_seconds()
             <= get_ibkr_snapshot_max_age_seconds())
 

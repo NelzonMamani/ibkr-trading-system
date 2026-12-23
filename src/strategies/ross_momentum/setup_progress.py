@@ -40,6 +40,7 @@ def _trace(samples, edge, trigger, end):
         first_reclaim_s=None,
         first_reclaim_available_utc=None,
         idle_10s=0,
+        reclaim_reviews=[],
     )
     prior = None
     available = None
@@ -72,9 +73,15 @@ def _trace(samples, edge, trigger, end):
             result["first_stop_touch_s"] = offset + 10
         if close <= level and result["first_back_below_s"] is None:
             result["first_back_below_s"] = offset + 10
-        if prior is not None and prior <= level < close and result["first_reclaim_s"] is None:
-            result["first_reclaim_s"] = offset + 10
-            result["first_reclaim_available_utc"] = available.isoformat()
+        if prior is not None and prior <= level < close:
+            result["reclaim_reviews"].append(dict(
+                elapsed_s=offset + 10, available_utc=available.isoformat(),
+                stop_touched_by_close=result["first_stop_touch_s"] is not None,
+                execution_allowed=False,
+            ))
+            if result["first_reclaim_s"] is None:
+                result["first_reclaim_s"] = offset + 10
+                result["first_reclaim_available_utc"] = available.isoformat()
         prior = close
     if not result["traded_10s"]:
         result["state"] = "NO_TRADES"

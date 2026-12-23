@@ -29,7 +29,8 @@ def float_context(receipts, event, decision):
             continue
         try:
             received = instant(row["received_utc"])
-            if not instant(row["requested_utc"]) <= received <= decision:
+            available = instant(row.get("available_utc", row["received_utc"]))
+            if not instant(row["requested_utc"]) <= received <= available <= decision:
                 continue
             name = row["provider"]
             if not isinstance(name, str):
@@ -95,6 +96,8 @@ def news_context(history, at, epoch, identity=None):
         output.append(dict(symbol=key[0], con_id=key[1], records=len(articles),
                            distinct_ids=links["distinct_ids"], fresh_ids=len(links["eligible_ids"]),
                            issuer_matches=len(matched.intersection(links["eligible_ids"])),
+                           issuer_routes=sorted({links["triage_by_id"][k]["route"]
+                                                 for k in matched.intersection(links["eligible_ids"])}),
                            qualified=False, execution_allowed=False))
     return output
 

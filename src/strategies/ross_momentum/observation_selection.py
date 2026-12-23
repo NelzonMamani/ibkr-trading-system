@@ -661,6 +661,8 @@ def select(q, e, context, previous_day, at, *, rotation=None):
             if shares < threshold), "GE_20M") if usable_float else None,
         float_rotation=volume/shares if usable_float and calibrated else None,
         rvol_by_bars=comparison or None,
+        evidence_states={k: e.get(k) for k in ("float_status", "volume_status", "rvol_status")} |
+                        {"news_status": catalyst, "news_receipt": bool(isinstance(refs, dict) and refs.get("news"))},
         raw_rvol_study=(_raw_rvol_study(q, e, receipt, previous_day, at)
                         if valid and epoch is not None and not verified else None),
     )

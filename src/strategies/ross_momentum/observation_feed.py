@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from datetime import datetime, timezone
-from threading import Lock
+from threading import RLock, Timer
 from time import monotonic
 
 from src.strategies.ross_momentum.observation_stream import ClosedTradeStream
@@ -24,7 +24,8 @@ class FocusBars:
         self.seq, self.next_send = 800000, 0
         self.events, self.pending, self.waiting = [], {}, {}
         self.book_checks = {}
-        self.lock = Lock()
+        self.lock = RLock()
+        self.held = {}
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RossChart")
 
     def record(self, kind, stream, **fields):
@@ -72,6 +73,8 @@ class FocusBars:
                     self.retry[("contract", stream.con_id)] = now + 5
                 elif c is not None and c.symbol == stream.symbol and rid not in self.retry:
                     continue
+                if rid in self.held:
+                    self.held.pop(rid)[0].cancel()
                 del self.progress[rid]
                 del self.last_timely[rid]
                 del self.active[rid]
@@ -130,12 +133,45 @@ class FocusBars:
                     self.prepare = False
                 self.record("IB_ERROR", self.active[rid], code=code, received_utc=utc())
 
-    def bar(self, rid, start, o, h, l, c, volume, received):
+    def _release(self, rid, payload):
+        with self.lock:
+            if rid not in self.held or self.held[rid][1] is not payload:
+                return
+            del self.held[rid]
+            # Preserve transport time separately. Never synthesize a close clock.
+            start, o, h, l, c, volume, original = payload
+            self.bar(rid, start, o, h, l, c, volume, utc(), original=original)
+
+    def bar(self, rid, start, o, h, l, c, volume, received, *, original=None):
         with self.lock:
             stream = self.active.get(rid)
             if not stream or rid in self.retry:
                 return
+            if original is None and type(start) is int and start > 0 and start % 5 == 0:
+                try:
+                    lead = start + 5 - datetime.fromisoformat(received).timestamp()
+                except (TypeError, ValueError, OverflowError, OSError):
+                    lead = 0
+                if rid in self.held:
+                    timer, prior = self.held[rid]
+                    if prior[:-1] == (start, o, h, l, c, volume):
+                        return
+                    timer.cancel()
+                    del self.held[rid]
+                    self.record("HOLD_CONFLICT", stream, received_utc=received)
+                    self.retry[rid] = "CONFLICT"
+                    return
+                if 0 < lead <= 0.150 and datetime.fromisoformat(received).utcoffset() is not None:
+                    payload = (start, o, h, l, c, volume, received)
+                    timer = Timer(lead + 0.002, self._release, args=(rid, payload))
+                    timer.daemon = True
+                    self.held[rid] = timer, payload
+                    self.record("EARLY_5S", stream, start=str(start), received_utc=received,
+                                ohlc=list(map(str, (o, h, l, c))), volume=str(volume))
+                    timer.start()
+                    return
             self.record("TRADES_5S", stream, start=str(start), received_utc=received,
+                        **({"transport_utc": original, "held_for_close": True} if original else {}),
                         ohlc=list(map(str, (o, h, l, c))), volume=str(volume))
             try:
                 row = stream.push(rid, self.api.epoch, start, o, h, l, c, volume, received)
@@ -176,10 +212,20 @@ class FocusBars:
 
     def evaluate(self, stream, row, generation=0):
         try:
-            report = stream.review(utc())
+            at = utc()
+            warmed = False
+            if (not row.get("bars", {}).get("1m") or not stream.minutes_at(at)):
+                # Obtain completed references outside the callback lock.
+                if hasattr(self.api, "context") and hasattr(self.api, "lock"):
+                    with self.api.lock:
+                        history = tuple(r for r in self.api.context.values()
+                                        if r.get("state") == "COMPLETE" and r.get("kind") == "minute")
+                    warmed = stream.prepare_minute(history, at)
+            report = stream.review(at)
             fields = dict(triggers=report["triggers"], risk_off=report["risk_off"],
                           decision_utc=report["decision_utc"])
-            kind = "CHART_REVIEW"
+            # A historical warm-up cannot arm a streaming handoff.
+            kind = "HISTORY_CONTEXT_REVIEW" if warmed else "CHART_REVIEW"
         except Exception as exc:
             fields = dict(issue=type(exc).__name__, detail=str(exc)[:120])
             kind = "REVIEW_BLOCKED"
@@ -190,7 +236,7 @@ class FocusBars:
                     or (self.focus is not None and identity not in self.focus)
                     or self.generation.get(identity, 0) != generation):
                 kind = "RETIRED_REVIEW"
-            elif kind == "CHART_REVIEW":
+            elif kind in ("CHART_REVIEW", "HISTORY_CONTEXT_REVIEW"):
                 close = datetime.fromisoformat(row["bar_close_utc"])
                 decision = datetime.fromisoformat(fields["decision_utc"])
                 end = datetime.fromisoformat(finished)
@@ -312,6 +358,9 @@ class FocusBars:
 
     def close(self):
         with self.lock:
+            for timer, _ in self.held.values():
+                timer.cancel()
+            self.held.clear()
             ids = list(self.active)
             self.active.clear()
             self.progress.clear()

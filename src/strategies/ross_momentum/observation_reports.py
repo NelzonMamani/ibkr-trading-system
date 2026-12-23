@@ -38,10 +38,11 @@ def trigger_files(results):
     entries.writerow(["decision_uk", "symbol", "con_id", "event_id", "state", *stages])
     raw_fields = ("basis", "raw_volume", "raw_total", "fractional_days", "ratio", "at_least_5x")
     clock_fields = ("phase", "market_minute_ny", "sessions", "prior_total", "ratio", "at_least_5x")
+    states = ("float_status", "volume_status", "rvol_status", "news_status", "news_receipt")
     selection.writerow(["decision_uk", "symbol", "con_id", "request_id", "rank", "state",
                         *[col for k in keys for col in (k, k+"_status")], "reasons",
                         *["matched_clock_"+k for k in clock_fields],
-                        *["rvol_study_"+k for k in raw_fields]])
+                        *["rvol_study_"+k for k in raw_fields], *["evidence_"+k for k in states]])
     coverage_fields = ("valid_observations", "last_observed_utc", "missing_observation_seconds",
                        "max_observation_gap_s", "exit_observation_gap_s", "missing_seconds_before_exit",
                        "reconnect_count", "exit_after_reconnect", "resubscription_count",
@@ -165,12 +166,13 @@ def trigger_files(results):
         if lane == "E1_SELECTION":
             study = (row.get("ross_preferences") or {}).get("raw_rvol_study") or {}
             clock = (row.get("ross_preferences") or {}).get("matched_clock_rvol") or {}
+            evidence = (row.get("ross_preferences") or {}).get("evidence_states") or {}
             fields = [row.get("pillars", {}).get(k, {}).get(field)
                       for k in keys for field in ("value", "status")]
             selection.writerow([cell(x) for x in [*identity, row.get("request_id"), row.get("rank"),
                                                     state, *fields, " | ".join(row.get("reasons", [])),
                                                     *(clock.get(k) for k in clock_fields),
-                                                    *(study.get(k) for k in raw_fields)]])
+                                                    *(study.get(k) for k in raw_fields), *(evidence.get(k) for k in states)]])
         if lane in ("SEQUENTIAL_SIM", "E3_DIRECT_SIM", "FOCUS_STREAM_SIM"):
             if lane in ("E3_DIRECT_SIM", "FOCUS_STREAM_SIM"):
                 group = row.get("exit_comparison") or {}

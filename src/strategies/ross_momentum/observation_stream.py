@@ -307,6 +307,49 @@ class ClosedTradeStream:
                     red_above_peak_green=bool(green and close < opening and current > max(green)),
                     execution_allowed=False)
 
+    def prepare_minute(self, history, at):
+        """Warm a detached research snapshot only from an already closed TRADES minute."""
+        now = _clock(at)
+        if (not self._close or self._conflict or now < self._closed_received
+                or not self._close <= now.timestamp() < self._close + 10):
+            return False
+        end = self._close // 60 * 60
+        start = end - 60
+        if self._bars[60] and self._bars[60][-1][0] >= start:
+            return False
+        connected_ms = self.epoch // 10**6
+        candidates = set()
+        for rec in history:
+            if (rec.get("kind") != "minute" or rec.get("symbol") != self.symbol
+                    or type(rec.get("con_id")) is not int or rec["con_id"] != self.con_id
+                    or rec.get("connection_epoch", self.epoch) != self.epoch
+                    or rec.get("state") != "COMPLETE" or rec.get("bar_size") != "1 min"
+                    or rec.get("what") != "TRADES" or rec.get("use_rth") != 0
+                    or rec.get("format_date") != 2 or rec.get("invalid")):
+                continue
+            try:
+                sent, done = _clock(rec["requested_utc"]), _clock(rec["ended_utc"])
+                if not (max(end, connected_ms/1000) <= sent.timestamp() and sent <= done <= now):
+                    continue
+                items = [b for b in rec["items"] if b["date"] == str(start)]
+                if not items:
+                    continue
+                if len(items) != 1 or not sent <= _clock(items[0]["received_utc"]) <= done:
+                    return False
+                prices, volume = tuple(items[0]["ohlc"]), Decimal(str(items[0]["volume"]))
+                if not _valid(prices, volume) or not volume:
+                    return False
+                candidates.add((start, prices, int(volume)))
+            except (ArithmeticError, KeyError, TypeError, ValueError, AttributeError):
+                return False
+        if len(candidates) != 1:
+            return False
+        # Historical and streaming volume units may differ. Keep this frame isolated.
+        self._bars[60].clear()
+        self._bars[300].clear()
+        self._append(60, candidates.pop())
+        return True
+
     def minutes_at(self, at):
         """Closed minute context while a new ten-second candle is in flight."""
         from src.strategies.common.candles.candle_types import Candle

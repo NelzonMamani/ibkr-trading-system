@@ -61,6 +61,8 @@ def _headline_route(title):
         return "CAPITAL_STRUCTURE_REVIEW"
     if re.search(r"\b(?:files 8-?k|regain(?:s|ed) compliance|signs? definitive agreement|"
                  r"selected for award|contract ceiling|strategic (?:partnership|cooperation)|"
+                 r"enters? into (?:a |an )?(?:distribution|licensing|supply) agreement|"
+                 r"(?:issuance of|granted) .{0,60}patent|"
                  r"to acquire|financial results|reports (?:revenue|record|cumulative)|"
                  r"submission completed|completed nda submission|launches|"
                  r"approve business combination|announces expansion|closes .{1,50} deal)\b", body):

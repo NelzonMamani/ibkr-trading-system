@@ -494,7 +494,13 @@ def evidence_at(points, event, at):
         return None
     latest = max(stamp(row["through_utc"]) for row in eligible)
     rows = [r for r in eligible if stamp(r["through_utc"]) == latest]
-    if len({(r["closed_minutes"], Decimal(r["phase_volume"])) for r in rows}) != 1:
+    try:
+        totals = [(r["closed_minutes"], Decimal(r["phase_volume"])) for r in rows]
+    except (KeyError, ArithmeticError, TypeError, ValueError):
+        return None
+    if any(not v.is_finite() or v < 0 or v != v.to_integral_value() for _, v in totals):
+        return None
+    if len(set(totals)) != 1:
         return None
     known = [r for r in rows if r.get("rvol") is not None and stamp(r["available_utc"]) <= at]
     bases = set()
