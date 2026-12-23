@@ -479,6 +479,49 @@ class RotationStudy:
                     delta_shares=delta, rotations_per_second=delta / evidence["float_shares"] / dt)
 
 
+# Provisional watchlist bounds for offline calibration, never entry thresholds.
+_WATCH_LIMITS = dict(price=25, float_shares=50_000_000, rvol=2, gain_pct=None)
+
+
+def watchlist_review(pillars, *, valid, rank, adverse=False, limits=None, unavailable=None):
+    """Evaluate one exception independently of the strict selection decision."""
+    bounds = _WATCH_LIMITS if limits is None else {**_WATCH_LIMITS, **limits}
+    names = ("price", "gain_pct", "rvol", "float_shares", "catalyst")
+    misses = [k for k in names if pillars[k]["status"] != "PASS"]
+    result = dict(tier="EXCLUDED", exceptions=misses, execution_allowed=False)
+    if not valid or type(rank) is not int or not 1 <= rank <= 50:
+        return dict(result, reason="INVALID_INPUT")
+    if adverse or pillars["catalyst"]["value"] == "VETO":
+        return dict(result, reason="ADVERSE_NEWS")
+    if pillars["volume"]["status"] != "PASS":
+        return dict(result, reason="VOLUME_REQUIRED")
+    if not misses:
+        return dict(result, tier="STANDARD", reason="FIVE_PASS")
+    if len(misses) != 1:
+        return dict(result, reason="MULTIPLE_EXCEPTIONS")
+    key, = misses
+    value, status = pillars[key]["value"], pillars[key]["status"]
+    if key == "catalyst":
+        if status == "UNKNOWN" and value in (None, "UNKNOWN"):
+            return dict(result, tier="FLEX", reason="NEWS_UNKNOWN")
+        return dict(result, reason="NEWS_NOT_ELIGIBLE")
+    if (status == "UNKNOWN" and key == unavailable and value is None
+            and key in ("float_shares", "rvol", "gain_pct")):
+        return dict(result, tier="FLEX", reason="MISSING_INPUT")
+    if status != "FAIL" or type(value) not in (int, float) or not isfinite(value):
+        return dict(result, reason="NUMERIC_EVIDENCE_UNVERIFIED")
+    limit = bounds[key]
+    if type(limit) not in (float, int) or not isfinite(limit) or limit <= 0:
+        return dict(result, reason="NO_EXCEPTION_LIMIT")
+    allowed = ((key == "price" and 20 < value <= limit)
+               or (key == "float_shares" and 20_000_000 < value <= limit)
+               or (key == "rvol" and limit <= value < 5)
+               or (key == "gain_pct" and limit <= value < 10))
+    return dict(result, tier="FLEX" if allowed else "EXCLUDED",
+                reason="WITHIN_WATCH_LIMIT" if allowed else "OUTSIDE_WATCH_LIMIT",
+                value=value, limit=limit)
+
+
 def select(q, e, context, previous_day, at, *, rotation=None):
     """Assess one frozen quote and all its pillars, even when a manual pin has no rank."""
     rank = q.get("rank")
@@ -695,6 +738,22 @@ def select(q, e, context, previous_day, at, *, rotation=None):
             empty_receipt=empty,
             supporting_context=[k for k in ("top_three", "preferred_gain", "preferred_price")
                                 if preferences[k] is True])
+    # Missing data is distinct from a contradictory receipt or rejected calibration.
+    unavailable = None
+    if (e.get("float_status") == "UNKNOWN" and e.get("float_shares") is None
+            and not e.get("float_sources") and not e.get("float_pair_review")):
+        unavailable = "float_shares"
+    elif e.get("rvol_status") == "NO_HISTORY" and e.get("rvol_20d") is None:
+        unavailable = "rvol"
+    elif isinstance(refs, dict) and not refs.get("daily") and not refs.get("previous_close"):
+        unavailable = "gain_pct"
+    preferences["watchlist_review"] = watchlist_review(
+        pillars, rank=rank, unavailable=unavailable,
+        valid=(valid and bound and clock_ok and not q.get("broker_error")
+               and q.get("feed_conflict") in (None, "", False, "False")
+               and not q.get("halted") and q.get("execution_eligible") is not False
+               and not q.get("prep_only") and not q.get("live_confirmation_pending")),
+        adverse=any(_VETO.search(t) for t in headlines.values()))
     if rotation is not None:
         preferences["rotation_velocity"] = rotation._record(state, q, e, at)
     return dict(state=state, gain_pct=gain_pct, volume=volume, rvol=rvol, float_shares=shares,
