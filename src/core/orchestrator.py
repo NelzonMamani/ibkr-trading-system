@@ -432,6 +432,7 @@ class CoreOrchestrator:
             raise RuntimeError("PAPER_RELEASE_REQUIRES_PAPER_MICRO_ROSS")
         self._paper_release = PaperRelease.from_environment(
             self.run_mode, self.execution_enabled, self._enabled_strategy_keys())
+        self._ross_journal = getattr(self._paper_release, "journal", None)
         self._strategy_watchlist_cache: dict[str, list[str]] = {}
         self._strategy_cadence_state: dict[str, StrategyCadenceState] = {}
         self._pipeline_runtime_counts: dict[str, int] = {
@@ -1794,6 +1795,10 @@ class CoreOrchestrator:
 
     def _trace_event(self, stage: str, payload: dict, summary: Optional[str] = None) -> None:
         cycle_id = self._ensure_cycle_id()
+        journal = getattr(self, "_ross_journal", None)
+        if journal is not None and stage in {"RISK_APPROVED", "RISK_REJECTED", "EXECUTION_RESULT", "ORDER_SUBMITTED"}:
+            journal.record(stage, cycle=cycle_id, **{k: payload[k] for k in (
+                "symbol", "decision_id", "status", "attempted", "submitted", "broker_order_id") if k in payload})
         self.trace_bus.trace_event(
             stage,
             payload,
@@ -3643,6 +3648,11 @@ class CoreOrchestrator:
                 f"action={getattr(intent, 'action', 'UNKNOWN')} symbol={getattr(intent, 'symbol', 'UNKNOWN')} "
                 f"qty={getattr(intent, 'quantity', 0)} reason={getattr(intent, 'reason', 'UNKNOWN')}"
             )
+            journal = getattr(self, "_ross_journal", None)
+            if journal is not None:
+                journal.record("MANAGEMENT_INTENT", cycle=self._ensure_cycle_id(),
+                               symbol=getattr(intent, "symbol", None), action=getattr(intent, "action", None),
+                               quantity=getattr(intent, "quantity", None), reason=getattr(intent, "reason", None))
             self.event_collector.emit(
                 event_type="TRADE_MANAGEMENT_INTENT",
                 source="TradeManagementEngine",
@@ -4899,6 +4909,15 @@ class CoreOrchestrator:
                 current_strategy_symbols=current_strategy_symbols,
             )
             setup_detected_symbols.update(trace_setup_symbols)
+        journal = getattr(self, "_ross_journal", None)
+        if journal is not None:
+            journal.record("SELECTION", cycle=self._ensure_cycle_id(), watchlist=list(watchlist_symbols),
+                           automatic=list(auto_focus_symbols), manual=list(manual_focus_accepted_symbols),
+                           evaluated=list(final_evaluation_symbols), setups=sorted(setup_detected_symbols))
+            for candidate in raw_strategy_output:
+                journal.record("SIGNAL", cycle=self._ensure_cycle_id(), **{key: getattr(candidate, key, None)
+                               for key in ("symbol", "setup_family_id", "trigger_id", "trigger_ready", "entry_price",
+                                           "stop_loss_price", "confidence", "gap_percent", "rvol", "float_millions")})
         self._pipeline_runtime_counts["setups_detected"] += len(setup_detected_symbols)
         self._pipeline_runtime_counts["triggers_fired"] += sum(
             1
@@ -5080,6 +5099,8 @@ class CoreOrchestrator:
                 if reason:
                     if paper_release is not None:
                         paper_release.last_gate = reason
+                    if journal is not None:
+                        journal.record("ADMISSION_BLOCK", cycle=self._ensure_cycle_id(), symbol=intent.symbol, code=reason)
                     admission_gate_rejections[intent.symbol.upper()] = reason
                 else:
                     retained.append(intent)

@@ -216,7 +216,7 @@ class FocusBars:
             warmed = False
             if (not row.get("bars", {}).get("1m") or not stream.minutes_at(at)):
                 # Obtain completed references outside the callback lock.
-                if hasattr(self.api, "context") and hasattr(self.api, "lock"):
+                if isinstance(getattr(self.api, "context", None), dict) and hasattr(self.api, "lock"):
                     with self.api.lock:
                         history = tuple(r for r in self.api.context.values()
                                         if r.get("state") == "COMPLETE" and r.get("kind") == "minute")

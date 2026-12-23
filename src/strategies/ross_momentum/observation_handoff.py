@@ -172,7 +172,7 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
                 yield dict(audit, state="SIGNAL_NOT_RECONFIRMED")
                 continue
             path = [book] + [tick for tick in direct if tick[0] > at]
-            comparison = compare_exits(stock, path, matches[0])
+            comparison = compare_exits(stock, path, matches[0], include_3r=True)
             outcome = dict(comparison["outcomes"]["TRAIL_1R"])
             outcome["exit_comparison"] = comparison
             outcome["entry_context"] = _entry_context(frames["10s"])

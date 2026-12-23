@@ -69,8 +69,8 @@ def test_conflict():
     r = dict(
         **key,
         closed_minutes=2,
-        phase_volume="502.5",
-        adv20="100.5",
+        phase_volume="501",  # Integral shares with fractional ADV20
+        adv20="100.2",
         rvol="5",
         at_least_5x=True,
         through_utc=T.isoformat(),
@@ -79,7 +79,7 @@ def test_conflict():
     )
     later = dict(
         r,
-        adv20="201",
+        adv20="200.4",
         rvol="2.5",
         at_least_5x=False,
         available_utc=(T + timedelta(seconds=1)).isoformat(),

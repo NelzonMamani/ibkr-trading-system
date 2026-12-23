@@ -718,7 +718,7 @@ def research_path(book, review, trigger, combined, epoch):
         1,
         family=trigger["family"],
     )
-    study = compare_exits(stock, path, plan)
+    study = compare_exits(stock, path, plan, include_3r=True)
     return dict(info, state=study["state"], comparison=study)
 
 
