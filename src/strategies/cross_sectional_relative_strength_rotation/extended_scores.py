@@ -11,9 +11,11 @@ def _prices(values, count):
     if not isinstance(values, (tuple, list)) or len(values) < count:
         return None
     window = values[-count:]
-    if not all(type(v) in (float, int) and isfinite(v) and v > 0 for v in window):
+    try:
+        valid = all(type(price) in (float, int) and isfinite(price) and price > 0 for price in window)
+    except OverflowError:
         return None
-    return window
+    return window if valid else None
 
 
 def _returns(values):
