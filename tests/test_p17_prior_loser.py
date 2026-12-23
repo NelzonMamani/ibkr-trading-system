@@ -26,3 +26,12 @@ def test_loser_ties_and_no_january_indiscriminate_entry():
 def test_bad_provenance(changes):
     with pytest.raises(ValueError):
         screen(**changes)
+
+
+@pytest.mark.parametrize("field", ["adjusted_start", "adjusted_end"])
+def test_oversized_prices_are_invalid_synchronized_receipts(field):
+    assert screen() == {1, 2}
+    invalid = replace(rows[0], **{field: 10**400})
+
+    with pytest.raises(ValueError, match="invalid synchronized return receipt"):
+        screen(receipts=(invalid, *rows[1:]))
