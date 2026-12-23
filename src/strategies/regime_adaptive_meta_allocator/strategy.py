@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from fractions import Fraction
+from math import isfinite
 from typing import List, TYPE_CHECKING
 
 from src.config.runtime_config import RunMode
@@ -46,7 +48,7 @@ def measure_sim_sleeve_settlements(
 
     seen: set[str] = set()
     counts: dict[str, int] = {}
-    gross: dict[str, Decimal] = {}
+    gross_cents: dict[str, int] = {}
     for trade in cohort.trades:
         if (not isinstance(trade, SimReplayTrade) or trade.state is not PositionState.CLOSED
                 or not isinstance(trade.decision_id, str) or not trade.decision_id.strip()
@@ -66,19 +68,26 @@ def measure_sim_sleeve_settlements(
         if (not all(isinstance(value, Decimal) and value.is_finite() for value in (entry_price, exit_price, pnl))
                 or entry_price <= 0 or exit_price <= 0):
             return ()
-        # Match the replay owner's long fill arithmetic and cent rounding.
+        # Match the replay owner's float fill arithmetic and half-even cents
+        # without inheriting the caller's Decimal rounding, precision or traps.
         try:
-            realised = round(Decimal(str((float(exit_price) - float(entry_price)) * trade.entry_filled)), 2)
-        except (OverflowError, InvalidOperation):
+            realised = (float(exit_price) - float(entry_price)) * trade.entry_filled
+        except OverflowError:
             return ()
-        if pnl != realised:
+        if not isfinite(realised):
+            return ()
+        realised_cents = round(Fraction(str(realised)) * 100)
+        if pnl != Decimal(f"{realised_cents}e-2"):
             return ()
 
         seen.add(trade.decision_id)
         owner = trade.strategy_owner
         counts[owner] = counts.get(owner, 0) + 1
-        gross[owner] = gross.get(owner, Decimal(0)) + pnl
-    return tuple(SimSleeveSettlementObservation(owner, counts[owner], gross[owner]) for owner in sorted(gross))
+        gross_cents[owner] = gross_cents.get(owner, 0) + realised_cents
+    return tuple(
+        SimSleeveSettlementObservation(owner, counts[owner], Decimal(f"{gross_cents[owner]}e-2"))
+        for owner in sorted(gross_cents)
+    )
 
 
 class RegimeAdaptiveMetaAllocatorStrategy(BaseStrategy):
