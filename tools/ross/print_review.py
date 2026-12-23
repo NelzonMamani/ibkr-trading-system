@@ -9,6 +9,72 @@ from src.strategies.ross_momentum.focus_bidask import instant
 from src.strategies.ross_momentum.observation_pulse import decode_print
 
 
+def promotion_review(z, meta):
+    """Measure promotion to first callback separately from first age-qualified print."""
+    ledger = meta.get("stream_audit")
+    if not ledger:
+        return []
+    if (ledger.get("epoch") != meta.get("connection_epoch") or ledger.get("dropped") != 0
+            or meta.get("quote_events_dropped") != 0 or meta.get("execution_allowed") is not False):
+        return [dict(state="INCOMPLETE", execution_allowed=False)]
+    pending, active, report = {}, {}, []
+    for e in ledger["events"]:
+        key = e["symbol"], e["con_id"]
+        stream = e["stream_id"]
+        when = instant(e["utc"])
+        if e["action"] == "PROMOTE_RT":
+            item = dict(symbol=key[0], con_id=key[1], previous_stream=stream, state="NO_NEW_REQUEST",
+                        promotion_utc=e["utc"], execution_allowed=False, decoded=0, fresh=0,
+                        future_before_first_fresh=0, stale_before_first_fresh=0)
+            report.append(item)
+            pending[key] = item
+        if e["action"] == "REQUEST" and key in pending:
+            item = pending.pop(key)
+            if (e["rt_requested"] is not True or stream <= item["previous_stream"]
+                    or when < instant(item["promotion_utc"]) or e["rank"] not in range(1, 6)):
+                item["state"] = "UNVERIFIED_REQUEST"
+                continue
+            item.update(state="NO_PRINT", stream=stream)
+            active[key, stream, e["requested_utc"]] = [item, when, None]
+        elif e["action"] not in ("REQUEST", "CARRIED_IN"):
+            for (identity, rid, _), record in active.items():
+                if identity == key and rid == stream and record[2] is None:
+                    record[2] = when
+    if not active:
+        return report
+    with TextIOWrapper(z.open("quote_events.csv")) as source:
+        for tick in DictReader(source):
+            if tick["field"] not in ("bid", "ask", "rt_volume"):
+                continue
+            key = (tick["symbol"], int(tick["con_id"])), int(tick["stream_id"]), tick["requested_utc"]
+            if (key not in active or int(tick["connection_epoch"]) != ledger["epoch"]
+                    or tick["market_data_type"] != "1" or tick["broker_error"]
+                    or tick["feed_conflict"] not in ("", "False")):
+                continue
+            item, start, end = active[key]
+            at = instant(tick["received_utc"])
+            if at < start or (end and at >= end):
+                continue
+            elapsed = (at - instant(item["promotion_utc"])).total_seconds()
+            if tick["field"] != "rt_volume":
+                try:
+                    if 0 < float(tick["value"]) < 1e10:
+                        item.setdefault("first_" + tick["field"] + "_s", elapsed)
+                except ValueError:
+                    pass
+                continue
+            item["decoded"] += 1
+            item.setdefault("first_print_s", elapsed)
+            age = at.timestamp() - json.loads(tick["value"])["market_ms"]/1000
+            if not item["fresh"] and not 0 <= age <= 2:
+                item["future_before_first_fresh" if age < 0 else "stale_before_first_fresh"] += 1
+            if 0 <= age <= 2:
+                item.setdefault("first_fresh_print_s", elapsed)
+                item["fresh"] += 1
+            item["state"] = "FRESH_PRINT" if item["fresh"] else "NO_FRESH_PRINT"
+    return report
+
+
 def audit(z, meta):
     if meta.get("execution_allowed") is not False:
         raise ValueError("requires read-only recording")

@@ -150,3 +150,33 @@ def test_subscription_audit_tracks_intent_and_bounds_metadata():
     audit["events"] *= 1024
     scope["stream_event"](api, row, "REQUEST")
     assert audit["dropped"] == 1 and len(audit["events"]) == 1024
+
+
+def test_standby_minute_uses_only_idle_slots_outside_scheduled_rounds():
+    ns = {}
+    exec(FOCUS_CONTEXT, ns)
+    api = SimpleNamespace(prepared_ids={6, 7}, targets={6: "X", 7: "Y"},
+                          pending=[], context={}, round=1)
+    leaders = [(7, SimpleNamespace(symbol="Y", conId=7)), (6, SimpleNamespace(symbol="X", conId=6))]
+
+    def tick(elapsed=120):
+        ns["standby_minute"](api, leaders, elapsed, "scan")
+
+    for elapsed in (0, 265, 290, 295, 720):
+        tick(elapsed)
+        assert not api.pending
+    api.pending.append(("daily", None, 1, "scan"))
+    tick()
+    assert len(api.pending) == 1
+    api.pending.clear()
+    api.context[1] = dict(kind="issuer", state="PENDING")
+    tick()
+    assert not api.pending
+    api.context.clear()
+    for cid in (6, 7):
+        tick()
+        kind, contract, rank, _ = api.pending.pop()
+        assert kind == "minute" and contract.conId == rank == cid
+        api.context[cid] = dict(kind=kind, con_id=cid, state="COMPLETE")
+    tick()
+    assert not api.pending

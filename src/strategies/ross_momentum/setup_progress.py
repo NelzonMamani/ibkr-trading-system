@@ -81,6 +81,61 @@ def _trace(samples, edge, trigger, end):
     return result
 
 
+def historical_comparison(archive, meta):
+    """Compare delayed reconstruction with the same contract and candle close in the live chart log."""
+    if meta.get("execution_allowed") is not False:
+        raise ValueError("research archives only")
+    if "engine2_triggers.jsonl" not in archive.namelist():
+        return []
+    grouped = defaultdict(list)
+    for event in map(json.loads, archive.open("engine2_triggers.jsonl")):
+        if event.get("source") != "E2_HISTORICAL_ONLY" or event.get("execution_allowed") is not False:
+            continue
+        key = event["symbol"], event["con_id"], _clock(event["bar_close_utc"])
+        decision = _clock(event["decision_utc"])
+        if decision < key[-1]:
+            raise ValueError("reconstructed before bar closed")
+        grouped[key, event["event_id"]].append((decision, event))
+    if not grouped:
+        return []
+    charts = defaultdict(list)
+    for r in map(json.loads, archive.open("focus_bars.jsonl")):
+        if (r.get("connection_epoch") == meta["connection_epoch"] and r.get("execution_allowed") is False
+                and r["kind"] in ("CHART_REVIEW", "REVIEW_BLOCKED", "STALE_REVIEW")
+                and r.get("bar_close_utc")):
+            charts[r["symbol"], r["con_id"], _clock(r["bar_close_utc"])].append(r)
+    results = []
+    for (key, identity), versions in grouped.items():
+        symbol, cid, close = key
+        decision, event = min(versions, key=lambda v: v[0])
+        reviews = charts[key]
+        if len({(t["family"], t["trigger_cents"], t["stop_cents"]) for _, t in versions}) > 1:
+            status = "REVISED_LEVELS"
+        elif len(reviews) > 1:
+            status = "AMBIGUOUS_REVIEW"
+        elif not reviews:
+            status = "NO_SAME_CLOSE_REVIEW"
+        else:
+            chart = reviews[0]
+            status = chart["kind"]
+            if status == "REVIEW_BLOCKED" and chart.get("detail") == "missing current 1m":
+                status = "MISSING_CURRENT_1M"
+            elif status == "CHART_REVIEW":
+                if not close <= _clock(chart["decision_utc"]) <= decision:
+                    status = "UNALIGNED_REVIEW"
+                elif chart.get("risk_off"):
+                    status = "RISK_OFF"
+                elif any(t["event_id"] == identity and _clock(t["bar_close_utc"]) == close
+                         for t in chart["triggers"]):
+                    status = "ALSO_SEEN_ON_CHART"
+                else:
+                    status = "REVIEWED_WITHOUT_EVENT"
+        results.append(dict(symbol=symbol, con_id=cid, family=event["family"], event_id=identity,
+                            close_utc=close.isoformat(), historical_delay_s=(decision-close).total_seconds(),
+                            state=status, execution_allowed=False))
+    return results
+
+
 def review(z):
     """Track the next minute on chart time. Values in seconds denote bin ends, never fill times."""
     meta = json.loads(z.read("metadata.json"))

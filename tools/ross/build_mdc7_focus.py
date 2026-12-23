@@ -152,6 +152,23 @@ def refresh_focus(streams, group, t):
 
 
 FOCUS_CONTEXT = """
+def standby_minute(api, leaders, elapsed, scan_at):
+    # Called under the dispatch lock, only after scheduled and display work.
+    if api.pending or not 30 <= elapsed < 720 or api.round not in (1, 2, 3):
+        return
+    if (295, 590, 770)[api.round - 1] - elapsed <= 30:
+        return
+    if any(r.get('state') == 'PENDING' for r in api.context.values()):
+        return
+    seen = {r.get('con_id') for r in api.context.values() if r.get('kind') == 'minute'}
+    for rank, contract in sorted(leaders, key=lambda p: p[0] or 999):
+        cid = contract.conId
+        if (type(rank) is int and rank in (6, 7) and cid in api.prepared_ids
+                and cid not in seen and api.targets.get(cid) == contract.symbol):
+            api.pending.append(('minute', contract, rank, scan_at))
+            return
+
+
 def queue_focus_context(api, rank, contract, scan_at, *, standby=False):
     # Share the same per-segment budget and paced dispatcher with scheduled rounds.
     cid = contract.conId
@@ -250,6 +267,13 @@ def patch(source):
                         break
         # A visible leader can fall""")
     replace("api.targets={};api.witness_ready", "api.targets={};api.prepared_ids=set();api.witness_ready")
+    replace("        if not self.pending: return\n        with self.lock:\n            for old in self.context.values():",
+            """        if not preparing and not self.pending:
+            with self.lock:
+                standby_minute(self, leaders, elapsed, scan_at)
+        if not self.pending: return
+        with self.lock:
+            for old in self.context.values():""")
     # Check project binding before the launcher asks for account information.
     replace("        if not args.self_test: return", """        if not args.self_test:
             status = worker_status(os.getenv("MDC7_PROJECT"), RESEARCH_PROFILE)
@@ -448,8 +472,8 @@ class Segment:""")
             """                with api.lock: stream_event(api, api.active[i], 'ERROR_CANCEL' if err else 'LEFT_GROUP')
                 api.cancelMktData(i)
                 with api.lock: api.active.pop(i,None)""")
-    replace("        self.meta['focus_context_revision']=2", """        self.meta['focus_context_revision']=2
-        self.meta['collector_release']='7.6.1'
+    replace("        self.meta['focus_context_revision']=2", """        self.meta['focus_context_revision']=3
+        self.meta['collector_release']='7.6.2'
         self.timing=self.meta['sampling_health']=dict(max_tick_interval_ms=None, free_mib_min=None)
         self.last_tick_ns=None
         with api.lock:
@@ -473,7 +497,7 @@ class Segment:""")
             """            if api.stream_audit is self.meta['stream_audit']: api.stream_audit=None
             self.timing['free_mib_last_check']=getattr(api,'free_mib',None)
             if api.quote_journal is self.journal: api.quote_journal=None""")
-    replace("V7.6 READ ONLY.", "V7.6.1 READ ONLY.")
+    replace("V7.6 READ ONLY.", "V7.6.2 READ ONLY.")
     return source
 
 
@@ -549,7 +573,7 @@ def build(path, destination):
     )
     if count != 1:
         raise ValueError("launcher mismatch")
-    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.6.1 - Ross")
+    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.6.2 - Ross")
     files["READ_ME_FIRST.txt"] += (
         b"\r\nV7.6 records tick 48 rejection reasons and bounded samples separately. No order authority. V7.6 keeps primary streams for up to 300s after focus when capacity permits. New and promoted top-five streams request RTVolume prints in raw units. Pulse counts are diagnostic only. V7.6 records focus_clock_counts in metadata, labels actual segment starts and retries connection failures after 5/10/20/30 seconds. It adds optional paced BidAsk for up to five focus contracts during PRE/RTH/AH. Subscription errors leave primary collection active. Never run alongside another collector. No orders.\r\n"
     )
@@ -566,8 +590,8 @@ Uploads_4h contains convenience bundles with coverage at UK four-hour boundaries
 Send the original ZIPs or their bundles. Previous captures are untouched.
 
 """ + guide[end:]
-    files["READ_ME_FIRST.txt"] = guide.replace("after 30 seconds", "after 5/10/20/30 seconds").replace("V7 |","V7.6.1 |").encode()
-    files["READ_ME_FIRST.txt"] += b"\r\nV7.6.1 uses V7.6 replay compatibility. Check stream_audit and sampling_health in metadata.json. Subscription intents are not receipts. SIM exports show UK start and end times. Workers are checked individually.\r\n"
+    files["READ_ME_FIRST.txt"] = guide.replace("after 30 seconds", "after 5/10/20/30 seconds").replace("V7 |","V7.6.2 |").encode()
+    files["READ_ME_FIRST.txt"] += b"\r\nV7.6.2 adds idle minute-history preparation at ranks 6 and 7 using V7.6 replay compatibility. Check stream_audit and sampling_health in metadata.json. Subscription intents are not receipts. SIM exports show UK start and end times. Workers are checked individually.\r\n"
     destination.mkdir(exist_ok=False)
     for name, content in files.items():
         target = destination / name

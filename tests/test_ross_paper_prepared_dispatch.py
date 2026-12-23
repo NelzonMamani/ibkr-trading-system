@@ -85,3 +85,34 @@ def test_preparation_requires_finite_limit_to_evaluate_stop(engine, clean_accoun
         gate.authorize(request, Client(), SimpleNamespace(secType="STK", conId=99, symbol="CLEAN"), order,
                        datetime.now(timezone.utc), engine)
     assert not gate.attempted and gate.scope is None
+
+
+@pytest.mark.parametrize("invalid", [None, False, 0, "", {}, ()])
+def test_missing_order_snapshot_also_revokes_prepared_permission(engine, clean_account_observer, invalid):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    consume = _prepare(gate, client, engine)
+    client.orders = invalid
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_CURRENT_CLIENT_ORDERS_UNAVAILABLE"):
+        _prepare(gate, client, engine)
+    client.orders = []
+    with pytest.raises(RuntimeError, match="PAPER_RELEASE_CURRENT_CLIENT_ORDERS_UNAVAILABLE"):
+        consume()
+    assert not gate.attempted
+
+
+def test_order_query_error_revokes_pending_dispatch(engine, clean_account_observer, monkeypatch):
+    gate = paper_release.PaperRelease("DU100")
+    client = Client()
+    consume = _prepare(gate, client, engine)
+
+    def unavailable(**kwargs):
+        raise RuntimeError("disconnected")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(client, "openOrders", unavailable)
+        with pytest.raises(RuntimeError, match="CURRENT_CLIENT_ORDERS_UNAVAILABLE"):
+            _prepare(gate, client, engine)
+    with pytest.raises(RuntimeError, match="CURRENT_CLIENT_ORDERS_UNAVAILABLE"):
+        consume()
+    assert not gate.attempted

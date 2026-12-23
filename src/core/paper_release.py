@@ -393,7 +393,12 @@ class PaperRelease:
         except (AcquisitionCancelled, AcquisitionDeadlineExceeded):
             raise
         except RuntimeError:
-            raise RuntimeError("PAPER_RELEASE_CURRENT_CLIENT_ORDERS_UNAVAILABLE") from None
+            self.rejection = "PAPER_RELEASE_CURRENT_CLIENT_ORDERS_UNAVAILABLE"
+            raise RuntimeError(self.rejection) from None
+        # The strict IBKR adapter returns a list. Missing/falsey data cannot certify flatness.
+        if type(orders) is not list:
+            self.rejection = "PAPER_RELEASE_CURRENT_CLIENT_ORDERS_UNAVAILABLE"
+            raise RuntimeError(self.rejection)
         if orders:
             self.rejection = "PAPER_RELEASE_CURRENT_CLIENT_ORDERS_PRESENT"
             raise RuntimeError(self.rejection)

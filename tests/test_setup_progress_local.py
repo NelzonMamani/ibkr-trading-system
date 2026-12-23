@@ -55,3 +55,29 @@ def test_partial_gap_and_silence():
     assert run([1.2] * 2)["state"] == "GAP"
     assert run([1.2] * 12, [(1, dict(volume="2"))])["state"] == "UNVERIFIED_BAR"
     assert run([1.2] * 12, [(1, dict(received_utc=utc(4)))])["state"] == "UNVERIFIED_BAR"
+
+
+def test_delayed_reconstruction_never_arms_a_repeat():
+    from src.strategies.ross_momentum.setup_progress import historical_comparison
+    event = dict(symbol="ABC", con_id=22, event_id="E", source="E2_HISTORICAL_ONLY",
+                 execution_allowed=False, bar_close_utc=utc(10), decision_utc=utc(131),
+                 family="ABCD", trigger_cents=200, stop_cents=190)
+    blocked = dict(symbol="ABC", con_id=22, connection_epoch=5, execution_allowed=False,
+                   kind="REVIEW_BLOCKED", detail="missing current 1m", bar_close_utc=utc(10))
+    meta = dict(connection_epoch=5, execution_allowed=False)
+
+    def check(charts, second):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as z:
+            z.writestr("engine2_triggers.jsonl", "\n".join(map(json.dumps, [event, second])))
+            z.writestr("focus_bars.jsonl", "\n".join(map(json.dumps, charts)))
+        with zipfile.ZipFile(data) as z:
+            row, = historical_comparison(z, meta)
+        assert row["historical_delay_s"] == 121 and not row["execution_allowed"]
+        return row["state"]
+
+    assert check([blocked], event) == "MISSING_CURRENT_1M"
+    assert check([dict(blocked, connection_epoch=6)], event) == "NO_SAME_CLOSE_REVIEW"
+    assert check([blocked], dict(event, trigger_cents=201)) == "REVISED_LEVELS"
+    assert check([dict(blocked, kind="CHART_REVIEW", decision_utc=utc(11), triggers=[])],
+                 event) == "REVIEWED_WITHOUT_EVENT"

@@ -295,6 +295,48 @@ def sampled_stop_comparison(anchor, signal):
                 execution_allowed=False, fill_inferred=False)
 
 
+def stream_coverage(meta, row, start, through):
+    """Cancellation intent invalidates continuity even if no replacement bid ever arrives."""
+    ledger = meta.get("stream_audit")
+    if ledger is None and meta.get("collector_release") not in ("7.6.1", "7.6.2"):
+        return "LEGACY_NO_LEDGER"
+    try:
+        if (ledger["dropped"] != 0 or not meta.get("connection_epoch")
+                or ledger["epoch"] != meta["connection_epoch"] or not isinstance(ledger["events"], list)):
+            return "UNVERIFIED"
+        initial = _number(row["initial_stream_id"])
+        bound = False
+        last = None
+        for event in ledger["events"]:
+            when = instant(event["utc"])
+            if when > through:
+                continue
+            if event["con_id"] != row["con_id"]:
+                continue
+            if last is not None and when < last:
+                return "UNVERIFIED"
+            last = when
+            stream = _number(event["stream_id"])
+            if when < start and stream != initial:
+                continue
+            if event["symbol"] != row["symbol"]:
+                return "UNVERIFIED"
+            kind = event["action"]
+            if kind in ("PROMOTE_RT", "RT_FALLBACK", "ERROR_CANCEL", "LEFT_GROUP"):
+                return kind
+            if kind in ("REQUEST", "CARRIED_IN"):
+                if stream != initial:
+                    return "CHANGED_STREAM"
+                if bound or when > start:
+                    return "UNVERIFIED"
+                bound = True
+            else:
+                return "UNVERIFIED"
+        return "NO_REPLACEMENT_RECORDED" if bound else "UNVERIFIED"
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "UNVERIFIED"
+
+
 def protection_audit(row, entry, meta):
     """Compare callback protection with sampling. Never infer execution or a missing exit."""
     start = instant(entry["entry_utc"])
@@ -307,11 +349,13 @@ def protection_audit(row, entry, meta):
     if not start <= last <= through <= end:
         raise ValueError("invalid protection chronology")
     gap = max(row.pop("_max_bid_gap", 0), (through - last).total_seconds())
-    interrupted = bool(row.get("sim_rebindings") or row.get("reconciliation")
+    coverage = stream_coverage(meta, row, start, through)
+    interrupted = bool(coverage not in ("LEGACY_NO_LEDGER", "NO_REPLACEMENT_RECORDED")
+                       or row.get("sim_rebindings") or row.get("reconciliation")
                        or meta.get("quote_events_dropped") != 0)
     audit = dict(execution_allowed=False, fill_inferred=False, through_utc=through.isoformat(),
                  sampled_state=entry["state"], sampled_reason=entry.get("exit_reason"),
-                 max_bid_silence_s=gap, interrupted=interrupted,
+                 max_bid_silence_s=gap, interrupted=interrupted, stream_coverage=coverage,
                  continuous=bool(valid and not interrupted and gap <= 2))
     if comparison:
         delta = Decimal(comparison["callback_minus_sampled_cents"])
@@ -326,6 +370,51 @@ def protection_audit(row, entry, meta):
     if signal:
         audit["receipt_pending"] = signal["recovery_state"] == "AWAITING_VERIFIED_RECEIPT"
     return audit
+
+
+def _timeout_bid(tick, window):
+    """Diagnostic only, independent of the protective signal and sampled fill model."""
+    due, end, stream, requested, epoch, report = window
+    if tick["field"] != "bid":
+        return
+    try:
+        at = instant(tick["received_utc"])
+        if (not due <= at <= end or _number(tick["stream_id"]) != stream
+                or _number(tick["connection_epoch"]) != epoch
+                or instant(tick["requested_utc"]) != requested or requested > at
+                or tick["market_data_type"] != "1" or tick["broker_error"]
+                or tick["feed_conflict"] not in ("", "False")):
+            return
+        bid = Decimal(tick["value"])
+        if not bid.is_finite() or bid <= 0:
+            return
+    except (KeyError, ValueError, TypeError, ArithmeticError):
+        return
+    report["bid_callbacks"] += 1
+    delay = (at - due).total_seconds()
+    if delay < report.get("first_bid_after_due_s", float("inf")):
+        report.update(first_bid_after_due_s=delay, first_bid_utc=at.isoformat(),
+                      first_bid_cents=str(bid * 100))
+
+
+def _timeout_windows(rows, anchors, paths, meta):
+    windows = {}
+    for row in rows:
+        key = row["symbol"], row["con_id"]
+        entry = anchors[key]
+        if entry.get("exit_reason") != "TEST_TIMEOUT" or not entry.get("timeout_due_utc"):
+            continue
+        due, end = instant(entry["timeout_due_utc"]), instant(entry["exit_utc"])
+        quotes = [q for t, _, _, q in paths[key] if t == end and q["request_id"] == entry.get("exit_id")]
+        if len(quotes) != 1 or end < due:
+            continue
+        quote = quotes[0]
+        report = dict(execution_allowed=False, fill_inferred=False, bid_callbacks=0,
+                      sampled_delay_s=(end-due).total_seconds(),
+                      journal_drops=meta.get("quote_events_dropped"), scope="EXIT_STREAM_ONLY")
+        row["timeout_bid_review"] = report
+        windows[key] = due, end, _number(quote["stream_id"]), instant(quote["requested_utc"]), meta["connection_epoch"], report
+    return windows
 
 
 def replay_callbacks(archive, meta, rows, paths, anchors, open_sim, *, observe=None):
@@ -383,13 +472,17 @@ def replay_callbacks(archive, meta, rows, paths, anchors, open_sim, *, observe=N
             for e in entry["stop_events"]
             if e["kind"] in ("TRAIL_RAISED", "BREAKEVEN_RAISED")
         ]
+        row["initial_stream_id"] = watch.stream
         pending[key] = (watch, row, end, raises)
         row["protection_review"] = "NO_VALID_BID"
-    if not pending:
+    windows = _timeout_windows(rows, anchors, paths, meta)
+    if not pending and not windows:
         return
     with TextIOWrapper(archive.open("quote_events.csv")) as source:
         for tick in DictReader(source):
             key = tick["symbol"], int(tick["con_id"])
+            if key in windows:
+                _timeout_bid(tick, windows[key])
             if key not in pending:
                 continue
             watch, row, end, raises = pending[key]

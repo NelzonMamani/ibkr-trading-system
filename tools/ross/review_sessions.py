@@ -12,6 +12,7 @@ from src.strategies.ross_momentum.focus_bidask import instant
 from src.strategies.ross_momentum.observation_management import review_intrabar
 from src.strategies.ross_momentum import setup_progress
 from tools.ross.policy_statistics import policy_statistics
+from tools.ross.worker_review import workers, at_decision
 from src.strategies.ross_momentum.native_delta import breakdown as native_breakdown
 from src.strategies.ross_momentum.native_delta import triangulate
 
@@ -148,9 +149,11 @@ def segment(z, meta, previous, *, observe=None, previous_pairs=None):
         liquidity=focus_activity.liquidity(z, meta, previous_pairs=previous_pairs),
     )
     if meta.get("collector_build") in ("7.4-pulse", "7.5-pulse", "7.6-pulse"):
-        from tools.ross.print_review import audit
+        from tools.ross.print_review import audit, promotion_review
 
         result["print_quality"] = audit(z, meta)
+        if result["print_quality"]["complete"]:
+            result["promotions"] = promotion_review(z, meta)
         if (
             meta["collector_build"] in ("7.5-pulse", "7.6-pulse")
             and result["print_quality"]["complete"]
@@ -171,6 +174,7 @@ def segment(z, meta, previous, *, observe=None, previous_pairs=None):
             natural=natural_review.review(z, previous_day=previous),
             exits=review_intrabar(z, observe=observe),
             setup_followup=setup_progress.review(z),
+            historical_comparison=setup_progress.historical_comparison(z, meta),
         )
         from src.strategies.ross_momentum.native_delta import (
             samples as native_samples,
@@ -188,14 +192,17 @@ def segment(z, meta, previous, *, observe=None, previous_pairs=None):
 
         diagnose(z, meta, result["natural"]["events"], previous)
         history = json.loads(z.read("history.json"))
+        result["worker_review"] = workers(meta)
         result["broker_news_at_end"] = news_context(history, instant(result["end"]), result["connection_epoch"])
         for item in result["natural"]["events"]:
             decision = instant(item["decision_utc"])
+            item["workers_at_decision"] = at_decision(result["worker_review"], item, decision)
             item["broker_news_at_decision"] = news_context(
                 history, decision, result["connection_epoch"], (item["symbol"], item["con_id"]))
             item["float_context"] = float_context(meta.get("float_receipts") or [], item, decision)
             if "timed_handoff" in item:
                 handoff_at = instant(item["timed_handoff"]["frozen_utc"])
+                item["workers_at_handoff"] = at_decision(result["worker_review"], item, handoff_at)
                 item["broker_news_at_handoff"] = news_context(
                     history, handoff_at, result["connection_epoch"], (item["symbol"], item["con_id"]))
                 item["volume_at_handoff"] = volume_review.evidence_at(
@@ -424,6 +431,7 @@ def review(paths, prior=None, *, receipt_zip=None):
             raise ValueError("overlapping sample seconds")
         occupied.update(samples)
     minutes = volume_review.reconcile_minutes(results)
+    phase_comparison = volume_review.compare_phase_history(results)
     return dict(
         execution_allowed=False,
         receipt_context_sha256=context_hash,
@@ -431,7 +439,8 @@ def review(paths, prior=None, *, receipt_zip=None):
         volume_comparison=minutes,
         three_source_volume=triangulate(results, minutes),
         native_delta_by_contract=native_breakdown(results),
-        phase_comparison=volume_review.compare_phase_history(results),
+        phase_comparison=phase_comparison,
+        prior_minute_gaps=volume_review.prior_minute_gaps(results),
         daily=aggregate(results),
         cumulative=aggregate([dict(r, day="ALL") for r in results]),
         segments=results,
