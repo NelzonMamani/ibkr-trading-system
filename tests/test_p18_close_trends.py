@@ -29,3 +29,15 @@ def test_macd_warms_up_signal_line_separately_and_accepts_shorter_signal_period(
     assert trend_transition("MACD_SIGNAL", [5, 5, 5, 6], (2, 3, 2)) == 0
     assert trend_transition("MACD_SIGNAL", [5, 5, 5, 5, 6], (2, 3, 2)) == 1
     assert trend_transition("MACD_SIGNAL", [5] * 10 + [6], (3, 2, 2)) == 0
+
+
+@pytest.mark.parametrize("method", ["PRICE_SMA", "PRICE_EMA"])
+def test_refuses_unrepresentable_close(method):
+    assert trend_transition(method, [100., 100., 100., 10**400], (2,)) == 0
+
+
+@pytest.mark.parametrize("method", ["PRICE_SMA", "PRICE_EMA"])
+def test_finite_closes_keep_transition_when_sum_exceeds_float_range(method):
+    control = trend_transition(method, [100., 100., 100., 130.], (2,))
+    assert control == 1
+    assert trend_transition(method, [1e308, 1e308, 1e308, 1.3e308], (2,)) == control
