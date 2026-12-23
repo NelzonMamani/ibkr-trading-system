@@ -54,3 +54,23 @@ def test_invalid_record_invalidates_session(tmp_path):
     assert log.failed
     log.close()
     assert json.loads(log.path.read_text().splitlines()[-1])["data"]["incomplete"]
+
+
+def test_paper_quote_path_preserves_original_receipts(tmp_path):
+    from threading import Event, RLock
+    from src.adapters.brokers.ibkr.ibkr_client import IbkrClient
+
+    log = PaperJournal(tmp_path)
+    ticker = NS(contract=NS(symbol="XYZ", conId=42), marketDataType=1, marketDataTypeConfirmed=True)
+    client = NS(_lock=RLock(), _market_update_event=Event(), _market_data={8: {}},
+                _quote_callback_ticker=lambda *a, **k: ticker, _freeze_first_complete=lambda _: None,
+                _position_connection_epoch=3, _ross_paper_journal=log)
+    IbkrClient.tickPrice(client, 8, 1, 5.12, None)
+    IbkrClient.tickSize(client, 8, 3, 125)
+    log.close()
+    bid, size = [r["data"] for r in map(json.loads, log.path.read_text().splitlines())
+                 if r["event"] == "QUOTE_FIELD"]
+    assert bid["received_at"] == ticker.fieldReceivedAt["bid"]
+    assert bid["field"] == "bid" and bid["value"] == 5.12
+    assert size["received_at"] == ticker.fieldReceivedAt["ask_size"]
+    assert size["epoch"] == 3 and size["request"] == 8 and size["con_id"] == 42

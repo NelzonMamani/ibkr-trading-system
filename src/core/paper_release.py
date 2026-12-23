@@ -396,6 +396,8 @@ class PaperRelease:
         scope = self._check(client, engine, now, require_recovery=require_recovery)
         if self.scope is None:
             client.register_reconciliation_callback(self._observe)
+            if self.journal is not None:
+                client._ross_paper_journal = self.journal
             self.scope = scope
         all_orders = None
         # A clean position snapshot can coexist with another client's working order.

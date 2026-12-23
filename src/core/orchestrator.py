@@ -3160,6 +3160,12 @@ class CoreOrchestrator:
                 print(f"[ROSS][EXIT_INTELLIGENCE][SKIP] symbol={symbol} reason=MISSING_INTRADAY_CANDLES")
                 continue
 
+            journal = getattr(self, "_ross_journal", None)
+            if journal is not None:
+                journal.record("MANAGEMENT_BAR", symbol=symbol, timeframe="1m",
+                               bar_time=getattr(latest_candle, "timestamp", None),
+                               open=open_price, high=high_price, low=low_price, close=close_price,
+                               volume=current_volume, previous_close=previous_close)
             candle_range = high_price - low_price
             if candle_range <= 0:
                 print(f"[DATA][MISSING_INTRADAY_CANDLES] symbol={symbol} reason=invalid_range range={candle_range}")

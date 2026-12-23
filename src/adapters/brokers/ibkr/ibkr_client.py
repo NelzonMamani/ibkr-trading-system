@@ -4708,6 +4708,9 @@ class IbkrClient(EWrapper, EClient):
             setattr(ticker, field, price)
             _record_field_receipt(ticker, [field])
             self._freeze_first_complete(ticker)
+            journal = getattr(self, "_ross_paper_journal", None)
+            if journal is not None:
+                journal.quote(ticker, self._position_connection_epoch, reqId, tickType, field, price)
         self._market_update_event.set()
 
     def tickSize(self, reqId: TickerId, tickType: int, size: float):  # type: ignore[override]
@@ -4728,6 +4731,9 @@ class IbkrClient(EWrapper, EClient):
                                          else size if type(size) is int else _clean(size))
             _record_field_receipt(ticker, [{"bidSize": "bid_size", "askSize": "ask_size", "lastSize": "last_size"}.get(field, field)])
             self._freeze_first_complete(ticker)
+            journal = getattr(self, "_ross_paper_journal", None)
+            if journal is not None:
+                journal.quote(ticker, self._position_connection_epoch, reqId, tickType, {"bidSize": "bid_size", "askSize": "ask_size", "lastSize": "last_size"}.get(field, field), value)
         self._market_update_event.set()
 
     def tickString(self, reqId: TickerId, tickType: int, value: str):  # type: ignore[override]

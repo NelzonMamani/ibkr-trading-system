@@ -4,7 +4,9 @@ The supervised release remains standalone ABCD, MICRO, one share and one attempt
 
 ## Record
 
-The bounded PAPER release creates a new local JSONL journal in the home directory under RossObservationEvidence/Paper. Set ROSS_PAPER_RECORD_DIR to choose another private folder. Keep recordings outside Git. The journal records the watchlist, evaluated focus and setup symbols when the strategy reaches evaluation. It records available signal fields, risk and submission events, management intents and observed callbacks on the entry contract. The run identifier identifies one release and cycle identifies one evaluation. Disabled releases do not create a journal.
+The supervised operator writes ross-paper-<run>.jsonl next to decision-trace.jsonl in its private evidence directory. A directly constructed environment release defaults to RossObservationEvidence/Paper under the home directory. Keep recordings outside Git. The journal records the watchlist, evaluated focus and setup symbols when the strategy reaches evaluation. It records available signal fields, risk and submission events, management intents and observed callbacks on the entry contract. The run identifier identifies one release and cycle identifies one evaluation. Disabled releases do not create a journal.
+
+After the initial release check attaches the recorder, each existing price and size callback retains its field receipt time, feed type, request and connection epoch. No additional subscription is opened. A management bar may still be forming. Do not label it a completed close. The operator and MDC both default to client 71. Keep those runs separate.
 
 An entry review or submitted order is never proof of a fill. Match broker order IDs, executions, charges and terminal inventory to the independent owned order ledger. A commission received before its execution may be absent. Reject missing END, incomplete=true, absent receipts, duplicate executions or ambiguous ownership. A writer failure blocks new dispatch once detected. It cannot cancel an existing order. The journal is supplementary and is never restart authority.
 

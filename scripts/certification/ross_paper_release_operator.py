@@ -395,6 +395,7 @@ def run(state, evidence, calendar, calendar_sha256, witness=None):
         ROSS_TWS_VOLUME_CALIBRATION_SHA256=calibration["calibration_id"],
         ROSS_PAPER_ENTRY_FEE_CEILING_PATH=str(fee_ceiling),
         ROSS_PAPER_ENTRY_FEE_CEILING_SHA256=fee_terms.receipt_sha256,
+        ROSS_PAPER_RECORD_DIR=str(evidence),
         DECISION_TRACE_PATH=str(evidence / "decision-trace.jsonl"),
         TRACE_LOG_DIR=str(evidence / "trace"),
         STATISTICAL_INTRADAY_MOMENTUM_STRATEGY_ENABLED="false",
