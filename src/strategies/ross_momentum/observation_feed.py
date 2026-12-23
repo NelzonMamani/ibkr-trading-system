@@ -166,7 +166,7 @@ class FocusBars:
                     if trigger["bar_close_utc"] == row["bar_close_utc"]:
                         self.waiting[trigger["event_id"]] = (stream, trigger, finished)
 
-    def quotes(self, rows, at, *, complete_sample=None):
+    def quotes(self, rows, at, *, complete_sample=None, timing_source=None):
         """Record post-decision book evidence only. No selection or risk bypass."""
         with self.lock:
             if not self.waiting:
@@ -235,6 +235,7 @@ class FocusBars:
                 # A stop at the same instant takes precedence over a breakout.
                 books.sort(key=lambda book: (book[0], book[1]))
                 for frozen, bid, ask, stream_id, row in books:
+                    source = timing_issue = None
                     if bid <= trigger["stop_cents"]:
                         kind = "STOP_ALREADY_BREACHED"
                     elif frozen in conflicts:
@@ -244,6 +245,9 @@ class FocusBars:
                         continue
                     elif ask <= trigger["trigger_cents"]:
                         kind = "ASK_NOT_ABOVE_TRIGGER"
+                    elif timing_source is not None:
+                        source, timing_issue = timing_source(row, stamp(finished))
+                        kind = "FRESH_BOOK_STUDY" if source else "BOOK_WAIT_SAMPLE"
                     elif complete_sample is not None and not complete_sample(row):
                         # The book is useful timing evidence even if the last
                         # price or volume needed for selection has not arrived.
@@ -251,9 +255,10 @@ class FocusBars:
                     else:
                         kind = "FRESH_BOOK_STUDY"
                     sample_issue = _sample_issue(row) if kind == "BOOK_WAIT_SAMPLE" else None
-                    count(sample_issue or kind)
+                    count(timing_issue or sample_issue or kind)
                     self.record(kind, stream, event_id=event_id, quote_id=stream_id,
                                 book_checks=dict(checks), sample_issue=sample_issue,
+                                **({"volume_source": source} if isinstance(source, str) else {}),
                                 sample_clocks=_sample_clocks(row) if sample_issue else None,
                                 bid_cents=bid, ask_cents=ask, ask_above_trigger=ask > trigger["trigger_cents"],
                                 frozen_utc=frozen.isoformat(), lag_seconds=(frozen-close).total_seconds())

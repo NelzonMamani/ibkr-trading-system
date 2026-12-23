@@ -4,6 +4,7 @@ from collections import Counter
 from csv import DictReader
 from io import TextIOWrapper
 import json
+import re
 from src.strategies.ross_momentum.focus_bidask import instant
 from src.strategies.ross_momentum.observation_pulse import decode_print
 
@@ -29,6 +30,14 @@ def audit(z, meta):
                 reasons[data["reason"]] += 1
                 if data.get("sample") is not None:
                     counts["samples"] += 1
+                    # Count the recorded no-price/no-size shape without
+                    # synthesizing a price or admitting it as a transaction.
+                    if (data["reason"] == "PRICE" and isinstance(data["sample"], str)
+                            and data.get("length") == len(data["sample"])
+                            and re.fullmatch(r";0(?:\.0+)?(?:[eE][+-]?\d{1,2})?;[1-9]\d{12};"
+                                             r"\d+(?:\.\d+)?;\d+(?:\.\d+)?;(?:true|false)",
+                                             data["sample"])):
+                        counts["blank_price_zero_size"] += 1
                     if decode_print(data["sample"], at)[0]:
                         counts["recovered_in_replay"] += 1
                 continue

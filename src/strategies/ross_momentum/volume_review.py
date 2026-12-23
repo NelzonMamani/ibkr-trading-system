@@ -163,6 +163,10 @@ def review(archive):
                         prior_dates=[k for k, v in basis],
                         available_utc=max(at, available).isoformat(),
                     )
+                    if phase in ("PRE", "AH"):
+                        # Descriptive only. Full-day history cannot establish
+                        # the usual volume at this minute of the extended session.
+                        point["phase_over_full_day_adv20"] = str(total * 20 / denominator)
                     if phase == "RTH":
                         point.update(
                             rvol=str(total * 20 / denominator),
@@ -514,6 +518,20 @@ def evidence_at(points, event, at):
     if invalid:
         return dict(result, rvol_block="INVALID_RVOL_WITNESS")
     if stamp(p["available_utc"]) <= at:
+        if "phase_over_full_day_adv20" in p:
+            # Do not pass an arbitrary stored ratio through the decision boundary.
+            with localcontext() as ctx:
+                ctx.prec = 45
+                try:
+                    adv = Decimal(p["adv20"])
+                    total = Decimal(p["phase_volume"])
+                    if (adv.is_finite() and adv > 0 and total.is_finite() and total >= 0
+                            and Decimal(p["phase_over_full_day_adv20"]) == total / adv):
+                        result["phase_over_full_day_adv20"] = str(total / adv)
+                    else:
+                        return dict(result, rvol_block="INVALID_PHASE_RATIO")
+                except (ArithmeticError, TypeError, KeyError, ValueError):
+                    return dict(result, rvol_block="INVALID_PHASE_RATIO")
         result.update(
             {
                 k: p[k]

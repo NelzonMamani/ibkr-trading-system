@@ -134,7 +134,7 @@ def receipt_clocks(report, feed, rows, at):
                     stats["synchronized"] += 1
 
 
-def replay_books(journal, snapshots, epoch):
+def replay_books(journal, snapshots, epoch, *, timing=False):
     """Reuse the real gate. Count missing evidence independently from price eligibility."""
     feed = FocusBars(None, None)
     pending = []
@@ -178,7 +178,10 @@ def replay_books(journal, snapshots, epoch):
                 if rid in retired and retired[rid] <= at:
                     del feed.active[rid]
             receipt_clocks(report, feed, rows, at)
-            feed.quotes(rows, at, complete_sample=complete_sample)
+            if timing:
+                feed.quotes(rows, at, timing_source=volume_timing)
+            else:
+                feed.quotes(rows, at, complete_sample=complete_sample)
             for event in feed.drain():
                 result = report[event["event_id"]]
                 result["checks"] = event["book_checks"]
@@ -188,6 +191,9 @@ def replay_books(journal, snapshots, epoch):
                 if event["kind"] in ("BOOK_WAIT_SAMPLE", "FRESH_BOOK_STUDY"):
                     result.setdefault("first_price_ready", {k: event[k] for k in
                                       ("frozen_utc", "lag_seconds", "bid_cents", "ask_cents", "quote_id", "sample_issue", "sample_clocks")})
+                if timing and event["kind"] == "FRESH_BOOK_STUDY":
+                    result["handoff"] = {k: event[k] for k in (
+                        "frozen_utc", "lag_seconds", "bid_cents", "ask_cents", "quote_id", "volume_source")}
                 if event["kind"] not in ("BOOK_WAIT_SAMPLE", "ASK_NOT_ABOVE_TRIGGER"):
                     result["state"] = event["kind"]
         for _, trigger, review in pending:
@@ -319,6 +325,72 @@ def event_samples(snapshots, updates):
             latest.pop(stream, None)
         if changed:
             yield at, [latest[k].copy() for k in sorted(changed) if k in latest]
+
+
+def timed_samples(snapshots, updates):
+    """Bind the latest observed print to its own subscription without renewing the book."""
+    from itertools import groupby
+    from src.strategies.ross_momentum.observation_pulse import validated_print
+
+    latest = {}
+    groups = iter(groupby(updates, key=lambda item: item[0]))
+    head = next(groups, None)
+    for at, rows in snapshots:
+        while head and head[0] <= at:
+            received, batch = head
+            seen, invalid = set(), set()
+            for _, stream, symbol, cid, request, field, value, good in batch:
+                key = stream, symbol, cid, stamp(request)
+                if not good or field == "rt_rejected":
+                    invalid.add(key)
+                elif field == "rt_volume":
+                    if key in seen:
+                        invalid.add(key)
+                    seen.add(key)
+                    try:
+                        data = validated_print(value, received)
+                        old = latest.get(key)
+                        if (not data["fresh"] or Decimal(data["size_raw"]) <= 0
+                                or Decimal(data["volume_raw"]) < Decimal(data["size_raw"])
+                                or received < key[-1]
+                                or (old and (data["market_ms"] < old[1]["market_ms"]
+                                    or Decimal(data["volume_raw"]) <= Decimal(old[1]["volume_raw"])))):
+                            invalid.add(key)
+                        else:
+                            latest[key] = received, data
+                    except (ValueError, KeyError, TypeError, ArithmeticError):
+                        invalid.add(key)
+            for key in invalid:
+                latest.pop(key, None)
+            head = next(groups, None)
+        yield at, [dict(row, volume_print=latest.get((
+            row["stream_id"], row["symbol"], row["con_id"], stamp(row["requested_utc"])
+        ))) for row in rows]
+
+
+def volume_timing(row, decision):
+    """SIM timing only. Never convert tick 48 into tick 8 or a verified RVOL numerator."""
+    from src.strategies.ross_momentum.observation_selection import fresh_last
+
+    try:
+        if complete_sample(row) and stamp(row["raw_volume_received_utc"]) >= decision:
+            return "TICK8", None
+        if not row.get("volume_print"):
+            return None, "NO_VALID_PRINT"
+        at = stamp(row["time_utc"])
+        received, data = row["volume_print"]
+        if not max(decision, stamp(row["market_data_type_received_utc"])) <= received <= at:
+            return None, "PRINT_OUTSIDE_DECISION"
+        if data["market_ms"] // 1000 != int(row["last_trade_epoch"]):
+            return None, "PRINT_SECOND_MISMATCH"
+        if Decimal(data["price"]) != Decimal(str(row["last"])):
+            return None, "PRINT_PRICE_MISMATCH"
+        sample = dict(row, last=float(row["last"]), frozen_utc=row["time_utc"])
+        if row["state"] != "LIVE" or not fresh_last(sample, at):
+            return None, "LAST_NOT_FRESH"
+        return "RTVOLUME", None
+    except (KeyError, ValueError, TypeError, ArithmeticError, OverflowError):
+        return None, "INVALID_TIMING_FIELDS"
 
 
 def tick_intervals(ticks, history):
@@ -745,9 +817,26 @@ def audit(path, prior):
         for at, rows in event_samples(sorted(groups.items()), updates):
             combined[at].extend(rows)
         callback_books = replay_books(journal, sorted(combined.items()), epoch)
+        timed = {}
+        if m.get("collector_build") in ("7.5-pulse", "7.6-pulse"):
+            samples = timed_samples(sorted(combined.items()), updates)
+            timed = replay_books(journal, samples, epoch, timing=True)
         for r in reviews:
             for trigger in r["triggers"]:
                 result = callback_books.get(trigger["event_id"])
+                study = timed.get(trigger["event_id"], {})
+                if result and study:
+                    result["timing_checks"] = study.get("checks", {})
+                candidate = study.get("handoff")
+                if (candidate and result and m.get("collector_build") in ("7.5-pulse", "7.6-pulse")
+                        and trigger["bar_close_utc"] == r["bar_close_utc"]):
+                    result["timed_handoff"] = dict(candidate, execution_allowed=False, selection_verified=False)
+                    try:
+                        result["timed_handoff"]["sim"] = research_path(candidate, r, trigger, combined, epoch)
+                    except (ValueError, TypeError, KeyError, ArithmeticError, RuntimeError) as exc:
+                        result["timed_handoff"]["sim"] = dict(
+                            state="UNAVAILABLE", issue=type(exc).__name__, execution_allowed=False
+                        )
                 if not result or "first_price_ready" not in result:
                     continue
                 book = result["first_price_ready"]

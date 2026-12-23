@@ -131,7 +131,11 @@ class _ControlledProvider:
 
 
 @pytest.fixture(autouse=True)
-def _reset_state():
+def _reset_state(monkeypatch):
+    # Synthetic tickers must never resolve to an unrelated real issuer.
+    from src.market_data.float_provider import FloatProvider
+    for provider in ("provider_yahoo", "provider_finviz"):
+        monkeypatch.setattr(FloatProvider, provider, lambda self, symbol: (None, "NO_DATA"))
     scanner_runner.reset_scanner_runtime_state(clear_persistent_provider=True)
     set_config_overrides({})
     yield

@@ -115,6 +115,33 @@ class SessionVolume(TestCase):
 
 
 class DecisionEvidence(TestCase):
+    def test_atomic_print_timing_isolated_from_selection(self):
+        from src.strategies.ross_momentum.observation_pulse import decode_print
+        at = datetime.fromisoformat(iso(1.3))
+        value = decode_print(f"1;10;{(BASE+1)*1000};200;1;true", at)[0]
+        update = (at, 88, "ABC", 1, iso(-5), "rt_volume", value, True)
+
+        def run(updates, **changes):
+            rows = [(datetime.fromisoformat(iso(2)), [dict(self.q, **changes)]),
+                    (datetime.fromisoformat(iso(10)), [])]
+            samples = replay["timed_samples"](rows, updates)
+            return replay_books([self.review], samples, 3, timing=True)["test"]
+
+        self.assertEqual(run([update])["handoff"]["volume_source"], "RTVOLUME")
+        self.assertEqual(run([update], raw_volume_received_utc=iso(1))["handoff"]["volume_source"], "TICK8")
+        self.assertNotIn("handoff", self.run_book())
+        for index, replacement in enumerate((datetime.fromisoformat(iso(3)), 89, "XYZ", 2,
+                                             iso(-4), "rt_rejected", "{}", False)):
+            altered = list(update)
+            altered[index] = replacement
+            self.assertNotIn("handoff", run([altered]))
+        self.assertNotIn("handoff", run([update, update]))
+        for fields in (dict(last="1.01"), dict(bid_received_utc=iso(-1)),
+                       dict(ask_received_utc=iso(-1)), dict(bid=.89), dict(last_received_utc=iso(.5))):
+            self.assertNotIn("handoff", run([update], **fields))
+        self.review["finished_utc"] = iso(1.4)
+        self.assertNotIn("handoff", run([update], bid_received_utc=iso(1.6), ask_received_utc=iso(1.6)))
+
     def setUp(self):
         self.review = dict(kind="CHART_REVIEW", symbol="ABC", con_id=1, request_id=2,
                            connection_epoch=3, bar_close_utc=iso(0), finished_utc=iso(.1),

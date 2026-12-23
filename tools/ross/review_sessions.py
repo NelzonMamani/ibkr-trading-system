@@ -16,6 +16,46 @@ from src.strategies.ross_momentum.native_delta import breakdown as native_breakd
 from src.strategies.ross_momentum.native_delta import triangulate
 
 
+def float_context(receipts, event, decision):
+    """Describe only the latest provider receipts already visible at the decision."""
+    from src.strategies.ross_momentum.observation_float import _bounds, provider_pair_state
+    from itertools import combinations
+
+    symbol, cid = event["symbol"], event["con_id"]
+    latest = {}
+    for row in receipts:
+        if not isinstance(row, dict) or (row.get("symbol"), row.get("con_id")) != (symbol, cid):
+            continue
+        try:
+            received = instant(row["received_utc"])
+            if not instant(row["requested_utc"]) <= received <= decision:
+                continue
+            name = row["provider"]
+            if not isinstance(name, str):
+                continue
+            old = latest.get(name)
+            if old and received < old[0]:
+                continue
+            valid = row if _bounds(row, symbol, cid) else None
+            if old and received == old[0] and (not old[1] or not valid or any(
+                old[1][k] != valid[k] for k in ("shares", "display", "page_sha256")
+            )):
+                valid = None
+            latest[name] = received, valid
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+    usable = [row for _, row in latest.values() if row]
+    states = {provider_pair_state(a, b, symbol, cid) for a, b in combinations(usable, 2)}
+    state = next((s for s in ("CONFLICT", "PRECISION_UNCERTAIN", "UNAVAILABLE",
+                              "AGREE_REVIEW_ONLY") if s in states),
+                 "SINGLE_PROVIDER" if usable else "NO_VALID_RECEIPT")
+    return dict(state=state, execution_allowed=False, providers={
+        name: dict(shares=row["shares"], age_s=(decision - received).total_seconds(),
+                   cached=row.get("cached") is True)
+        for name, (received, row) in latest.items() if row
+    })
+
+
 def sources(paths):
     for path in paths:
         with ZipFile(path) as z:
@@ -31,7 +71,16 @@ def sources(paths):
                 raise ValueError("unrecognised capture")
 
 
-def segment(z, meta, previous, *, observe=None):
+def activity_at(windows, item, at):
+    """Use only closed windows available on the triggering chart subscription."""
+    return max((a for a in windows
+                if (a["symbol"], a["con_id"], a["request_id"]) ==
+                (item["symbol"], item["con_id"], item["chart_request"])
+                and instant(a["available"]) <= at and 0 <= at.timestamp() - a["end"] < 10),
+               key=lambda a: a["end"], default=None)
+
+
+def segment(z, meta, previous, *, observe=None, previous_pairs=None):
     if meta.get("execution_allowed") is not False or len(set(z.namelist())) != len(
         z.namelist()
     ):
@@ -54,14 +103,14 @@ def segment(z, meta, previous, *, observe=None):
         end=meta["capture_end_utc"],
         build=meta.get("collector_build", meta["collector_version"]),
         seconds=meta["recorded_seconds"],
-        liquidity=focus_activity.liquidity(z, meta),
+        liquidity=focus_activity.liquidity(z, meta, previous_pairs=previous_pairs),
     )
-    if meta.get("collector_build") in ("7.4-pulse", "7.5-pulse"):
+    if meta.get("collector_build") in ("7.4-pulse", "7.5-pulse", "7.6-pulse"):
         from tools.ross.print_review import audit
 
         result["print_quality"] = audit(z, meta)
         if (
-            meta["collector_build"] == "7.5-pulse"
+            meta["collector_build"] in ("7.5-pulse", "7.6-pulse")
             and result["print_quality"]["complete"]
         ):
             from tools.ross.print_review import volume_links
@@ -98,19 +147,16 @@ def segment(z, meta, previous, *, observe=None):
         diagnose(z, meta, result["natural"]["events"], previous)
         for item in result["natural"]["events"]:
             decision = instant(item["decision_utc"])
-            # Never attribute a later volume observation or a different chart subscription.
-            item["activity"] = max(
-                (
-                    a
-                    for a in result["activity"]
-                    if (a["symbol"], a["con_id"], a["request_id"])
-                    == (item["symbol"], item["con_id"], item["chart_request"])
-                    and instant(a["available"]) <= decision
-                    and 0 <= decision.timestamp() - a["end"] < 10
-                ),
-                key=lambda a: a["end"],
-                default=None,
-            )
+            item["float_context"] = float_context(meta.get("float_receipts") or [], item, decision)
+            if "timed_handoff" in item:
+                handoff_at = instant(item["timed_handoff"]["frozen_utc"])
+                item["volume_at_handoff"] = volume_review.evidence_at(
+                    result["volume"]["points"], item, handoff_at
+                )
+            item["activity"] = activity_at(result["activity"], item, decision)
+            if "timed_handoff" in item:
+                item["activity_at_handoff"] = activity_at(result["activity"], item, handoff_at)
+                item["float_at_handoff"] = float_context(meta.get("float_receipts") or [], item, handoff_at)
             points = result["volume"]["points"]
             item["volume"] = volume_review.evidence_at(points, item, decision)
             price_time = item["diagnostic"].get("price_ready_utc")
@@ -148,10 +194,23 @@ def aggregate(segments):
         c["rvol_observations"] += sum(
             p["rvol"] is not None for p in r.get("volume", {}).get("points", [])
         )
+        for point in r.get("volume", {}).get("points", []):
+            if "phase_over_full_day_adv20" in point:
+                c["extended_phase_adv20_observations"] += 1
+            if point.get("matched_phase_ratio") is not None:
+                c["matched_phase_observations"] += 1
+            elif r["phase"] in ("PRE", "AH"):
+                c["extended_phase_without_matched_history"] += 1
         c["triggers"] += r.get("natural", {}).get("triggers", 0)
         # Per-trigger windows can overlap. Count windows, never infer exchange downtime.
         for event in r.get("natural", {}).get("events", []):
             c["pair_" + event.get("pair_diagnosis", "UNASSESSED")] += 1
+            if "timing_checks" in event:
+                c["timing_reviewed"] += 1
+                if "timed_handoff" in event:
+                    c["research_handoffs"] += 1
+                elif event["timing_checks"].get("NO_VALID_PRINT"):
+                    c["blocked_with_missing_print"] += 1
             if "bid_coverage" in event:
                 gaps = event["bid_gaps"]
                 c["bid_windows"] += 1
@@ -164,6 +223,13 @@ def aggregate(segments):
         for comparison in r.get("exits", {}).get("comparisons", []):
             if "protection_review" in comparison:
                 c["protective_" + comparison["protection_review"]] += 1
+            signal = comparison.get("protective_signal") or {}
+            if (comparison.get("protection_review") == "EXIT_REQUESTED"
+                    and signal.get("recovery_state") == "AWAITING_VERIFIED_RECEIPT"
+                    and signal.get("fill_inferred") is False):
+                c["protective_awaiting_receipt_at_signal"] += 1
+                if signal.get("seconds_before_sampled_exit") is None:
+                    c["protective_without_sampled_exit"] += 1
         c["strict_sim"] += r.get("natural", {}).get("strict_sim", 0)
         c.update(
             {"sim_" + k: v for k, v in r.get("exits", {}).get("states", {}).items()}
@@ -194,9 +260,55 @@ def aggregate(segments):
     return result
 
 
+def adjacent_adv_context(previous, current):
+    """Research only. Reuse completed daily history, never old intraday totals."""
+    from decimal import Decimal, localcontext
+
+    if (not previous or current.get("phase") not in ("PRE", "AH")
+            or not current.get("connection_epoch")
+            or any(previous.get(k) != current.get(k)
+                   for k in ("day", "phase", "build", "connection_epoch"))
+            or not previous.get("sample_seconds") or not current.get("sample_seconds")
+            or max(previous["sample_seconds"]) + 1 != min(current["sample_seconds"])):
+        return
+    for event in current.get("natural", {}).get("events", []):
+        point = event.get("volume")
+        if not point or "adv20" in point or "rvol_block" in point:
+            continue
+        decision = instant(event["decision_utc"])
+        bases = {}
+        for segment in (previous, current):
+            for row in segment["volume"]["points"]:
+                if ((row["symbol"], row["con_id"]) != (event["symbol"], event["con_id"])
+                        or "adv20" not in row or instant(row["available_utc"]) > decision):
+                    continue
+                dates = tuple(row["prior_dates"])
+                adv = Decimal(row["adv20"])
+                if (not adv.is_finite() or adv <= 0 or len(set(dates)) != 20 or len(dates) != 20
+                        or max(dates) >= current["day"].replace("-", "")):
+                    continue
+                key = (adv, dates)
+                received = instant(row["available_utc"])
+                bases[key] = min(bases.get(key, received), received)
+        if len(bases) != 1:
+            continue
+        (adv, dates), receipt = next(iter(bases.items()))
+        if receipt >= instant(current["start"]):
+            continue
+        with localcontext() as ctx:
+            ctx.prec = 45
+            event["prior_segment_adv_context"] = dict(
+                adv20=str(adv), prior_dates=dates, evidence_utc=receipt.isoformat(),
+                available_utc=max(receipt, instant(point["available_utc"])).isoformat(),
+                phase_over_full_day_adv20=str(Decimal(point["phase_volume"]) / adv),
+                execution_allowed=False,
+            )
+
+
 def review(paths, prior=None):
     seen = set()
     results = []
+    archives = []
     for data in sources(paths):
         key = sha256(data).hexdigest()
         if key in seen:
@@ -204,7 +316,13 @@ def review(paths, prior=None):
         seen.add(key)
         with ZipFile(BytesIO(data)) as z:
             m = json.loads(z.read("metadata.json"))
-            result = segment(z, m, (prior or {}).get(m["ny_date"]))
+            archives.append((instant(m["capture_start_utc"]), key, data))
+    previous_pairs = {}
+    for _, key, data in sorted(archives):
+        with ZipFile(BytesIO(data)) as z:
+            m = json.loads(z.read("metadata.json"))
+            result = segment(z, m, (prior or {}).get(m["ny_date"]), previous_pairs=previous_pairs)
+            adjacent_adv_context(results[-1] if results else None, result)
             results.append(dict(result, sha256=key))
     results.sort(key=lambda x: instant(x["start"]))
     occupied = set()

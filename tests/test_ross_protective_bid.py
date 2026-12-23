@@ -160,3 +160,25 @@ def test_no_valid_bid_differs_from_above_stop():
     assert w.observed_bids == 1
     assert not w.on_callback(tick(3, sequence=2, value="8.60"), now=at(3))
     assert w.observed_bids == 1
+
+
+def test_replacement_at_same_timestamp_fences_old_stream():
+    watch = arm()
+    assert not watch.on_callback(tick(value="8.75"), now=at(1))
+    assert not watch.on_callback(tick(sequence="2", stream_id=100005,
+                                      requested_utc=at(.5).isoformat()), now=at(1))
+    assert watch.retired
+    assert not watch.on_callback(tick(2, sequence="3"), now=at(2))
+
+
+def test_stop_comparison_distinguishes_early_warning_from_a_better_bid():
+    from src.strategies.ross_momentum.protective_bid import sampled_stop_comparison
+    signal = dict(stop_cents=244, bid_cents="243.00", received_utc=at(1).isoformat())
+    event = dict(kind="SAMPLED_STOP", utc=at(30).isoformat(), stop_cents=244, bid_cents=244)
+    sample = dict(stop_events=[event], exit_utc=event["utc"], exit_reason=event["kind"])
+    result = sampled_stop_comparison(sample, signal)
+    assert result["lead_seconds"] == 29 and result["callback_minus_sampled_cents"] == "-1.00"
+    assert not result["fill_inferred"] and not result["execution_allowed"]
+    for change in (dict(stop_events=[]), dict(stop_events=[event, event]),
+                   dict(exit_utc=None), dict(stop_events=[dict(event, stop_cents=245)])):
+        assert sampled_stop_comparison(dict(sample, **change), signal) is None

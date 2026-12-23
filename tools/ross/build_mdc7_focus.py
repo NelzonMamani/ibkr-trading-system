@@ -96,6 +96,53 @@ def drain_feed_notices(api):
 """
 
 
+PROMOTION = """
+def refresh_focus(streams, group, t):
+    # Replace one plain subscription at a time. Never reuse its quote clocks.
+    api = streams.api
+    for cid, (rank, _) in group.items():
+        if rank not in (1, 2, 3, 4, 5) or cid in streams.rt_disabled:
+            continue
+        stream = streams.ids.get(cid)
+        if stream is None:
+            if streams.cool.get(cid, (0,))[0] <= t:
+                return False  # Service missing focus first.
+            continue
+        with api.lock:
+            row = api.active.get(stream)
+            if not row or row.get('broker_error') or row.get('rt_requested'):
+                continue
+            api.active.pop(stream)
+            del streams.ids[cid]
+        api.cancelMktData(stream)
+        streams.next_send = t + .06
+        return True
+    return False
+"""
+
+
+PROJECT_CHECK = r"""
+def project_issue(folder, profile):
+    if not folder:
+        return "PROJECT_NOT_SUPPLIED"
+    root = Path(folder)
+    if not root.is_absolute():
+        return "PROJECT_NOT_ABSOLUTE"
+    try:
+        if not (root / ".venv" / "Scripts" / "python.exe").is_file():
+            return "PROJECT_PYTHON_MISSING"
+        for lane in ("news", "float"):
+            path = root / "src" / "strategies" / "ross_momentum" / ("observer_" + lane + "_bridge.py")
+            if not path.is_file():
+                return lane.upper() + "_BRIDGE_MISSING"
+            if hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != profile[lane]:
+                return lane.upper() + "_BRIDGE_MISMATCH"
+    except OSError:
+        return "PROJECT_UNREADABLE"
+    return None
+"""
+
+
 def patch(source):
     def replace(old, new):
         nonlocal source
@@ -103,6 +150,13 @@ def patch(source):
             raise ValueError("unexpected collector source " + old)
         source = source.replace(old, new)
 
+    # Retain the original checks even after the diagnostic passes.
+    replace("def connect_research():", PROJECT_CHECK + "def connect_research():")
+    replace("    linked=connect_research()", """    issue=project_issue(os.getenv("MDC7_PROJECT"), RESEARCH_PROFILE)
+    linked=not issue and connect_research()
+    if not linked:
+        RESEARCH_IMPORTS["project_issue"]=issue or "RECHECK_FAILED"
+        print("Standalone capture. Project float/RSS unavailable",RESEARCH_IMPORTS["project_issue"],flush=True)""")
     replace("            self.batch={}; self.leaders=[]; self.active={}; self.errors=set()",
             "            self.batch={}; self.leaders=[]; self.active={}; self.errors=set()\n            self.feed_notices=deque(maxlen=512); self.notice_overflow=0")
     replace("            if code in (2104,2106,2158,2107,2108): return",
@@ -242,6 +296,12 @@ class Segment:""")
                             journal.record(self.active[reqId],'rt_rejected',self.rejected_print(value,reason),received)
             if tickType==45 and""")
     replace("            self.feed_notices=deque", "            self.bad_prints=0\n            self.feed_notices=deque")
+    replace("class Streams:", PROMOTION + "\nclass Streams:")
+    replace("        for cid,(rank,c) in group.items():\n            if cid in self.ids",
+            """        if refresh_focus(self,group,t): return
+        ordered=sorted(group.items(),key=lambda item:item[1][0] not in (1,2,3,4,5))
+        for cid,(rank,c) in ordered:
+            if cid in self.ids""")
     replace("        self.seq=100000", "        self.rt_disabled=set()\n        self.seq=100000")
     replace("            if cid not in group or err in", """            if err and cid not in self.rt_disabled and api.active[i].get('rt_requested'):
                 self.rt_disabled.add(cid)
@@ -263,8 +323,8 @@ class Segment:""")
         self.pulse.observe(events)
         self.meta['pulse']=self.pulse.report(self.journal.dropped)
         self.meta['pulse']['invalid_prints_since_connect']=api.bad_prints""")
-    replace("collector_build='7.3-focus'", "collector_build='7.5-pulse'")
-    replace("V7.3 READ ONLY.", "V7.5 READ ONLY.")
+    replace("collector_build='7.3-focus'", "collector_build='7.6-pulse'")
+    replace("V7.3 READ ONLY.", "V7.6 READ ONLY.")
     return source
 
 
@@ -318,6 +378,14 @@ def build(path, destination):
         code = code.replace(old, sha256(files[name]).hexdigest())
     compile(code, app, "exec")
     files[app] = code.encode()
+    files[launcher] = files[launcher].replace(
+        b"param([switch]$CheckOnly)", b"param([switch]$CheckOnly, [string]$ProjectRoot)"
+    ).replace(
+        b"if ((Split-Path -Leaf $PWD.Path)",
+        b"if ($ProjectRoot) { $env:MDC7_PROJECT = (Resolve-Path -LiteralPath $ProjectRoot).Path } elseif ((Split-Path -Leaf $PWD.Path)",
+    )
+    if files[launcher].count(b"$ProjectRoot") != 3:
+        raise ValueError("project launcher mismatch")
     files[launcher], count = re.subn(
         b"expectedHash = '[0-9A-Fa-f]{64}'",
         b"expectedHash = '" + sha256(files[app]).hexdigest().upper().encode() + b"'",
@@ -325,9 +393,9 @@ def build(path, destination):
     )
     if count != 1:
         raise ValueError("launcher mismatch")
-    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.5 - Ross")
+    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.6 - Ross")
     files["READ_ME_FIRST.txt"] += (
-        b"\r\nV7.5 records tick 48 rejection reasons and bounded samples separately. No order authority. V7.5 keeps primary streams for up to 300s after focus when capacity permits. Newly opened top-five streams request RTVolume prints in raw units. Pulse counts are diagnostic only. V7.5 records focus_clock_counts in metadata, labels actual segment starts and retries connection failures after 5/10/20/30 seconds. It adds optional paced BidAsk for up to five focus contracts during PRE/RTH/AH. Subscription errors leave primary collection active. Never run alongside another collector. No orders.\r\n"
+        b"\r\nV7.6 records tick 48 rejection reasons and bounded samples separately. No order authority. V7.6 keeps primary streams for up to 300s after focus when capacity permits. New and promoted top-five streams request RTVolume prints in raw units. Pulse counts are diagnostic only. V7.6 records focus_clock_counts in metadata, labels actual segment starts and retries connection failures after 5/10/20/30 seconds. It adds optional paced BidAsk for up to five focus contracts during PRE/RTH/AH. Subscription errors leave primary collection active. Never run alongside another collector. No orders.\r\n"
     )
     guide = files["READ_ME_FIRST.txt"].decode().replace("\r\n","\n")
     start = guide.index("Output under")
@@ -342,7 +410,7 @@ Uploads_4h contains convenience bundles with coverage at UK four-hour boundaries
 Send the original ZIPs or their bundles. Previous captures are untouched.
 
 """ + guide[end:]
-    files["READ_ME_FIRST.txt"] = guide.replace("after 30 seconds", "after 5/10/20/30 seconds").replace("V7 |","V7.5 |").encode()
+    files["READ_ME_FIRST.txt"] = guide.replace("after 30 seconds", "after 5/10/20/30 seconds").replace("V7 |","V7.6 |").encode()
     destination.mkdir(exist_ok=False)
     for name, content in files.items():
         target = destination / name
