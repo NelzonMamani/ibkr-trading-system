@@ -1,7 +1,7 @@
 """P01 offline one-share competing outcomes. No broker or order interface."""
 
 from collections import Counter, defaultdict
-from math import isfinite, sqrt
+from math import ceil, isfinite, sqrt
 from statistics import mean, stdev
 from zoneinfo import ZoneInfo
 from .focus_bidask import instant
@@ -46,6 +46,40 @@ def turn_forecast(mark, prior):
     result.update(state="RESEARCH_ONLY", frequencies={name: counts[name] / len(known)
                   for name in ("UP", "DOWN", "UP_THEN_DOWN", "DOWN_THEN_UP", "INSIDE")})
     return result
+
+
+def adverse_label(bids, at, horizon, ask, spread, risk):
+    """Worst observed loss in R through the first stop or horizon, including entry spread."""
+    worst = spread / risk
+    previous = 0
+    for stamp, bid, _ in bids:
+        age = (instant(stamp) - at).total_seconds()
+        if not previous < age <= previous + 2 or not isfinite(bid) or bid <= 0:
+            return None
+        if age > horizon:
+            return worst
+        previous = age
+        worst = max(worst, (ask - bid) / risk)
+        if worst >= 1 or age == horizon:
+            return worst
+    return None
+
+
+def adverse_forecast(mark, prior):
+    """Prior-day entry cohorts only. Nearest-rank quantiles, not loss guarantees."""
+    if mark["key"][2] != "ENTRY":
+        return None
+    pool = [p for p in prior if p["day"] < mark["day"] and p["key"] == mark["key"]
+            and p["turn_context"] == mark["turn_context"]]
+    known = [p for p in pool if p.get("mae_r") is not None and isfinite(p["mae_r"]) and p["mae_r"] >= 0]
+    days = len({p["day"] for p in known})
+    out = dict(state="ABSTAIN", execution_allowed=False, history=len(pool), observed=len(known), days=days)
+    if len(known) >= 30 and days >= 5 and len(known) >= .9 * len(pool) and mark["turn_context"] != "MISSING":
+        losses = sorted(p["mae_r"] for p in known)
+        out.update(state="RESEARCH_ONLY", median_r=losses[ceil(.5*len(losses))-1],
+                   p90_r=losses[ceil(.9*len(losses))-1],
+                   stop_frequency=sum(x >= 1 for x in losses)/len(losses))
+    return out
 
 
 def landmarks(x):
@@ -107,6 +141,8 @@ def landmarks(x):
                     immediate=0 if stage == "ENTRY" else (bid - ask) / risk,
                     turn_context=direction,
                     band_cents=band,
+                    mae_r=adverse_label(x["bids"], at, horizon, ask, spread, risk)
+                    if stage == "ENTRY" else None,
                     turn=turn_label(x["bids"][index:], at, horizon, bid, band),
                     labels=labels,
                 )
@@ -204,6 +240,7 @@ def walk_forward(groups):
     errors = defaultdict(list)
     turn_errors = defaultdict(list)
     turn_states = Counter()
+    adverse_states = Counter()
     frequencies = Counter()
     descriptive = defaultdict(Counter)
     excluded = 0
@@ -216,6 +253,9 @@ def walk_forward(groups):
             key = m["key"]
             result = predict(m, history[key])
             frequencies[result["decision"]] += 1
+            adverse = adverse_forecast(m, history[key])
+            if adverse:
+                adverse_states[adverse["state"]] += 1
             turns = turn_forecast(m, history[key])
             turn_states[turns["state"]] += 1
             if turns["state"] == "RESEARCH_ONLY" and m["turn"] != "UNKNOWN":
@@ -226,6 +266,7 @@ def walk_forward(groups):
             row["distributions"].append(
                 dict(context=key, at=m["at"], forecast=result, observed=m["labels"],
                      direction=m["turn_context"], band_cents=m["band_cents"],
+                     adverse_forecast=adverse, observed_mae_r=m.get("mae_r"),
                      turn_forecast=turns, observed_turn=m["turn"])
             )
             for k, opt in result["options"].items():
@@ -252,6 +293,7 @@ def walk_forward(groups):
         ],
         decisions=frequencies,
         turn_states=turn_states,
+        adverse_states=adverse_states,
         turn_brier=[
             dict(group=k[0], stage=k[1], seconds=k[2], n=len(v), score=mean(v))
             for k, v in turn_errors.items()

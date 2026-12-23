@@ -4,6 +4,7 @@ from collections import defaultdict, Counter
 from csv import DictReader
 from io import TextIOWrapper
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 import json
 
 from src.market_data.ross_book_clock import book_rejection
@@ -122,7 +123,7 @@ def paired_valid(r, index, at, epoch):
     )
 
 
-def rotate_pairs(index, meta, previous):
+def rotate_pairs(index, meta, previous, *, audit_only=None):
     """Carry raw receipts only across a clean rotation. Never refresh their timestamps."""
     old = previous.copy()
     previous.clear()
@@ -134,11 +135,20 @@ def rotate_pairs(index, meta, previous):
     start = instant(meta["capture_start_utc"])
     end = instant(meta["capture_end_utc"])
     if meta.get("end_reason") == "ROTATE":
-        previous.update(scope=scope, end=end, tail={
+        previous.update(scope=scope, source=meta.get("source_sha256"), end=end, tail={
             k: v for k, v in index.items()
             if start <= instant(k[-1]) and 0 <= (end - instant(k[-1])).total_seconds() <= 2
         })
-    if old.get("scope") != scope or abs((start - old["end"]).total_seconds()) > 0.1:
+    # Permit receipt attribution only at the documented 7.6 opening rotation.
+    # The previous phase must never supply a usable RTH liquidity observation.
+    local = start.astimezone(ZoneInfo("America/New_York"))
+    opening = (
+        audit_only is not None and scope[2] == "RTH" and scope[4] == "7.6-pulse"
+        and local.date().isoformat() == scope[3] and (local.hour, local.minute, local.second) == (9, 30, 0)
+        and old.get("scope") == (*scope[:2], "PRE", *scope[3:])
+        and old.get("source") and old["source"] == meta.get("source_sha256")
+    )
+    if (old.get("scope") != scope and not opening) or abs((start - old["end"]).total_seconds()) > 0.1:
         return set()
     carried = set()
     for k, sample in old["tail"].items():
@@ -147,6 +157,8 @@ def rotate_pairs(index, meta, previous):
         elif sample and 0 < (start - instant(k[-1])).total_seconds() <= 2:
             index[k] = sample
             carried.add(k)
+            if opening:
+                audit_only.add(k)
     return carried
 
 
@@ -156,19 +168,24 @@ def liquidity(z, meta, *, previous_pairs=None):
     attention = Attention()
     version = meta.get("collector_build", "")
     index = paired_index(z, meta) if version else {}
-    carried = rotate_pairs(index, meta, previous_pairs) if previous_pairs is not None else set()
+    audit_only = set()
+    carried = rotate_pairs(index, meta, previous_pairs, audit_only=audit_only) if previous_pairs is not None else set()
     c = Counter(rows=0, live_trade=0, both_recent=0, joint=0, paired=0)
     totals = Counter()
     ranks = {str(i) for i in range(1, 51)}
     for r in DictReader(TextIOWrapper(z.open("seconds.csv"))):
+        previous_phase = False
         if carried and r.get("book_source") == "TICK_BID_ASK" and (
             r["symbol"], int(r["con_id"]), int(r["stream_id"]), r["requested_utc"], r["bid_received_utc"]
         ) in carried:
             totals["prior_archive_pair_rows"] += 1
+            previous_phase = (r["symbol"], int(r["con_id"]), int(r["stream_id"]),
+                              r["requested_utc"], r["bid_received_utc"]) in audit_only
         # Count observed ranked samples only. Do not infer liquidity from missing rows.
         if r.get("rank") in ranks:
             totals["ranked_rows"] += 1
-            attention.add(r)
+            if not previous_phase:
+                attention.add(r)
             totals["ranked_live"] += int(r["state"] == "LIVE")
             totals["ranked_faults"] += int(
                 bool(r["broker_error"])
@@ -196,6 +213,9 @@ def liquidity(z, meta, *, previous_pairs=None):
         )
         if pair and not paired_valid(r, index, at, meta["connection_epoch"]):
             totals["unverified_pairs"] += 1
+            continue
+        if previous_phase:
+            totals["prior_phase_audit_only"] += 1
             continue
         if (
             not both

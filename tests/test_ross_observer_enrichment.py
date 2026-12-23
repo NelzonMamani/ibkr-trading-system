@@ -104,3 +104,20 @@ def test_timeout_retry_is_bounded_and_focus_only():
             assert not capture.retried
     finally:
         capture.close()
+
+
+def test_disabled_bridge_cannot_run_even_on_timeout_retry():
+    capture = worker.ResearchCapture(dict(enabled=["news"]), 1, offline=True)
+    row = dict(symbol="XYZ", con_id=1, rank=1)
+    api = SimpleNamespace(epoch=1, lock=Lock(), float_results=[row],
+                          context={1: dict(row, kind="issuer", state="COMPLETE",
+                                           items=[dict(name="Issuer")])})
+    try:
+        with patch.object(capture.pool, "submit", return_value=Future()) as submit:
+            capture.tick(api, [row], 100, clock=lambda: 0)
+            capture.tick(api, [row], 100, clock=lambda: 16)
+            assert submit.call_count == 1 and submit.call_args.args[1] == "news"
+        with unittest.TestCase().assertRaises(ValueError):
+            worker.invoke(capture.profile, "float", [row])
+    finally:
+        capture.close()

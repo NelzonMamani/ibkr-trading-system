@@ -14,6 +14,8 @@ def audit(z, meta):
         raise ValueError("requires read-only recording")
     counts = Counter()
     reasons = Counter()
+    ahead = Counter()
+    max_lead_us = 0
     rows = 0
     pulse = meta["pulse"]
     legacy = meta.get("collector_build") == "7.4-pulse"
@@ -52,6 +54,12 @@ def audit(z, meta):
             age = at.timestamp() - data["market_ms"] / 1000
             if age < 0:
                 counts["future"] += 1
+                # Diagnostic only. Never shift a receipt or promote a future print.
+                lead_us = round(-age * 1_000_000)
+                max_lead_us = max(max_lead_us, lead_us)
+                ahead["up_to_100ms" if lead_us <= 100000 else
+                      "over_100_to_250ms" if lead_us <= 250000 else
+                      "over_250_to_500ms" if lead_us <= 500000 else "over_500ms"] += 1
             elif age > 2:
                 counts["stale"] += 1
             else:
@@ -73,6 +81,8 @@ def audit(z, meta):
     return dict(
         counts=dict(counts),
         reasons=dict(reasons),
+        future_market_clock=dict(buckets=dict(ahead), maximum_us=max_lead_us if ahead else None,
+                                 timestamps_adjusted=False),
         complete=complete,
         cumulative_rejected=pulse["invalid_prints_since_connect"],
         decode_rate=counts["decoded"] / n if complete and n and not legacy else None,

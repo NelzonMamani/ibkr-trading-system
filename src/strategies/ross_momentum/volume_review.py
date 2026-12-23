@@ -466,7 +466,18 @@ def reconcile_minutes(segments):
                     state=state,
                 )
             )
-    return dict(execution_allowed=False, counts=dict(counts), comparisons=rows, conflicts=conflicts)
+    # Report later corrections separately. Never promote them to verified native units.
+    corrected = 0
+    for conflict in conflicts:
+        events = conflict["revision_timeline"]
+        if (len(events) >= 2 and events[0]["state"] == "MISMATCH"
+                and events[-1]["state"] == "MATCH" and conflict["streamed"][0] > 0
+                and all(e["state"] in ("MATCH", "MISMATCH") for e in events)):
+            corrected += 1
+    return dict(execution_allowed=False, counts=dict(counts), comparisons=rows, conflicts=conflicts,
+                retrospective_positive=dict(uncontested=counts["equal_positive"],
+                                            corrected=corrected,
+                                            total=counts["equal_positive"] + corrected))
 
 
 def evidence_at(points, event, at):

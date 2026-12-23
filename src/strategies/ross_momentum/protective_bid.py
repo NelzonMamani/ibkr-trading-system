@@ -85,6 +85,35 @@ class ProtectiveBid:
             except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
                 return None
 
+    def supervision(self, now):
+        """Read-only SIM clock check. No fresh trade, bar or quote event is required."""
+        with self.account.lock:
+            if now.utcoffset() is None or now < self.watermark:
+                raise ValueError("invalid supervision clock")
+            t = self.trade
+            elapsed = (now - (self.last_bid[0] if self.last_bid else self.entered)).total_seconds()
+            pending = self.signal is not None and not t.closed
+            if self.account.trades.get(self.key) is not t:
+                state = "UNBOUND"
+            elif t.closed:
+                state = "CLOSED"
+            elif self.account.disconnected or t.exit_phase in {"CONFLICT", "RACE"}:
+                state = "RECONCILE"
+            elif pending or t.exiting or t.exit_phase:
+                state = "AWAITING_VERIFIED_RECEIPT"
+            elif self.retired or self.account.callback_watches.get(self.key) is not self:
+                state = "RETIRED"
+            elif t.frozen or t.pending or not t.owned or t.covered != t.owned:
+                state = "RECONCILE"
+            elif elapsed > MAX_SIDE_AGE:
+                state = "BID_SILENCE"
+            elif not self.last_bid:
+                state = "AWAITING_FIRST_BID"
+            else:
+                state = "MONITORING"
+            return dict(state=state, silence_s=elapsed, receipt_pending=pending,
+                        stop_cents=self.stop, execution_allowed=False, fill_inferred=False)
+
     def raise_stop(self, cents, at):
         with self.account.lock:
             if (
@@ -266,6 +295,39 @@ def sampled_stop_comparison(anchor, signal):
                 execution_allowed=False, fill_inferred=False)
 
 
+def protection_audit(row, entry, meta):
+    """Compare callback protection with sampling. Never infer execution or a missing exit."""
+    start = instant(entry["entry_utc"])
+    signal = row.get("protective_signal")
+    end = instant(entry.get("exit_utc") or meta["capture_end_utc"])
+    comparison = row.get("stop_comparison")
+    valid = row.get("valid_bid_callbacks", 0)
+    last = instant(row.pop("_last_valid_bid", entry["entry_utc"]))
+    through = instant(signal["received_utc"]) if signal else end
+    if not start <= last <= through <= end:
+        raise ValueError("invalid protection chronology")
+    gap = max(row.pop("_max_bid_gap", 0), (through - last).total_seconds())
+    interrupted = bool(row.get("sim_rebindings") or row.get("reconciliation")
+                       or meta.get("quote_events_dropped") != 0)
+    audit = dict(execution_allowed=False, fill_inferred=False, through_utc=through.isoformat(),
+                 sampled_state=entry["state"], sampled_reason=entry.get("exit_reason"),
+                 max_bid_silence_s=gap, interrupted=interrupted,
+                 continuous=bool(valid and not interrupted and gap <= 2))
+    if comparison:
+        delta = Decimal(comparison["callback_minus_sampled_cents"])
+        status = "HIGHER_BID" if delta > 0 else "LOWER_BID" if delta < 0 else "SAME_BID"
+    elif signal:
+        status = "NO_SAMPLED_EXIT" if not entry.get("exit_utc") else "DIFFERENT_EXIT"
+    elif not entry.get("exit_utc"):
+        status = "UNRESOLVED"
+    else:
+        status = "NO_COMPARABLE_SIGNAL"
+    audit["comparison"] = status
+    if signal:
+        audit["receipt_pending"] = signal["recovery_state"] == "AWAITING_VERIFIED_RECEIPT"
+    return audit
+
+
 def replay_callbacks(archive, meta, rows, paths, anchors, open_sim, *, observe=None):
     """Drive a separate SIM experiment in recorded callback order, without repricing the baseline."""
     from csv import DictReader
@@ -334,12 +396,22 @@ def replay_callbacks(archive, meta, rows, paths, anchors, open_sim, *, observe=N
             at = instant(tick["received_utc"])
             if at <= watch.entered or at > end:
                 continue
+            # Check silence before an incoming tick can mask the gap, including ask-only bursts.
+            if at >= watch.watermark and (watch.last_bid is None or
+                    (at - watch.last_bid[0]).total_seconds() > MAX_SIDE_AGE):
+                if watch.supervision(at)["state"] == "BID_SILENCE":
+                    row.setdefault("silence_detected_utc", at.isoformat())
             while raises and raises[0][0] < at:
                 when, cents = raises.pop(0)
                 if not watch.raise_stop(cents, when):
                     watch.retired, watch.retirement_reason = True, "STOP_UPDATE_REJECTED"
             previous_count = watch.observed_bids
             signal = watch.on_callback(tick, now=at)
+            if watch.observed_bids > previous_count:
+                # Preserve the original clock across replacements and include entry-to-first-bid.
+                previous = instant(row.get("_last_valid_bid", anchors[key]["entry_utc"]))
+                row["_max_bid_gap"] = max(row.get("_max_bid_gap", 0), (at - previous).total_seconds())
+                row["_last_valid_bid"] = at.isoformat()
             if watch.observed_bids > previous_count and row.get("sim_rebindings"):
                 binding = row["sim_rebindings"][-1]
                 binding.setdefault("first_bid_utc", at.isoformat())
@@ -364,6 +436,7 @@ def replay_callbacks(archive, meta, rows, paths, anchors, open_sim, *, observe=N
                     pending[key] = resumed, row, end, raises
             elif signal:
                 row["protection_review"] = "EXIT_REQUESTED"
+                row["supervision_at_signal"] = watch.supervision(at)
                 row["protective_signal"] = dict(
                     signal,
                     seconds_after_entry=(at - paths[key][0][0]).total_seconds(),
@@ -376,3 +449,9 @@ def replay_callbacks(archive, meta, rows, paths, anchors, open_sim, *, observe=N
                 if comparison is not None:
                     row["stop_comparison"] = comparison
                 del pending[key]
+    for watch, row, end, _ in pending.values():
+        row["supervision_at_end"] = watch.supervision(end)
+    for row in rows:
+        if "protection_review" in row:
+            anchor = anchors[row["symbol"], row["con_id"]]
+            row["protection_audit"] = protection_audit(row, anchor, meta)

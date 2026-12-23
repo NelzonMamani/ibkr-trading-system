@@ -88,3 +88,65 @@ def test_context_preparation_reserves_budget_for_focus():
     assert not queue(api, 6, stock(3), "scan", standby=True)
     assert not queue(api, 1, stock(1), "scan")
     assert queue(api, 1, stock(3), "scan")
+
+
+def test_project_lane_failure_is_isolated(tmp_path):
+    import hashlib
+    from pathlib import Path
+    from tools.ross.build_mdc7_focus import PROJECT_CHECK
+    ns = dict(hashlib=hashlib, Path=Path)
+    exec(PROJECT_CHECK, ns)
+    python = tmp_path / ".venv/Scripts/python.exe"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    folder = tmp_path / "src/strategies/ross_momentum"
+    folder.mkdir(parents=True)
+    profile = dict.fromkeys(("float", "news"), hashlib.sha256(b"ok\n").hexdigest())
+    (folder / "observer_float_bridge.py").write_bytes(b"ok\r\n")
+    (folder / "observer_news_bridge.py").write_bytes(b"wrong")
+    assert ns["worker_status"](tmp_path, profile) == dict(float="VERIFIED", news="NEWS_BRIDGE_MISMATCH")
+
+
+def test_daily_exports_use_actual_uk_interval(tmp_path):
+    import shutil
+    import zipfile
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from tools.ross.build_mdc7_focus import DAILY_OUTPUT
+
+    scope = dict(datetime=datetime, UK=ZoneInfo("Europe/London"), zipfile=zipfile, shutil=shutil)
+    exec(DAILY_OUTPUT, scope)
+    scope["daily_event"] = lambda *a, **kw: None
+    for i, (start, end, reason, expected) in enumerate([
+        ("12-23T15:00:00", "12-23T15:00:35.682", "LOW_SPACE",
+         "20261223_15-00-00_to_15-00-35_LOW_SPACE"),
+        ("06-23T22:58:01", "06-23T23:00:00", "ROTATE",
+         "20260623_23-58-01_to_20260624_00-00-00")
+    ]):
+        target = tmp_path / f"archive_{i}.zip"
+        member = "engine3_management.csv"
+        with zipfile.ZipFile(target, "w") as z:
+            z.writestr(member, b"symbol\r\nTEST\r\n")
+        scope["daily_reports"](target, dict(run="run", capture_start_utc=f"2026-{start}+00:00",
+                                           capture_end_utc=f"2026-{end}+00:00", end_reason=reason))
+        path = tmp_path / "Engine3_SIM" / f"{expected}_UK_run_{i}_{member}"
+        assert path.read_bytes() == b"symbol\r\nTEST\r\n"
+
+
+def test_subscription_audit_tracks_intent_and_bounds_metadata():
+    from datetime import datetime, timezone
+    clock = datetime(2026, 12, 23, tzinfo=timezone.utc)
+    scope = dict(now=lambda: clock)
+    exec(PROMOTION, scope)
+    audit = dict(events=[], dropped=0)
+    row = dict(stream_id=12, con_id=7, symbol="XYZ", rt_requested=False, secret="omit")
+    api = SimpleNamespace(active={12: row}, lock=RLock(), stream_audit=audit,
+                          cancelMktData=lambda i: None)
+    streams = SimpleNamespace(api=api, ids={7: 12}, rt_disabled=set(), cool={})
+    assert scope["refresh_focus"](streams, {7: (1, None)}, 1)
+    event, = audit["events"]
+    assert event["action"] == "PROMOTE_RT" and event["stream_id"] == 12
+    assert event["rank"] == 1 and "secret" not in event
+    audit["events"] *= 1024
+    scope["stream_event"](api, row, "REQUEST")
+    assert audit["dropped"] == 1 and len(audit["events"]) == 1024

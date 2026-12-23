@@ -50,7 +50,9 @@ def trigger_files(results):
                          "state", "entry_uk", "ask_cents", "initial_stop_cents", "active_stop_cents",
                          "trail_raises", "exit_uk", "exit_reason", "bid_cents", "gross_cents",
                          "exit_stop_cents", "stop_shortfall_cents", *coverage_fields,
-                         "initial_risk_cents", "realised_r", "loss_beyond_1r_cents", "exit_review"])
+                         "initial_risk_cents", "realised_r", "loss_beyond_1r_cents", "exit_review",
+                         "entry_utc", "exit_utc", "timeout_due_utc", "open_reason",
+                         "exit_bid_to_snapshot_s", "timeout_to_bid_s"])
     tutorial = io.StringIO(newline="")
     exits = csv.writer(tutorial)
     study_fields = ("state", "exit_reason", "observed_exit", "coverage", "comparison_ready",
@@ -187,7 +189,9 @@ def trigger_files(results):
                 raises, uk(row.get("exit_utc")), row.get("exit_reason"),
                 row.get("bid_cents"), row.get("gross_cents"),
                 row.get("exit_stop_cents"), row.get("stop_shortfall_cents"),
-                *(row.get(k) for k in coverage_fields), *exit_review(row)]])
+                *(row.get(k) for k in coverage_fields), *exit_review(row),
+                *(row.get(k) for k in ("entry_utc", "exit_utc", "timeout_due_utc", "open_reason",
+                                      "exit_bid_to_snapshot_s", "timeout_to_bid_s"))]])
         if lane == "E2_COVERAGE":
             coverage.append(row)
         if lane == "SEQUENTIAL_SIM" and key:
@@ -318,4 +322,13 @@ def exit_review(row):
     if (row.get("missing_observation_seconds") or row.get("reconnect_count")
             or row.get("resubscription_count") or row.get("exit_after_reconnect")):
         flags.append("COVERAGE_GAP")
+    # A short final interval cannot certify the entire observation path.
+    def long_gap(field):
+        value = row.get(field)
+        return type(value) in (int, float) and value > 2
+
+    if long_gap("exit_observation_gap_s"):
+        flags.append("EXIT_GAP_GT_2S")
+    elif long_gap("max_observation_gap_s"):
+        flags.append("PATH_GAP_GT_2S")
     return risk, (bid - ask) / risk, beyond, "|".join(flags) or "OBSERVED"

@@ -47,3 +47,12 @@ class ReconnectCoverageTest(TestCase):
         self.assertEqual(row["reconnect_count"], 1)
         self.assertFalse(row["exit_after_reconnect"])
         self.assertEqual(exit_review(row)[-1], "UNRESOLVED")
+
+
+def test_restart_gaps_remain_visible_even_with_recent_exit_samples():
+    row = manage(STOCK, [quote(0, 999, 1), quote(1, 999, 1), quote(2, 990, 1)])
+    for gap, last in [(3.005, .991), (6.002, 1.011)]:
+        row.update(max_observation_gap_s=gap, exit_observation_gap_s=last)
+        assert exit_review(row)[-1].endswith("PATH_GAP_GT_2S")
+    row.update(max_observation_gap_s=60.012, exit_observation_gap_s=15.992)
+    assert exit_review(row)[-1].endswith("EXIT_GAP_GT_2S")

@@ -104,3 +104,18 @@ def test_turn_score_excludes_unobserved_paths():
                            (dict(entry="z"), [m, dict(m, turn="DOWN"), dict(m, turn="UNKNOWN")])])
     assert result["turn_brier"][0]["n"] == 2
     assert result["turn_brier"][0]["score"] == 1
+
+
+def test_entry_mae_excludes_later_extremes_and_missing_intervals():
+    from src.strategies.ross_momentum.outcome_distribution import adverse_forecast
+    m = sample([(1, 99, None), (2, 80, None)])[0]
+    assert m["mae_r"] == 1.2
+    assert sample([(3, 98, None)])[0]["mae_r"] is None
+    data = [(s, 110, None) for s in range(1, 10)] + [(11, 85, None)]
+    assert sample(data)[0]["mae_r"] == .1
+    past = history(m, {1: 1})
+    assert adverse_forecast(m, past[:29]+[m])["state"] == "ABSTAIN"
+    f = adverse_forecast(m, past)
+    assert f["state"] == "RESEARCH_ONLY" and f["p90_r"] == 1.2
+    assert f == adverse_forecast(dict(m, mae_r=5), past+[m])
+    assert adverse_forecast(m, [dict(x, day="2026-12-20") for x in past])["state"] == "ABSTAIN"

@@ -52,6 +52,78 @@ def explain(event, book, volume_times, capture_end):
     return result
 
 
+def breakout_review(book, bids, journal, end):
+    """Causal entry snapshot plus separate forward observations, never execution authority."""
+    price = book["first_price_ready"]
+    at = stamp(price["frozen_utc"])
+    path = book["observed_path"]
+    ask, bid = Decimal(str(price["ask_cents"])), Decimal(str(price["bid_cents"]))
+    stop = Decimal(str(path["stop_cents"]))
+    level = ask - Decimal(str(path["extension_cents"]))
+    spread, risk = ask - bid, ask - stop
+    out = dict(execution_allowed=False, state="UNVERIFIED", reentry="NOT_ARMED")
+    if not 0 < stop < level < ask or not stop < bid < ask or end <= at:
+        return out
+    prior = [(t, req, field) for t, req, field in journal if t <= at]
+    if not prior:
+        return out
+    request = prior[-1][1]
+    eligible = [t for t, req, field in prior if field == "bid" and req == request
+                and 0 <= (at - t).total_seconds() <= 2]
+    recent = [(t, b) for t, b in bids if t in eligible]
+    invalid = any((r != request or f == "FAULT") and 0 <= (at-t).total_seconds() <= 2
+                  for t, r, f in prior)
+    sufficient = not invalid and len(recent) >= 2 and all(
+        a[0] < b[0] for a, b in zip(recent, recent[1:]))
+    shock = max([Decimal(0)] + [a[1]-b[1] for a, b in zip(recent, recent[1:])])
+    # A stress scenario, not an estimated fill or a trained probability.
+    out["entry"] = dict(spread_r=float(spread/risk), extension_r=float((ask-level)/risk),
+                        recent_bids=len(recent), trigger_cents=float(level),
+                        stress_loss_r=float((risk + max(shock, spread))/risk) if sufficient else None,
+                        liquidity="UNKNOWN" if not sufficient else
+                        "STRESSED" if max(shock, spread) * 4 >= risk else "OBSERVED")
+    if bid <= level:
+        out["state"] = "BELOW_AT_ENTRY"
+        return out
+    last, confirmed, low = at, None, None
+    out["state"] = "NO_FIRST_SECOND_BID"
+    for when, value in bids:
+        if when <= at:
+            continue
+        elapsed = (when-at).total_seconds()
+        if when >= end or elapsed > 10:
+            break
+        if elapsed > 1 and low is None:
+            break
+        if not last < when <= last + timedelta(seconds=2) or not value.is_finite() or value <= 0:
+            out["reentry"] = "UNVERIFIED"
+            break
+        last = when
+        if elapsed <= 1 and low is None:
+            out["state"] = "ABOVE_ON_OBSERVED_BIDS"
+            if value <= level:
+                low = value
+                out.update(state="LOST_LEVEL", loss_after_s=elapsed, loss_bid_cents=float(value),
+                           reentry="WAIT_FOR_RECLAIM")
+        if value <= stop:
+            out["reentry"] = "STOP_INVALIDATED"
+            break
+        if low is None:
+            continue
+        low = min(low, value)
+        if value <= level:
+            confirmed = None
+        elif confirmed is None:
+            confirmed = (when, value)
+        elif (when-confirmed[0]).total_seconds() >= .25 and value > confirmed[1]:
+            # Only a structural observation. No executable ask or flat receipt assumed.
+            out.update(reentry=("RECLAIM_REQUIRES_FLAT_AND_RISK_REVIEW"
+                                if out["entry"]["liquidity"] == "OBSERVED" else "RECLAIM_RISK_BLOCKED"),
+                       reclaim_after_s=elapsed, pullback_low_cents=float(low))
+            break
+    return out
+
+
 def diagnose(z, meta, events, previous_day):
     if not events:
         return
@@ -119,6 +191,9 @@ def diagnose(z, meta, events, previous_day):
             event["bid_gaps"] = silence_context(bids[identity], journal[identity], beats, at, limit)
             event["bid_coverage"] = quote_coverage(bids[identity], at, limit)
             boundary = stream_boundary(journal[identity], at, limit)
+            if "extension_cents" in book.get("observed_path", {}):
+                event["breakout_review"] = breakout_review(
+                    book, bids[identity], journal[identity], min(end, boundary) if boundary else end)
             event["bid_path"] = excursion(
                 book,
                 [p for p in bids[identity] if boundary is None or p[0] < boundary],

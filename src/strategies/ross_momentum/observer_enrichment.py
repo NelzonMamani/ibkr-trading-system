@@ -25,12 +25,12 @@ def _identity(row):
 
 def invoke(profile, lane, candidates, *, offline=False):
     """Run with the build interpreter so SDK and research dependencies stay separate."""
-    if lane not in ("float", "news"):
+    if lane not in ("float", "news") or lane not in profile.get("enabled", ("float", "news")):
         raise ValueError("unknown research lane")
     root = Path(profile["root"])
     module = "src.strategies.ross_momentum.observer_" + lane + "_bridge"
     bridge = root.joinpath(*module.split(".")).with_suffix(".py")
-    if hashlib.sha256(bridge.read_bytes()).hexdigest() != profile[lane]:
+    if hashlib.sha256(bridge.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != profile[lane]:
         raise ValueError("rebuild required")
     command = [profile["python"], "-I", "-c",
                "import sys,runpy;sys.path.insert(0,sys.argv.pop(1));"
@@ -162,7 +162,7 @@ class ResearchCapture:
             if key:
                 receipts.setdefault(key, []).append(item)
         for lane in ("float", "news"):
-            if lane in self.pending:
+            if lane in self.pending or lane not in self.profile.get("enabled", ("float", "news")):
                 continue
             candidates = []
             keys = receipts if lane == "float" else ranked

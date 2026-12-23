@@ -388,3 +388,36 @@ def test_no_price_no_size_remains_rejected():
                                           invalid_prints_since_connect=2)))
     assert report["counts"]["blank_price_zero_size"] == 1
     assert report["reasons"] == {"PRICE": 2} and report["decode_rate"] == 0
+
+
+def test_opening_pair_proof_is_opt_in_and_never_refreshed():
+    from src.strategies.ross_momentum.focus_activity import rotate_pairs
+
+    boundary = datetime(2026, 12, 23, 14, 30, tzinfo=timezone.utc).timestamp()
+    for offset, same, expected in ((0, True, True), (60, True, False), (0, False, False)):
+        t = boundary + offset
+        before = dict(run="r", phase="PRE", connection_epoch=3, ny_date="2026-12-23",
+                      collector_build="7.6-pulse", execution_allowed=False, quote_events_dropped=0,
+                      end_reason="ROTATE", capture_start_utc=at(t-900).isoformat(),
+                      capture_end_utc=at(t+.02).isoformat(), source_sha256="a"*64)
+        after = dict(before, phase="RTH", capture_start_utc=at(t+.01).isoformat(),
+                     capture_end_utc=at(t+900).isoformat(), source_sha256=("a" if same else "b")*64)
+        key = ("ABC", 1, 2, at(t-12).isoformat(), at(t-.15).isoformat())
+        state, audit, index = {}, set(), {}
+        rotate_pairs({key: dict(received=key[-1])}, before, state)
+        assert not rotate_pairs({}, after, state.copy())
+        assert rotate_pairs(index, after, state, audit_only=audit) == audit
+        assert bool(audit) == expected
+        if expected:
+            assert index[key]["received"] == key[-1] and not state["tail"]
+
+
+def test_disk_alert_preserves_reserve_and_deduplicates(capsys):
+    from tools.ross.build_mdc7_focus import SPACE_CHECK
+    ns = dict(ROOT="capture")
+    exec(SPACE_CHECK, ns)
+    level = None
+    for mib in (5000, 4000, 3500, 1900, 1536, 1535, 1500, 5000, 3900):
+        level, allowed = ns["check_space"](mib * 1024**2, level)
+        assert allowed == (mib >= 1536)
+    assert capsys.readouterr().out.count("MDC disk warning") == 4
