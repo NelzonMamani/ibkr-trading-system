@@ -219,6 +219,25 @@ def compare_exits(stock, quotes, plan=None, *, include_liquidity=False, pressure
     return dict(state=state, execution_allowed=False, coverage_gap=gaps, outcomes=outcomes)
 
 
+def _open_sim(stock, plan, epoch, ask, direct):
+    selection = Selection()
+    selection.refresh([stock])
+    account = ActiveTrading(selection, plan.limit, lambda *_: 1)
+    account.frame_epoch = epoch
+    if direct:
+        key = account.buy_and_manage(plan, epoch, ask)
+    else:
+        account.start_trading(stock)
+        key = account.confirm(plan, stock, epoch, ask, True, "observer-confirmed")
+    if not key:
+        return None, None
+    if not (account.fill(key, stock, "entry", 1, ask)
+            and account.reconcile(key, stock, 1, 0, 1, verified=True)):
+        raise ValueError("SIM protection failed")
+
+    return account, key
+
+
 def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exit=None, pressure=None):
     if not quotes or not _bound(stock, quotes[0]):
         return dict(state="ENTRY_BLOCKED")
@@ -246,20 +265,9 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
             explanation["protection_reason"] = ("INVALID_STOP_PRICE" if not valid_stop else
                                                 "BID_AT_STOP" if bid == plan.stop else "BID_BELOW_STOP")
         return dict(state="ENTRY_BLOCKED", issue="INVALID_ENTRY_PROTECTION", **explanation)
-    selection = Selection()
-    selection.refresh([stock])
-    account = ActiveTrading(selection, plan.limit, lambda *_: 1)
-    account.frame_epoch = epoch
-    if direct:
-        key = account.buy_and_manage(plan, epoch, ask)
-    else:
-        account.start_trading(stock)
-        key = account.confirm(plan, stock, epoch, ask, True, "observer-confirmed")
+    account, key = _open_sim(stock, plan, epoch, ask, direct)
     if not key:
         return dict(state="ENTRY_BLOCKED")
-    if not (account.fill(key, stock, "entry", 1, ask)
-            and account.reconcile(key, stock, 1, 0, 1, verified=True)):
-        raise ValueError("SIM protection failed")
 
     if abcd_closes is not None:
         from src.strategies.ross_momentum.strategy_policy import standalone_one_share_profit_basis
@@ -482,7 +490,7 @@ def review_liquidity_exits(archive):
     return _review_direct(archive)
 
 
-def _review_direct(archive, bars=None):
+def _review_direct(archive, bars=None, *, observe=None):
     """Reprice archived direct SIM entries. Never promote them to natural trades."""
     from collections import Counter, defaultdict
     from csv import DictReader
@@ -541,6 +549,9 @@ def _review_direct(archive, bars=None):
                              mode: {k: result[k] for k in ("state", "issue", "protection_reason", "spread_r", "exit_reason", "exit_utc",
                                     "gross_cents", "gross_r", "initial_risk_cents", "observed_mfe_r", "observed_mae_r", "wide_threshold_cents", "signal_utc", "red_green_ratio") if k in result}
                              for mode, result in outcomes.items()}))
+    if bars is not None and "quote_events.csv" in archive.namelist():
+        from .protective_bid import replay_callbacks
+        replay_callbacks(archive, meta, rows, paths, anchors, _open_sim, observe=observe)
     return dict(lane="E3_DIRECT_SIM", execution_allowed=False, entries=len(anchors),
                 states=dict(states), comparisons=rows)
 
@@ -576,7 +587,7 @@ def _pressure(events):
     return signal
 
 
-def review_intrabar(archive):
+def review_intrabar(archive, *, observe=None):
     """Direct SIM only. Keep pressure exits distinct from matched comparisons."""
     import json
     from collections import Counter, defaultdict
@@ -611,7 +622,7 @@ def review_intrabar(archive):
                     rejected += 1
     for events in bars.values():
         events.sort()
-    result = _review_direct(archive, bars)
+    result = _review_direct(archive, bars, observe=observe)
     counts = Counter()
     for row in result["comparisons"]:
         for mode, outcome in row["policies"].items():

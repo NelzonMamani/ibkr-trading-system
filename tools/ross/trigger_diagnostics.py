@@ -60,43 +60,72 @@ def diagnose(z, meta, events, previous_day):
             event["diagnostic"] = dict(stage="NO_PRIOR_SESSION", execution_allowed=False)
         return
     books = audit(z.fp, previous_day)["callback_books"]
+    active = {(r["symbol"], r["con_id"]) for r in events}
+    journal = defaultdict(list)
+    with TextIOWrapper(z.open("heartbeat.csv")) as stream:
+        beats = [stamp(row["time_utc"]) for row in DictReader(stream)]
     times = defaultdict(list)
     bids = defaultdict(list)
     with TextIOWrapper(z.open("quote_events.csv")) as tape:
         for row in DictReader(tape):
             if (
-                row["field"] not in ("raw_volume", "bid")
-                or row["market_data_type"] != "1"
+                int(row["connection_epoch"]) != meta["connection_epoch"]
+                or (row["symbol"], int(row["con_id"])) not in active
+            ):
+                continue
+            key = row["symbol"], int(row["con_id"]), int(row["stream_id"])
+            received = stamp(row["received_utc"])
+            requested = stamp(row["requested_utc"])
+            if (
+                row["market_data_type"] != "1"
                 or row["feed_conflict"] not in ("", "False")
                 or row["broker_error"]
-                or int(row["connection_epoch"]) != meta["connection_epoch"]
+                or requested > received
+            ):
+                journal[key].append((received, requested, "FAULT"))
+                continue
+            if (
+                row["field"] not in ("raw_volume", "bid", "ask", "last", "last_trade_epoch")
                 or not row["value"]
             ):
                 continue
             raw = Decimal(row["value"])
-            if row["field"] == "bid":
-                if raw.is_finite() and 0 < raw < 10**10:
-                    bids[row["symbol"], int(row["con_id"]), int(row["stream_id"])].append(
-                        (stamp(row["received_utc"]), raw * 100)
-                    )
+            if not raw.is_finite() or not 0 < raw < (
+                10**10 if row["field"] in ("bid", "ask", "last") else 10**18
+            ):
+                journal[key].append((received, requested, "FAULT"))
                 continue
-            if raw.is_finite() and 0 < raw < 10**18:
-                times[row["symbol"], int(row["con_id"]), int(row["stream_id"])].append(
-                    stamp(row["received_utc"])
-                )
+            journal[key].append((received, requested, row["field"]))
+            if row["field"] == "bid":
+                bids[key].append((received, raw * 100))
+            elif row["field"] == "raw_volume":
+                times[key].append(received)
     for event in events:
         book = books.get(event["event_id"])
         if book is None or book["symbol"] != event["symbol"]:
             event["diagnostic"] = dict(stage="NO_MATCHING_REPLAY", execution_allowed=False)
             continue
+        event["pair_diagnosis"] = pair_diagnosis(book.get("receipt_clocks", {}))
         if "first_price_ready" in book:
             identity = event["symbol"], event["con_id"], book["first_price_ready"]["quote_id"]
             event["activity_at_price"] = book["recent_activity"]
-            event["bid_path"] = excursion(book, bids[identity], stamp(meta["capture_end_utc"]))
             at = stamp(book["first_price_ready"]["frozen_utc"])
-            event["bid_coverage"] = quote_coverage(
-                bids[identity], at, min(at + timedelta(seconds=120), stamp(meta["capture_end_utc"]))
+            end = stamp(meta["capture_end_utc"])
+            limit = min(at + timedelta(seconds=120), end)
+            event["bid_gaps"] = silence_context(bids[identity], journal[identity], beats, at, limit)
+            event["bid_coverage"] = quote_coverage(bids[identity], at, limit)
+            boundary = stream_boundary(journal[identity], at, limit)
+            event["bid_path"] = excursion(
+                book,
+                [p for p in bids[identity] if boundary is None or p[0] < boundary],
+                min(end, boundary) if boundary else end,
             )
+            if boundary is not None:
+                event["observation_cutoff"] = boundary.isoformat()
+                event["diagnostic"] = explain(
+                    event, book, {identity: [t for t in times[identity] if t < boundary]}, boundary
+                )
+                continue
         event["diagnostic"] = explain(event, book, times, stamp(meta["capture_end_utc"]))
 
 
@@ -163,4 +192,83 @@ def quote_coverage(samples, start, end, seconds=2):
         threshold_s=seconds,
         window_s=(end - start).total_seconds(),
         execution_allowed=False,
+    )
+
+
+def pair_diagnosis(clocks):
+    """Preserve per-side evidence without joining different snapshots."""
+    if not clocks.get("samples"):
+        return "NO_SAMPLE"
+    if clocks.get("paired"):
+        return "BOTH_RECENT"
+    bid = clocks.get("bid", {}).get("fresh", 0)
+    ask = clocks.get("ask", {}).get("fresh", 0)
+    if bid and ask:
+        return "SEPARATE_FRESHNESS_WINDOWS"
+    if bid:
+        return "ASK_NOT_RECENT"
+    if ask:
+        return "BID_NOT_RECENT"
+    return "NEITHER_RECENT"
+
+
+def silence_context(bids, journal, beats, start, end, seconds=2):
+    """Explain excess bid silence from other evidence. Never refresh the bid."""
+    if end < start or seconds <= 0:
+        raise ValueError("invalid horizon")
+    edges = [start, *sorted({t for t, _ in bids if start < t < end}), end]
+    rows = []
+    for a, b in zip(edges, edges[1:]):
+        duration = (b - a).total_seconds()
+        if duration <= seconds:
+            continue
+        ticks = [(t, requested, field) for t, requested, field in journal if a <= t <= b]
+        before = [(t, requested) for t, requested, _ in journal if t <= a]
+        requests = {req for _, req, _ in ticks}
+        if before:
+            last = max(t for t, _ in before)
+            requests.update(req for t, req in before if t == last)
+        inside = [field for t, _, field in ticks if a < t < b]
+        clocks = [a, *sorted(t for t in beats if a < t < b), b]
+        missed = any((y - x).total_seconds() > seconds for x, y in zip(clocks, clocks[1:]))
+        if len(requests) > 1:
+            reason = "SUBSCRIPTION_CHANGE"
+        elif any(field == "FAULT" for _, _, field in ticks):
+            reason = "FEED_WARNING"
+        elif missed:
+            reason = "HEARTBEAT_GAP"
+        elif "ask" in inside:
+            reason = "ASK_RECEIVED"
+        elif any(k in inside for k in ("last", "last_trade_epoch", "raw_volume")):
+            reason = "TRADE_OR_VOLUME_RECEIVED"
+        else:
+            reason = "NO_CORROBORATING_CALLBACK"
+        rows.append(
+            dict(
+                start=a.isoformat(),
+                end=b.isoformat(),
+                seconds=duration,
+                reason=reason,
+                heartbeat_gap=missed,
+                ask_callbacks=inside.count("ask"),
+                trade_or_volume_callbacks=sum(
+                    k in ("last", "last_trade_epoch", "raw_volume") for k in inside
+                ),
+            )
+        )
+    return rows
+
+
+def stream_boundary(journal, at, limit):
+    # Never combine post-warning or re-request callbacks with the earlier price path.
+    before = [(t, r, kind) for t, r, kind in journal if t <= at]
+    if not before:
+        return at
+    latest = max(t for t, _, _ in before)
+    requests = {r for t, r, _ in before if t == latest}
+    if len(requests) != 1 or any(t == latest and kind == "FAULT" for t, _, kind in before):
+        return at
+    return min(
+        (t for t, r, kind in journal if at < t <= limit and (kind == "FAULT" or r not in requests)),
+        default=None,
     )

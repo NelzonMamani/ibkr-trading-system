@@ -40,7 +40,7 @@ def daily_reports(target, meta):
     daily_event(day,run,'SEALED',archive=target.name,**{key:meta.get(key) for key in (
         'window_start','capture_start_utc','capture_end_utc','end_reason','recorded_seconds',
         'missed_between_samples','quote_events','quote_events_dropped','focus_clock_counts',
-        'ib_error_codes','research_imports','analysis','phase')})
+        'ib_error_codes','feed_notices','research_imports','analysis','phase')})
     try:
         with zipfile.ZipFile(target) as archive:
             for member in ('engine3_management.csv','independent_focus_sim.csv'):
@@ -66,6 +66,36 @@ def daily_reports(target, meta):
 
 """
 
+HEALTH = r"""def record_feed_notice(api,req,code,args,kw):
+    if code not in (2103,2104,1100,1101,1102,354,10167,10168,10089,10186):
+        return
+    import re
+    # Never store the broker message, account or arbitrary text.
+    label=None
+    if code in (2103,2104):
+        message=kw.get('errorString',next((v for v in args if isinstance(v,str)),''))
+        match=re.search(r':\s*([a-zA-Z][a-zA-Z0-9_.-]{0,30})\s*$',message) if isinstance(message,str) else None
+        if match and not re.fullmatch(r'(?:DUK?|U)\d+',match[1],re.I):
+            label=match[1].lower()
+    with api.lock:
+        row=api.active.get(req,{})
+        if len(api.feed_notices)==api.feed_notices.maxlen:
+            api.notice_overflow+=1
+        api.feed_notices.append(dict(utc=stamp(),code=code,farm=label,
+            epoch=getattr(api,'epoch',None),stream=row.get('stream_id'),con_id=row.get('con_id'),
+            symbol=row.get('symbol'),active_count=len(api.active)))
+
+def drain_feed_notices(api):
+    with api.lock:
+        rows=list(api.feed_notices)
+        lost=api.notice_overflow
+        api.feed_notices.clear()
+        api.notice_overflow=0
+    return dict(events=rows,dropped=lost)
+
+"""
+
+
 def patch(source):
     def replace(old, new):
         nonlocal source
@@ -73,6 +103,11 @@ def patch(source):
             raise ValueError("unexpected collector source " + old)
         source = source.replace(old, new)
 
+    replace("            self.batch={}; self.leaders=[]; self.active={}; self.errors=set()",
+            "            self.batch={}; self.leaders=[]; self.active={}; self.errors=set()\n            self.feed_notices=deque(maxlen=512); self.notice_overflow=0")
+    replace("            if code in (2104,2106,2158,2107,2108): return",
+            "            record_feed_notice(self,reqId,code,args,kw)\n            if code in (2104,2106,2158,2107,2108): return")
+    replace("ib_error_codes=sorted(api.errors))", "ib_error_codes=sorted(api.errors),feed_notices=drain_feed_notices(api))")
     replace("FOCUS_STARTS=deque()", "FOCUS_STARTS=deque()\nBOOK_COOLDOWN={}")
     replace(
         "        def realtimeBar(",
@@ -170,7 +205,7 @@ class Segment:""")
                     failures+=1
                     print(code,'Retrying PAPER verification in',delay,'seconds.')
                     for _ in range(delay):""")
-    replace("def save_block(target,meta):", DAILY_OUTPUT + "def save_block(target,meta):")
+    replace("def save_block(target,meta):", HEALTH + DAILY_OUTPUT + "def save_block(target,meta):")
     replace("dest=day.parent.parent/'Uploads_4h'", "dest=day/'Uploads_4h'")
     replace("        tmp.rename(target)", "        tmp.rename(target)\n        daily_reports(target,meta)")
     replace("    for name in ('Engine3_PAPER','SystemHealth'):\n        (ROOT/name).mkdir(exist_ok=True)", "")
@@ -185,6 +220,51 @@ class Segment:""")
     replace("""                    with (folder/(run+'_interruptions.csv')).open('a',encoding='utf-8') as f:
                         f.write(stamp()+','+code+'\\n')""", """                    day=capture_folder(folder,now().astimezone(UK).strftime('%Y%m%d'))
                     daily_event(day,run,'INTERRUPTION',reason=code)""")
+    # Preserve the independent price and size receipt clocks even on projected rows.
+    replace("'book_source','book_market_utc','book_request_id','bid_size','ask_size',",
+            """'book_source','book_market_utc','book_request_id','bid_size','ask_size',
+      'bid_size_received_utc','ask_size_received_utc','last_size','last_size_received_utc',
+      'primary_bid_size','primary_ask_size','primary_bid_size_received_utc','primary_ask_size_received_utc',""")
+    replace("at+180,c", "at+300,c")
+    replace("    api.paired=FocusBidAsk(api,BOOK_COOLDOWN)", """    from src.strategies.ross_momentum.observation_pulse import decode_print, rejected_print
+    api.decode_print=decode_print
+    api.rejected_print=rejected_print
+    api.paired=FocusBidAsk(api,BOOK_COOLDOWN)""")
+    replace("            if tickType==45 and", """            if tickType==48:
+                with self.lock:
+                    journal=getattr(self,'quote_journal',None)
+                    if reqId in self.active and journal is not None:
+                        received=now()
+                        trade,reason=self.decode_print(value,received)
+                        if trade is not None: journal.record(self.active[reqId],'rt_volume',trade,received)
+                        else:
+                            self.bad_prints+=1
+                            journal.record(self.active[reqId],'rt_rejected',self.rejected_print(value,reason),received)
+            if tickType==45 and""")
+    replace("            self.feed_notices=deque", "            self.bad_prints=0\n            self.feed_notices=deque")
+    replace("        self.seq=100000", "        self.rt_disabled=set()\n        self.seq=100000")
+    replace("            if cid not in group or err in", """            if err and cid not in self.rt_disabled and api.active[i].get('rt_requested'):
+                self.rt_disabled.add(cid)
+                if err in (321,10090,354,10089):
+                    api.cancelMktData(i)
+                    with api.lock: api.active.pop(i,None)
+                    del self.ids[cid]
+                    self.next_send=t+.25
+                    return
+            if cid not in group or err in""")
+    replace("            api.reqMktData(i,obj,'',False,False,[])", """            extra='233' if rank in (1,2,3,4,5) and cid not in self.rt_disabled else ''
+            with api.lock: api.active[i]['rt_requested']=bool(extra)
+            api.reqMktData(i,obj,extra,False,False,[])""")
+    replace("        self.journal=QuoteJournal(api.epoch)", """        from src.strategies.ross_momentum.observation_pulse import Pulse
+        self.pulse=Pulse()
+        self.journal=QuoteJournal(api.epoch)""")
+    replace("        self.callbacks.flush()", "        self.pulse.observe(events)\n        self.callbacks.flush()")
+    replace("        self.callbacks.close()", """        self.callbacks.close()
+        self.pulse.observe(events)
+        self.meta['pulse']=self.pulse.report(self.journal.dropped)
+        self.meta['pulse']['invalid_prints_since_connect']=api.bad_prints""")
+    replace("collector_build='7.3-focus'", "collector_build='7.5-pulse'")
+    replace("V7.3 READ ONLY.", "V7.5 READ ONLY.")
     return source
 
 
@@ -211,8 +291,9 @@ def updated_bundle(data, focus):
             name = PREFIX + module + ".py"
             if name in source.namelist() or not focus:
                 replacements[name] = ROOT / name
+        for module in ("protective_bid", "focus_bidask", "observation_pulse"):
+            replacements[PREFIX + module + ".py"] = ROOT / (PREFIX + module + ".py")
         if focus:
-            replacements[PREFIX + "focus_bidask.py"] = ROOT / (PREFIX + "focus_bidask.py")
             replacements[PREFIX + "replay_mdc_evidence.py"] = ROOT / "tools/ross/replay_mdc_evidence.py"
         for name in source.namelist():
             if name not in replacements:
@@ -244,9 +325,9 @@ def build(path, destination):
     )
     if count != 1:
         raise ValueError("launcher mismatch")
-    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.3 - Ross")
+    files[launcher] = files[launcher].replace(b"V7 - Ross", b"V7.5 - Ross")
     files["READ_ME_FIRST.txt"] += (
-        b"\r\nV7.3 records focus_clock_counts in metadata, labels actual segment starts and retries connection failures after 5/10/20/30 seconds. It adds optional paced BidAsk for up to five focus contracts during PRE/RTH/AH. Subscription errors leave primary collection active. Never run alongside another collector. No orders.\r\n"
+        b"\r\nV7.5 records tick 48 rejection reasons and bounded samples separately. No order authority. V7.5 keeps primary streams for up to 300s after focus when capacity permits. Newly opened top-five streams request RTVolume prints in raw units. Pulse counts are diagnostic only. V7.5 records focus_clock_counts in metadata, labels actual segment starts and retries connection failures after 5/10/20/30 seconds. It adds optional paced BidAsk for up to five focus contracts during PRE/RTH/AH. Subscription errors leave primary collection active. Never run alongside another collector. No orders.\r\n"
     )
     guide = files["READ_ME_FIRST.txt"].decode().replace("\r\n","\n")
     start = guide.index("Output under")
@@ -261,7 +342,7 @@ Uploads_4h contains convenience bundles with coverage at UK four-hour boundaries
 Send the original ZIPs or their bundles. Previous captures are untouched.
 
 """ + guide[end:]
-    files["READ_ME_FIRST.txt"] = guide.replace("after 30 seconds", "after 5/10/20/30 seconds").replace("V7 |","V7.3 |").encode()
+    files["READ_ME_FIRST.txt"] = guide.replace("after 30 seconds", "after 5/10/20/30 seconds").replace("V7 |","V7.5 |").encode()
     destination.mkdir(exist_ok=False)
     for name, content in files.items():
         target = destination / name

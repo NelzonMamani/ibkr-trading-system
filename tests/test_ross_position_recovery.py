@@ -101,3 +101,61 @@ def test_atomic_refusal(issue):
         batch[1] = (key, at, replace(ev, receipt=bad))
     report = run(cp, batch)
     assert report["state"] == "BLOCKED" and not report["positions"] and "flat" not in report
+
+
+def prior_root(cp):
+    trades, seen = cp[1:3]
+    plan = replace(next(iter(trades.values())).plan, occurrence="ABCD:0")
+    trade = Trade(
+        plan, 2, {"old-buy": (2, 303, 0), "old-sell": (-2, 305, 0)}, closed=True, cancelled=True
+    )
+    trades[plan.key] = trade
+    seen.add(plan.key)
+    return trade
+
+
+def test_closed_reentry_allowed_but_executions_remain_reserved():
+    cp, batch = portfolio()
+    prior = prior_root(cp)
+    assert run(cp, batch)["state"] == "INVENTORY_RECONCILED"
+    prior.fills["buy-AAA"] = prior.fills.pop("old-buy")
+    assert run(cp, batch)["reason"] == "SHARED_EXECUTION"
+
+
+def test_pending_receipt_cannot_reuse_closed_execution():
+    cp, batch = portfolio()
+    prior = prior_root(cp)
+    prior.fills["protective"] = prior.fills.pop("old-sell")
+    assert run(cp, batch)["reason"] == "SHARED_EXECUTION"
+
+
+def test_closed_with_inventory_cannot_disappear():
+    cp, batch = portfolio()
+    prior_root(cp).fills.pop("old-sell")
+    assert run(cp, batch)["reason"] == "UNSETTLED_CLOSED_ROOT"
+
+
+def test_two_active_occurrences_for_same_contract_blocked():
+    cp, batch = portfolio()
+    prior_root(cp).closed = False
+    assert run(cp, batch)["reason"] == "MULTIPLE_ACTIVE_ROOTS"
+
+
+def test_partial_managed_order_reports_unprotected_residual():
+    cp, batch = portfolio()
+    key, at, ev = batch[1]
+    batch[1] = (key, at, replace(ev, receipt=replace(ev.receipt, working_exit=1)))
+    report = run(cp, batch)
+    assert report["shares_without_stop"] == 2
+    assert report["shares_without_stop_or_exit"] == 1
+    assert report["pending_entries"] == 0
+    assert not report["order_authority"]
+
+
+@pytest.mark.parametrize("bad", ["", " buy-CCC", "buy-CCC ", 123])
+def test_checkpoint_and_receipt_matching_invalid_id_rejected(bad):
+    cp, batch = portfolio()
+    key, _, snap = batch[2]
+    for mapping in (cp[1][key].fills, snap.executions):
+        mapping[bad] = mapping.pop("buy-CCC")
+    assert run(cp, batch)["reason"] == "INVALID_CHECKPOINT_FILL"

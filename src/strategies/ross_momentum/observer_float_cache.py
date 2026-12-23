@@ -35,6 +35,21 @@ def invalidate(symbol, cid, *, path=None):
         db.execute("DELETE FROM ross_float_receipts WHERE symbol=? AND cid=?", (symbol, cid))
 
 
+def _valid_receipt_time(item, now):
+    """Check both newly fetched and persisted evidence, including after clock rollback."""
+    try:
+        received = datetime.fromisoformat(item["received_utc"])
+        if received.utcoffset() is None or not 0 <= now - received.timestamp() < 86400:
+            return None
+        if "requested_utc" in item:
+            requested = datetime.fromisoformat(item["requested_utc"])
+            if requested.utcoffset() is None or requested > received:
+                return None
+        return received
+    except (ValueError, KeyError, TypeError, OverflowError, OSError):
+        return None
+
+
 def lookup(provider, symbol, cid, fetch, *, path=None, preparing=None):
     """Reserve before I/O. Concurrent callers never duplicate a request."""
     path = path or cache_path()
@@ -57,6 +72,8 @@ def lookup(provider, symbol, cid, fetch, *, path=None, preparing=None):
                         return unavailable("CACHE_MISMATCH")
                     # Yesterday's warm-up can expire just before today's open.
                     # Refresh only positive receipts near expiry, never bypass backoff.
+                    if value.get("shares") and _valid_receipt_time(value, now) is None:
+                        return unavailable("INVALID_CLOCK")
                     if not (preparing and value.get("shares") and row[0] <= now+600):
                         return dict(value, cached=True)
                 pace = db.execute("SELECT resume,token FROM ross_float_pacing WHERE provider=?",
@@ -90,8 +107,8 @@ def lookup(provider, symbol, cid, fetch, *, path=None, preparing=None):
         now = time.time()
         ttl = 900
         if success:
-            received = datetime.fromisoformat(item["received_utc"])
-            if received.utcoffset() is None or not 0 <= now-received.timestamp() < 86400:
+            received = _valid_receipt_time(item, now)
+            if received is None:
                 item = unavailable("INVALID_CLOCK")
             else:
                 ttl = received.timestamp()+86400-now
@@ -135,7 +152,7 @@ def prepare(leaders, public_float, research, start, cancelled, *, clock=time.tim
                 if cancelled.is_set() or start - clock() <= 30:
                     return
                 receipts.append(lookup(name, symbol, cid,
-                                       lambda: public_float(symbol, cid, name)[0], preparing=active))
+                                       lambda symbol=symbol, cid=cid, name=name: public_float(symbol, cid, name)[0], preparing=active))
             batch.append(dict(symbol=symbol, con_id=cid, rank=rank, float_receipts=receipts))
             if len(batch) < 5 and len(attempted) < 50:
                 continue
