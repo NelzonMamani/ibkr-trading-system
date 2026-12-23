@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from quote_fixtures import current_broker_time
+from quote_fixtures import current_broker_time, isolate_synthetic_float_providers
 
 from dataclasses import replace
 from datetime import timedelta
@@ -132,10 +132,7 @@ class _ControlledProvider:
 
 @pytest.fixture(autouse=True)
 def _reset_state(monkeypatch):
-    # Synthetic tickers must never resolve to an unrelated real issuer.
-    from src.market_data.float_provider import FloatProvider
-    for provider in ("provider_yahoo", "provider_finviz"):
-        monkeypatch.setattr(FloatProvider, provider, lambda self, symbol: (None, "NO_DATA"))
+    isolate_synthetic_float_providers(monkeypatch)
     scanner_runner.reset_scanner_runtime_state(clear_persistent_provider=True)
     set_config_overrides({})
     yield

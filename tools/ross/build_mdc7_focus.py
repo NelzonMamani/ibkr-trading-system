@@ -121,6 +121,26 @@ def refresh_focus(streams, group, t):
 """
 
 
+FOCUS_CONTEXT = """
+def queue_focus_context(api, rank, contract, scan_at, *, standby=False):
+    # Share the same per-segment budget and paced dispatcher with scheduled rounds.
+    cid = contract.conId
+    if (type(rank) is not int or rank not in ((6, 7) if standby else (1, 2, 3, 4, 5)) or type(cid) is not int
+            or cid <= 0 or cid in api.targets or len(api.targets) >= 12):
+        return False
+    if standby and (api.pending or len(api.targets) >= 9 or len(api.prepared_ids) >= 2):
+        return False
+    if standby:
+        api.prepared_ids.add(cid)
+    api.targets[cid] = contract.symbol
+    start_float(api, contract)
+    for kind in ('issuer', 'news', 'daily'):
+        if kind != 'daily' or cid not in api.display_symbols:
+            api.pending.append((kind, contract, rank, scan_at))
+    return True
+"""
+
+
 PROJECT_CHECK = r"""
 def project_issue(folder, profile):
     if not folder:
@@ -150,6 +170,44 @@ def patch(source):
             raise ValueError("unexpected collector source " + old)
         source = source.replace(old, new)
 
+    replace("                segment.tick(at,rows,api)", """                if segment.meta['phase'] in ('PRE','RTH','AH'):
+                    api.focus.step(group,t,observed_utc=at.isoformat())
+                segment.tick(at,rows,api)""")
+    replace("                    api.focus.step(group,t)\n                    api.advance_context", "                    api.advance_context")
+    replace("def start_float(api,c):", FOCUS_CONTEXT + "def start_float(api,c):")
+    replace("""                if c.conId not in self.targets and len(self.targets)<12:
+                    first_minutes.append((c.symbol,c.conId))
+                    self.targets[c.conId]=c.symbol
+                    start_float(self,c)
+                    self.pending.extend((k,c,rank,scan_at) for k in ('issuer','news','daily')
+                                        if k!='daily' or c.conId not in self.display_symbols)""",
+            """                if queue_focus_context(self,rank,c,scan_at):
+                    first_minutes.append((c.symbol,c.conId))""")
+    replace("        # A visible leader can fall", """        if not preparing and elapsed <= 805:
+            for rank,c in leaders:
+                if queue_focus_context(self,rank,c,scan_at):
+                    break
+            if not self.pending and elapsed < 720:
+                for rank,c in sorted(leaders, key=lambda r: r[0] or 999):
+                    if queue_focus_context(self,rank,c,scan_at,standby=True):
+                        break
+        # A visible leader can fall""")
+    replace("api.targets={};api.witness_ready", "api.targets={};api.prepared_ids=set();api.witness_ready")
+    # Check project binding before the launcher asks for account information.
+    replace("        if not args.self_test: return", """        if not args.self_test:
+            issue=project_issue(os.getenv("MDC7_PROJECT"),RESEARCH_PROFILE)
+            if issue:
+                print("Standalone capture. Project float/RSS unavailable",issue,
+                      "Use -ProjectRoot with the trusted checkout.",flush=True)
+            else:
+                print("Project interpreter and both worker files found. Imports pending.",flush=True)
+            return""")
+    replace("        print('Market Data Collector (MDC) V7 offline replay tests passed')",
+            """        print('Market Data Collector (MDC) V7 offline replay tests passed')
+        print('Project float/RSS offline checks', 'PASSED' if linked else 'SKIPPED')""")
+    replace("        self.meta['research_imports']=dict(RESEARCH_IMPORTS)",
+            """        self.meta['research_imports']=dict(RESEARCH_IMPORTS)
+        self.meta['focus_context_revision']=2""")
     # Retain the original checks even after the diagnostic passes.
     replace("def connect_research():", PROJECT_CHECK + "def connect_research():")
     replace("    linked=connect_research()", """    issue=project_issue(os.getenv("MDC7_PROJECT"), RESEARCH_PROFILE)
@@ -178,7 +236,7 @@ def patch(source):
         "    api.focus=FocusBars(api,FOCUS_STARTS)",
         """    from src.strategies.ross_momentum.focus_bidask import FocusBidAsk
     api.paired=FocusBidAsk(api,BOOK_COOLDOWN)
-    api.focus=FocusBars(api,FOCUS_STARTS)""",
+    api.focus=FocusBars(api,FOCUS_STARTS,prepare=True)""",
     )
     replace(
         "            streams.step(group,t)",
@@ -345,6 +403,7 @@ def updated_bundle(data, focus):
             "sim_family_triggers",
             "observation_stream",
             "observation_feed",
+            "observer_enrichment",
             "observer_volume",
             "observation_callbacks",
         ):

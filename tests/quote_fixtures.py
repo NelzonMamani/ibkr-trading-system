@@ -20,3 +20,10 @@ def install_synthetic_broker_quotes(monkeypatch):
         return replace(original(self, symbol), timestamp_utc=current_broker_time().isoformat(),
                        timestamp_source='LAST_TRADE')
     monkeypatch.setattr(MockScannerProvider, 'get_quote', quote)
+
+
+def isolate_synthetic_float_providers(monkeypatch):
+    # Synthetic tickers must never resolve to an unrelated real issuer.
+    from src.market_data.float_provider import FloatProvider
+    for provider in ("provider_yahoo", "provider_finviz"):
+        monkeypatch.setattr(FloatProvider, provider, lambda self, symbol: (None, "NO_DATA"))

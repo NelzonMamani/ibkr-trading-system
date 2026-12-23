@@ -102,12 +102,16 @@ def metrics(trial, outcome):
     gap = max(b[0] - a[0] for a, b in itertools.pairwise(held))
     peak_s, peak = max(held, key=lambda pair: pair[1])
     mfe = max(0, peak - ask) / risk
-    mae = (ask - min(b for _, b in held)) / risk
+    trough_s, trough = min(held, key=lambda pair: pair[1])
+    mae = (ask - trough) / risk
     data.update(
         gross_r=gross,
         age_s=t,
         mfe_r=mfe,
         mae_r=mae,
+        mfe_cents=max(0, peak - ask),
+        mae_cents=ask - trough,
+        trough_s=trough_s if mae else None,
         peak_s=peak_s if mfe else None,
         first_profit_s=next((s for s, b in held if b > ask), None),
         giveback_r=mfe - gross,

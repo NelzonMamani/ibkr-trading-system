@@ -63,3 +63,44 @@ class EnrichmentTests(unittest.TestCase):
             with patch.object(worker.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(output))):
                 with self.assertRaises(ValueError):
                     worker.invoke(profile, "news", [self.row])
+
+
+def test_prepared_news_batch_prioritizes_focus_and_requires_issuer():
+    api = SimpleNamespace(epoch=1, lock=Lock(), prepared_ids={6}, float_results=[], context={})
+    rows = [dict(symbol=f"T{i}", con_id=i, rank=i) for i in (7, 6, 1)]
+    for row in rows:
+        api.context[row["rank"]] = dict(row, state="COMPLETE", kind="issuer",
+                                        items=[dict(name="Issuer")])
+    capture = worker.ResearchCapture({}, 1, offline=True)
+    try:
+        with patch.object(capture.pool, "submit", return_value=Future()) as submit:
+            for t in (0, 16, 17):
+                capture.tick(api, rows, 100, clock=lambda: t)
+            assert submit.call_count == 1
+            assert [c["con_id"] for c in submit.call_args.args[2]] == [1, 6]
+    finally:
+        capture.close()
+
+
+def test_timeout_retry_is_bounded_and_focus_only():
+    row = dict(symbol="XYZ", con_id=1, rank=6)
+    api = SimpleNamespace(epoch=1, lock=Lock(), prepared_ids={1}, float_results=[row],
+                          context={1: dict(row, kind="issuer", state="COMPLETE",
+                                           items=[dict(name="Issuer")])})
+    capture = worker.ResearchCapture({}, 1, offline=True)
+    failed = Future()
+    failed.set_exception(TimeoutError())
+    try:
+        with patch.object(capture.pool, "submit", return_value=failed) as submit:
+            for t in (0, 1, 16, 17, 48):
+                capture.tick(api, [row], 100, clock=lambda: t)
+            assert submit.call_count == 2
+            row["rank"] = 5
+            for t in (49, 50, 81, 82):
+                capture.tick(api, [row], 100, clock=lambda: t)
+            assert submit.call_count == 4
+            assert len(capture.retried) == 2 and not capture.timeout_retry
+            capture.rotate()
+            assert not capture.retried
+    finally:
+        capture.close()

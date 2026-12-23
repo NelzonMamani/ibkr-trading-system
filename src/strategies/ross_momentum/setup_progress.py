@@ -90,10 +90,11 @@ def review(z):
     begin, end = (_clock(meta[k]).timestamp() for k in ("capture_start_utc", "capture_end_utc"))
     streams = defaultdict(dict)
     events = {}
+    reviews = Counter()
     for line in z.open("focus_bars.jsonl"):
         r = json.loads(line)
         if (
-            r["kind"] not in ("TRADES_5S", "CHART_REVIEW")
+            r["kind"] not in ("TRADES_5S", "CHART_REVIEW", "REVIEW_BLOCKED", "STALE_REVIEW")
             or r.get("execution_allowed") is not False
             or r.get("connection_epoch") != epoch
         ):
@@ -113,6 +114,12 @@ def review(z):
             elif samples[start] and (not sample or samples[start][:2] != sample[:2]):
                 samples[start] = None
             continue
+        if r["kind"] != "CHART_REVIEW":
+            reason = "MISSING_CURRENT_1M" if (r["kind"] == "REVIEW_BLOCKED" and
+                     r.get("detail") == "missing current 1m") else r["kind"]
+            reviews[reason] += 1
+            continue
+        reviews["REVIEWED"] += 1
         if r["risk_off"]:
             continue
         for trigger in r["triggers"]:
@@ -130,4 +137,4 @@ def review(z):
         dict(event_id=k, symbol=scope[0], family=t["family"], **_trace(streams[scope], edge, t, end))
         for k, (scope, edge, t) in events.items()
     ]
-    return dict(execution_allowed=False, counts=dict(Counter(r["state"] for r in rows)), events=rows)
+    return dict(execution_allowed=False, chart_reviews=dict(reviews), counts=dict(Counter(r["state"] for r in rows)), events=rows)

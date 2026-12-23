@@ -465,3 +465,56 @@ class FeedTest(TestCase):
         recovered, = self.feed.drain()
         self.assertEqual(recovered["kind"], "FRESH_BOOK_STUDY")
         self.assertEqual(recovered["lag_seconds"], 2.5)
+
+
+def test_prepare_promote_without_reviewing_standby_closes():
+    from collections import deque
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    from src.strategies.ross_momentum.observation_feed import FocusBars
+    api = Mock(epoch=71)
+    feed = FocusBars(api, deque(), prepare=True)
+    stock = SimpleNamespace(conId=42, symbol="XYZ", exchange="NASDAQ")
+    try:
+        feed.step({42: (6, stock)}, 0, observed_utc=stamp(0))
+        with patch.object(feed.worker, "submit") as submit:
+            for t in range(0, 60, 5):
+                feed.bar(800001, NOW+t, 3, 3, 3, 3, 100, stamp(t+5))
+            assert not submit.called
+            assert feed.drain()[-1]["bars"]["1m"] == 1
+            feed.step({42: (5, stock)}, 71, observed_utc=stamp(71))
+            for t in (60, 65):
+                feed.bar(800001, NOW+t, 3, 3, 3, 3, 100, stamp(72))
+            assert not submit.called
+            for t in (70, 75):
+                feed.bar(800001, NOW+t, 3, 3, 3, 3, 100, stamp(t+5))
+            assert submit.call_count == 1 and submit.call_args.args[2]["bars"]["1m"] == 1
+            assert api.reqRealTimeBars.call_count == 1
+            feed.step({42: (6, stock)}, 81, observed_utc=stamp(81))
+            feed.step({42: (4, stock)}, 82, observed_utc=stamp(82))
+            _, _, row, generation = submit.call_args.args
+            snapshot = Mock(request_id=800001, symbol="XYZ", con_id=42, epoch=71)
+            snapshot.review.return_value = dict(triggers=[], risk_off=[], decision_utc=stamp(81))
+            feed.evaluate(snapshot, row, generation)
+            assert feed.drain()[-1]["kind"] == "RETIRED_REVIEW"
+    finally:
+        feed.close()
+
+
+def test_standby_reserves_focus_starts_and_backs_off_on_error():
+    from collections import deque
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from src.strategies.ross_momentum.observation_feed import FocusBars
+    api = Mock(epoch=71)
+    feed = FocusBars(api, deque([0]*15), prepare=True)
+    stock = SimpleNamespace(conId=42, symbol="XYZ")
+    try:
+        feed.step({42: (6, stock)}, 1)
+        assert not feed.active
+        feed.step({42: (6, stock)}, 602)
+        feed.error(800001, 354)
+        feed.step({42: (6, stock)}, 604)
+        assert not feed.active and not feed.prepare
+    finally:
+        feed.close()

@@ -52,3 +52,21 @@ class BrokerTriageTest(TestCase):
             review = broker_triage([dict(item, published_raw=stamp)], self.at)
             self.assertEqual(review["eligible_ids"], [])
             self.assertEqual(review["triage_by_id"]["a"*64]["evidence_state"], "UNVERIFIED_OR_STALE")
+
+    def test_replay_requires_complete_issuer_and_news_by_decision(self):
+        from tools.ross.review_sessions import news_context
+        epoch = int(self.at.timestamp() - 3600) * 10**9
+        article = self.item("Example Company Announces Agreement")
+        common = dict(symbol="XYZ", con_id=42, requested_utc="2026-12-22T14:20:00+00:00",
+                      ended_utc="2026-12-22T14:22:00+00:00", state="COMPLETE")
+        issuer = dict(common, kind="issuer", request_id=1,
+                      items=[dict(name="Example Company", received_utc=article["received_utc"])])
+        news = dict(common, kind="news", request_id=2, items=[article, article])
+        row, = news_context([issuer, news], self.at, epoch)
+        self.assertEqual((row["records"], row["distinct_ids"], row["fresh_ids"], row["issuer_matches"]),
+                         (2, 1, 1, 1))
+        self.assertFalse(row["qualified"] or row["execution_allowed"])
+        for invalid in (dict(news, connection_epoch=epoch+1), dict(news, con_id=43),
+                        dict(news, ended_utc="2026-12-22T15:01:00+00:00")):
+            row, = news_context([issuer, invalid], self.at, epoch, ("XYZ", 42))
+            self.assertEqual(row["fresh_ids"], 0)

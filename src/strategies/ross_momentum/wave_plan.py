@@ -125,7 +125,8 @@ def observe(x, plan, *, detail=False):
 
 def retry(x, exit_mark):
     """Only after a continuous fixed-target exit. Require a dip, reclaim, then a fresh confirmation."""
-    if exit_mark.get("reason") != "TARGET" or not exit_mark.get("continuous"):
+    if (exit_mark.get("reason") != "TARGET" or exit_mark.get("continuous") is not True
+            or x.get("execution_allowed", False) is not False or x.get("sim_rebindings")):
         return dict(state="NO_ELIGIBLE_EXIT")
     start = instant(x["entry"])
     when = exit_mark["age"]
@@ -137,9 +138,15 @@ def retry(x, exit_mark):
     armed = False
     order = None
     reached = False
+    before = 0
     for stamp, bid, ask in x["bids"]:
         t = instant(stamp)
         age = (t - start).total_seconds()
+        if not reached:
+            if (not before < age <= before + 2 or not isfinite(bid)
+                    or bid <= x["stop"] or high <= x["ask"]):
+                return dict(state="NO_ELIGIBLE_EXIT")
+            before = age
         if age < when:
             continue
         if age == when and not reached and bid == high:
@@ -202,12 +209,13 @@ def retry(x, exit_mark):
             armed = bid
             continue
         if bid <= armed:
-            armed = bid
+            # A lower confirmation may not quietly lower the reclaim threshold.
+            armed = False
             continue
         stop = floor(low) - 1
         target = floor(min(high, f["expected_bid"]))
         if 0 < stop < bid and ask - stop <= risk and target - ask >= 2 * (ask - stop):
-            order = dict(at=age, entry=ask, stop=stop, target=target)
+            order = dict(at=age, entry=ask, stop=stop, target=target, execution_allowed=False)
     return dict(state="UNRESOLVED" if order else "NO_CONFIRMATION", plan=order)
 
 

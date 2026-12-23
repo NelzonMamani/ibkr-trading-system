@@ -69,3 +69,26 @@ def test_phase_gap_audit():
     points[0]["phase_volume"] = "-1"
     assert compare_phase_history(data)["INVALID_PHASE_VOLUME"] == 1
     assert now["matched_phase_ratio"] is None
+
+
+def test_confirmed_decay_requires_independent_observations():
+    rule = "confirmed_decay_trail"
+    path1 = [(0.1, 102, 103), (0.5, 101, 106), (1, 100, 105)]
+    assert outcome(path1, rule)["reason"] == "REPEATED_BOOK_DECAY"
+    assert outcome(path1[:2], rule)["state"] == "CENSORED"
+    assert outcome(path1[:2] + [(3, 100, 105)], rule)["state"] == "CENSORED"
+    assert outcome(path1[:2] + [(1, 88, 105)], rule)["reason"] == "STOP"
+
+
+def test_confirmed_decay_trail_never_lowers_or_reprices():
+    rule = "confirmed_decay_trail"
+    points = [(1, 113, 114), (1.5, 111, 116)]
+    assert outcome(points, rule)["stop"] == 108
+    r = outcome(points + [(2, 107, None)], rule)
+    assert r["stop"] == 108 and r["bid"] == 107 and r["reason"] == "TIGHTER_STOP"
+
+
+def test_microburst_is_not_persistent_book_decay():
+    points = [(1, 102, 103), (1.1, 101, 106), (1.100154, 100, 105)]
+    assert outcome(points, "confirmed_decay_trail")["state"] == "CENSORED"
+    assert outcome(points + [(1.101, 89, None)], "confirmed_decay_trail")["reason"] == "STOP"

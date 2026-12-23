@@ -3,7 +3,7 @@
 from .level1_pressure import Pressure
 from math import floor, ceil
 from .focus_bidask import instant
-from .impulse_features import features
+from .impulse_features import features, resistance_context
 
 TARGETS = (0.5, 1, 1.5, 2, 2.5, 3, 4)
 RULES = tuple(f"fixed_{n:g}R" for n in TARGETS) + (
@@ -35,6 +35,8 @@ RULES = tuple(f"fixed_{n:g}R" for n in TARGETS) + (
     "flow_runner",
     "liquidity_decay",
     "liquidity_recovery",
+    "confirmed_decay_trail",
+    "resistance_fade", "effort_fade", "extended_fade",
 )
 FLAGS = ("red_heavy", "wick", "ema_break", "macd_fade", "below_vwap", "stall")
 
@@ -95,6 +97,21 @@ def path(trial):
             peak, last_high = bid, elapsed
         f = features(trial["bars"], t, risk)
         f.update(pressure.at(t, bid))
+        if bid > ask and history and 0 < delay <= 2:
+            scoped = [b for b in trial["bars"] if (b.get("symbol"), b.get("con_id"),
+                      b.get("connection_epoch")) == (trial["symbol"], trial.get("con_id"),
+                                                    trial.get("epoch"))]
+            context = resistance_context(scoped, t, bid, risk)
+            f["resistance_context"] = context
+            f["effort_fade"] = bool(context.get(10, {}).get("effort_fade"))
+            f["extended_fade"] = bool(
+                f["effort_fade"] and context.get(60, {}).get("extension_r", 0) >= 1
+                and 300 in context and 0 <= context[300]["distance_r"] <= .5
+            )
+            f["resistance_fade"] = bid < history[-1]["bid"] and bool(
+                context.get(10, {}).get("red") and 60 in context and 300 in context
+                and any(0 <= context[k]["distance_r"] <= 0.5 for k in (60, 300))
+            )
         # Spread is unknown when only a bid arrived. Require consecutive observations.
         spread = None if offer is None else offer - bid
         if spread is None or spread < max(2, 2 * trial["spread"], 0.5 * risk):
@@ -158,6 +175,7 @@ def simulate(trial, history, rule):
     if stop >= ask - trial["spread"]:
         return dict(state="ENTRY_SPREAD_CONFLICT")
     locked = False
+    warning_at = None
     gap = 0
     for p in history:
         t, bid, peak, f = p["age"], p["bid"], p["peak"], p["signals"]
@@ -176,6 +194,7 @@ def simulate(trial, history, rule):
             "failed_launch",
             "fade_10s",
             "double_rejection",
+            "resistance_fade", "effort_fade", "extended_fade",
         ) and f.get(rule):
             reason = rule
         elif rule == "adaptive_runner" and (f["confluence"] or f["failed_launch"]):
@@ -231,6 +250,19 @@ def simulate(trial, history, rule):
             reason = "WEAK_RECOVERY"
         if not reason and rule == "liquidity_decay" and len(f["decay_cues"]) >= 2:
             reason = "LIQUIDITY_DECAY"
+        # Separate hypothesis. One price drop cannot both raise a stop and trip it.
+        # Require a second, later adverse book inside the same continuous interval.
+        if not reason and rule == "confirmed_decay_trail":
+            cues = f["decay_cues"]
+            adverse = ("WIDE" in cues or "BOOK" in cues) and not demand
+            # Same 250ms separation used by Level 1 pressure. A burst of
+            # repricing callbacks alone cannot confirm persistent weakness.
+            if not adverse:
+                warning_at = None
+            elif warning_at is None or t - warning_at > 2:
+                warning_at = t
+            elif t - warning_at >= 0.25:
+                reason = "REPEATED_BOOK_DECAY"
         if reason:
             return dict(
                 state="OBSERVED",
@@ -249,6 +281,11 @@ def simulate(trial, history, rule):
         # A revision is effective only on a subsequent bid, never on a previous low.
         gain = (peak - ask) / risk
         candidate = stop
+        if rule == "confirmed_decay_trail" and gain >= 1 and gap <= 2:
+            # Start at breakeven after +1R. Narrow only on observed weakness.
+            weak_book = warning_at is not None or (f["spread_shock"] and not demand)
+            distance = 0.5 if weak_book or (f["confluence"] and not demand) else 1
+            candidate = max(ask, peak - max(1, distance * risk))
         if rule == "liquidity_decay" and f["decay_cues"] and bid > ask:
             # Protect part of an open gain only on subsequent receipts.
             candidate = ask + (bid - ask) / 2

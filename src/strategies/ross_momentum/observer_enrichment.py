@@ -96,6 +96,8 @@ class ResearchCapture:
     def rotate(self):
         self.records = []
         self.attempted = set()
+        self.timeout_retry = {}
+        self.retried = set()
         self.next_news = 0
         self.news_due = None
         self.next_poll = 0
@@ -106,7 +108,7 @@ class ResearchCapture:
             _join_headlines(candidates, result)
         return utc(), result
 
-    def _collect(self, final=False):
+    def _collect(self, final=False, now=None):
         for lane, (future, bucket, record) in list(self.pending.items()):
             if future.done():
                 del self.pending[lane]
@@ -116,6 +118,12 @@ class ResearchCapture:
                     finished, rows = future.result()
                     record.update(state="RETURNED", received_utc=finished, rows=rows)
                 except Exception as exc:
+                    # Only retry a transient timeout once, still within this recording.
+                    if not final and now is not None and isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                        for c in record["candidates"]:
+                            key = (lane, _identity(c))
+                            if key not in self.retried:
+                                self.timeout_retry[key] = now + 30
                     record.update(state="WORKER_ERROR", issue=type(exc).__name__, received_utc=utc())
             elif final and bucket is self.records:
                 record.update(state="INCOMPLETE_AT_SEAL")
@@ -126,15 +134,22 @@ class ResearchCapture:
         if now < self.next_poll:
             return
         self.next_poll = now + 1
-        self._collect()
+        self._collect(now=now)
         if seconds_left < 28 or api.epoch != self.epoch:
             return
         with api.lock:
             context = [r for r in api.context.values() if r.get("state") == "COMPLETE"
                        and r.get("kind") in ("issuer", "news")]
             floats = list(api.float_results)
-        ranked = {_identity(r): r["rank"] for r in rows
-                  if type(r.get("rank")) is int and 1 <= r["rank"] <= 5 and _identity(r)}
+            prepared = set(getattr(api, "prepared_ids", ()))
+        ranked = {}
+        for row in rows:
+            key = _identity(row)
+            if not key or type(row.get("rank")) is not int:
+                continue
+            rank = row["rank"]
+            if 1 <= rank <= 5 or (rank in (6, 7) and key[1] in prepared):
+                ranked[key] = rank
         names, articles, receipts = {}, {}, {}
         for item in context:
             key = _identity(item)
@@ -147,14 +162,21 @@ class ResearchCapture:
             if key:
                 receipts.setdefault(key, []).append(item)
         for lane in ("float", "news"):
-            if lane in self.pending or (lane == "news" and now < self.next_news):
+            if lane in self.pending:
                 continue
             candidates = []
-            for symbol, cid in (receipts if lane == "float" else ranked):
+            keys = receipts if lane == "float" else ranked
+            for symbol, cid in sorted(keys, key=lambda k: ranked.get(k, 999)):
                 key = symbol, cid
+                retry = (lane, key)
+                due = self.timeout_retry.get(retry)
+                focused = ranked.get(key, 999) <= 5
+                eligible = due is not None and now >= due and focused
+                if lane == "news" and now < self.next_news and not eligible:
+                    continue
                 c = dict(symbol=symbol, con_id=cid, rank=ranked.get(key), issuer=names.get(key, ""))
                 if lane == "float":
-                    if key in self.attempted:
+                    if key in self.attempted and not eligible:
                         continue
                     c["float_receipts"] = receipts[key]
                     self.attempted.add(key)
@@ -169,10 +191,16 @@ class ResearchCapture:
                 # Give the first issuer batch time to collect its news callbacks.
                 if self.news_due is None:
                     self.news_due = now + 15
-                if now < self.news_due and (len(candidates) < len(ranked) or any(
-                        not c["ibkr_headlines"] for c in candidates)):
+                ready = {_identity(c) for c in candidates if c["ibkr_headlines"]}
+                focus = {k for k, rank in ranked.items() if rank <= 5}
+                if now < self.news_due and (not focus or not focus.issubset(ready)):
                     continue
-                self.next_news = now + 90
+                if now >= self.next_news:
+                    self.next_news = now + 90
+            for c in candidates:
+                retry = (lane, _identity(c))
+                if self.timeout_retry.pop(retry, None) is not None:
+                    self.retried.add(retry)
             record = dict(lane=lane, connection_epoch=self.epoch, requested_utc=utc(),
                           state="PENDING", execution_allowed=False, offline=self.offline,
                           candidates=[{k: c[k] for k in ("symbol","con_id","rank","issuer")} for c in candidates])

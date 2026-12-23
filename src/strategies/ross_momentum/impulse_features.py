@@ -36,8 +36,8 @@ def _validated(row):
         return None
 
 
-def _suffix(bars, at):
-    """At most 60 consecutive traded intervals. Idle intervals break momentum."""
+def _suffix(bars, at, *, seconds=300):
+    """By default 60 consecutive traded intervals. Idle intervals break momentum."""
     now = at.timestamp()
     last = int(now) // 5 * 5 - 5
     data = {}
@@ -47,7 +47,7 @@ def _suffix(bars, at):
         start = row.get("start")
         if type(start) is str and len(start) <= 12 and start.isascii() and start.isdigit():
             start = int(start)
-        if type(start) is not int or start % 5 or not last - 300 <= start <= last:
+        if type(start) is not int or start % 5 or not last - seconds <= start <= last:
             continue
         try:
             received = _clock(row["received_utc"])
@@ -73,7 +73,7 @@ def _suffix(bars, at):
     if not data.get(last):
         return [], None
     result = []
-    for start in range(last, last - 300, -5):
+    for start in range(last, last - seconds, -5):
         point = data.get(start)
         if not point or point[0] != data[last][0]:
             break
@@ -153,4 +153,37 @@ def features(bars, at, risk):
     if n >= 35:
         histogram = _macd(closes)[2]
         result["macd_fade"] = histogram < _macd(closes[:-1])[2]
+    return result
+
+
+def resistance_context(bars, at, bid, risk):
+    """Completed, clock-aligned ranges on one chart subscription. Prices in cents."""
+    series, end = _suffix(bars, at, seconds=600)
+    if not series or risk <= 0 or not 0 <= at.timestamp() - end < 10:
+        return {}
+    result = {}
+    for seconds in (10, 60, 300):
+        stop = len(series) - (end % seconds) // 5
+        start = stop - seconds // 5
+        if start < 0:
+            continue
+        window = series[start:stop]
+        high = max(b.high for b in window)
+        result[seconds] = dict(end=end - end % seconds, high=high,
+                               distance_r=(high - bid) / risk,
+                               red=window[-1].close < window[0].open)
+        if seconds == 10 and start >= 2:
+            previous = series[start-2:start]
+            gain = window[-1].close - window[0].open
+            prior_gain = previous[-1].close - previous[0].open
+            volume = sum(b.volume for b in window)
+            prior_volume = sum(b.volume for b in previous)
+            # Rising closes with less progress per share despite rising volume.
+            result[10]["effort_fade"] = bool(
+                window[-1].close > previous[-1].close and 0 < gain < prior_gain
+                and volume > prior_volume and 2 * gain * prior_volume <= prior_gain * volume
+            )
+        if seconds == 60 and stop >= 108:
+            closes = [series[i].close for i in range(stop-97, stop, 12)]
+            result[60]["extension_r"] = (bid - _ema(closes, 9)) / risk
     return result
