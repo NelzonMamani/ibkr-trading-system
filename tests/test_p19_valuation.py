@@ -50,3 +50,18 @@ def test_disclosed_sustaining_spend_can_differ_from_growth_spend():
 @pytest.mark.parametrize("spend", [None, -1, 41, float("nan")])
 def test_owner_earnings_requires_explicit_consistent_disclosure(spend):
     assert not screen("OWNER_EARNINGS_YIELD", rows=[BASE, {**BASE, "reported_maintenance_capex": spend}, BASE])
+
+
+def test_valuation_rejects_unrepresentable_price_and_filing_inputs():
+    assert not screen("NORMALIZED_FCF_YIELD", price=10**400)
+    assert not screen("NORMALIZED_FCF_YIELD", rows=[{**BASE, "capex": 10**400}] * 3)
+    assert not screen("OWNER_EARNINGS_YIELD", rows=[{**BASE, "reported_maintenance_capex": 10**400}] * 3)
+    assert not screen("QUALITY_VALUATION_PULLBACK", ref=replace(REF, reference_ask=10**400))
+
+
+@pytest.mark.parametrize("method", sorted(METHODS))
+def test_valuation_rejects_nonfinite_per_share_results(method):
+    assert screen(method)
+    rows = [BASE, BASE, {**BASE, "diluted_shares": 5e-324}]
+
+    assert not screen(method, rows=rows)
