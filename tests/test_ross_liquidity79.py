@@ -52,7 +52,11 @@ def test_phase_gap_audit():
         for _ in range(21)
     ]
     data = [
-        dict(day=f"2026-10-{i:02}", phase="RTH", volume=dict(points=[p]))
+        dict(
+            day=f"2026-10-{i:02}", phase="RTH",
+            evidence_class="NATURAL_READ_ONLY", mode="READ_ONLY",
+            volume=dict(clock_basis="NOMINAL_NY_1600", points=[p]),
+        )
         for i, p in enumerate(points, 1)
     ]
     now = points[-1]

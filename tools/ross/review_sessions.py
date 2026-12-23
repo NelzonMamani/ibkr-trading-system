@@ -69,8 +69,11 @@ def segment(z, meta, previous, *, observe=None):
             result["volume_links"] = volume_links(z, meta)
     if (
         meta["phase"] in ("PRE", "RTH", "AH")
-        and meta.get("research_mode", "ROSS_READ_ONLY") == "ROSS_READ_ONLY"
+        and meta.get("research_mode") == "ROSS_READ_ONLY"
+        and meta.get("evidence_class") in (None, "NATURAL_READ_ONLY")
+        and meta.get("mode") in (None, "READ_ONLY")
     ):
+        result.update(evidence_class="NATURAL_READ_ONLY", mode="READ_ONLY")
         result.update(
             activity=list(focus_activity.activity_series(z, meta["connection_epoch"])),
             volume=volume_review.review(z),

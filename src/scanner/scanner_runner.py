@@ -4767,7 +4767,13 @@ def _build_symbol_context(
         persisted_pct_change=_safe_float(getattr(quote, "persisted_pct_change", None), None),
     )
     saved_pct = _safe_float(getattr(quote, "persisted_pct_change", None), None)
-    if reference_snapshot.get("completed_date"):
+    # OVN is its own observed session: compare its current last with the last
+    # completed RTH close.  Only truly closed calendar preparation may replace
+    # that observation with a completed close-to-close metric.
+    if (
+        reference_snapshot.get("completed_date")
+        and str(session_label).upper() in {"CLOSED", "WEEKEND", "HOLIDAY"}
+    ):
         saved_pct = reference_snapshot.get("completed_pct")
         persisted_rvol = reference_snapshot.get("completed_rvol")
     prev_close = session_close if session_close is not None else reference_snapshot.get("prev_close")

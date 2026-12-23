@@ -108,11 +108,33 @@ def test_bridge_fixture_supplies_current_quote_after_slow_runtime_setup(monkeypa
         original(self, *args, **kwargs)
         Clock.value += timedelta(seconds=int(get_config('IBKR_SNAPSHOT_MAX_AGE_SECONDS')) + 1)
     monkeypatch.setattr(CoreOrchestrator, '__init__', delayed_setup)
+    # The full suite may have imported a config function before another test
+    # refreshed the module.  Pin the current canonical module as READ_ONLY so a
+    # stale test reference can never expose the fixture to LIVE defaults.
+    from src.config import config_resolver as current_config
+    current_config.set_config_overrides(
+        {
+            "RUN_MODE": "READ_ONLY",
+            "EXECUTION_ENABLED": False,
+            "ROSS_MOMENTUM_STRATEGY_ENABLED": True,
+            "SELECTED_STRATEGY": "ross_momentum",
+            "SESSION_PHASE_OVERRIDE": "PREMARKET",
+            "TOPN_REFRESH_SECONDS": 0,
+            "WATCHLIST_REFRESH_SECONDS": 0,
+            "FOCUS_REFRESH_SECONDS": 0,
+            "TOPN_MAX_SYMBOLS_PER_STRATEGY": 15,
+            "WATCHLIST_MAX_SYMBOLS_PER_STRATEGY": 15,
+            "FOCUS_MAX_SYMBOLS_PER_STRATEGY": 5,
+        }
+    )
     captured = []
     class Capture:
         def readouterr(self):
             output = capsys.readouterr()
             captured.append(output.out)
             return output
-    test_live_pipeline_bridge_logs_watchlist_focus_strategy_and_summary(monkeypatch, Capture())
+    try:
+        test_live_pipeline_bridge_logs_watchlist_focus_strategy_and_summary(monkeypatch, Capture())
+    finally:
+        current_config.set_config_overrides({})
     assert not any('reason=MD_STALE' in text for text in captured)

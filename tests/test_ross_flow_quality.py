@@ -25,7 +25,9 @@ def test_prior_order():
         dict(
             day=f"2026-10-{i:02}",
             phase="PRE",
-            volume=dict(points=[dict(symbol="X", con_id=1, closed_minutes=2, phase_volume="4")]),
+            evidence_class="NATURAL_READ_ONLY",
+            mode="READ_ONLY",
+            volume=dict(clock_basis="NOMINAL_NY_1600", points=[dict(symbol="X", con_id=1, closed_minutes=2, phase_volume="4")]),
         )
         for i in range(1, 22)
     ]
@@ -33,7 +35,13 @@ def test_prior_order():
     pt["prior_dates"] = [d["day"].replace("-", "") for d in data[:-1]]
     compare_phase_history(data[::-1])
     assert pt["matched_phase_ratio"] == "1"
-    compare_phase_history(data + [dict(data[0], volume=dict(points=[dict(pt, phase_volume="9")]))])
+    compare_phase_history(data + [dict(
+        data[0],
+        volume=dict(
+            clock_basis="NOMINAL_NY_1600",
+            points=[dict(pt, phase_volume="9")],
+        ),
+    )])
     assert pt["matched_phase_ratio"] is None
 
 

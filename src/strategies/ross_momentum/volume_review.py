@@ -209,14 +209,49 @@ def compare_phase_history(segments):
     """Research-only volume ratio at identical elapsed minutes on 20 recorded prior dates.
     No filling missing days and no assumption of corporate-action comparability.
     """
+    def exact_wall_minute(segment, point):
+        try:
+            closed = point["closed_minutes"]
+            if type(closed) is not int or closed <= 0:
+                return None
+            phase = segment["phase"]
+            basis = segment.get("volume", {}).get("clock_basis")
+            if phase == "PRE" and basis == "NOMINAL_NY_1600":
+                return 4 * 60 + closed
+            if phase == "RTH" and basis == "NOMINAL_NY_1600":
+                return 9 * 60 + 30 + closed
+            if phase == "AH" and basis in {"NOMINAL_NY_1300", "NOMINAL_NY_1600"}:
+                return int(basis[-4:-2]) * 60 + int(basis[-2:]) + closed
+        except (KeyError, TypeError, ValueError):
+            pass
+        return None
+
+    def natural_read_only(segment):
+        return (
+            segment.get("evidence_class") == "NATURAL_READ_ONLY"
+            and segment.get("mode") == "READ_ONLY"
+        )
+
     history = defaultdict(lambda: defaultdict(set))
     calendars = defaultdict(set)
     counts = Counter()
-    # Index first so input ordering cannot change the prior-date denominator.
-    # Never look across a phase boundary or use a later NY date.
     for segment in segments:
         for point in segment.get("volume", {}).get("points", []):
-            key = (point["symbol"], point["con_id"], segment["phase"], point["closed_minutes"])
+            # A repeated comparison must never retain authority from an earlier,
+            # now-invalid evidence set.
+            point["matched_phase_ratio"] = None
+    # Index first so input ordering cannot change the prior-date denominator.
+    # Never look across evidence classes, clock bases, phase boundaries or a
+    # later NY date.  Equal elapsed minutes are not equal wall-clock minutes on
+    # normal and early-close sessions.
+    for segment in segments:
+        if not natural_read_only(segment):
+            continue
+        for point in segment.get("volume", {}).get("points", []):
+            wall_minute = exact_wall_minute(segment, point)
+            if wall_minute is None:
+                continue
+            key = (point["symbol"], point["con_id"], segment["phase"], wall_minute)
             if point.get("prior_dates"):
                 calendars[key, segment["day"]].add(tuple(sorted(point["prior_dates"])))
             history[key][segment["day"].replace("-", "")].add(Decimal(point["phase_volume"]))
@@ -224,10 +259,16 @@ def compare_phase_history(segments):
         phase = segment["phase"]
         day = segment["day"].replace("-", "")
         for point in segment.get("volume", {}).get("points", []):
-            key = (point["symbol"], point["con_id"], phase, point["closed_minutes"])
+            wall_minute = exact_wall_minute(segment, point)
+            if not natural_read_only(segment) or wall_minute is None:
+                point["missing_phase_dates"] = list(point.get("prior_dates", []))
+                point["conflicting_phase_dates"] = []
+                point["prior_minutes_available"] = 0
+                counts["UNVERIFIED_EVIDENCE_OR_CLOCK"] += 1
+                continue
+            key = (point["symbol"], point["con_id"], phase, wall_minute)
             by_day = history[key]
             prior = point.get("prior_dates", [])
-            point["matched_phase_ratio"] = None
             prior_keys = sorted({d for d in prior if d < day})
             point["missing_phase_dates"] = [d for d in prior_keys if not by_day.get(d)]
             point["conflicting_phase_dates"] = [d for d in prior_keys if len(by_day.get(d, ())) > 1]

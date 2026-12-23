@@ -77,7 +77,9 @@ def test_calendar_conflict():
         dict(
             day="2026-11-01",
             phase="PRE",
-            volume=dict(points=[p, dict(p, prior_dates=["20261002"])]),
+            evidence_class="NATURAL_READ_ONLY",
+            mode="READ_ONLY",
+            volume=dict(clock_basis="NOMINAL_NY_1600", points=[p, dict(p, prior_dates=["20261002"])]),
         )
     ]
     assert compare_phase_history(data)["CONFLICTING_PRIOR_CALENDARS"] == 2
