@@ -28,6 +28,8 @@ def books(events):
     """Never borrow a field from another request, connection or delayed feed."""
     fields = {}
     for seq, now, d in events:
+        if d.get("interrupted"):
+            break
         name = d.get("field")
         if name not in ("bid", "ask", "market_timestamp"):
             continue
@@ -59,22 +61,31 @@ def books(events):
             break
 
 
-def trial(signal, when, tape):
+def trial(signal, when, tape, contracts=None):
     symbol = signal["symbol"]
     try:
         stop = cents(signal["stop_loss_price"])
     except (KeyError, ValueError, ArithmeticError, TypeError):
         return dict(state="NO_STRUCTURAL_STOP")
     # Only one contemporaneous instrument and subscription may supply the entry.
+    if contracts is not None and symbol not in contracts:
+        return dict(state="NO_FOCUS_CONTRACT")
     candidates = defaultdict(list)
     for seq, now, d in tape:
+        if contracts is not None and d.get("con_id") != contracts[symbol]:
+            continue
         if now <= when:
             continue
         key = d.get("con_id"), d.get("epoch"), d.get("request")
         if all(type(x) is int and x > 0 for x in key):
             candidates[key].append((seq, now, d))
     eligible = []
+    # A bound continuous book has precedence over simultaneous scanner snapshots.
+    continuous = {key for key, events in candidates.items()
+                  if (events[0][1]-when).total_seconds() <= 2 and events[0][2].get("continuous") is True}
     for key, events in candidates.items():
+        if continuous and key not in continuous:
+            continue
         if (events[0][1]-when).total_seconds() > 2:
             continue
         path = books(events)
@@ -96,12 +107,15 @@ def trial(signal, when, tape):
     study = compare_exits(stock, [first, *rest], direct_stop_cents=stop,
                           include_liquidity=True, include_3r=True)
     return dict(con_id=cid, epoch=epoch, request=request, state=study["state"],
+                continuous=bool(continuous),
                 entry_utc=first[0].isoformat(), policies=study["outcomes"])
 
 
 def review(path):
     tape = defaultdict(list)
     selections, signals, seen = {}, [], set()
+    coverage = {}
+    interruptions = 0
     run = last = None
     ended = False
     with Path(path).open(encoding="utf8") as f:
@@ -124,10 +138,39 @@ def review(path):
                 selections[d["cycle"]] = d
             elif kind == "SIGNAL":
                 signals.append((now, d, selections.get(d["cycle"])))
+            elif kind == "FOCUS_INTERRUPTED":
+                interruptions += 1
+            elif kind == "FOCUS_OPENED":
+                key = d["symbol"], d["con_id"], d["epoch"], d["request"]
+                coverage[key] = dict(d, opened=now.isoformat(), bid_count=0, max_bid_gap_s=None)
             elif kind == "QUOTE_FIELD":
                 tape[d["symbol"]].append((seq, now, d))
     if not ended:
         raise ValueError("unsealed recording")
+    for key, record in coverage.items():
+        symbol, cid, epoch, request = key
+        previous = None
+        for _, now, q in tape[symbol]:
+            if (q.get("con_id"), q.get("epoch"), q.get("request")) != (cid, epoch, request):
+                continue
+            if q.get("interrupted"):
+                record["interrupted"] = True
+                break
+            if (q.get("field") != "bid" or q.get("tick_type") != 1 or q.get("feed") != 1
+                    or q.get("confirmed") is not True or q.get("continuous") is not True):
+                continue
+            try:
+                stamp = clock(q["received_at"])
+                if stamp > now or clock(q["feed_at"]) > stamp or cents(q["value"]) <= 1:
+                    continue
+            except (KeyError, ValueError, ArithmeticError, TypeError):
+                continue
+            if previous is not None:
+                record["max_bid_gap_s"] = max(record["max_bid_gap_s"] or 0, (stamp-previous).total_seconds())
+            record.setdefault("first_bid", stamp.isoformat())
+            record["last_bid"] = stamp.isoformat()
+            record["bid_count"] += 1
+            previous = stamp
     rows = []
     for when, signal, selection in signals:
         symbol, family = signal.get("symbol"), signal.get("setup_family_id")
@@ -140,7 +183,7 @@ def review(path):
             outcome = dict(state="NOT_READY")
         else:
             seen.add(identity)
-            outcome = trial(signal, when, tape[symbol])
+            outcome = trial(signal, when, tape[symbol], selection.get("contracts"))
         rows.append(dict(signal=signal, selection=selection, signal_utc=when.isoformat(),
                          focus_source=("MANUAL" if selection and symbol in selection.get("manual", [])
                                        else "AUTOMATIC" if selection and symbol in selection.get("automatic", [])
@@ -152,6 +195,7 @@ def review(path):
             deltas[mode] = sum(r["policies"][mode]["gross_r"] - r["policies"]["FIXED_2R"]["gross_r"]
                                for r in clean) / len(clean)
     return dict(lane="PAPER_SIGNAL_SHADOW", run=run, execution_allowed=False, decisions=rows,
+                coverage=list(coverage.values()), focus_interruptions=interruptions,
                 selection_cycles=len(selections), states=dict(Counter(r["state"] for r in rows)),
                 matched_stock_signals=len(clean), distinct_matched_stocks=len({r["con_id"] for r in clean}),
                 matched_families=dict(Counter(r["signal"]["setup_family_id"] for r in clean)),

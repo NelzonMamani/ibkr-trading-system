@@ -199,6 +199,7 @@ class PaperRelease:
         self.external_activity = False
         self._account_orders_observed_at = None
         self.journal = None
+        self.focus_streams = None
         self._entry_con_id = None
 
     @classmethod
@@ -398,7 +399,9 @@ class PaperRelease:
         if self.scope is None:
             client.register_reconciliation_callback(self._observe)
             if self.journal is not None:
+                from src.core.ross_paper_focus import PaperFocus
                 client._ross_paper_journal = self.journal
+                self.focus_streams = PaperFocus(self)
             self.scope = scope
         all_orders = None
         # A clean position snapshot can coexist with another client's working order.

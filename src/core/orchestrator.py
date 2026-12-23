@@ -4766,6 +4766,8 @@ class CoreOrchestrator:
         if mock_scanner_mode and not session_execution_allowed:
             session_execution_allowed = True
             print("[SESSION][MOCK_OVERRIDE] execution_allowed=True")
+        if getattr(self, "_ross_journal", None) is not None and paper_release.focus_streams is not None:
+            paper_release.focus_streams.refresh(strategy_inputs)
         for symbol in self._symbols_from_candidates(strategy_watchlist):
             print(f"[STRATEGY] runner=ross_momentum symbol={symbol} stage=evaluate")
             print(f"[ROSS][SYMBOL_EVAL][START] symbol={symbol} source=orchestrator_handoff")
@@ -4917,10 +4919,14 @@ class CoreOrchestrator:
             setup_detected_symbols.update(trace_setup_symbols)
         journal = getattr(self, "_ross_journal", None)
         if journal is not None:
+            from src.core.ross_paper_focus import identities
             journal.record("SELECTION", cycle=self._ensure_cycle_id(), watchlist=list(watchlist_symbols),
+                           contracts=identities(strategy_inputs),
                            automatic=list(auto_focus_symbols), manual=list(manual_focus_accepted_symbols),
                            evaluated=list(final_evaluation_symbols), setups=sorted(setup_detected_symbols))
             for candidate in raw_strategy_output:
+                if paper_release.focus_streams is not None:
+                    paper_release.focus_streams.pin(getattr(candidate, "symbol", None))
                 journal.record("SIGNAL", cycle=self._ensure_cycle_id(), **{key: getattr(candidate, key, None)
                                for key in ("symbol", "setup_family_id", "trigger_id", "trigger_ready", "entry_price",
                                            "stop_loss_price", "confidence", "gap_percent", "rvol", "float_millions")})

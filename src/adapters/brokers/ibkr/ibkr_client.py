@@ -1855,6 +1855,10 @@ class IbkrClient(EWrapper, EClient):
                     thread.join(timeout=2)
                     if thread.is_alive():  # pragma: no cover - defensive
                         print("[IBKR] Warning: network thread still alive after disconnect.")
+            # After the socket is closed no research stream can survive this epoch.
+            for req_id, ticker in tuple(getattr(self, "_ticker_by_req_id", {}).items()):
+                if getattr(ticker, "rossFocus", False) is True:
+                    self._cleanup_market_request(req_id)
             print("[IBKR][DISCONNECTED] client disconnected")
 
     def ensure_connection(self) -> None:
@@ -3277,6 +3281,54 @@ class IbkrClient(EWrapper, EClient):
 
     def record_quote_completion(self, req_id, reason):
         self._quote_trace.finish(req_id, reason)
+
+    def open_paper_focus(self, symbol, cid, *, journal, epoch):
+        """A separate request ID, never registered for cancellation by contract."""
+        from src.core.ross_paper_journal import current_journal
+        if (journal is None or journal is not current_journal.get() or journal.closed or journal.failed
+                or journal is not getattr(self, "_ross_paper_journal", None)
+                or type(cid) is not int or not 0 < cid < 2**31-1):
+            raise RuntimeError("PAPER_FOCUS_SCOPE")
+        contract = Contract()
+        contract.symbol, contract.conId = symbol, cid
+        contract.secType, contract.exchange, contract.currency = "STK", "SMART", "USD"
+        with self._lock:
+            if (not self.is_connected() or self._stop_event.is_set()
+                    or epoch != self._position_connection_epoch):
+                raise RuntimeError("PAPER_FOCUS_DISCONNECTED")
+            ticker = self._build_ticker(contract)
+            if ticker.requestedMarketDataType != 1:
+                raise RuntimeError("PAPER_FOCUS_LIVE_DATA_REQUIRED")
+            req_id = self._next_req_id()
+            self._register_request(req_id, "MARKET_DATA", contract)
+            ticker.reqId, ticker.rossFocus = req_id, True
+            self._market_events[req_id] = threading.Event()
+            self._market_data[req_id] = {"bid": None, "ask": None, "last": None, "volume": None}
+            self._ticker_by_req_id[req_id] = ticker
+            self._active_market_req_ids.add(req_id)
+        try:
+            self._send_quote(req_id, contract, "", False, False, [])
+        except BaseException:
+            self._cleanup_market_request(req_id)
+            raise
+        return ticker
+
+    def paper_focus_current(self, ticker):
+        with self._lock:
+            return (self._ticker_by_req_id.get(ticker.reqId) is ticker
+                    and ticker.reqId in self._active_market_req_ids
+                    and getattr(ticker, "rossFocus", False)
+                    and ticker.volumeConnectionEpoch == self._position_connection_epoch
+                    and not ticker.brokerErrors and not getattr(ticker, "_first_nonlive", False))
+
+    def retire_paper_focus(self, ticker):
+        with self._lock:
+            if (self._ticker_by_req_id.get(ticker.reqId) is not ticker
+                    or not getattr(ticker, "rossFocus", False)
+                    or ticker.volumeConnectionEpoch != self._position_connection_epoch
+                    or self._request_id_conflicted(ticker.reqId)):
+                raise RuntimeError("PAPER_FOCUS_OWNERSHIP_CHANGED")
+        self.cancelMktData(ticker.reqId)
 
     def reqMktData(self, *args, **kwargs):  # type: ignore[override]
         """

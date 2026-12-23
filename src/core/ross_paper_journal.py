@@ -123,6 +123,9 @@ class PaperJournal:
             self.record("QUOTE_FIELD", con_id=getattr(ticker.contract, "conId", None),
                         symbol=getattr(ticker.contract, "symbol", None), epoch=epoch,
                         request=request, tick_type=tick_type, field=field, value=value,
+                        continuous=getattr(ticker, "rossFocus", False) is True,
+                        interrupted=bool(getattr(ticker, "brokerErrors", None)
+                                         or getattr(ticker, "_first_nonlive", False)),
                         received_at=ticker.fieldReceivedAt.get(field),
                         feed=getattr(ticker, "marketDataType", None),
                         confirmed=getattr(ticker, "marketDataTypeConfirmed", False),
