@@ -223,12 +223,17 @@ class LongHorizonQualityCompounderStrategy(BaseStrategy):
             if window.target_session != previous:
                 self._quality_session = window.target_session
                 self._quality_seen = set()
-            accepted = []
+            winners: dict[int, TradeIntent] = {}
             for signal in sorted(eligible, key=lambda idea: idea.decision_id):
                 con_id = signal.setup_metadata['con_id']
+                winner = winners.setdefault(con_id, signal)
+                if signal.decision_id == winner.decision_id and signal != winner:
+                    conflicts.add(con_id)
+            accepted = []
+            for con_id, winner in winners.items():
                 if con_id not in conflicts and con_id not in self._quality_seen:
                     self._quality_seen.add(con_id)
-                    accepted.append(signal)
+                    accepted.append(winner)
             return accepted
         research = [entry for entry in watchlist if isinstance(
             entry, (IssuerProfitabilityReplayCandidate, IssuerProfitabilityComparisonCandidate),
