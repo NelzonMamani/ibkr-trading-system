@@ -66,3 +66,23 @@ def test_restarts_duplicate_and_conflict_rollback(tmp_path):
         persist_rebalance(path,'two',initial,{'P01':.1},marks,as_of=LATER)
     with sqlite3.connect(path) as db:
         assert db.execute('select count(*) from p20_receipt').fetchone()==(2,)
+
+
+@pytest.mark.parametrize(
+    ("field", "reason"),
+    [("cash", "invalid or out-of-sequence budget decision"),
+     ("nav", "unreconciled or conflicting sleeve mark")],
+)
+def test_unrepresentable_amount_uses_existing_refusal(field, reason):
+    book = SleeveBook(1000)
+    sleeve = mark("P19", 0, 0)
+    state, moves = rebalance(book, {"P19": .2}, [sleeve], as_of=NOW)
+    assert state.cash == 800
+    assert [(move.sleeve, move.amount) for move in moves] == [("P19", 200)]
+
+    if field == "cash":
+        book = replace(book, cash=10**400)
+    else:
+        sleeve = replace(sleeve, nav=10**400)
+    with pytest.raises(ValueError, match=reason):
+        rebalance(book, {"P19": .2}, [sleeve], as_of=NOW)
