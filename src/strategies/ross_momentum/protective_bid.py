@@ -95,7 +95,7 @@ class ProtectiveBid:
                 if (epoch, stream) != (self.epoch, self.stream):
                     if (
                         (epoch, stream) > (self.epoch, self.stream)
-                        and self.watermark < received <= now
+                        and self.watermark <= received <= now
                         and self.entered <= instant(row["requested_utc"]) <= received
                     ):
                         self.retired = True
@@ -206,6 +206,28 @@ class ProtectiveBid:
             return dict(self.signal)
 
 
+def sampled_stop_comparison(anchor, signal):
+    """Compare observations of the same armed stop. No price is a fill."""
+    events = [e for e in anchor["stop_events"]
+              if e.get("kind") in ("SAMPLED_STOP", "TRAILING_STOP")]
+    if len(events) != 1 or not anchor.get("exit_utc"):
+        return None
+    event = events[0]
+    at = instant(anchor["exit_utc"])
+    if (event.get("utc") != anchor["exit_utc"]
+            or event["kind"] != anchor.get("exit_reason")
+            or at < instant(signal["received_utc"])
+            or event.get("stop_cents") != signal["stop_cents"]
+            or type(event.get("bid_cents")) is not int
+            or not 0 < event["bid_cents"] <= signal["stop_cents"]):
+        return None
+    difference = Decimal(signal["bid_cents"]) - event["bid_cents"]
+    return dict(sampled_bid_cents=event["bid_cents"],
+                callback_minus_sampled_cents=str(difference),
+                lead_seconds=(at - instant(signal["received_utc"])).total_seconds(),
+                execution_allowed=False, fill_inferred=False)
+
+
 def replay_callbacks(archive, meta, rows, paths, anchors, open_sim, *, observe=None):
     """Drive a separate SIM experiment in recorded callback order, without repricing the baseline."""
     from csv import DictReader
@@ -293,9 +315,12 @@ def replay_callbacks(archive, meta, rows, paths, anchors, open_sim, *, observe=N
                 row["protective_signal"] = dict(
                     signal,
                     seconds_after_entry=(at - watch.entered).total_seconds(),
-                seconds_to_archive_end=(instant(meta["capture_end_utc"]) - at).total_seconds(),
+                    seconds_to_archive_end=(instant(meta["capture_end_utc"]) - at).total_seconds(),
                     seconds_before_sampled_exit=(end - at).total_seconds()
                     if anchors[key].get("exit_utc")
                     else None,
                 )
+                comparison = sampled_stop_comparison(anchors[key], signal)
+                if comparison is not None:
+                    row["stop_comparison"] = comparison
                 del pending[key]

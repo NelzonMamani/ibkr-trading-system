@@ -105,6 +105,10 @@ def diagnose(z, meta, events, previous_day):
         if book is None or book["symbol"] != event["symbol"]:
             event["diagnostic"] = dict(stage="NO_MATCHING_REPLAY", execution_allowed=False)
             continue
+        if "timing_checks" in book:
+            event["timing_checks"] = book["timing_checks"]
+        if "timed_handoff" in book:
+            event["timed_handoff"] = book["timed_handoff"]
         event["pair_diagnosis"] = pair_diagnosis(book.get("receipt_clocks", {}))
         if "first_price_ready" in book:
             identity = event["symbol"], event["con_id"], book["first_price_ready"]["quote_id"]

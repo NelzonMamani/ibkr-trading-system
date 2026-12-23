@@ -251,3 +251,140 @@ class Statistics(TestCase):
         self.assertEqual(row["primary_joint_rate"], 0.1)
         self.assertEqual(row["joint_gain_points"], 20)
         self.assertEqual(row["ranked_live_rate"], 5 / 90)
+
+
+def test_pair_rotation_scoped_and_single_hop():
+    from src.strategies.ross_momentum.focus_activity import rotate_pairs
+
+    first = dict(run="a", phase="PRE", connection_epoch=1, ny_date="2026-12-23",
+                 collector_build="7.5-pulse", execution_allowed=False, quote_events_dropped=0,
+                 end_reason="ROTATE", capture_start_utc=at(0).isoformat(),
+                 capture_end_utc=at(900).isoformat())
+    second = dict(first, capture_start_utc=at(900.01).isoformat(),
+                  capture_end_utc=at(1800).isoformat())
+    k = ("ABC", 3, 4, at(10).isoformat(), at(899.95).isoformat())
+    stale = (*k[:-1], at(897).isoformat())
+    receipt = dict(received=k[-1])
+    state = {}
+    rotate_pairs({k:receipt, stale:receipt}, first, state)
+    index = {}
+    assert rotate_pairs(index, second, state) == {k}
+    assert index == {k:receipt}
+    assert not state["tail"]
+    for change in (dict(run="b"), dict(phase="RTH"), dict(connection_epoch=2),
+                   dict(quote_events_dropped=1), dict(capture_start_utc=at(901).isoformat())):
+        rotate_pairs({k:receipt}, first, state)
+        assert not rotate_pairs({}, dict(second, **change), state)
+    rotate_pairs({k:receipt}, first, state)
+    conflict = {k:receipt}
+    assert not rotate_pairs(conflict, second, state)
+    assert conflict[k] is None
+
+
+def test_extended_volume_and_pending_exit_stay_separate_from_verified_results():
+    segment = dict(phase="PRE", build="7.6-pulse", seconds=900,
+                   liquidity=dict(clock=dict(rows=1, joint=0), metrics={}),
+                   volume=dict(points=[dict(rvol=None, phase_over_full_day_adv20="0.2"),
+                                       dict(rvol=None, matched_phase_ratio="1.1")]),
+                   natural=dict(events=[
+                       dict(timing_checks={"NO_VALID_PRINT": 12}),
+                       dict(timing_checks={"NO_VALID_PRINT": 1}, timed_handoff={})]),
+                   exits=dict(comparisons=[dict(
+                       protection_review="EXIT_REQUESTED",
+                       protective_signal=dict(recovery_state="AWAITING_VERIFIED_RECEIPT",
+                                              fill_inferred=False, seconds_before_sampled_exit=None))]))
+    row = aggregate([segment])[0]
+    assert row["extended_phase_adv20_observations"] == row["matched_phase_observations"] == 1
+    assert row["extended_phase_without_matched_history"] == 1
+    assert row["timing_reviewed"] == 2
+    assert row["research_handoffs"] == row["blocked_with_missing_print"] == 1
+    assert row["protective_without_sampled_exit"] == row["protective_awaiting_receipt_at_signal"] == 1
+    assert row["strict_sim"] == row["rvol_observations"] == 0
+
+
+def test_float_receipts_cannot_be_backdated_or_double_counted():
+    from tools.ross.review_sessions import float_context
+    key = dict(symbol="HTCR", con_id=870512081)
+    first = dict(key, requested_utc=at(1).isoformat(), received_utc=at(2).isoformat(),
+                 display="698,353", shares=698353, provider="STOCKANALYSIS",
+                 page_sha256="a"*64, url="https://stockanalysis.com/stocks/htcr/statistics/")
+    second = dict(key, requested_utc=at(2).isoformat(), received_utc=at(3).isoformat(),
+                  display="0.63M", shares=630000, provider="FINVIZ",
+                  page_sha256="b"*64, url="https://finviz.com/stock?t=HTCR")
+    receipts = [second, first, dict(first, cached=True), dict(second, con_id=42)]
+    assert float_context(receipts, key, at(1))["state"] == "NO_VALID_RECEIPT"
+    assert float_context(receipts, key, at(2))["state"] == "SINGLE_PROVIDER"
+    assert float_context(receipts, key, at(3))["state"] == "CONFLICT"
+    receipts.append(dict(second, page_sha256="c"*64))
+    assert float_context(receipts, key, at(4))["state"] == "SINGLE_PROVIDER"
+
+
+def test_phase_ratio_requires_known_adv_and_never_becomes_rvol():
+    from src.strategies.ross_momentum.volume_review import evidence_at
+    key = dict(symbol="RETO", con_id=956838252)
+    row = dict(key, closed_minutes=5, phase_volume="300", adv20="200",
+               phase_over_full_day_adv20="1.5", through_utc=at(1).isoformat(),
+               phase_available_utc=at(2).isoformat(), available_utc=at(5).isoformat())
+    assert "phase_over_full_day_adv20" not in evidence_at([row], key, at(3))
+    value = evidence_at([row], key, at(5))
+    assert value["phase_over_full_day_adv20"] == "1.5" and value["rvol"] is None
+    row["phase_over_full_day_adv20"] = "9"
+    assert evidence_at([row], key, at(5))["rvol_block"] == "INVALID_PHASE_RATIO"
+
+
+def test_adjacent_adv_only_when_unambiguous_and_continuous():
+    from tools.ross.review_sessions import adjacent_adv_context
+    scope = dict(connection_epoch=12, phase="PRE", day="2026-12-23", build="7.5-pulse")
+    key = dict(symbol="RETO", con_id=956838252)
+    prior = dict(key, adv20="100", prior_dates=[str(20261101+i) for i in range(20)],
+                 available_utc=at(10).isoformat())
+    old = dict(scope, sample_seconds=[59], volume=dict(points=[prior]))
+    event = dict(key, decision_utc=at(70).isoformat(),
+                 volume=dict(phase_volume="120", available_utc=at(64).isoformat(), rvol=None))
+    new = dict(scope, sample_seconds=[60], start=at(60).isoformat(),
+               volume=dict(points=[dict(prior, adv20="200", available_utc=at(71).isoformat())]),
+               natural=dict(events=[event]))
+    for change in (dict(connection_epoch=13), dict(phase="AH"), dict(sample_seconds=[58]),
+                   dict(volume=dict(points=[prior, dict(prior, adv20="200")]))):
+        adjacent_adv_context(dict(old, **change), new)
+        assert "prior_segment_adv_context" not in event
+    adjacent_adv_context(old, new)
+    value = event["prior_segment_adv_context"]
+    assert value["phase_over_full_day_adv20"] == "1.2" and not value["execution_allowed"]
+    assert value["evidence_utc"] == at(10).isoformat()
+    assert value["available_utc"] == at(64).isoformat()
+    assert event["volume"]["rvol"] is None
+
+
+def test_handoff_activity_never_borrows_another_chart_or_late_window():
+    from tools.ross.review_sessions import activity_at
+    event = dict(symbol="HTCR", con_id=1, chart_request=3)
+    first = dict(symbol="HTCR", con_id=1, request_id=3, end=100, available=at(101).isoformat())
+    next_row = dict(first, end=105, available=at(106).isoformat())
+    windows = [first, next_row, dict(first, request_id=4, end=105, available=at(105).isoformat())]
+    assert activity_at(windows, event, at(105)) == first
+    assert activity_at(windows, event, at(106)) == next_row
+    assert activity_at(windows, event, at(115)) is None
+
+
+def test_no_price_no_size_remains_rejected():
+    from io import BytesIO, StringIO
+    import csv
+    from tools.ross.print_review import audit
+    buf = StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["connection_epoch", "field", "received_utc", "value"])
+    for size in ("0E-16", "10"):
+        sample = f";{size};1798016401570;894809.0000000000000000;1.43777638;true"
+        writer.writerow([1, "rt_rejected", at(1798016402).isoformat(),
+                         json.dumps(dict(reason="PRICE", sample=sample, length=len(sample)))])
+    raw = BytesIO()
+    with ZipFile(raw, "w") as z:
+        z.writestr("quote_events.csv", buf.getvalue())
+    with ZipFile(raw) as z:
+        report = audit(z, dict(execution_allowed=False, connection_epoch=1, quote_events=2,
+                               quote_events_dropped=0, collector_build="7.5-pulse",
+                               pulse=dict(counts={"rejected_PRICE": 2}, complete_tape=True,
+                                          invalid_prints_since_connect=2)))
+    assert report["counts"]["blank_price_zero_size"] == 1
+    assert report["reasons"] == {"PRICE": 2} and report["decode_rate"] == 0

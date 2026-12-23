@@ -122,16 +122,49 @@ def paired_valid(r, index, at, epoch):
     )
 
 
-def liquidity(z, meta):
+def rotate_pairs(index, meta, previous):
+    """Carry raw receipts only across a clean rotation. Never refresh their timestamps."""
+    old = previous.copy()
+    previous.clear()
+    required = ("run", "connection_epoch", "phase", "ny_date", "collector_build")
+    scope = tuple(meta.get(k) for k in required)
+    if (not all(scope) or meta.get("execution_allowed") is not False
+            or meta.get("quote_events_dropped") != 0):
+        return set()
+    start = instant(meta["capture_start_utc"])
+    end = instant(meta["capture_end_utc"])
+    if meta.get("end_reason") == "ROTATE":
+        previous.update(scope=scope, end=end, tail={
+            k: v for k, v in index.items()
+            if start <= instant(k[-1]) and 0 <= (end - instant(k[-1])).total_seconds() <= 2
+        })
+    if old.get("scope") != scope or abs((start - old["end"]).total_seconds()) > 0.1:
+        return set()
+    carried = set()
+    for k, sample in old["tail"].items():
+        if k in index:
+            index[k] = None
+        elif sample and 0 < (start - instant(k[-1])).total_seconds() <= 2:
+            index[k] = sample
+            carried.add(k)
+    return carried
+
+
+def liquidity(z, meta, *, previous_pairs=None):
     from .market_attention import Attention
 
     attention = Attention()
     version = meta.get("collector_build", "")
     index = paired_index(z, meta) if version else {}
+    carried = rotate_pairs(index, meta, previous_pairs) if previous_pairs is not None else set()
     c = Counter(rows=0, live_trade=0, both_recent=0, joint=0, paired=0)
     totals = Counter()
     ranks = {str(i) for i in range(1, 51)}
     for r in DictReader(TextIOWrapper(z.open("seconds.csv"))):
+        if carried and r.get("book_source") == "TICK_BID_ASK" and (
+            r["symbol"], int(r["con_id"]), int(r["stream_id"]), r["requested_utc"], r["bid_received_utc"]
+        ) in carried:
+            totals["prior_archive_pair_rows"] += 1
         # Count observed ranked samples only. Do not infer liquidity from missing rows.
         if r.get("rank") in ranks:
             totals["ranked_rows"] += 1
@@ -183,7 +216,7 @@ def liquidity(z, meta):
             totals["fresh_books_with_trade"] += 1
             totals["paired_with_trade"] += int(pair)
     status = "LEGACY_BASELINE"
-    if version == "7.3-focus":
+    if version == "7.3-focus" or (version in ("7.4-pulse", "7.5-pulse", "7.6-pulse") and meta.get("phase") in ("PRE", "RTH", "AH")):
         status = (
             "COUNTER_MISMATCH"
             if dict(c) != meta.get("focus_clock_counts")
