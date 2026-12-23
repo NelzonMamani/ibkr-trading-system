@@ -60,3 +60,12 @@ def test_prior_mark_break_and_ambiguous_pivot_rejected():
     rows = list(CASES["HIGHER_HIGH_HIGHER_LOW"])
     rows[5] = replace(rows[5], low=90)
     assert not detect("HIGHER_HIGH_HIGHER_LOW", rows)
+
+
+@pytest.mark.parametrize("field", ("open", "high", "low", "close"))
+def test_structure_refuses_unrepresentable_ohlc(field):
+    rows = CASES["BREAKOUT_RETEST"]
+    assert detect("BREAKOUT_RETEST", rows)
+
+    malformed = [*rows[:-1], replace(rows[-1], **{field: 10**400})]
+    assert detect("BREAKOUT_RETEST", malformed) is False
