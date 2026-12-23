@@ -1,0 +1,126 @@
+from datetime import timedelta
+from test_ross_minute_revision import segment, stream, BASE
+from test_ross_impulse_exits import trial
+from src.strategies.ross_momentum.volume_review import (
+    reconcile_minutes,
+    revision_at,
+    compare_phase_history,
+)
+from src.strategies.ross_momentum.impulse_exits import path, simulate
+from tools.ross.print_review import audit
+import io, csv, json
+from zipfile import ZipFile
+
+
+def test_revisions():
+    c = reconcile_minutes([stream(), segment("80", 88), segment("90", 63)])["conflicts"][0]
+    assert revision_at(c, BASE + timedelta(seconds=63))["state"] == "NOT_AVAILABLE"
+    assert revision_at(c, BASE + timedelta(seconds=88))["state"] == "MISMATCH"
+    assert revision_at(c, BASE + timedelta(seconds=89))["state"] == "MATCH"
+    assert len(c["revision_timeline"]) == 2
+
+
+def test_prior_order():
+    data = [
+        dict(
+            day=f"2026-10-{i:02}",
+            phase="PRE",
+            evidence_class="NATURAL_READ_ONLY",
+            mode="READ_ONLY",
+            volume=dict(clock_basis="NOMINAL_NY_1600", points=[dict(symbol="X", con_id=1, closed_minutes=2, phase_volume="4")]),
+        )
+        for i in range(1, 22)
+    ]
+    pt = data[-1]["volume"]["points"][0]
+    pt["prior_dates"] = [d["day"].replace("-", "") for d in data[:-1]]
+    compare_phase_history(data[::-1])
+    assert pt["matched_phase_ratio"] == "1"
+    compare_phase_history(data + [dict(
+        data[0],
+        volume=dict(
+            clock_basis="NOMINAL_NY_1600",
+            points=[dict(pt, phase_volume="9")],
+        ),
+    )])
+    assert pt["matched_phase_ratio"] is None
+
+
+def test_defence():
+    x = trial([(1, 98, 101), (2, 85, None)])
+    h = path(x)
+    f = h[0]["signals"]
+    f.update(fresh_flow=True, red_fraction=0.8, volume_ratio_30s=2, velocity_r_s=-0.1, red_heavy=True)
+    assert simulate(x, h, "flow_defence")["bid"] == 98
+    f["fresh_flow"] = False
+    assert simulate(x, h, "flow_defence")["bid"] == 85
+
+
+def test_runner():
+    x = trial([(1, 110, 111), (2, 120, 121), (3, 112, None)])
+    h = path(x)
+    h[0]["signals"].update(
+        fresh_flow=True, red_fraction=0, green_fraction=0.8, volume_ratio_30s=2, accelerating=True
+    )
+    assert simulate(x, h, "flow_runner")["reason"] == "TIGHTER_STOP"
+    h[0]["signals"]["bid_depleted"] = True
+    assert simulate(x, h, "flow_runner")["target"] == 2
+
+
+def test_journal():
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(
+        [
+            "field",
+            "connection_epoch",
+            "received_utc",
+            "value",
+            "market_data_type",
+            "broker_error",
+            "feed_conflict",
+        ]
+    )
+    w.writerow(
+        [
+            "rt_volume",
+            1,
+            BASE.isoformat(),
+            json.dumps(dict(market_ms=int(BASE.timestamp() * 1000))),
+            1,
+            "",
+            "",
+        ]
+    )
+    w.writerow(
+        ["rt_rejected", 1, BASE.isoformat(), json.dumps(dict(reason="EMPTY", sample="")), 1, "", ""]
+    )
+    m = dict(
+        execution_allowed=False,
+        connection_epoch=1,
+        quote_events=2,
+        quote_events_dropped=0,
+        collector_build="7.5-pulse",
+        pulse=dict(
+            invalid_prints_since_connect=7,
+            complete_tape=True,
+            counts=dict(atomic_prints=1, rejected_EMPTY=1),
+        ),
+    )
+    with ZipFile(io.BytesIO(), "w") as z:
+        z.writestr("quote_events.csv", buf.getvalue())
+        assert audit(z, m)["decode_rate"] == 0.5
+        assert audit(z, dict(m, quote_events_dropped=1))["decode_rate"] is None
+        assert audit(z, dict(m, collector_build="7.4-pulse"))["decode_rate"] is None
+
+
+def test_real_bar_windows_exclude_late_or_idle():
+    from test_ross_impulse_features import bar, now
+    from src.strategies.ross_momentum.impulse_features import features
+
+    bars = [bar(i, v=20 if i >= 6 else 10) for i in range(12)]
+    f = features(bars, now(12), 5)
+    assert f["fresh_flow"] and f["volume_ratio_30s"] == 2 and f["green_fraction"] == 1
+    bars[-1]["received_utc"] = now(13).isoformat()
+    assert "volume_ratio_30s" not in features(bars, now(12), 5)
+    bars[-1] = bar(11, v=0)
+    assert "volume_ratio_30s" not in features(bars, now(12), 5)

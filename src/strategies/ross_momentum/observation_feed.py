@@ -177,7 +177,7 @@ class FocusBars:
             for event_id, (stream, trigger, finished) in list(self.waiting.items()):
                 checks = self.book_checks.setdefault(event_id, {})
 
-                def count(issue):
+                def count(issue, checks=checks):
                     checks[issue] = checks.get(issue, 0) + 1
 
                 close = stamp(trigger["bar_close_utc"])
@@ -205,6 +205,9 @@ class FocusBars:
                         quote = usable(dict(q, direct_quote=q), direct=True)
                         if not quote:
                             count(_book_issue(q))
+                            continue
+                        if not usable(dict(q, direct_quote=q), direct=True, decision_at=at):
+                            count("STALE_AT_DECISION")
                             continue
                         frozen, bid, ask, _ = quote
                         requested = stamp(q["requested_utc"])

@@ -62,6 +62,7 @@ def review(archive):
         phase=phase,
         points=[],
         minute_witnesses=[],
+        minute_receipt_times=[],
         reasons={},
         execution_allowed=False,
         native_tick8_verified=False,
@@ -130,6 +131,10 @@ def review(archive):
                                 t = int(bar["date"])
                                 if max(cutoff - n * 60, int(begin.timestamp()) - 60) <= t < cutoff:
                                     out["minute_witnesses"].append((symbol, cid, t, str(bar["volume"])))
+                                    # Parallel array preserves the four-field witness format for old readers.
+                                    out["minute_receipt_times"].append(
+                                        (bar["received_utc"], end.isoformat())
+                                    )
                             snapshots[cutoff].setdefault((n, total), end)
                         else:
                             counts["NO_COMPLETE_PHASE_PREFIX"] += 1
@@ -204,18 +209,90 @@ def compare_phase_history(segments):
     """Research-only volume ratio at identical elapsed minutes on 20 recorded prior dates.
     No filling missing days and no assumption of corporate-action comparability.
     """
+    def phase_interval(segment, point):
+        try:
+            closed = point["closed_minutes"]
+            if type(closed) is not int or closed <= 0:
+                return None
+            phase = segment["phase"]
+            basis = segment.get("volume", {}).get("clock_basis")
+            if phase == "PRE" and basis == "NOMINAL_NY_1600":
+                start, duration = 4 * 60, 330
+            elif phase == "RTH" and basis == "NOMINAL_NY_1600":
+                start, duration = 9 * 60 + 30, 390
+            elif phase == "AH" and basis in {"NOMINAL_NY_1300", "NOMINAL_NY_1600"}:
+                start, duration = int(basis[-4:-2]) * 60, 240
+            else:
+                return None
+            if closed > duration:
+                return None
+            if "through_utc" in point:
+                end = stamp(point["through_utc"]).astimezone(NY)
+                if (end.date().isoformat() != segment["day"] or end.second or end.microsecond
+                        or end.hour * 60 + end.minute != start + closed):
+                    return None
+            return start, closed
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+        return None
+
+    def natural_read_only(segment):
+        return (
+            segment.get("evidence_class") == "NATURAL_READ_ONLY"
+            and segment.get("mode") == "READ_ONLY"
+        )
+
     history = defaultdict(lambda: defaultdict(set))
+    calendars = defaultdict(set)
     counts = Counter()
+    for segment in segments:
+        for point in segment.get("volume", {}).get("points", []):
+            # A repeated comparison must never retain authority from an earlier,
+            # now-invalid evidence set.
+            point["matched_phase_ratio"] = None
+    # Index first so input ordering cannot change the prior-date denominator.
+    # Never look across evidence classes, clock bases, phase boundaries or a
+    # later NY date. Match both the NY start minute and elapsed length.
+    # Comparing only the end minute can mix 15 minutes with 195 after an early close.
+    for segment in segments:
+        if not natural_read_only(segment):
+            continue
+        for point in segment.get("volume", {}).get("points", []):
+            interval = phase_interval(segment, point)
+            if interval is None:
+                continue
+            key = (point["symbol"], point["con_id"], segment["phase"], interval)
+            if point.get("prior_dates"):
+                calendars[key, segment["day"]].add(tuple(sorted(point["prior_dates"])))
+            history[key][segment["day"].replace("-", "")].add(Decimal(point["phase_volume"]))
     for segment in segments:
         phase = segment["phase"]
         day = segment["day"].replace("-", "")
         for point in segment.get("volume", {}).get("points", []):
-            key = (point["symbol"], point["con_id"], phase, point["closed_minutes"])
+            interval = phase_interval(segment, point)
+            if not natural_read_only(segment) or interval is None:
+                point["missing_phase_dates"] = list(point.get("prior_dates", []))
+                point["conflicting_phase_dates"] = []
+                point["prior_minutes_available"] = 0
+                counts["UNVERIFIED_EVIDENCE_OR_CLOCK"] += 1
+                continue
+            key = (point["symbol"], point["con_id"], phase, interval)
             by_day = history[key]
             prior = point.get("prior_dates", [])
-            point["matched_phase_ratio"] = None
-            if len(prior) != 20 or len(set(prior)) != 20 or any(d >= day for d in prior):
+            prior_keys = sorted({d for d in prior if d < day})
+            point["missing_phase_dates"] = [d for d in prior_keys if not by_day.get(d)]
+            point["conflicting_phase_dates"] = [d for d in prior_keys if len(by_day.get(d, ())) > 1]
+            point["prior_minutes_available"] = sum(
+                len(by_day.get(d, ())) == 1 for d in set(prior) if d < day
+            )
+            if len(by_day[day]) != 1:
+                counts["CONFLICTING_CURRENT_TOTAL"] += 1
+            elif len(calendars[key, segment["day"]]) > 1:
+                counts["CONFLICTING_PRIOR_CALENDARS"] += 1
+            elif len(prior) != 20 or len(set(prior)) != 20 or any(d >= day for d in prior):
                 counts["NO_PRIOR_CALENDAR"] += 1
+            elif any(not v.is_finite() or v < 0 for d in [day, *prior] for v in by_day.get(d, ())):
+                counts["INVALID_PHASE_VOLUME"] += 1
             elif any(len(by_day.get(d, ())) != 1 for d in prior):
                 counts["MISSING_OR_CONFLICTING_MINUTES"] += 1
             else:
@@ -227,14 +304,97 @@ def compare_phase_history(segments):
                         counts["RESEARCH_ONLY"] += 1
                     else:
                         counts["ZERO_DENOMINATOR"] += 1
-            by_day[day].add(Decimal(point["phase_volume"]))
+
     return dict(counts)
+
+
+def _history_trace(receipts, streamed, incomplete):
+    """Report receipt order without selecting a winning revision or influencing decision clocks."""
+    timeline = defaultdict(set)
+    for received, available, value in sorted(receipts):
+        timeline[received].add((available, value))
+    events = []
+    changes = 0
+    previous = None
+    ambiguous = False
+    for received, entries in timeline.items():
+        values = {val for _, val in entries}
+        ambiguous |= len(values) > 1
+        if previous is not None and previous != values:
+            changes += 1
+        previous = values
+        events.append(
+            dict(
+                received_utc=received.isoformat(),
+                reports=[
+                    dict(
+                        available_utc=t.isoformat(),
+                        volume=str(v),
+                        matches_stream=v in streamed if len(streamed) == 1 else None,
+                    )
+                    for t, v in sorted(entries)
+                ],
+            )
+        )
+    state = (
+        "MISSING_RECEIPTS" if incomplete or not events else "AMBIGUOUS_ORDER" if ambiguous else "ORDERED"
+    )
+    return dict(
+        state=state,
+        events=events,
+        changes=changes if state == "ORDERED" else None,
+        execution_allowed=False,
+    )
+
+
+def revision_at(conflict, at):
+    """Retrospective audit of the history source only. Never backdate a revision."""
+    trace = conflict["history_trace"]
+    if trace["state"] == "MISSING_RECEIPTS" or len(conflict["streamed"]) != 1:
+        return dict(state="UNVERIFIED")
+    known = [
+        (stamp(e["received_utc"]), stamp(r["available_utc"]), Decimal(r["volume"]))
+        for e in trace["events"]
+        for r in e["reports"]
+        if stamp(r["available_utc"]) <= at
+    ]
+    if not known:
+        return dict(state="NOT_AVAILABLE")
+    latest = max(t for t, _, _ in known)
+    values = {v for t, _, v in known if t == latest}
+    if len(values) != 1:
+        return dict(state="AMBIGUOUS")
+    value = values.pop()
+    released = min(a for t, a, v in known if t == latest)
+    return dict(
+        state="MATCH" if value == conflict["streamed"][0] else "MISMATCH",
+        historical=str(value),
+        available_utc=released.isoformat(),
+        delay_after_close_s=round(released.timestamp() - conflict["start"] - 60, 6),
+    )
+
+
+def revision_timeline(conflict):
+    clocks = sorted(
+        {stamp(r["available_utc"]) for e in conflict["history_trace"]["events"] for r in e["reports"]}
+    )
+    changes = []
+    for clock in clocks:
+        record = revision_at(conflict, clock)
+        if not changes or (record["state"], record.get("historical")) != (
+            changes[-1]["state"],
+            changes[-1].get("historical"),
+        ):
+            changes.append(dict(record, as_of=clock.isoformat()))
+    return changes
 
 
 def reconcile_minutes(segments):
     """Join twelve closed 5s bars with 1m history, even across ZIPs. Retrospective only."""
     streams = defaultdict(lambda: defaultdict(set))
     history = defaultdict(set)
+    receipts = defaultdict(set)
+    missing_clocks = set()
     for s in segments:
         scope = (s["day"], s["phase"])
         for a in s.get("activity", []):
@@ -242,8 +402,22 @@ def reconcile_minutes(segments):
                 continue
             key = scope + (a["symbol"], a["con_id"], a["end"] - 60)
             streams[key][s["connection_epoch"], a["request_id"]].add(a["previous"] + a["current"])
-        for symbol, cid, start, volume in s.get("volume", {}).get("minute_witnesses", []):
-            history[scope + (symbol, cid, start)].add(Decimal(volume))
+        source = s.get("volume", {})
+        witnesses = source.get("minute_witnesses", [])
+        times = source.get("minute_receipt_times")
+        if times is not None and len(times) != len(witnesses):
+            raise ValueError("minute receipt count mismatch")
+        for i, (symbol, cid, start, volume) in enumerate(witnesses):
+            key = scope + (symbol, cid, start)
+            value = Decimal(volume)
+            history[key].add(value)
+            if times is None:
+                missing_clocks.add(key)
+                continue
+            received, available = map(stamp, times[i])
+            if received.timestamp() < start + 60 or available < received:
+                raise ValueError("invalid minute receipt chronology")
+            receipts[key].add((received, available, value))
     counts = Counter()
     rows = []
     conflicts = []
@@ -261,8 +435,10 @@ def reconcile_minutes(segments):
                     start=key[4],
                     streamed=sorted(values),
                     historical=[str(v) for v in sorted(historical)],
+                    history_trace=_history_trace(receipts[key], values, key in missing_clocks),
                 )
             )
+            conflicts[-1]["revision_timeline"] = revision_timeline(conflicts[-1])
             continue
         if not historical:
             counts["no_history"] += 1
@@ -299,7 +475,30 @@ def evidence_at(points, event, at):
     ]
     if not eligible:
         return None
-    p = max(eligible, key=lambda row: stamp(row["through_utc"]))
+    latest = max(stamp(row["through_utc"]) for row in eligible)
+    rows = [r for r in eligible if stamp(r["through_utc"]) == latest]
+    if len({(r["closed_minutes"], Decimal(r["phase_volume"])) for r in rows}) != 1:
+        return None
+    known = [r for r in rows if r.get("rvol") is not None and stamp(r["available_utc"]) <= at]
+    bases = set()
+    invalid = False
+    with localcontext() as ctx:
+        ctx.prec = 45
+        for r in known:
+            try:
+                adv, total, ratio = map(Decimal, (r["adv20"], r["phase_volume"], r["rvol"]))
+                if (
+                    not all(v.is_finite() for v in (adv, total, ratio))
+                    or adv <= 0
+                    or total < 0
+                    or ratio != total / adv
+                    or (total >= 5 * adv) is not r.get("at_least_5x")
+                ):
+                    invalid = True
+                bases.add((adv, tuple(r.get("prior_dates", ())), r.get("basis"), ratio))
+            except (ArithmeticError, KeyError, TypeError, ValueError):
+                invalid = True
+    p = min(known or rows, key=lambda r: stamp(r["available_utc"]))
     result = dict(
         symbol=p["symbol"],
         con_id=p["con_id"],
@@ -310,6 +509,10 @@ def evidence_at(points, event, at):
         phase_age_s=(at - stamp(p["through_utc"])).total_seconds(),
         rvol=None,
     )
+    if len(bases) > 1:
+        return dict(result, rvol_block="CONFLICTING_RVOL_WITNESSES")
+    if invalid:
+        return dict(result, rvol_block="INVALID_RVOL_WITNESS")
     if stamp(p["available_utc"]) <= at:
         result.update(
             {

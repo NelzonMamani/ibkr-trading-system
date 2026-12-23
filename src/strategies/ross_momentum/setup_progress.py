@@ -1,7 +1,7 @@
 """Post-event P01 chart diagnostics only. No entry, exit or reset authority."""
 
 from collections import Counter, defaultdict
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 import json
 
 from .natural_review import _clock
@@ -11,18 +11,19 @@ def _sample(row, start):
     try:
         received = _clock(row["received_utc"])
         values = tuple(Decimal(str(v)) * 100 for v in row["ohlc"])
-        volume = Decimal(row["volume"])
+        volume = Decimal(str(row["volume"]))
         if not all(x.is_finite() for x in (*values, volume)):
             return None
         op, hi, lo, close = values
         if not (
-            0 < lo <= min(op, close) <= max(op, close) <= hi
-            and volume >= 0
+            0 < lo <= min(op, close) <= max(op, close) <= hi < 10**12
+            and 0 <= volume < 10**15
+            and volume == int(volume)
             and received.timestamp() >= start + 5
         ):
             return None
         return values, volume, received
-    except (KeyError, TypeError, ValueError, InvalidOperation):
+    except (KeyError, TypeError, ValueError, ArithmeticError):
         return None
 
 
@@ -37,8 +38,11 @@ def _trace(samples, edge, trigger, end):
         first_stop_touch_s=None,
         first_back_below_s=None,
         first_reclaim_s=None,
+        first_reclaim_available_utc=None,
+        idle_10s=0,
     )
     prior = None
+    available = None
     for offset in range(0, 60, 10):
         pair = []
         for start in (edge + offset, edge + offset + 5):
@@ -49,10 +53,18 @@ def _trace(samples, edge, trigger, end):
             if not sample or sample[2].timestamp() > end:
                 result["state"] = "UNVERIFIED_BAR"
                 return result
+            if available is not None and sample[2] < available:
+                result["state"] = "UNVERIFIED_BAR"
+                return result
+            available = sample[2]
             pair.append(sample)
         result["observed_10s"] += 1
         trades = [bar for bar, volume, _ in pair if volume > 0]
         if not trades:
+            # Match ClosedTradeStream's contiguous 10s suffix. A fully observed
+            # idle slot proves coverage but cannot carry an earlier traded edge.
+            result["idle_10s"] += 1
+            prior = None
             continue
         result["traded_10s"] += 1
         close = trades[-1][-1]
@@ -62,6 +74,7 @@ def _trace(samples, edge, trigger, end):
             result["first_back_below_s"] = offset + 10
         if prior is not None and prior <= level < close and result["first_reclaim_s"] is None:
             result["first_reclaim_s"] = offset + 10
+            result["first_reclaim_available_utc"] = available.isoformat()
         prior = close
     if not result["traded_10s"]:
         result["state"] = "NO_TRADES"
@@ -87,7 +100,10 @@ def review(z):
             continue
         scope = r["symbol"], r["con_id"], r["request_id"]
         if r["kind"] == "TRADES_5S":
-            start = int(r["start"])
+            raw = r["start"]
+            if type(raw) not in (str, int) or not str(raw).isascii() or not str(raw).isdigit():
+                continue
+            start = int(raw)
             if start % 5:
                 continue
             samples = streams[scope]

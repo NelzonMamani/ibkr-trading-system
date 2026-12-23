@@ -1,0 +1,201 @@
+"""P01 offline one-share competing outcomes. No broker or order interface."""
+
+from collections import Counter, defaultdict
+from math import isfinite, sqrt
+from statistics import mean, stdev
+from zoneinfo import ZoneInfo
+from .focus_bidask import instant
+from .wave_plan import scenarios, HORIZONS
+
+EVENTS = ("TARGET", "STOP", "TIME", "UNKNOWN")
+NY = ZoneInfo("America/New_York")
+
+
+def landmarks(x):
+    """At entry and first observed 1R before stop. A gap terminates the usable prefix."""
+    start = instant(x["entry"])
+    day = start.astimezone(NY).date().isoformat()
+    ask = x["ask"]
+    risk = ask - x["stop"]
+    if x["spread"] == 0:
+        return []
+    if day != x["day"] or not 0 < x["stop"] < ask - x["spread"] < ask or not isfinite(ask):
+        raise ValueError("invalid day or entry")
+    marks = [("ENTRY", start, 0, ask - x["spread"], x["spread"])]
+    last = start
+    for i, (stamp, bid, offer) in enumerate(x["bids"]):
+        at = instant(stamp)
+        if (
+            not 0 < (at - last).total_seconds() <= 2
+            or (at - start).total_seconds() >= 120
+            or not isfinite(bid)
+            or bid <= x["stop"]
+        ):
+            break
+        last = at
+        if bid >= ask + risk:
+            if bid < ask + 2 * risk and offer is not None and isfinite(offer) and offer > bid:
+                marks.append(("ONE_R", at, i + 1, bid, offer - bid))
+            break
+    result = []
+    for stage, at, index, bid, spread in marks:
+        f = scenarios(x, at, bid, 10)
+        trend = (
+            "MISSING"
+            if not f
+            else "WEAK"
+            if f["danger"] or f["delta_cents"]["impulse"] <= 0
+            else "RISING"
+        )
+        group = "ETF" if x["symbol"] in ("SPY", "QQQ") else "STOCK"
+        key = (group, x["phase"], stage, trend, "WIDE" if spread / risk > 0.25 else "TIGHT")
+        for horizon in HORIZONS:
+            if (at - start).total_seconds() + horizon > 120:
+                continue
+            labels = {}
+            for target in (1, 2, 3) if stage == "ENTRY" else (2, 3):
+                labels[target] = label(x["bids"][index:], at, horizon, ask, risk, target, stage)
+            result.append(
+                dict(
+                    key=key + (horizon,),
+                    day=day,
+                    at=at.isoformat(),
+                    risk=risk,
+                    immediate=0 if stage == "ENTRY" else (bid - ask) / risk,
+                    labels=labels,
+                )
+            )
+    return result
+
+
+def label(bids, at, horizon, ask, risk, target, stage):
+    previous = 0
+    # Never assume an execution at a skipped stop. Use the actual observed bid.
+    for stamp, bid, _ in bids:
+        t = (instant(stamp) - at).total_seconds()
+        if not previous < t <= previous + 2 or not isfinite(bid) or bid <= 0:
+            break
+        previous = t
+        r = (bid - ask) / risk
+        if r <= (-1 if stage == "ENTRY" else 0):
+            event = "STOP"
+        elif t > horizon:
+            event = "TIME"
+        elif r >= target:
+            event = "TARGET"
+        elif t == horizon:
+            event = "TIME"
+        else:
+            continue
+        return event, r, t
+    return "UNKNOWN", None, None
+
+
+def predict(mark, prior, friction_cents=2):
+    """Historical frequencies include failures to observe. Rank only matched complete paths.
+    Stress is incremental to the captured spread. The day margin is a heuristic, not a CI.
+    """
+    if not isfinite(friction_cents) or friction_cents < 0:
+        raise ValueError("invalid stress")
+    sample = [p for p in prior if p["day"] < mark["day"] and p["key"] == mark["key"]]
+    matched = [p for p in sample if all(v[0] != "UNKNOWN" for v in p["labels"].values())]
+    days = len({p["day"] for p in matched})
+    entry = mark["key"][2] == "ENTRY"
+    out = dict(
+        execution_allowed=False,
+        history=len(sample),
+        matched=len(matched),
+        days=days,
+        decision="ABSTAIN" if entry else "KEEP_EXISTING_PROTECTION",
+        options={},
+        stress_cents=friction_cents,
+    )
+    if not sample:
+        return dict(out, reason="NO_PRIOR_MATCHES")
+    ready = (
+        len(matched) >= 30
+        and days >= 5
+        and len(matched) >= 0.9 * len(sample)
+        and mark["key"][3] != "MISSING"
+    )
+    for k in mark["labels"]:
+        counts = Counter(p["labels"][k][0] for p in sample)
+        option = out["options"][k] = dict(probabilities={e: counts[e] / len(sample) for e in EVENTS})
+        if not matched:
+            continue
+        by_day = defaultdict(list)
+        for p in matched:
+            value = p["labels"][k][1]
+            by_day[p["day"]].append(value)
+        means = list(map(mean, by_day.values()))
+        # Compare a held position with liquidating now, using the current mark.
+        values = sorted(v for vs in by_day.values() for v in vs)
+        edge = mean(means) - mark["immediate"] - friction_cents / mark["risk"]
+        option.update(
+            mean_gross_r=mean(values),
+            day_balanced_stressed_edge_r=edge,
+            quantiles_r=[values[round(q * (len(values) - 1))] for q in (0.1, 0.5, 0.9)],
+        )
+        if days >= 2:
+            option["score"] = edge - 2 * stdev(means) / sqrt(days)
+    if not ready:
+        return dict(out, reason="INSUFFICIENT_COVERAGE_OR_CONTEXT")
+    best = max(out["options"], key=lambda k: out["options"][k]["score"])
+    if out["options"][best]["score"] <= 0:
+        return dict(out, decision="SKIP" if entry else "TAKE_PROFIT", reason="NO_POSITIVE_STRESSED_EDGE")
+    return dict(
+        out,
+        decision="ENTER_SIM" if entry else "HOLD_RUNNER",
+        target_r=best,
+        stop_r=-1 if entry else 0,
+        reason="POSITIVE_STRESSED_EDGE",
+    )
+
+
+def walk_forward(groups):
+    """Freeze every prediction to previous NY dates. Realised labels are for scoring only."""
+    history = defaultdict(list)
+    errors = defaultdict(list)
+    frequencies = Counter()
+    descriptive = defaultdict(Counter)
+    excluded = 0
+    for row, marks in sorted(groups, key=lambda pair: pair[0]["entry"]):
+        row["distributions"] = []
+        if not marks:
+            row["distribution_block"] = "LOCKED_ENTRY"
+            excluded += 1
+        for m in marks:
+            key = m["key"]
+            result = predict(m, history[key])
+            frequencies[result["decision"]] += 1
+            row["distributions"].append(
+                dict(context=key, at=m["at"], forecast=result, observed=m["labels"])
+            )
+            for k, opt in result["options"].items():
+                actual = m["labels"][k][0]
+                errors[(key[0], key[2], key[-1], k)].append(
+                    sum((opt["probabilities"][e] - int(e == actual)) ** 2 for e in EVENTS)
+                )
+            for k, v in m["labels"].items():
+                descriptive[(key[0], key[2], key[-1], k)][v[0]] += 1
+            history[key].append(m)
+    return dict(
+        excluded_locked=excluded,
+        retrospective_only=[
+            dict(
+                group=k[0],
+                stage=k[1],
+                seconds=k[2],
+                target_r=k[3],
+                n=sum(v.values()),
+                counts={e: v[e] for e in EVENTS},
+                frequencies={e: v[e] / sum(v.values()) for e in EVENTS},
+            )
+            for k, v in descriptive.items()
+        ],
+        decisions=frequencies,
+        brier=[
+            dict(group=k[0], stage=k[1], seconds=k[2], target_r=k[3], n=len(v), score=mean(v))
+            for k, v in errors.items()
+        ],
+    )

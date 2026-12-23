@@ -218,7 +218,7 @@ def review(stock, records, at, ask=None, facts=None, replay_bars=None, quote=Non
                 structure_study=structure_study(stock, frames, events, at), bars={k: len(v) for k, v in frames.items()}, patterns=rows), plans
 
 
-def usable(row, direct=False):
+def usable(row, direct=False, *, decision_at=None):
     q = (row.get("direct_quote") if direct else None) or row.get("first_complete")
     if (not isinstance(q, dict) or row.get("broker_error") or row.get("feed_conflict")
             or type(q.get("market_data_type")) is not int or q["market_data_type"] != 1):
@@ -241,6 +241,14 @@ def usable(row, direct=False):
         return None
     if book_rejection(q.get("bid_received_utc"), q.get("ask_received_utc"), at):
         return None
+    if decision_at is not None:
+        # Queue time counts against both sides and the exchange clocks.
+        if (book_rejection(at, at, decision_at)
+                or book_rejection(q["bid_received_utc"], q["ask_received_utc"], decision_at)
+                or decision_at.timestamp() > tick + 2
+                or (q.get("book_source") == "TICK_BID_ASK"
+                    and book_rejection(q["book_market_utc"], at, decision_at))):
+            return None
     bid, ask = [Decimal(str(q[k])) * 100 for k in ("bid", "ask")]
     if not bid.is_finite() or not ask.is_finite() or not 1 < bid <= ask or any(x != int(x) for x in (bid, ask)):
         return None

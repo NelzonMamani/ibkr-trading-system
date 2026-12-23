@@ -114,6 +114,10 @@ def review(archive, *, previous_day=None):
                 continue
             terminal = row
             item["state"] = row["kind"]
+            if row["kind"] == "NO_FRESH_BOOK":
+                for field in ("admission_block", "terminal_reason", "book_checks"):
+                    if field in row:
+                        item[field] = row[field]
         if item["state"] == "FRESH_BOOK_STUDY":
             at = _clock(terminal["frozen_utc"])
             item["state"] = "HANDOFF_UNVERIFIED"

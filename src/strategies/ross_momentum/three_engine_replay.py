@@ -511,6 +511,8 @@ class Trade:
     exit_revision: int = 0
     # Execution ID -> protective stop (0) or issued sell attempt (1 or 2).
     exit_origins: dict[str, int] = field(default_factory=dict)
+    # SIM-local threshold only. Never change the native stop in Plan/Snapshot.
+    callback_stop: int | None = None
 
     @property
     def owned(self):
@@ -621,6 +623,7 @@ class ActiveTrading:
         self.decision_at = None
         self.entry_asks = None
         self.native_checks = {}
+        self.callback_watches = {}  # Subscription bindings never survive a restart.
         self.require_exit_receipts = False
         self.recovery_only = False
         self.resume_after_exits = False
@@ -845,6 +848,10 @@ class ActiveTrading:
             restored.frame_epoch = int(previous_clock.timestamp())
         pending = []
         for key, t in active.items():
+            if t.callback_stop is not None and (
+                    type(t.callback_stop) is not int or t.callback_stop <= t.plan.stop
+                    or previous_clock is None):
+                raise ValueError("invalid SIM callback stop")
             if (type(t.exit_origins) is not dict or type(t.exit_attempt) is not int
                     or not 0 <= t.exit_attempt <= 2
                     or any(type(origin) is not int or not 0 <= origin <= t.exit_attempt
@@ -1428,10 +1435,10 @@ class RossSimSession:
                 continue
             scanner._populate_pct_change(row, scanner_provider)
             # Only explicit observations from this quote may clear a halt.
-            for field in ("halted", "ssr"):
-                value = getattr(quote, field, None)
+            for flag_name in ("halted", "ssr"):
+                value = getattr(quote, flag_name, None)
                 if type(value) is bool:
-                    row[field] = value
+                    row[flag_name] = value
             rows.append((stock, row))
         return tuple(rows)
 

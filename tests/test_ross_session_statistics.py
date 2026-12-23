@@ -79,7 +79,10 @@ class Statistics(TestCase):
             dict(
                 day=str(d),
                 phase="RTH",
+                evidence_class="NATURAL_READ_ONLY",
+                mode="READ_ONLY",
                 volume=dict(
+                    clock_basis="NOMINAL_NY_1600",
                     points=[
                         dict(
                             symbol="A",
@@ -99,6 +102,69 @@ class Statistics(TestCase):
         data[0]["phase"] = "AH"
         compare_phase_history(data)
         self.assertIsNone(point["matched_phase_ratio"])
+
+    def test_phase_history_rejects_sim_and_mismatched_ah_clock(self):
+        dates = [f"202610{i:02}" for i in range(1, 21)]
+        prior = [
+            dict(
+                day=f"{day[:4]}-{day[4:6]}-{day[6:]}",
+                phase="AH",
+                evidence_class="NATURAL_READ_ONLY",
+                mode="READ_ONLY",
+                volume=dict(
+                    clock_basis="NOMINAL_NY_1600",
+                    points=[dict(symbol="A", con_id=1, phase_volume="10", closed_minutes=15)],
+                ),
+            )
+            for day in dates
+        ]
+        current = dict(
+            day="2026-10-21",
+            phase="AH",
+            evidence_class="NATURAL_READ_ONLY",
+            mode="READ_ONLY",
+            volume=dict(
+                clock_basis="NOMINAL_NY_1300",
+                points=[dict(
+                    symbol="A", con_id=1, phase_volume="50", closed_minutes=15,
+                    prior_dates=dates,
+                )],
+            ),
+        )
+        compare_phase_history([*prior, current])
+        self.assertIsNone(current["volume"]["points"][0]["matched_phase_ratio"])
+        current["volume"]["clock_basis"] = "NOMINAL_NY_1600"
+        # Both samples end at 16:15 NY, but only the 16:00 start is comparable.
+        point = current["volume"]["points"][0]
+        compare_phase_history([*prior, current])
+        self.assertEqual(point["matched_phase_ratio"], "5")
+        early = dict(prior[0], volume=dict(
+            clock_basis="NOMINAL_NY_1300",
+            points=[dict(symbol="A", con_id=1, phase_volume="190", closed_minutes=195)],
+        ))
+        compare_phase_history([early, *prior[1:], current])
+        self.assertIsNone(point["matched_phase_ratio"])
+        self.assertEqual(point["missing_phase_dates"], dates[:1])
+        self.assertEqual(point["prior_minutes_available"], 19)
+        for rows in ([early, *prior, current], [current, *reversed(prior), early]):
+            compare_phase_history(rows)
+            self.assertEqual(point["matched_phase_ratio"], "5")
+            self.assertEqual(point["conflicting_phase_dates"], [])
+        # On this date 16:15 New York is 20:15 UTC.
+        point["through_utc"] = "2026-10-21T20:15:00+00:00"
+        compare_phase_history([*prior, current])
+        self.assertEqual(point["matched_phase_ratio"], "5")
+        for invalid in ("2026-10-21T20:16:00Z", "2026-10-20T20:15:00Z",
+                        "2026-10-21T20:15:00.100Z", "2026-10-21T20:15:00"):
+            point["through_utc"] = invalid
+            compare_phase_history([*prior, current])
+            self.assertIsNone(point["matched_phase_ratio"])
+            self.assertEqual(point["prior_minutes_available"], 0)
+        point.pop("through_utc")
+        prior[0]["evidence_class"] = "SYNTHETIC"
+        prior[0]["mode"] = "SIM"
+        compare_phase_history([*prior, current])
+        self.assertIsNone(current["volume"]["points"][0]["matched_phase_ratio"])
 
     def test_bundles_and_duplicate_days(self):
         with TemporaryDirectory() as temp:

@@ -12,6 +12,8 @@ from src.strategies.ross_momentum.focus_bidask import instant
 from src.strategies.ross_momentum.observation_management import review_intrabar
 from src.strategies.ross_momentum import setup_progress
 from tools.ross.policy_statistics import policy_statistics
+from src.strategies.ross_momentum.native_delta import breakdown as native_breakdown
+from src.strategies.ross_momentum.native_delta import triangulate
 
 
 def sources(paths):
@@ -29,8 +31,10 @@ def sources(paths):
                 raise ValueError("unrecognised capture")
 
 
-def segment(z, meta, previous):
-    if meta.get("execution_allowed") is not False or len(set(z.namelist())) != len(z.namelist()):
+def segment(z, meta, previous, *, observe=None):
+    if meta.get("execution_allowed") is not False or len(set(z.namelist())) != len(
+        z.namelist()
+    ):
         raise ValueError("unsafe capture")
     import csv
     from io import TextIOWrapper
@@ -52,20 +56,42 @@ def segment(z, meta, previous):
         seconds=meta["recorded_seconds"],
         liquidity=focus_activity.liquidity(z, meta),
     )
+    if meta.get("collector_build") in ("7.4-pulse", "7.5-pulse"):
+        from tools.ross.print_review import audit
+
+        result["print_quality"] = audit(z, meta)
+        if (
+            meta["collector_build"] == "7.5-pulse"
+            and result["print_quality"]["complete"]
+        ):
+            from tools.ross.print_review import volume_links
+
+            result["volume_links"] = volume_links(z, meta)
     if (
         meta["phase"] in ("PRE", "RTH", "AH")
-        and meta.get("research_mode", "ROSS_READ_ONLY") == "ROSS_READ_ONLY"
+        and meta.get("research_mode") == "ROSS_READ_ONLY"
+        and meta.get("evidence_class") in (None, "NATURAL_READ_ONLY")
+        and meta.get("mode") in (None, "READ_ONLY")
     ):
+        result.update(evidence_class="NATURAL_READ_ONLY", mode="READ_ONLY")
         result.update(
             activity=list(focus_activity.activity_series(z, meta["connection_epoch"])),
             volume=volume_review.review(z),
             natural=natural_review.review(z, previous_day=previous),
-            exits=review_intrabar(z),
+            exits=review_intrabar(z, observe=observe),
             setup_followup=setup_progress.review(z),
         )
-        if result["liquidity"]["metrics"].get("unverified_pairs") or result["liquidity"][
-            "validation"
-        ] in ("COUNTER_MISMATCH", "INCOMPLETE_JOURNAL"):
+        from src.strategies.ross_momentum.native_delta import (
+            samples as native_samples,
+            compare as compare_native,
+        )
+
+        result["native_volume_delta"] = compare_native(
+            native_samples(z, meta), result["activity"]
+        )
+        if result["liquidity"]["metrics"].get("unverified_pairs") or result[
+            "liquidity"
+        ]["validation"] in ("COUNTER_MISMATCH", "INCOMPLETE_JOURNAL"):
             raise ValueError("unverified paired quote in decision archive")
         from tools.ross.trigger_diagnostics import diagnose
 
@@ -89,7 +115,9 @@ def segment(z, meta, previous):
             item["volume"] = volume_review.evidence_at(points, item, decision)
             price_time = item["diagnostic"].get("price_ready_utc")
             if price_time:
-                item["volume_at_price"] = volume_review.evidence_at(points, item, instant(price_time))
+                item["volume_at_price"] = volume_review.evidence_at(
+                    points, item, instant(price_time)
+                )
     return result
 
 
@@ -102,10 +130,18 @@ def aggregate(segments):
         c.update(
             {
                 "attention_" + k: v
-                for k, v in r["liquidity"].get("attention", {}).get("snapshots", {}).items()
+                for k, v in r["liquidity"]
+                .get("attention", {})
+                .get("snapshots", {})
+                .items()
             }
         )
-        c.update({"followup_" + k: v for k, v in r.get("setup_followup", {}).get("counts", {}).items()})
+        c.update(
+            {
+                "followup_" + k: v
+                for k, v in r.get("setup_followup", {}).get("counts", {}).items()
+            }
+        )
         c["segments"] += 1
         c["seconds"] += r["seconds"]
         c["activity_windows"] += len(r.get("activity", []))
@@ -113,8 +149,25 @@ def aggregate(segments):
             p["rvol"] is not None for p in r.get("volume", {}).get("points", [])
         )
         c["triggers"] += r.get("natural", {}).get("triggers", 0)
+        # Per-trigger windows can overlap. Count windows, never infer exchange downtime.
+        for event in r.get("natural", {}).get("events", []):
+            c["pair_" + event.get("pair_diagnosis", "UNASSESSED")] += 1
+            if "bid_coverage" in event:
+                gaps = event["bid_gaps"]
+                c["bid_windows"] += 1
+                c["bid_windows_with_silence"] += int(bool(gaps))
+                c["bid_windows_cut_short_by_stream"] += int(
+                    "observation_cutoff" in event
+                )
+                for reason in {gap["reason"] for gap in gaps}:
+                    c["bid_windows_with_" + reason] += 1
+        for comparison in r.get("exits", {}).get("comparisons", []):
+            if "protection_review" in comparison:
+                c["protective_" + comparison["protection_review"]] += 1
         c["strict_sim"] += r.get("natural", {}).get("strict_sim", 0)
-        c.update({"sim_" + k: v for k, v in r.get("exits", {}).get("states", {}).items()})
+        c.update(
+            {"sim_" + k: v for k, v in r.get("exits", {}).get("states", {}).items()}
+        )
     result = []
     for (day, phase, build), c in sorted(groups.items()):
         result.append(
@@ -123,11 +176,19 @@ def aggregate(segments):
                 phase=phase,
                 build=build,
                 **c,
-                ranked_live_rate=c["ranked_live"] / c["ranked_rows"] if c["ranked_rows"] else None,
-                primary_joint_rate=c["primary_joint"] / c["rows"] if c["rows"] else None,
-                joint_gain_points=100 * c["paired_with_trade"] / c["rows"] if c["rows"] else None,
+                ranked_live_rate=c["ranked_live"] / c["ranked_rows"]
+                if c["ranked_rows"]
+                else None,
+                primary_joint_rate=c["primary_joint"] / c["rows"]
+                if c["rows"]
+                else None,
+                joint_gain_points=100 * c["paired_with_trade"] / c["rows"]
+                if c["rows"]
+                else None,
                 joint_rate=c["joint"] / c["rows"] if c["rows"] else None,
-                mean_spread_bps=c["spread_bps_sum"] / c["fresh_books"] if c["fresh_books"] else None,
+                mean_spread_bps=c["spread_bps_sum"] / c["fresh_books"]
+                if c["fresh_books"]
+                else None,
             )
         )
     return result
@@ -152,10 +213,13 @@ def review(paths, prior=None):
         if occupied.intersection(samples):
             raise ValueError("overlapping sample seconds")
         occupied.update(samples)
+    minutes = volume_review.reconcile_minutes(results)
     return dict(
         execution_allowed=False,
         policy_statistics=policy_statistics(results),
-        volume_comparison=volume_review.reconcile_minutes(results),
+        volume_comparison=minutes,
+        three_source_volume=triangulate(results, minutes),
+        native_delta_by_contract=native_breakdown(results),
         phase_comparison=volume_review.compare_phase_history(results),
         daily=aggregate(results),
         cumulative=aggregate([dict(r, day="ALL") for r in results]),
@@ -174,7 +238,10 @@ if __name__ == "__main__":
     a = p.parse_args()
     print(
         json.dumps(
-            review(a.archives, json.loads(a.prior_sessions.read_text()) if a.prior_sessions else None),
+            review(
+                a.archives,
+                json.loads(a.prior_sessions.read_text()) if a.prior_sessions else None,
+            ),
             allow_nan=False,
         )
     )

@@ -1,0 +1,301 @@
+"""Callback protection for an existing Ross SIM position. Never creates a fill."""
+
+from decimal import Decimal
+import json
+from src.market_data.ross_book_clock import MAX_SIDE_AGE
+from .focus_bidask import paired_quote, instant
+
+
+def _number(value):
+    if (
+        type(value) not in (str, int)
+        or not str(value).isascii()
+        or not str(value).isdigit()
+        or str(value).startswith("0")
+    ):
+        raise ValueError("invalid stream identity")
+    return int(value)
+
+
+class ProtectiveBid:
+    """One binding per owned occurrence. Replace after verified recovery or subscription change."""
+
+    def __init__(self, account, key, *, entered, epoch, stream, requested, live_since):
+        with account.lock:
+            trade = account.trades[key]
+            if (
+                account.disconnected
+                or trade.closed
+                or trade.exiting
+                or trade.owned <= 0
+                or any(t.utcoffset() is None for t in (entered, requested, live_since))
+                or not requested <= live_since <= entered
+                or entered.timestamp() < trade.plan.created
+                or (account.decision_at is not None and entered < account.decision_at)
+            ):
+                raise ValueError("unverified position or subscription")
+            self.account, self.key, self.trade = account, key, trade
+            self.stock = trade.plan.stock
+            self.epoch, self.stream = _number(epoch), _number(stream)
+            self.requested, self.live_since = requested, live_since
+            self.entered = self.watermark = self.armed_at = entered
+            self.stop = trade.callback_stop if trade.callback_stop is not None else trade.plan.stop
+            self.sequence = 0
+            self.observed_bids = 0
+            self.ask_receipt = None
+            self.last_bid = None
+            self.signal = None
+            self.retired = False
+            old = account.callback_watches.get(key)
+            if old is not None:
+                if (entered < old.watermark or (self.epoch, self.stream) <= (old.epoch, old.stream)):
+                    raise ValueError("stale SIM quote binding")
+                old.retired = True
+            account.callback_watches[key] = self
+
+    def raise_stop(self, cents, at):
+        with self.account.lock:
+            if (
+                self.retired
+                or self.signal
+                or self.account.disconnected
+                or self.trade.closed
+                or self.trade.exiting
+                or type(cents) is not int
+                or cents <= self.stop
+                or at.utcoffset() is None
+                or at < self.watermark
+            ):
+                return False
+            self.stop = self.trade.callback_stop = cents
+            self.account.decision_at = max(at, self.account.decision_at or at)
+            self.watermark = self.armed_at = at
+            return True
+
+    def on_callback(self, row, *, now):
+        """Dispatch a validated bid immediately under the account lock, including on stale prints."""
+        with self.account.lock:
+            trade = self.trade
+            if self.account.disconnected:
+                self.retired = True
+            if (
+                self.retired
+                or self.signal
+                or self.account.trades.get(self.key) is not trade
+                or trade.closed
+                or trade.exiting
+                or trade.owned <= 0
+            ):
+                return None
+            try:
+                if row["symbol"] != self.stock.symbol or _number(row["con_id"]) != self.stock.con_id:
+                    return None
+                received = instant(row["received_utc"])
+                epoch, stream = _number(row["connection_epoch"]), _number(row["stream_id"])
+                if (epoch, stream) != (self.epoch, self.stream):
+                    if (
+                        (epoch, stream) > (self.epoch, self.stream)
+                        and self.watermark < received <= now
+                        and self.entered <= instant(row["requested_utc"]) <= received
+                    ):
+                        self.retired = True
+                    return None
+                seq = _number(row["sequence"])
+                if (
+                    now.utcoffset() is None
+                    or received <= self.entered
+                    or received < self.watermark
+                    or received > now
+                    or seq <= self.sequence
+                ):
+                    return None
+                if (
+                    instant(row["requested_utc"]) != self.requested
+                    or row["broker_error"]
+                    or (row["feed_conflict"] is not False and row["feed_conflict"] not in ("", "False"))
+                    or type(row["market_data_type"]) not in (str, int)
+                    or str(row["market_data_type"]) != "1"
+                ):
+                    self.retired = True
+                    return None
+                if row["field"] in ("ask", "paired_book"):
+                    # A replacement or invalidation supersedes the cached primary offer.
+                    self.ask_receipt = None
+                self.watermark, self.sequence = received, seq
+                if (now - received).total_seconds() > MAX_SIDE_AGE or received <= self.armed_at:
+                    return None
+                field = row["field"]
+                if field == "ask":
+                    offer = Decimal(str(row["value"]))
+                    if offer.is_finite() and 0 < offer < 10**10:
+                        self.ask_receipt = (received, offer * 100)
+                    return None
+                if field == "bid":
+                    value = row["value"]
+                elif field == "paired_book":
+                    sample = json.loads(row["value"])
+                    if (
+                        instant(sample["received"]) != received
+                        or sample["second"] <= self.armed_at.timestamp()
+                        or type(sample["con_id"]) is not int
+                        or type(sample["stream"]) is not int
+                    ):
+                        return None
+                    source = dict(
+                        symbol=self.stock.symbol,
+                        con_id=self.stock.con_id,
+                        connection_epoch=self.epoch,
+                        stream_id=self.stream,
+                        requested_utc=self.requested.isoformat(),
+                        market_data_type=1,
+                        market_data_type_received_utc=self.live_since.isoformat(),
+                    )
+                    if paired_quote(source, sample, now) is None:
+                        return None
+                    value = sample["bid"]
+                else:
+                    return None
+                bid = Decimal(str(value))
+                if not bid.is_finite() or not 0 < bid < 10**10:
+                    return None
+                offer_cents = None
+                if field == "paired_book":
+                    offer_cents = Decimal(str(sample["ask"])) * 100
+                elif (
+                    self.ask_receipt and 0 <= (now - self.ask_receipt[0]).total_seconds() <= MAX_SIDE_AGE
+                ):
+                    offer_cents = self.ask_receipt[1]
+                self.last_bid = (
+                    received,
+                    bid * 100,
+                    offer_cents if offer_cents is not None and offer_cents >= bid * 100 else None,
+                )
+                self.observed_bids += 1
+                if bid > Decimal(self.stop) / 100:
+                    return None
+            except (
+                ArithmeticError,
+                KeyError,
+                TypeError,
+                ValueError,
+                AttributeError,
+                OverflowError,
+                OSError,
+            ):
+                return None
+            if not self.account.request_exit(self.key, "ADVERSE_BID"):
+                return None
+            # A checkpoint made between frames must not accept evidence older
+            # than the callback that initiated cancellation.
+            self.account.decision_at = max(now, self.account.decision_at or now)
+            self.signal = dict(
+                recovery_state="AWAITING_VERIFIED_RECEIPT",
+                shortfall_cents=str(Decimal(self.stop) - bid * 100),
+                received_utc=received.isoformat(),
+                decision_utc=now.isoformat(),
+                source=field,
+                sequence=seq,
+                bid_cents=str(bid * 100),
+                stop_cents=self.stop,
+                phase=trade.exit_phase,
+                owned=trade.owned,
+                covered=trade.covered,
+                execution_allowed=False,
+                fill_inferred=False,
+            )
+            return dict(self.signal)
+
+
+def replay_callbacks(archive, meta, rows, paths, anchors, open_sim, *, observe=None):
+    """Drive a separate SIM experiment in recorded callback order, without repricing the baseline."""
+    from csv import DictReader
+    from io import TextIOWrapper
+    from src.market_data.candidate_identity import CandidateIdentity
+    from .three_engine_replay import Plan
+    from .observation_management import _bound
+
+    pending = {}
+    for row in rows:
+        key = row["symbol"], row["con_id"]
+        entry = anchors[key]
+        at, bid, ask, q = paths[key][0]
+        stock = CandidateIdentity(key[0], con_id=key[1], currency="USD")
+        if (
+            row["state"] == "ENTRY_BLOCKED"
+            or bid <= entry["stop_cents"]
+            or not _bound(stock, paths[key][0])
+        ):
+            continue
+        start = int(at.timestamp())
+        plan = Plan(
+            stock,
+            "observer-manual",
+            frozenset(),
+            start,
+            start + 10,
+            ask,
+            entry["stop_cents"],
+            ask,
+            1,
+            family="MANUAL",
+        )
+        account, root = open_sim(stock, plan, start, ask, True)
+        if not root:
+            continue
+        try:
+            watch = ProtectiveBid(
+                account,
+                root,
+                entered=at,
+                epoch=meta["connection_epoch"],
+                stream=q["stream_id"],
+                requested=instant(q["requested_utc"]),
+                live_since=instant(q["market_data_type_received_utc"]),
+            )
+        except (KeyError, ValueError, TypeError):
+            row["protection_review"] = "UNBOUND"
+            continue
+        end = instant(entry.get("exit_utc") or meta["capture_end_utc"])
+        raises = [
+            (instant(e["utc"]), e["stop_cents"])
+            for e in entry["stop_events"]
+            if e["kind"] in ("TRAIL_RAISED", "BREAKEVEN_RAISED")
+        ]
+        pending[key] = (watch, row, end, raises)
+        row["protection_review"] = "NO_VALID_BID"
+    if not pending:
+        return
+    with TextIOWrapper(archive.open("quote_events.csv")) as source:
+        for tick in DictReader(source):
+            key = tick["symbol"], int(tick["con_id"])
+            if key not in pending:
+                continue
+            watch, row, end, raises = pending[key]
+            at = instant(tick["received_utc"])
+            if at <= watch.entered or at > end:
+                continue
+            while raises and raises[0][0] < at:
+                when, cents = raises.pop(0)
+                if not watch.raise_stop(cents, when):
+                    watch.retired = True
+            previous_count = watch.observed_bids
+            signal = watch.on_callback(tick, now=at)
+            if observe is not None and watch.observed_bids > previous_count:
+                observe(key, paths[key][0], anchors[key]["stop_cents"], watch.last_bid)
+            if watch.observed_bids:
+                row["protection_review"] = "NO_OBSERVED_BREACH"
+                row["valid_bid_callbacks"] = watch.observed_bids
+            if watch.retired:
+                row["protection_review"] = "NEEDS_RECONCILIATION"
+                del pending[key]
+            elif signal:
+                row["protection_review"] = "EXIT_REQUESTED"
+                row["protective_signal"] = dict(
+                    signal,
+                    seconds_after_entry=(at - watch.entered).total_seconds(),
+                seconds_to_archive_end=(instant(meta["capture_end_utc"]) - at).total_seconds(),
+                    seconds_before_sampled_exit=(end - at).total_seconds()
+                    if anchors[key].get("exit_utc")
+                    else None,
+                )
+                del pending[key]

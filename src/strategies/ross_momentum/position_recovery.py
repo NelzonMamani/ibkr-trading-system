@@ -5,7 +5,15 @@ risk budget, retry authorization or order intent leaves this function.
 """
 
 from datetime import timedelta
-from .three_engine_replay import ActiveTrading, ExitRecovery, Snapshot, Selection, _utc
+from .three_engine_replay import (
+    ActiveTrading,
+    ExitRecovery,
+    Snapshot,
+    Selection,
+    _utc,
+    positive,
+    resolved,
+)
 
 
 class _InventoryAudit(ActiveTrading):
@@ -31,12 +39,56 @@ def review_recovery(checkpoint, observations, *, as_of, max_age):
         return dict(base, state="BLOCKED", reason=reason, positions=[])
 
     try:
-        _, trades, _, _, metadata = checkpoint
+        _, trades, seen, _, metadata = checkpoint
         floor = _utc(metadata["clock"])
         if floor >= now:
             return blocked("INVALID_CHECKPOINT_CLOCK")
         batch = {}
-        ids = set()
+        # Reconcile closed roots too. Their execution IDs remain reserved after re-entry.
+        owners = {}
+        active_contracts = set()
+        for key, t in trades.items():
+            if (
+                key != t.plan.key
+                or key not in seen
+                or not resolved(t.plan.stock)
+                or type(t.closed) is not bool
+                or type(t.cancelled) is not bool
+                or type(t.fills) is not dict
+                or not positive(t.grant, t.plan.size)
+                or t.grant > t.plan.size
+            ):
+                return blocked("INVALID_CHECKPOINT_ROOT")
+            for execution, fill in t.fills.items():
+                if (
+                    type(execution) is not str
+                    or not execution.strip()
+                    or execution != execution.strip()
+                    or type(fill) is not tuple
+                    or len(fill) != 3
+                    or any(type(x) is not int for x in fill)
+                    or not fill[0]
+                    or fill[1] <= 0
+                    or fill[2] < 0
+                    or (fill[0] > 0 and fill[1] > t.plan.limit)
+                ):
+                    return blocked("INVALID_CHECKPOINT_FILL")
+                if owners.setdefault(execution, key) != key:
+                    return blocked("SHARED_EXECUTION")
+            if (
+                sum(max(0, row[0]) for row in t.fills.values()) > t.grant
+                or t.owned < 0
+                or type(t.covered) is not int
+                or t.covered < 0
+            ):
+                return blocked("INVALID_CHECKPOINT_BALANCE")
+            if t.closed:
+                if t.owned or t.pending or t.covered or t.exit_phase or t.frozen:
+                    return blocked("UNSETTLED_CLOSED_ROOT")
+                continue
+            if t.plan.stock.key in active_contracts:
+                return blocked("MULTIPLE_ACTIVE_ROOTS")
+            active_contracts.add(t.plan.stock.key)
         for key, stamp, evidence in observations:
             if key in batch:
                 return blocked("DUPLICATE_ROOT")
@@ -51,9 +103,11 @@ def review_recovery(checkpoint, observations, *, as_of, max_age):
                 snap = evidence
             if type(snap) is not Snapshot or type(snap.executions) is not dict:
                 return blocked("INVALID_INVENTORY")
-            if ids.intersection(snap.executions):
-                return blocked("SHARED_EXECUTION")
-            ids.update(snap.executions)
+            for execution in snap.executions:
+                if type(execution) is not str or not execution.strip() or execution != execution.strip():
+                    return blocked("INVALID_EXECUTION_ID")
+                if owners.setdefault(execution, key) != key:
+                    return blocked("SHARED_EXECUTION")
             batch[key] = evidence
         if set(batch) != {k for k, t in trades.items() if not t.closed}:
             return blocked("UNMATCHED_ROOTS")
@@ -73,6 +127,7 @@ def review_recovery(checkpoint, observations, *, as_of, max_age):
                     working_stop=t.covered,
                     working_exit=working,
                     without_stop=t.owned - t.covered,
+                    without_stop_or_exit=t.owned - t.covered - working,
                     exit_phase=t.exit_phase,
                     exit_revision=t.exit_revision,
                     exit_attempt=t.exit_attempt,
@@ -86,6 +141,8 @@ def review_recovery(checkpoint, observations, *, as_of, max_age):
             positions=rows,
             flat=all(row["closed"] for row in rows),
             shares_without_stop=sum(row["without_stop"] for row in rows),
+            shares_without_stop_or_exit=sum(row["without_stop_or_exit"] for row in rows),
+            pending_entries=sum(row["pending_entry"] for row in rows),
         )
     except (AttributeError, ValueError, TypeError, KeyError, OverflowError, IndexError):
         return blocked("INVALID_OR_CONFLICTING_RECEIPT")

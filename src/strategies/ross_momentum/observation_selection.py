@@ -347,7 +347,8 @@ def _issuer_articles(context, refs, identity, at, epoch, connected, issuer, *, r
 
 # Recheck V5 headline rules against the whole bound receipt. A stored label
 # or a subset of positive IDs must never conceal a conflicting capital raise.
-_VETO = re.compile(r"\b(OFFERING|PRIVATE PLACEMENTS?|DILUTION|WARRANTS?|BANKRUPTCY|RESALE|AT THE MARKET|CONVERTIBLE|REVERSE SPLIT)\b")
+_REVERSE_SPLIT = r"REVERSE (?:STOCK |SHARE )?SPLITS?"
+_VETO = re.compile(r"\b(?:OFFERINGS?|PRIVATE PLACEMENTS?|DILUTION|WARRANTS?|BANKRUPTCY|RESALE|AT THE MARKET|CONVERTIBLE|" + _REVERSE_SPLIT + r")\b")
 _EVENT = re.compile(r"\b(FDA APPROVES|FDA APPROVAL|AWARDED|WINS CONTRACT|RECEIVES APPROVAL|"
                     r"REPORTS .*RESULTS|ANNOUNCES .*AGREEMENT|POSITIVE .*RESULTS)\b")
 _AMBIGUOUS = re.compile(r"\b(NOT|NO|SEEKS?|SEEKING|DENIES|DENIED|PENDING|AWAITING|TERMINAT(?:ES|ION|ED)|"
@@ -671,7 +672,7 @@ def select(q, e, context, previous_day, at, *, rotation=None):
                                      quiet=prior[0][1] < 100000) if prior else None)
     preferences["corporate_action_mentions"] = {
         kind: sorted(article for article, title in headlines.items() if re.search(pattern, title))
-        for kind, pattern in (("reverse_split", r"\bREVERSE (?:STOCK |SHARE )?SPLIT\b"),
+        for kind, pattern in (("reverse_split", r"\b" + _REVERSE_SPLIT + r"\b"),
                               ("ipo", r"\b(?:IPO|INITIAL PUBLIC OFFERING)\b"))
     } if detailed and headlines else None
     preferences["matched_clock_rvol"] = (

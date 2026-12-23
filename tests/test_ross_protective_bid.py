@@ -1,0 +1,162 @@
+from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+import json
+import pytest
+from src.market_data.candidate_identity import CandidateIdentity
+from src.strategies.ross_momentum.three_engine_replay import Plan, ActiveTrading, Selection
+from src.strategies.ross_momentum.protective_bid import ProtectiveBid
+
+T = datetime(2026, 12, 22, 22, tzinfo=timezone.utc)
+
+
+def at(n):
+    return T + timedelta(seconds=n)
+
+
+def arm(account=None, symbol="DFSC", cid=944739656, ask=874, stop=866):
+    stock = CandidateIdentity(symbol, con_id=cid, currency="USD")
+    ts = int(T.timestamp())
+    plan = Plan(stock, "manual", frozenset(), ts, ts + 10, ask, stop, ask, 1, family="MANUAL")
+    a = account or ActiveTrading(Selection(), 100000, lambda *_: 1)
+    a.frame_epoch = ts
+    key = a.buy_and_manage(plan, ts, ask)
+    assert key and a.fill(key, stock, "entry-" + symbol, 1, ask)
+    assert a.reconcile(key, stock, 1, 0, 1, verified=True)
+    return ProtectiveBid(a, key, entered=T, epoch=45, stream=100004, requested=at(-4), live_since=at(-3))
+
+
+def tick(s=1, **updates):
+    r = dict(
+        symbol="DFSC",
+        con_id="944739656",
+        sequence="1",
+        stream_id="100004",
+        connection_epoch="45",
+        requested_utc=at(-4).isoformat(),
+        received_utc=at(s).isoformat(),
+        market_data_type="1",
+        feed_conflict="",
+        broker_error="",
+        field="bid",
+        value="8.61",
+    )
+    return dict(r, **updates)
+
+
+@pytest.mark.parametrize(
+    "sym,cid,ask,stop,price,delay",
+    [
+        ("DFSC", 944739656, 874, 866, "8.61", 15.36356),
+        ("VBIO", 949785966, 223, 221, "2.18", 88.306406),
+        ("VBIO", 949785966, 224, 222, "2.22", 46.356712),
+        ("VBIO", 949785966, 220, 218, "2.16", 31.083606),
+    ],
+)
+def test_unaccompanied_bid(sym, cid, ask, stop, price, delay):
+    w = arm(None, sym, cid, ask, stop)
+    r = w.on_callback(tick(delay, symbol=sym, con_id=cid, value=price), now=at(delay))
+    assert r["phase"] == "DRAIN" and not r["fill_inferred"] and not r["execution_allowed"]
+    assert r["owned"] == r["covered"] == 1 and r["decision_utc"] == r["received_utc"]
+    assert len(w.trade.fills) == 1 and not w.trade.closed
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(value="NaN"),
+        dict(value="0"),
+        dict(value="-1"),
+        dict(value="Infinity"),
+        dict(value="8.67"),
+        dict(field="ask"),
+        dict(field="bid_size"),
+        dict(field="last"),
+        dict(field="raw_volume"),
+        dict(symbol="VBIO"),
+        dict(con_id=3),
+        dict(stream_id=5),
+        dict(connection_epoch=44),
+        dict(requested_utc=at(-1).isoformat()),
+        dict(market_data_type="3"),
+        dict(broker_error="2103"),
+        dict(feed_conflict="True"),
+        dict(sequence=True),
+    ],
+)
+def test_reject(change):
+    w = arm()
+    assert w.on_callback(tick(**change), now=at(1)) is None and not w.trade.exiting
+
+
+def test_race():
+    w = arm()
+    with ThreadPoolExecutor(4) as pool:
+        calls = list(pool.map(lambda n: w.on_callback(tick(sequence=n), now=at(1)), range(1, 21)))
+    assert sum(bool(x) for x in calls) == 1
+    assert w.account.stop_fill(w.key, w.stock, "protective", 1, 861)
+    assert w.trade.owned == 0 and not w.on_callback(tick(2, sequence=22), now=at(2))
+
+
+def test_concurrent():
+    w = arm()
+    other = arm(w.account, "VBIO", 949785966, 223, 221)
+    assert w.on_callback(tick(), now=at(1))
+    assert not other.trade.exiting and other.trade.covered == 1
+    assert other.on_callback(tick(symbol="VBIO", con_id=949785966, value="2.19"), now=at(1))
+
+
+def test_retirement():
+    for update in [
+        dict(market_data_type="0"),
+        dict(broker_error="2103"),
+        dict(stream_id=100005, requested_utc=T.isoformat()),
+    ]:
+        w = arm()
+        assert not w.on_callback(tick(**update), now=at(1)) and w.retired
+        assert not w.on_callback(tick(2, sequence=3), now=at(2))
+    w = arm()
+    w.account.disconnected = True
+    assert not w.on_callback(tick(), now=at(1)) and w.retired
+
+
+def test_stop_priority_and_clocks():
+    w = arm()
+    assert not w.on_callback(tick(0), now=T)
+    assert not w.on_callback(tick(2), now=at(1))
+    assert not w.on_callback(tick(1), now=at(3.01))
+    assert w.raise_stop(870, at(4)) and not w.raise_stop(868, at(5))
+    assert not w.on_callback(tick(3, sequence=2), now=at(4))
+    assert w.on_callback(tick(5, sequence=3, value="8.70"), now=at(5))
+
+
+def test_paired_clock():
+    for second, valid in [(0, False), (2, True)]:
+        w = arm()
+        sample = dict(
+            second=int(at(second).timestamp()),
+            stream=100004,
+            epoch=45,
+            id=2000002,
+            symbol="DFSC",
+            con_id=944739656,
+            sent=at(-3).isoformat(),
+            received=at(2).isoformat(),
+            bid="8.61",
+            ask="8.74",
+            bid_size=100,
+            ask_size=400,
+        )
+        assert (
+            bool(w.on_callback(tick(2, field="paired_book", value=json.dumps(sample)), now=at(2)))
+            == valid
+        )
+
+
+def test_no_valid_bid_differs_from_above_stop():
+    w = arm()
+    assert not w.on_callback(tick(field="last"), now=at(1))
+    assert w.observed_bids == 0
+    assert not w.on_callback(tick(2, sequence=2, value="8.71"), now=at(2))
+    assert w.observed_bids == 1
+    assert not w.on_callback(tick(3, sequence=2, value="8.60"), now=at(3))
+    assert w.observed_bids == 1

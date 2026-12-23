@@ -27,6 +27,9 @@ def acceleration(samples, at):
         previous=prev,
         current=current,
         active_bars=sum(v > 0 for v in values[6:]),
+        latest_5s=values[-1],
+        idle_tail_s=5 * next((i for i, v in enumerate(reversed(values[6:])) if v), 6),
+        largest_bar_fraction=max(values[6:]) / current if current else None,
         ratio=current / prev if prev else None,
         change_per_second=(current - prev) / 30,
     )

@@ -749,6 +749,8 @@ def test_ovn_session_pct_change_uses_last_rth_close_reference() -> None:
     assert context["reference_source"] == "HISTORICAL_LAST_RTH_CLOSE"
     assert context["reference_price"] == 100.0
     assert context["pct_change"] == 10.0
+    assert context["pct_change_qualification_usable"] is False
+    assert context["pct_change_execution_usable"] is False
 
 
 def test_ovn_session_rvol_uses_explicit_prep_fallback() -> None:
