@@ -11,6 +11,43 @@ EVENTS = ("TARGET", "STOP", "TIME", "UNKNOWN")
 NY = ZoneInfo("America/New_York")
 
 
+def turn_label(bids, at, horizon, origin, band):
+    """Observe two-sided excursions on bids. Never use a gap or a later bid to invent a turn."""
+    first = None
+    previous = 0
+    for stamp, bid, _ in bids:
+        elapsed = (instant(stamp) - at).total_seconds()
+        if not previous < elapsed <= previous + 2 or not isfinite(bid) or bid <= 0:
+            return "UNKNOWN"
+        previous = elapsed
+        if elapsed <= horizon:
+            side = "UP" if bid >= origin + band else "DOWN" if bid <= origin - band else None
+            if side and first and first != side:
+                return first + "_THEN_" + side
+            first = first or side
+        if elapsed >= horizon:
+            return first or "INSIDE"
+    return "UNKNOWN"
+
+
+def turn_forecast(mark, prior):
+    """Separate price-path research. Match prior dates only and expose missing coverage."""
+    cohort = [p for p in prior if p["day"] < mark["day"] and p["key"] == mark["key"]
+              and p.get("turn_context") == mark["turn_context"]]
+    known = [p for p in cohort if p.get("turn") in
+             {"UP", "DOWN", "UP_THEN_DOWN", "DOWN_THEN_UP", "INSIDE"}]
+    days = len({p["day"] for p in known})
+    result = dict(execution_allowed=False, state="ABSTAIN", history=len(cohort),
+                  observed=len(known), days=days, missing=len(cohort) - len(known))
+    if (len(known) < 30 or days < 5 or len(known) < .9 * len(cohort)
+            or mark["turn_context"] == "MISSING"):
+        return result
+    counts = Counter(p["turn"] for p in known)
+    result.update(state="RESEARCH_ONLY", frequencies={name: counts[name] / len(known)
+                  for name in ("UP", "DOWN", "UP_THEN_DOWN", "DOWN_THEN_UP", "INSIDE")})
+    return result
+
+
 def landmarks(x):
     """At entry and first observed 1R before stop. A gap terminates the usable prefix."""
     start = instant(x["entry"])
@@ -52,6 +89,12 @@ def landmarks(x):
         for horizon in HORIZONS:
             if (at - start).total_seconds() + horizon > 120:
                 continue
+            # Ignore sub-spread oscillation and match bands in risk units.
+            band = max(spread, risk / 2)
+            scenario = f if horizon == 10 else scenarios(x, at, bid, horizon)
+            delta = scenario.get("delta_cents", {}).get("blend")
+            direction = ("MISSING" if delta is None else "UP" if delta >= band else
+                         "DOWN" if delta <= -band else "INSIDE")
             labels = {}
             for target in (1, 2, 3) if stage == "ENTRY" else (2, 3):
                 labels[target] = label(x["bids"][index:], at, horizon, ask, risk, target, stage)
@@ -62,6 +105,9 @@ def landmarks(x):
                     at=at.isoformat(),
                     risk=risk,
                     immediate=0 if stage == "ENTRY" else (bid - ask) / risk,
+                    turn_context=direction,
+                    band_cents=band,
+                    turn=turn_label(x["bids"][index:], at, horizon, bid, band),
                     labels=labels,
                 )
             )
@@ -156,6 +202,8 @@ def walk_forward(groups):
     """Freeze every prediction to previous NY dates. Realised labels are for scoring only."""
     history = defaultdict(list)
     errors = defaultdict(list)
+    turn_errors = defaultdict(list)
+    turn_states = Counter()
     frequencies = Counter()
     descriptive = defaultdict(Counter)
     excluded = 0
@@ -168,8 +216,17 @@ def walk_forward(groups):
             key = m["key"]
             result = predict(m, history[key])
             frequencies[result["decision"]] += 1
+            turns = turn_forecast(m, history[key])
+            turn_states[turns["state"]] += 1
+            if turns["state"] == "RESEARCH_ONLY" and m["turn"] != "UNKNOWN":
+                turn_errors[(key[0], key[2], key[-1])].append(
+                    sum((prob - int(event == m["turn"])) ** 2
+                        for event, prob in turns["frequencies"].items())
+                )
             row["distributions"].append(
-                dict(context=key, at=m["at"], forecast=result, observed=m["labels"])
+                dict(context=key, at=m["at"], forecast=result, observed=m["labels"],
+                     direction=m["turn_context"], band_cents=m["band_cents"],
+                     turn_forecast=turns, observed_turn=m["turn"])
             )
             for k, opt in result["options"].items():
                 actual = m["labels"][k][0]
@@ -194,6 +251,11 @@ def walk_forward(groups):
             for k, v in descriptive.items()
         ],
         decisions=frequencies,
+        turn_states=turn_states,
+        turn_brier=[
+            dict(group=k[0], stage=k[1], seconds=k[2], n=len(v), score=mean(v))
+            for k, v in turn_errors.items()
+        ],
         brier=[
             dict(group=k[0], stage=k[1], seconds=k[2], target_r=k[3], n=len(v), score=mean(v))
             for k, v in errors.items()

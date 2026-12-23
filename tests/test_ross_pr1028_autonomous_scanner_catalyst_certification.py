@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from quote_fixtures import current_broker_time
+from quote_fixtures import current_broker_time, isolate_synthetic_float_providers
 
 from dataclasses import replace
 import json
@@ -156,7 +156,8 @@ class _ControlledRuntimeProvider:
 
 
 @pytest.fixture(autouse=True)
-def _reset_scanner_state():
+def _reset_scanner_state(monkeypatch):
+    isolate_synthetic_float_providers(monkeypatch)
     scanner_runner.reset_scanner_runtime_state(clear_persistent_provider=True)
     set_config_overrides({})
     yield

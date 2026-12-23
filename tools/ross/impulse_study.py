@@ -2,22 +2,74 @@
 
 import json
 from collections import Counter
-from hashlib import sha256
 from io import BytesIO
 from zipfile import ZipFile
-from tools.ross.review_sessions import segment, sources
+from tools.ross.review_sessions import segment, ordered_archives
+from src.strategies.ross_momentum.focus_bidask import instant
+
+
+def chart_tail(meta, journal, previous, trials):
+    """Carry only closed chart bars, never prices for execution, across one clean rotation."""
+    scope = tuple(meta.get(k) for k in ("run", "connection_epoch", "ny_date", "phase",
+                                        "collector_build", "source_sha256"))
+    start = instant(meta["capture_start_utc"])
+    end = instant(meta["capture_end_utc"])
+    clean = (all(scope) and meta.get("execution_allowed") is False
+             and meta.get("quote_events_dropped") == 0)
+    if clean and previous.get("scope") == scope and abs((start - previous["end"]).total_seconds()) <= .1:
+        for key, trial in trials.items():
+            entry = instant(trial["entry"])
+            bars = previous["bars"].get(key, [])
+            if not bars:
+                continue
+            rid = bars[-1]["request_id"]
+            # A chart cancelled or replaced before entry cannot seed a new plan.
+            invalid = False
+            for row in journal:
+                if (row.get("symbol"), row.get("con_id")) != key:
+                    continue
+                if row.get("kind") not in ("CANCEL", "REQUEST", "IB_ERROR", "STREAM_STALLED", "TRADES_5S"):
+                    continue
+                if row.get("received_utc") and instant(row["received_utc"]) >= entry:
+                    continue
+                if row["kind"] != "TRADES_5S" or row.get("request_id") != rid:
+                    invalid = True
+                    break
+            if not invalid:
+                prefix = [b for b in bars if instant(b["received_utc"]) < entry]
+                trial["bars"][:0] = prefix
+                trial["prior_chart_bars"] = len(prefix)
+    previous.clear()
+    if not clean or meta.get("end_reason") != "ROTATE":
+        return
+    tails = {}
+    retired = set()
+    for row in journal:
+        key = row.get("symbol"), row.get("con_id")
+        rid = row.get("request_id")
+        if row.get("kind") in ("CANCEL", "IB_ERROR", "STREAM_STALLED"):
+            retired.add(rid)
+            tails.pop(key, None)
+        if (row.get("kind") != "TRADES_5S" or row.get("execution_allowed") is not False
+                or row.get("connection_epoch") != scope[1] or type(rid) is not int or rid in retired):
+            continue
+        received = instant(row["received_utc"])
+        if start <= received <= end and (end - received).total_seconds() <= 305:
+            bucket = tails.setdefault(key, [])
+            if bucket and bucket[-1]["request_id"] != rid:
+                bucket.clear()
+            bucket.append(row)
+    previous.update(scope=scope, end=end, bars=tails)
 
 
 def capture(paths):
-    seen = set()
+    previous_pairs = {}
+    previous_chart = {}
+    archives = ordered_archives(paths)
     seconds = set()
     trials = []
     counts = Counter()
-    for data in sources(paths):
-        digest = sha256(data).hexdigest()
-        if digest in seen:
-            continue
-        seen.add(digest)
+    for _, _, data in archives:
         with ZipFile(BytesIO(data)) as z:
             m = json.loads(z.read("metadata.json"))
             rows = {}
@@ -49,19 +101,24 @@ def capture(paths):
                         (when.isoformat(), float(bid), float(offer) if offer is not None else None)
                     )
 
-            result = segment(z, m, None, observe=observe)
+            result = segment(z, m, None, observe=observe, previous_pairs=previous_pairs)
             if seconds.intersection(result["sample_seconds"]):
                 raise ValueError("overlapping segments")
             seconds.update(result["sample_seconds"])
             if "exits" not in result:
+                previous_chart.clear()
                 continue
             if m.get("quote_events_dropped", 0):
+                previous_chart.clear()
                 counts["dropped_archives"] += 1
                 continue
             for entry in result["exits"]["comparisons"]:
                 key = entry["symbol"], entry["con_id"]
                 state = entry.get("protection_review")
-                if state not in ("NO_OBSERVED_BREACH", "EXIT_REQUESTED"):
+                if entry.get("sim_rebindings"):
+                    counts["REPLACEMENT_GAP"] += 1
+                    rows.pop(key, None)
+                elif state not in ("NO_OBSERVED_BREACH", "EXIT_REQUESTED"):
                     counts[state or "blocked"] += 1
                     rows.pop(key, None)
                 elif key not in rows:
@@ -69,7 +126,6 @@ def capture(paths):
             if rows:
                 from csv import DictReader
                 from io import TextIOWrapper
-                from src.strategies.ross_momentum.focus_bidask import instant
 
                 with TextIOWrapper(z.open("quote_events.csv")) as stream:
                     for tick in DictReader(stream):
@@ -82,7 +138,9 @@ def capture(paths):
                         ).total_seconds()
                         if -15 <= elapsed <= 122 and int(tick["stream_id"]) == trial["stream"]:
                             trial["tape"].append(tick)
-            for row in map(json.loads, z.open("focus_bars.jsonl")):
+            journal = list(map(json.loads, z.open("focus_bars.jsonl")))
+            chart_tail(m, journal, previous_chart, rows)
+            for row in journal:
                 key = row.get("symbol"), row.get("con_id")
                 if (
                     key in rows
@@ -94,7 +152,7 @@ def capture(paths):
             trials.extend(rows.values())
     return dict(
         execution_allowed=False,
-        archives=len(seen),
+        archives=len(archives),
         excluded=dict(counts),
         trials=sorted(trials, key=lambda r: r["entry"]),
     )

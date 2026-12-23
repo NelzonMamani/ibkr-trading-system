@@ -73,3 +73,12 @@ def test_first_touch_priority():
     x = trial([(1, 120, 121), (2, 99, None)])
     assert w.observe(x, p, detail=True) == dict(reason="TARGET", age=1, bid=120, continuous=True)
     assert w.observe(trial([(3, 120, 121)]), p) == "GAP"
+
+
+def test_retry_rechecks_original_path_before_reclaim():
+    e = dict(reason="TARGET", continuous=True, age=4, bid=132)
+    for prefix in ([], [(2, 99, None)], [(1, 120, None), (1, 119, None), (2, 120, None)]):
+        x = trial(prefix + [(4, 132, 133)])
+        assert w.retry(x, e)["state"] == "NO_ELIGIBLE_EXIT"
+    x = trial([(2, 120, None), (4, 132, 133)])
+    assert w.retry(dict(x, sim_rebindings=[{}]), e)["state"] == "NO_ELIGIBLE_EXIT"

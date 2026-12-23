@@ -46,12 +46,44 @@ class ProtectiveBid:
             self.last_bid = None
             self.signal = None
             self.retired = False
+            self.retirement_reason = None
+            self.replacement = None
             old = account.callback_watches.get(key)
             if old is not None:
                 if (entered < old.watermark or (self.epoch, self.stream) <= (old.epoch, old.stream)):
                     raise ValueError("stale SIM quote binding")
-                old.retired = True
+                old.retired, old.retirement_reason = True, "WATCH_REPLACED"
             account.callback_watches[key] = self
+
+    def resume_sim_stream(self, row, *, now):
+        """Rearm only from the retiring event itself, never across an account reconnect."""
+        with self.account.lock:
+            trade = self.trade
+            if (not self.retired or self.retirement_reason != "STREAM_REPLACED"
+                    or not self.replacement or self.signal or self.account.disconnected
+                    or self.account.callback_watches.get(self.key) is not self
+                    or self.account.trades.get(self.key) is not trade
+                    or trade.frozen or trade.closed or trade.exiting or trade.exit_phase
+                    or trade.pending or trade.owned <= 0 or trade.covered != trade.owned):
+                return None
+            try:
+                epoch, stream, request, live, seq = self.replacement
+                if (epoch != self.epoch or stream <= self.stream or seq <= self.sequence
+                        or request < self.watermark or live != now or live <= self.armed_at
+                        or row["symbol"] != self.stock.symbol or _number(row["con_id"]) != self.stock.con_id
+                        or row["field"] != "market_data_type" or row["broker_error"]
+                        or (row["feed_conflict"] is not False and row["feed_conflict"] not in ("", "False"))
+                        or _number(row["value"]) != 1 or _number(row["market_data_type"]) != 1
+                        or (_number(row["connection_epoch"]), _number(row["stream_id"]),
+                            instant(row["requested_utc"]), instant(row["received_utc"]),
+                            _number(row["sequence"])) != self.replacement):
+                    return None
+                successor = ProtectiveBid(self.account, self.key, entered=live, epoch=epoch,
+                                          stream=stream, requested=request, live_since=live)
+                successor.sequence = seq
+                return successor
+            except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
+                return None
 
     def raise_stop(self, cents, at):
         with self.account.lock:
@@ -77,7 +109,7 @@ class ProtectiveBid:
         with self.account.lock:
             trade = self.trade
             if self.account.disconnected:
-                self.retired = True
+                self.retired, self.retirement_reason = True, "DISCONNECTED"
             if (
                 self.retired
                 or self.signal
@@ -98,7 +130,13 @@ class ProtectiveBid:
                         and self.watermark <= received <= now
                         and self.entered <= instant(row["requested_utc"]) <= received
                     ):
-                        self.retired = True
+                        self.retired, self.retirement_reason = True, "STREAM_REPLACED"
+                        if (epoch == self.epoch and row["field"] == "market_data_type"
+                                and _number(row["value"]) == _number(row["market_data_type"]) == 1
+                                and not row["broker_error"]
+                                and (row["feed_conflict"] is False or row["feed_conflict"] in ("", "False"))):
+                            self.replacement = (epoch, stream, instant(row["requested_utc"]), received,
+                                                _number(row["sequence"]))
                     return None
                 seq = _number(row["sequence"])
                 if (
@@ -116,7 +154,7 @@ class ProtectiveBid:
                     or type(row["market_data_type"]) not in (str, int)
                     or str(row["market_data_type"]) != "1"
                 ):
-                    self.retired = True
+                    self.retired, self.retirement_reason = True, "FEED_INVALIDATED"
                     return None
                 if row["field"] in ("ask", "paired_book"):
                     # A replacement or invalidation supersedes the cached primary offer.
@@ -299,22 +337,36 @@ def replay_callbacks(archive, meta, rows, paths, anchors, open_sim, *, observe=N
             while raises and raises[0][0] < at:
                 when, cents = raises.pop(0)
                 if not watch.raise_stop(cents, when):
-                    watch.retired = True
+                    watch.retired, watch.retirement_reason = True, "STOP_UPDATE_REJECTED"
             previous_count = watch.observed_bids
             signal = watch.on_callback(tick, now=at)
-            if observe is not None and watch.observed_bids > previous_count:
+            if watch.observed_bids > previous_count and row.get("sim_rebindings"):
+                binding = row["sim_rebindings"][-1]
+                binding.setdefault("first_bid_utc", at.isoformat())
+                binding.setdefault("first_bid_delay_s", (at - watch.entered).total_seconds())
+            if observe is not None and not row.get("sim_rebindings") and watch.observed_bids > previous_count:
                 observe(key, paths[key][0], anchors[key]["stop_cents"], watch.last_bid)
             if watch.observed_bids:
                 row["protection_review"] = "NO_OBSERVED_BREACH"
-                row["valid_bid_callbacks"] = watch.observed_bids
+                row["valid_bid_callbacks"] = row.get("valid_bid_callbacks", 0) + watch.observed_bids - previous_count
             if watch.retired:
                 row["protection_review"] = "NEEDS_RECONCILIATION"
-                del pending[key]
+                row["reconciliation"] = dict(reason=watch.retirement_reason, observed_utc=at.isoformat(),
+                                             armed_stream=watch.stream, observed_stream=tick["stream_id"],
+                                             execution_allowed=False)
+                resumed = watch.resume_sim_stream(tick, now=at) if meta.get("quote_events_dropped") == 0 else None
+                if resumed is None:
+                    del pending[key]
+                else:
+                    row.setdefault("sim_rebindings", []).append(dict(
+                        row["reconciliation"], stop_cents=resumed.stop, coverage_gap=True))
+                    row["protection_review"] = "AWAITING_REPLACEMENT_BID"
+                    pending[key] = resumed, row, end, raises
             elif signal:
                 row["protection_review"] = "EXIT_REQUESTED"
                 row["protective_signal"] = dict(
                     signal,
-                    seconds_after_entry=(at - watch.entered).total_seconds(),
+                    seconds_after_entry=(at - paths[key][0][0]).total_seconds(),
                     seconds_to_archive_end=(instant(meta["capture_end_utc"]) - at).total_seconds(),
                     seconds_before_sampled_exit=(end - at).total_seconds()
                     if anchors[key].get("exit_utc")

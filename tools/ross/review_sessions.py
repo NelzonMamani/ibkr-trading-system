@@ -56,6 +56,48 @@ def float_context(receipts, event, decision):
     })
 
 
+def news_context(history, at, epoch, identity=None):
+    """Report archived broker coverage separately from external RSS and qualification."""
+    from src.strategies.ross_momentum.observer_news_bridge import broker_triage
+    from src.strategies.ross_momentum.observation_selection import _issuer_articles, _time
+    from datetime import datetime, timezone
+
+    connected = datetime.fromtimestamp(epoch // 10**9, timezone.utc).replace(
+        microsecond=epoch % 10**9 // 10**6 * 1000)
+    groups = defaultdict(lambda: defaultdict(list))
+    for r in history:
+        if not isinstance(r, dict) or r.get("kind") not in ("issuer", "news"):
+            continue
+        key = r.get("symbol"), r.get("con_id")
+        if (not isinstance(key[0], str) or type(key[1]) is not int
+                or (identity is not None and key != identity)
+                or r.get("connection_epoch", epoch) != epoch
+                or r.get("state") not in ("COMPLETE", "EMPTY")):
+            continue
+        start, end = _time(r.get("requested_utc")), _time(r.get("ended_utc"))
+        items = r.get("items")
+        if (start and end and connected <= start <= end <= at and isinstance(items, list)
+                and all(isinstance(i, dict) and (t := _time(i.get("received_utc")))
+                        and start <= t <= end for i in items)):
+            groups[key][r["kind"]].append(dict(r, connection_epoch=epoch))
+    output = []
+    for key, lanes in sorted(groups.items()):
+        articles = [i for r in lanes["news"] if r["state"] == "COMPLETE" for i in r["items"]]
+        links = broker_triage(articles, at)
+        matched = set()
+        if len(lanes["issuer"]) == len(lanes["news"]) == 1:
+            issuer, news = lanes["issuer"][0], lanes["news"][0]
+            if len(issuer["items"]) == 1:
+                refs = {r["kind"]: r.get("request_id") for r in (issuer, news)}
+                matched.update(_issuer_articles([issuer, news], refs, key, at, epoch, connected,
+                                                issuer["items"][0].get("name"), require_fresh=True))
+        output.append(dict(symbol=key[0], con_id=key[1], records=len(articles),
+                           distinct_ids=links["distinct_ids"], fresh_ids=len(links["eligible_ids"]),
+                           issuer_matches=len(matched.intersection(links["eligible_ids"])),
+                           qualified=False, execution_allowed=False))
+    return output
+
+
 def sources(paths):
     for path in paths:
         with ZipFile(path) as z:
@@ -145,11 +187,17 @@ def segment(z, meta, previous, *, observe=None, previous_pairs=None):
         from tools.ross.trigger_diagnostics import diagnose
 
         diagnose(z, meta, result["natural"]["events"], previous)
+        history = json.loads(z.read("history.json"))
+        result["broker_news_at_end"] = news_context(history, instant(result["end"]), result["connection_epoch"])
         for item in result["natural"]["events"]:
             decision = instant(item["decision_utc"])
+            item["broker_news_at_decision"] = news_context(
+                history, decision, result["connection_epoch"], (item["symbol"], item["con_id"]))
             item["float_context"] = float_context(meta.get("float_receipts") or [], item, decision)
             if "timed_handoff" in item:
                 handoff_at = instant(item["timed_handoff"]["frozen_utc"])
+                item["broker_news_at_handoff"] = news_context(
+                    history, handoff_at, result["connection_epoch"], (item["symbol"], item["con_id"]))
                 item["volume_at_handoff"] = volume_review.evidence_at(
                     result["volume"]["points"], item, handoff_at
                 )
@@ -223,6 +271,9 @@ def aggregate(segments):
         for comparison in r.get("exits", {}).get("comparisons", []):
             if "protection_review" in comparison:
                 c["protective_" + comparison["protection_review"]] += 1
+            for binding in comparison.get("sim_rebindings", []):
+                c["replacement_watches"] += 1
+                c["replacement_with_new_bid"] += int("first_bid_utc" in binding)
             signal = comparison.get("protective_signal") or {}
             if (comparison.get("protection_review") == "EXIT_REQUESTED"
                     and signal.get("recovery_state") == "AWAITING_VERIFIED_RECEIPT"
@@ -305,9 +356,9 @@ def adjacent_adv_context(previous, current):
             )
 
 
-def review(paths, prior=None):
+def ordered_archives(paths):
+    """One chronological copy per recording, including files inside bundles."""
     seen = set()
-    results = []
     archives = []
     for data in sources(paths):
         key = sha256(data).hexdigest()
@@ -317,8 +368,13 @@ def review(paths, prior=None):
         with ZipFile(BytesIO(data)) as z:
             m = json.loads(z.read("metadata.json"))
             archives.append((instant(m["capture_start_utc"]), key, data))
+    return sorted(archives)
+
+
+def review(paths, prior=None):
+    results = []
     previous_pairs = {}
-    for _, key, data in sorted(archives):
+    for _, key, data in ordered_archives(paths):
         with ZipFile(BytesIO(data)) as z:
             m = json.loads(z.read("metadata.json"))
             result = segment(z, m, (prior or {}).get(m["ny_date"]), previous_pairs=previous_pairs)

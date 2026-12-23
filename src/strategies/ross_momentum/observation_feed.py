@@ -13,7 +13,11 @@ def utc():
 
 
 class FocusBars:
-    def __init__(self, api, starts):
+    def __init__(self, api, starts, *, prepare=False):
+        self.prepare = prepare
+        self.focus = None
+        self.generation = {}
+        self.promoted = {}
         self.api, self.starts = api, starts
         self.active, self.retry, self.progress = {}, {}, {}
         self.last_timely = {}
@@ -28,14 +32,30 @@ class FocusBars:
                                 request_id=stream.request_id, connection_epoch=stream.epoch,
                                 execution_allowed=False, **fields))
 
-    def step(self, group, now):
-        if now < self.next_send:
-            return
+    def step(self, group, now, *, observed_utc=None):
         cancel = False
         ranked = [(rank, cid, c) for cid, (rank, c) in group.items()
-                  if type(rank) is int and 1 <= rank <= 5 and cid == c.conId]
+                  if type(rank) is int and 1 <= rank <= (7 if self.prepare else 5) and cid == c.conId]
         desired = {cid: c for rank, cid, c in sorted(ranked, key=lambda item: item[0])}
         with self.lock:
+            focus = {(cid, c.symbol) for rank, cid, c in ranked if rank <= 5}
+            if self.focus is not None:
+                for identity in self.focus - focus:
+                    self.promoted.pop(identity, None)
+                for identity in focus - self.focus:
+                    if any((s.con_id, s.symbol) == identity for s in self.active.values()):
+                        self.promoted[identity] = datetime.fromisoformat(observed_utc or utc())
+                for identity in self.focus ^ focus:
+                    self.generation[identity] = self.generation.get(identity, 0) + 1
+                for event, (stream, _, _) in list(self.waiting.items()):
+                    if (stream.con_id, stream.symbol) not in focus:
+                        self.record("SESSION_ENDED", stream, event_id=event, received_utc=utc(),
+                                    terminal_reason="LEFT_FOCUS")
+                        self.book_checks.pop(event, None)
+                        del self.waiting[event]
+            self.focus = focus
+            if now < self.next_send:
+                return
             for rid, stream in list(self.active.items()):
                 c = desired.get(stream.con_id)
                 # Six consecutive missing five-second callbacks can leave a
@@ -68,11 +88,15 @@ class FocusBars:
             else:
                 while self.starts and now - self.starts[0] >= 601:
                     self.starts.popleft()
-                if len(self.starts) >= 20 or len(self.active) >= 5:
+                if len(self.starts) >= 20 or len(self.active) >= (7 if self.prepare else 5):
                     return
                 for cid, c in desired.items():
                     if (self.retry.get(("contract", cid), 0) > now
                             or any(s.con_id == cid for s in self.active.values())):
+                        continue
+                    standby = (cid, c.symbol) not in focus
+                    # Reserve the last five starts for focus and recovery.
+                    if standby and len(self.starts) >= 15:
                         continue
                     self.seq += 1
                     rid = self.seq
@@ -80,7 +104,7 @@ class FocusBars:
                     self.active[rid] = stream
                     self.progress[rid] = (None, now)
                     self.last_timely[rid] = now
-                    self.record("REQUEST", stream, received_utc=utc())
+                    self.record("REQUEST", stream, received_utc=utc(), preparation_only=standby)
                     self.starts.append(now)
                     # The parent polls once per second. Allow small tick
                     # jitter without skipping a whole poll. The process-wide
@@ -102,6 +126,8 @@ class FocusBars:
         with self.lock:
             if rid in self.active:
                 self.retry[rid] = code
+                if self.prepare and self.focus is not None and (self.active[rid].con_id, self.active[rid].symbol) not in self.focus:
+                    self.prepare = False
                 self.record("IB_ERROR", self.active[rid], code=code, received_utc=utc())
 
     def bar(self, rid, start, o, h, l, c, volume, received):
@@ -129,6 +155,13 @@ class FocusBars:
                 if datetime.fromisoformat(received).timestamp() - (start + 5) < 10:
                     self.last_timely[rid] = now
             if row:
+                identity = stream.con_id, stream.symbol
+                if ((self.focus is not None and identity not in self.focus)
+                        or (identity in self.promoted and
+                            datetime.fromisoformat(row["bar_close_utc"]) <= self.promoted[identity])):
+                    self.record("PREPARED_10S", stream, received_utc=received,
+                                bar_close_utc=row["bar_close_utc"], bars=row["bars"])
+                    return
                 self.events.append(dict(row, kind="CLOSE_10S"))
                 if row["lag_seconds"] >= 10:
                     self.record("STALE_CLOSE", stream, received_utc=received)
@@ -139,9 +172,9 @@ class FocusBars:
                     if old is not None and old.cancel():
                         self.record("REVIEW_SUPERSEDED", stream, received_utc=received,
                                     replacing_close_utc=row["bar_close_utc"])
-                    self.pending[rid] = self.worker.submit(self.evaluate, stream.snapshot(), row)
+                    self.pending[rid] = self.worker.submit(self.evaluate, stream.snapshot(), row, self.generation.get(identity, 0))
 
-    def evaluate(self, stream, row):
+    def evaluate(self, stream, row, generation=0):
         try:
             report = stream.review(utc())
             fields = dict(triggers=report["triggers"], risk_off=report["risk_off"],
@@ -152,7 +185,10 @@ class FocusBars:
             kind = "REVIEW_BLOCKED"
         with self.lock:
             finished = utc()
-            if stream.request_id not in self.active or stream.request_id in self.retry:
+            identity = stream.con_id, stream.symbol
+            if (stream.request_id not in self.active or stream.request_id in self.retry
+                    or (self.focus is not None and identity not in self.focus)
+                    or self.generation.get(identity, 0) != generation):
                 kind = "RETIRED_REVIEW"
             elif kind == "CHART_REVIEW":
                 close = datetime.fromisoformat(row["bar_close_utc"])

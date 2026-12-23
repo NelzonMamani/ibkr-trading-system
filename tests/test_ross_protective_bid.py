@@ -168,6 +168,7 @@ def test_replacement_at_same_timestamp_fences_old_stream():
     assert not watch.on_callback(tick(sequence="2", stream_id=100005,
                                       requested_utc=at(.5).isoformat()), now=at(1))
     assert watch.retired
+    assert watch.retirement_reason == "STREAM_REPLACED"
     assert not watch.on_callback(tick(2, sequence="3"), now=at(2))
 
 
@@ -182,3 +183,30 @@ def test_stop_comparison_distinguishes_early_warning_from_a_better_bid():
     for change in (dict(stop_events=[]), dict(stop_events=[event, event]),
                    dict(exit_utc=None), dict(stop_events=[dict(event, stop_cents=245)])):
         assert sampled_stop_comparison(dict(sample, **change), signal) is None
+
+
+def test_sim_rebind_preserves_trail_and_requires_later_bid():
+    w = arm()
+    assert w.raise_stop(870, at(.1))
+    new = dict(stream_id=100005, requested_utc=at(.5).isoformat())
+    live = tick(**new, field="market_data_type", value="1", sequence=3)
+    assert w.on_callback(live, now=at(1)) is None
+    successor = w.resume_sim_stream(live, now=at(1))
+    assert successor.stop == 870 and successor.ask_receipt is None
+    assert not w.resume_sim_stream(live, now=at(1))
+    assert not successor.on_callback(tick(1, **new, sequence=4), now=at(1))
+    assert not successor.on_callback(tick(2, sequence=5), now=at(2))
+    bid = tick(2, **new, sequence=6, value="8.69")
+    signal = successor.on_callback(bid, now=at(2))
+    assert signal["stop_cents"] == 870 and signal["covered"] == 1 and not signal["fill_inferred"]
+    assert successor.on_callback(bid, now=at(2)) is None
+
+
+@pytest.mark.parametrize("change", [dict(connection_epoch=46), dict(field="bid"),
+    dict(value="3"), dict(market_data_type="2"), dict(broker_error="354"), dict(feed_conflict="True")])
+def test_sim_rebind_rejects_uncertain_streams(change):
+    w = arm()
+    live = dict(tick(stream_id=100005, requested_utc=at(.5).isoformat(),
+                     field="market_data_type", value="1"), **change)
+    w.on_callback(live, now=at(1))
+    assert w.retired and not w.resume_sim_stream(live, now=at(1))

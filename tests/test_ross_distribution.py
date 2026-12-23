@@ -76,3 +76,31 @@ def test_unknown_fallback_and_locked_entry():
     assert landmarks(x) == []
     m = sample([(1, 121, 122)])[4]
     assert predict(m, [])["decision"] == "KEEP_EXISTING_PROTECTION"
+
+
+def test_first_move_and_turn_are_distinct_from_endpoint():
+    assert sample([(1, 116, None), (2, 104, None)])[0]["turn"] == "UP_THEN_DOWN"
+    assert sample([(1, 104, None), (2, 116, None)])[0]["turn"] == "DOWN_THEN_UP"
+    assert sample([(1, 104, None), (4, 116, None)])[0]["turn"] == "UNKNOWN"
+    points = [(n, 104, None) for n in range(1, 11)]
+    assert sample(points + [(11, 120, None)])[0]["turn"] == "DOWN"
+
+
+def test_turn_prediction_cannot_use_current_or_future_outcomes():
+    from src.strategies.ross_momentum.outcome_distribution import turn_forecast
+    m = sample([(1, 116, None), (2, 104, None)])[0]
+    past = history(m, {1: 1})
+    assert turn_forecast(m, [])["state"] == "ABSTAIN"
+    out = turn_forecast(m, past)
+    assert out["frequencies"]["UP_THEN_DOWN"] == 1 and not out["execution_allowed"]
+    assert out == turn_forecast(dict(m, turn="DOWN"), past + [m, dict(m, day="2026-12-23")])
+    assert turn_forecast(m, past[:24] + [dict(p, turn="UNKNOWN") for p in past[24:]])["state"] == "ABSTAIN"
+
+
+def test_turn_score_excludes_unobserved_paths():
+    m = sample([(1, 116, None), (2, 104, None)])[0]
+    past = history(m, {1: 1, 2: 2, 3: 3})
+    result = walk_forward([(dict(entry="a"), past),
+                           (dict(entry="z"), [m, dict(m, turn="DOWN"), dict(m, turn="UNKNOWN")])])
+    assert result["turn_brier"][0]["n"] == 2
+    assert result["turn_brier"][0]["score"] == 1

@@ -70,3 +70,26 @@ def test_benchmark_and_pair_isolation():
     assert not result["execution_allowed"]
     assert all(r["total"] == 1 for r in result["comparisons"])
     assert all(r["paired"] == 0 for r in result["comparisons"] if r["rule"] == "fixed_4R")
+
+
+def test_chart_history_requires_clean_adjacent_rotation():
+    from tools.ross.impulse_study import chart_tail
+    iso = lambda n: (T + timedelta(seconds=n)).isoformat()
+    meta = dict(run="run", connection_epoch=5, ny_date="2026-12-22", phase="RTH",
+                collector_build="7.6-pulse", source_sha256="source", execution_allowed=False,
+                quote_events_dropped=0, capture_start_utc=iso(-900), capture_end_utc=iso(0),
+                end_reason="ROTATE")
+    row = dict(kind="TRADES_5S", request_id=8, symbol="XYZ", con_id=1, received_utc=iso(-4),
+               connection_epoch=5, execution_allowed=False, start=str(int(T.timestamp()) - 10))
+    new = dict(meta, capture_start_utc=iso(0), capture_end_utc=iso(900))
+    for change, journal, accepted in [
+            ({}, [], True), (dict(run="other"), [], False), (dict(connection_epoch=6), [], False),
+            (dict(quote_events_dropped=1), [], False), (dict(capture_start_utc=iso(2)), [], False),
+            ({}, [dict(row, kind="CANCEL", received_utc=iso(.2))], False),
+            ({}, [dict(row, kind="CANCEL", received_utc=iso(2))], True),
+            ({}, [dict(row, request_id=9, received_utc=iso(.2))], False)]:
+        previous = {}
+        chart_tail(meta, [row], previous, {})
+        trial = dict(bars=[], entry=iso(1))
+        chart_tail(dict(new, **change), journal, previous, {("XYZ", 1): trial})
+        assert trial["bars"] == ([row] if accepted else [])
