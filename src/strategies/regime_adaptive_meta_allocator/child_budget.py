@@ -9,6 +9,8 @@ from src.strategies.common.intraday_replay import aware_time
 from src.strategies.common.replay_fill_quote import displayed_shares, fresh_replay_quote
 from .sleeve_book import _clock, _encode, _number
 
+_MAX_SQLITE_SHARES = (1 << 63) - 1
+
 # StrategyRunner keys and their exact emitting owners. P20 is never its own child.
 _OWNERS = {
     'P01': ('ross_momentum','RossMomentumStrategyV1'),
@@ -54,7 +56,8 @@ class ChildBudget:
         if (not isinstance(intent,TradeIntent) or intent.synthetic is not True or intent.direction!='LONG'
                 or _OWNERS.get(self.sleeve)!=(strategy_key,intent.strategy_name)
                 or not isinstance(meta,dict) or not isinstance(intent.decision_id,str) or not intent.decision_id.strip()
-                or type(self.shares) is not int or self.shares <= 0 or not _number(self.fee_per_share) or self.fee_per_share < 0
+                or type(self.shares) is not int or not 0 < self.shares <= _MAX_SQLITE_SHARES
+                or not _number(self.fee_per_share) or self.fee_per_share < 0
                 or not fresh_replay_quote(quote,as_of,intent.symbol,meta.get('con_id'))
                 or not displayed_shares(quote.ask_size)):
             return None
