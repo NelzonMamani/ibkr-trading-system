@@ -219,10 +219,18 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         if self._replay_session != window.target_session:
             self._replay_session = window.target_session
             self._replay_entries.clear()
+        proposals_by_contract: dict[int, list[TradeIntent]] = {}
         for candidate in candidates:
             intent = self._replay_entry(candidate, snapshots.get(candidate.symbol), assessed_at, window)
             if intent is not None:
-                return [intent]
+                proposals_by_contract.setdefault(candidate.candidate.con_id, []).append(intent)
+        # Keep the first qualified contract whose proposals agree.
+        for con_id, proposals in proposals_by_contract.items():
+            first = proposals[0]
+            if any(proposal != first or proposal.entry_price != first.entry_price for proposal in proposals[1:]):
+                continue
+            self._replay_entries.add(con_id)
+            return [first]
         return []
 
     def _replay_entry(self, replay, quote, assessed_at, window):
@@ -356,7 +364,6 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         if not isfinite(target) or target <= quote.ask:
             return None
 
-        self._replay_entries.add(row.con_id)
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=confidence,
             rationale=f"Measured SIM break above a completed {structure_key} that contracted against earlier bars.",
@@ -444,7 +451,6 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         target = quote.ask + replay.target_r * (quote.ask - stop)
         if not isfinite(target) or target <= quote.ask:
             return None
-        self._replay_entries.add(row.con_id)
         intent = TradeIntent(
             symbol=row.symbol, direction="LONG", strategy_name=self.name, confidence=0.70,
             rationale="Break of a frozen multi-session high on increasing volume.",
