@@ -3,7 +3,9 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .classic_scores import classic_scores
-from .portfolio import RotationBook, RotationQuote, RotationResult, rebalance_rotation
+from .portfolio import (
+    RotationBook, RotationQuote, RotationResult, rebalance_rotation, valid_rotation_universe,
+)
 
 
 @dataclass(frozen=True)
@@ -50,7 +52,8 @@ def replay_snapshots(snapshots, *, starting_cash, method, target_count, exit_ran
                 or frame.membership_known_at > frame.ranked_at
                 or previous_fill is not None and frame.ranked_at <= previous_fill):
             raise ValueError("noncausal or overlapping rebalance snapshots")
-        if (not isinstance(frame.prices, dict) or set(frame.prices) != frame.universe
+        if (not valid_rotation_universe(frame.universe)
+                or not isinstance(frame.prices, dict) or set(frame.prices) != frame.universe
                 or any(len(values) != len(frame.sessions) for values in frame.prices.values())):
             raise ValueError("incomplete or misaligned historical panel")
         scores = classic_scores(method, frame.prices, risk_free_returns=frame.risk_free_returns)

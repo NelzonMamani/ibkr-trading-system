@@ -21,6 +21,15 @@ def test_two_folds_rotate_without_resetting_positions_or_cash():
     assert b.rebalance.book.cash == pytest.approx(expected)
 
 
+def test_portfolio_replay_rejects_float_ids_in_the_declared_universe():
+    first, _ = demo_snapshots()
+    invalid = replace(first, universe=frozenset(float(cid) for cid in first.universe))
+    with pytest.raises(ValueError, match="historical panel"):
+        run((invalid,))
+    result, = run((first,))
+    assert result.ranking == (101, 102)
+
+
 def test_future_history_bad_membership_or_overlapping_rebalances_rejected():
     a, b = demo_snapshots()
     for frames in ((a,replace(b, history_known_at=b.fill_at)), (replace(a, universe=frozenset({101})),),

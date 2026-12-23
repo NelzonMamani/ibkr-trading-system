@@ -118,6 +118,16 @@ def test_p16_fails_closed_on_a_broken_ranking_cohort(rotation, fault):
     assert _process(StrategyRunner(), [leader, peer, {"symbol": "AAPL"}], quotes, now) == []
 
 
+def test_p16_rejects_a_nonleader_with_float_ids_in_its_cohort_declaration(rotation):
+    leader, peer, quotes, now = rotation
+    invalid_peer = replace(peer, cohort_contract_ids=frozenset((42, 73.0)))
+    runner = StrategyRunner()
+
+    assert _process(runner, [leader, invalid_peer], quotes, now) == []
+    intent, = _process(runner, [leader, peer], quotes, now)
+    assert intent.synthetic and intent.symbol == leader.symbol
+
+
 @pytest.mark.parametrize("peer_quality", [
     pytest.param({"data_quality_ok": False}, id="unqualified"),
     pytest.param({"data_quality_flags": ["STALE_HISTORY"]}, id="quality-flag"),

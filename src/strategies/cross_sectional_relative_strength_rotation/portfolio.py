@@ -58,6 +58,10 @@ def _positive_id(value):
     return type(value) is int and value > 0
 
 
+def valid_rotation_universe(contract_ids):
+    return type(contract_ids) is frozenset and all(map(_positive_id, contract_ids))
+
+
 def rebalance_rotation(book, ranked, quotes, *, ranked_at, as_of, target_count, exit_rank,
                        maximum_weight=1.0, gross_turnover_cap=2.0, fee_per_share=0.0,
                        reinvest_sales=False, valid_until=None, target_weights=None, sale_settles_at=None):
