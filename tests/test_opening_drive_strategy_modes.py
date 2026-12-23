@@ -18,7 +18,8 @@ from src.scanner.result_models import CandidateMetrics
 from src.strategy.strategy_runner import StrategyRunner
 from src.strategies.common.candles.candle_types import Candle
 from src.strategies.opening_drive.strategy import (
-    OpeningDriveFirstPullbackReplayCandidate, OpeningDriveReplayCandidate, OpeningDriveStrategy,
+    OpeningDriveExpansionReplayCandidate, OpeningDriveFirstPullbackReplayCandidate,
+    OpeningDriveReplayCandidate, OpeningDriveStrategy,
 )
 from test_next_session_catalyst import receipt
 
@@ -456,3 +457,157 @@ def test_replay_fill_must_follow_entry_assessment(measured_opening):
     assert strategy.replay_exit_reason(intent, filled_at=now, **kwargs)
     intent.setup_metadata.pop("entry_assessed_at_utc")
     assert strategy.replay_exit_reason(intent, filled_at=now, **kwargs) is None
+
+
+def _opening_universe(measured_opening, count):
+    original, quote, now = measured_opening
+    watchlist, snapshots = [], {}
+    for i in range(count):
+        symbol = f"OD{chr(65+i)}"
+        row = replace(original.candidate, symbol=symbol, con_id=100+i,
+                      watchlist_eligible=True, focus_eligible=True, execution_eligible=True)
+        identity = replace(original.history.contract_identity, symbol=symbol, con_id=row.con_id)
+        history = replace(original.history, contract_identity=identity, dispatched_contract_identity=identity)
+        watchlist.append(replace(original, candidate=row, history=history))
+        snapshots[symbol] = replace(quote, symbol=symbol, con_id=row.con_id)
+    return watchlist, snapshots, now
+
+
+def _opening_cycle(runner, watchlist, snapshots, now):
+    return runner.process(strategy_key="opening_drive", watchlist=watchlist, snapshots=snapshots,
+                          session_label="RTH", timestamp_utc=now.isoformat(),
+                          mode=RunMode.SIM, session_phase="RTH_OPEN")
+
+
+def test_opening_replay_honors_scanner_priority_and_focus_before_trigger(measured_opening):
+    rows, snapshots, now = _opening_universe(measured_opening, 7)
+    rows.reverse()
+    # The first focus member is eligible but does not break. Rank six cannot
+    # jump into the same scan's focus because of a subsequent trigger failure.
+    first = rows[0]
+    bars = first.history.bars
+    rows[0] = replace(first, history=replace(first.history,
+        bars=bars[:-1] + (replace(bars[-1], close=10.30),)))
+    runner = StrategyRunner()
+    intents = _opening_cycle(runner, rows, snapshots, now)
+    assert [intent.symbol for intent in intents] == [row.symbol for row in rows[1:5]]
+    assert [intent.setup_metadata["focus_position"] for intent in intents] == [2, 3, 4, 5]
+    # The unselected rows remain usable in a later watchlist.
+    later = _opening_cycle(runner, rows[5:], snapshots, now)
+    assert [intent.symbol for intent in later] == [row.symbol for row in rows[5:]]
+
+
+def test_opening_replay_preserves_watchlist_boundary_before_focus_filter(measured_opening):
+    rows, snapshots, now = _opening_universe(measured_opening, 16)
+    for index in range(14):
+        rows[index] = replace(rows[index], candidate=replace(rows[index].candidate, focus_eligible=False))
+    result, = _opening_cycle(StrategyRunner(), rows, snapshots, now)
+    assert result.symbol == rows[14].symbol
+    assert result.setup_metadata["watchlist_position"] == 15
+    assert result.setup_metadata["focus_position"] == 1
+
+
+@pytest.mark.parametrize("flag", ["watchlist_eligible", "focus_eligible", "execution_eligible"])
+@pytest.mark.parametrize("bad", [False, 1, "yes"])
+def test_opening_replay_respects_retained_scanner_veto(measured_opening, flag, bad):
+    rows, snapshots, now = _opening_universe(measured_opening, 2)
+    rows[0] = replace(rows[0], candidate=replace(rows[0].candidate, **{flag: bad}))
+    result, = _opening_cycle(StrategyRunner(), rows, snapshots, now)
+    assert result.symbol == rows[1].symbol
+
+
+def test_opening_setup_variants_share_one_focus_slot(measured_opening):
+    rows, snapshots, now = _opening_universe(measured_opening, 6)
+    intents = _opening_cycle(StrategyRunner(), [rows[0], *rows], snapshots, now)
+    assert [intent.symbol for intent in intents] == [row.symbol for row in rows[:5]]
+
+
+def test_scanner_denial_cannot_be_bypassed_by_an_alternate_template(measured_opening):
+    rows, snapshots, now = _opening_universe(measured_opening, 2)
+    denied = replace(rows[0], candidate=replace(rows[0].candidate, execution_eligible=False))
+    for watchlist in ([denied, *rows], [*rows, denied]):
+        intent, = _opening_cycle(StrategyRunner(), watchlist, snapshots, now)
+        assert intent.symbol == rows[1].symbol
+
+
+def test_opening_focus_precedes_portfolio_risk_and_owned_protection(measured_opening, monkeypatch):
+    rows, snapshots, now = _opening_universe(measured_opening, 6)
+    configure_measured_replay(monkeypatch, "opening_drive", RISK_MAX_OPEN_POSITIONS=6,
+                              RISK_ACCOUNT_EQUITY=10000.0)
+    completed = rows[0].history.bars[-1].timestamp + timedelta(minutes=1)
+    fills = {f"P05:{row.candidate.con_id}:{completed.isoformat()}": 2 for row in rows}
+    opened = SimMarketCycle(now, "RTH", "RTH_OPEN", tuple(rows), snapshots, fills)
+    trades = ReplayEngine().replay_market_cycles(
+        strategy_key="opening_drive", cycles=(opened,), requested_quantity=4)
+    assert [trade.decision_id for trade in trades] == list(fills)[:5]
+    assert all(trade.entry_filled == trade.working_protection == 2 for trade in trades)
+
+
+@pytest.mark.parametrize("revised_first", [False, True])
+def test_opening_focus_rejects_contradictory_initial_ranges_without_consuming_the_peer(
+        measured_opening, revised_first):
+    rows, snapshots, now = _opening_universe(measured_opening, 2)
+    original, peer = rows
+    bars = original.history.bars
+    revised = replace(original, history=replace(
+        original.history, bars=(replace(bars[0], low=10.09), *bars[1:]),
+    ))
+    variants = [revised, original] if revised_first else [original, revised]
+    runner = StrategyRunner()
+
+    intents = _opening_cycle(runner, [*variants, peer], snapshots, now)
+    assert [intent.symbol for intent in intents] == [peer.symbol]
+    intent, = intents
+    assert intent.setup_metadata["focus_position"] == 1
+
+    # An ambiguous scan must leave the next unambiguous scan free to establish the range.
+    retry, = _opening_cycle(runner, [original], snapshots, now)
+    assert retry.symbol == original.symbol and retry.stop_loss_price == 10.10
+
+
+def test_opening_focus_can_reuse_a_previously_frozen_range_alongside_a_revision(measured_opening):
+    rows, snapshots, now = _opening_universe(measured_opening, 1)
+    original, = rows
+    bars = original.history.bars
+    touched = replace(bars[-1], high=10.30, close=10.30)
+    before_break = replace(original, history=replace(original.history, bars=(*bars[:-1], touched)))
+    revised = replace(original, history=replace(
+        original.history, bars=(replace(bars[0], low=10.09), *bars[1:]),
+    ))
+    runner = StrategyRunner()
+
+    assert _opening_cycle(runner, [before_break], snapshots, now) == []
+    intent, = _opening_cycle(runner, [revised, original], snapshots, now)
+    assert intent.stop_loss_price == 10.10
+
+
+@pytest.mark.parametrize("revised_first", [False, True])
+def test_opening_conflicting_targets_leave_focus_order_and_retry_intact(measured_opening, revised_first):
+    rows, snapshots, now = _opening_universe(measured_opening, 6)
+    original = rows[0]
+    revised = replace(original, target_r=original.target_r + 1)
+    variants = [revised, original] if revised_first else [original, revised]
+    runner = StrategyRunner()
+
+    intents = _opening_cycle(runner, [*variants, *rows[1:]], snapshots, now)
+    assert [intent.symbol for intent in intents] == [row.symbol for row in rows[1:5]]
+    assert [intent.setup_metadata["focus_position"] for intent in intents] == [2, 3, 4, 5]
+
+    retry, = _opening_cycle(runner, [original], snapshots, now)
+    quote = snapshots[original.symbol]
+    assert retry.take_profit_price == pytest.approx(quote.ask + original.target_r * (quote.ask - 10.10))
+    assert _opening_cycle(runner, [original], snapshots, now) == []
+
+
+@pytest.mark.parametrize("expansion_first", [False, True])
+def test_distinct_opening_setups_keep_first_qualified_precedence(measured_opening, expansion_first):
+    original, quote, now = measured_opening
+    bars = original.history.bars
+    breakout = replace(bars[-1], high=10.54, low=10.23, close=10.48)
+    original = replace(original, history=replace(original.history, bars=(*bars[:-1], breakout)))
+    expansion = OpeningDriveExpansionReplayCandidate(
+        original.candidate, original.history, original.target_r, original.maximum_hold,
+    )
+    watchlist = [expansion, original] if expansion_first else [original, expansion]
+    intent, = _opening_cycle(StrategyRunner(), watchlist, {original.symbol: quote}, now)
+    assert intent.pattern_name == ("Opening Drive Expansion" if expansion_first else "Opening Range Breakout")

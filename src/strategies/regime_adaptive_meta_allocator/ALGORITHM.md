@@ -28,6 +28,12 @@ Select one of 11 weighting methods: EQUAL_WEIGHT, INVERSE_VOLATILITY, INVERSE_DO
 
 Optional look-through limits cap aggregate issuer concentration under the supplied dated sleeve holdings. Optional drawdown thresholds pause and release a sleeve using its trailing net return path. Optional conditional studies require a registered model ID matching the detector, year-separated training and holdout observations, same-horizon control periods, net trade costs, benchmark returns and a multiple-testing adjustment. Failed data validation leaves existing positions alone. Explicit revocation or a cash decision can withdraw only unencumbered capital.
 
+## Compare fixed and adaptive targets in simulation
+
+Supply a FixedBenchmark on MetaRequest with positive USD capital and a fraction for every permissioned sleeve. The benchmark must be dated at or before the policy timestamp. Its fractions sum to at most one. Both allocations use the same regime budget, eligible universe, concentration caps and drawdown pauses. A disabled sleeve’s fixed share stays in cash. The adaptive weighting method can further reduce exposure.
+
+Read last_meta_allocation.comparison for per-sleeve USD targets, adaptive minus fixed differences and both cash balances. This measures target differences before transfers, trading costs or realised performance. The runner rejects a benchmark combined with BookExecution so a comparison cannot fund a child or write a journal.
+
 ## Execute and reconcile in simulation
 
 A BookExecution supplies the simulated account, dated sleeve marks and optional SQLite journal. Rebalance after observing the state; apply drift and turnover thresholds, transfer charges and funding limits. Demand aligned account NAV and available-capital marks. Journaled transfers are atomic and an exact retry reuses its receipt. A reduced funding target immediately limits fresh child spending, even when turnover limits delay withdrawing free cash. Already filled lots require child liquidation and settlement.
