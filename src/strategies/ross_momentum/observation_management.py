@@ -344,7 +344,12 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
                 or not required.issubset(sample)
                 or receipt_key(sample) in seen or later <= previous
                 or bid_at <= previous
-                or int(sample["last_trade_epoch"]) <= at.timestamp()):
+                # A newly received continuous bid can cross the stop before the
+                # next print. Keep the existing two-sided and trade clock checks.
+                or (int(sample["last_trade_epoch"]) <= at.timestamp() and not (
+                    direct and direct_stop_cents is not None and q.get("paper_stream")
+                    and sample.get("paper_stream") == q["paper_stream"]
+                    and sample.get("new_bid") is True and bid_at > at))):
             continue
         reconnected = current != connection
         # V5 allocates increasing stream IDs per connection. A freshly
@@ -557,6 +562,7 @@ def _review_direct(archive, bars=None, *, observe=None):
                              mode: {k: result[k] for k in ("state", "issue", "protection_reason", "spread_r", "exit_reason", "exit_utc",
                                     "missing_observation_seconds", "max_observation_gap_s", "reconnect_count",
                                     "resubscription_count", "stop_shortfall_cents", "ask_cents", "stop_cents",
+                                    "exit_observation_gap_s", "missing_seconds_before_exit", "exit_bid_to_snapshot_s",
                                     "highest_bid_cents", "lowest_bid_cents", "bid_cents", "stop_events",
                                     "gross_cents", "gross_r", "initial_risk_cents", "observed_mfe_r", "observed_mae_r", "wide_threshold_cents", "signal_utc", "red_green_ratio") if k in result}
                              for mode, result in outcomes.items()}))

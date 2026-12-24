@@ -122,3 +122,37 @@ def test_coverage_and_request_isolation(tmp_path):
     assert trial(signal, start, tape, {"AAA": 42})["state"] == "NO_FRESH_BOOK"
     tape[7][2]["interrupted"] = True
     assert trial(signal, start, tape, {"AAA": 41})["state"] == "INCOMPLETE"
+
+
+def test_one_bounded_replacement_on_no_initial_book(tmp_path, monkeypatch):
+    timer = [0]
+    monkeypatch.setattr("src.core.ross_paper_focus.monotonic", lambda: timer[0])
+    with supervised_recording(tmp_path) as log:
+        client, pool = focus(log)
+        pool.refresh([row(0), row(1)])
+        healthy = pool.active[("BBB", 42)]
+        healthy.marketDataTypeConfirmed, healthy.marketDataType = True, 1
+        healthy.fieldReceivedAt.update(bid="received", ask="received")
+        timer[0] = 9
+        pool.refresh([row(0), row(1)])
+        assert not client.cancelled
+        for t in (11, 24, 100):
+            timer[0] = t
+            pool.refresh([row(0), row(1)])
+        assert client.cancelled == [21]
+        assert pool.active[("AAA", 41)].reqId == 23
+        assert pool.active[("BBB", 42)] is healthy
+    report = review(log.path)
+    assert len(report["coverage"]) == 3
+    assert sum("focus_startup_timeout" in x for x in report["coverage"]) == 2
+
+
+def test_broker_rejection_not_retried(tmp_path):
+    with supervised_recording(tmp_path) as log:
+        client, pool = focus(log)
+        pool.refresh([row(0)])
+        pool.active[("AAA", 41)].brokerErrors.append({"code":354})
+        for _ in range(4):
+            pool.refresh([row(0)])
+        assert len(client.sent) == 1 and client.cancelled == [21]
+        assert not pool.active

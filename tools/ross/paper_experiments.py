@@ -5,6 +5,11 @@ from decimal import Decimal
 import json
 from pathlib import Path
 
+from tools.ross.paper_receipts import reconcile
+from tools.ross.first_touch import FirstTouch, aggregate
+from tools.ross.quote_readiness import readiness
+from tools.ross.paired_metrics import paired_metrics
+from tools.ross.paper_bid_review import review_bid
 from src.market_data.candidate_identity import CandidateIdentity
 from src.market_data.ross_book_clock import book_rejection
 from src.strategies.ross_momentum.observation_management import compare_exits
@@ -54,6 +59,8 @@ def books(events):
             if bid <= 1 or bid > ask or book_rejection(bt, at, now) or (now-trade).total_seconds() > 2:
                 continue
             yield (now, bid, ask, dict(symbol=d["symbol"], con_id=d["con_id"], request_id=seq,
+                   new_bid=name == "bid",
+                   paper_stream=(d["epoch"], d["request"]) if d.get("continuous") is True else None,
                    frozen_utc=now.isoformat(), bid_received_utc=bt.isoformat(), ask_received_utc=at.isoformat(),
                    market_data_type=1, market_data_type_received_utc=feed_at.isoformat(),
                    last_trade_epoch=int(trade.timestamp()), last_trade_epoch_received_utc=tt.isoformat()))
@@ -61,7 +68,7 @@ def books(events):
             break
 
 
-def trial(signal, when, tape, contracts=None):
+def trial(signal, when, tape, contracts=None, streams=None):
     symbol = signal["symbol"]
     try:
         stop = cents(signal["stop_loss_price"])
@@ -70,6 +77,15 @@ def trial(signal, when, tape, contracts=None):
     # Only one contemporaneous instrument and subscription may supply the entry.
     if contracts is not None and symbol not in contracts:
         return dict(state="NO_FOCUS_CONTRACT")
+    bound = None
+    if streams is not None:
+        stream = streams.get(symbol)
+        if not isinstance(stream, dict):
+            return dict(state="NO_FOCUS_STREAM")
+        bound = stream.get("con_id"), stream.get("epoch"), stream.get("request")
+        if (not all(type(x) is int and x > 0 for x in bound)
+                or not contracts or contracts.get(symbol) != bound[0]):
+            return dict(state="STREAM_MISMATCH")
     candidates = defaultdict(list)
     for seq, now, d in tape:
         if contracts is not None and d.get("con_id") != contracts[symbol]:
@@ -77,6 +93,8 @@ def trial(signal, when, tape, contracts=None):
         if now <= when:
             continue
         key = d.get("con_id"), d.get("epoch"), d.get("request")
+        if bound and (key != bound or d.get("continuous") is not True):
+            continue
         if all(type(x) is int and x > 0 for x in key):
             candidates[key].append((seq, now, d))
     eligible = []
@@ -106,13 +124,30 @@ def trial(signal, when, tape, contracts=None):
     stock = CandidateIdentity(symbol, con_id=cid, currency="USD")
     study = compare_exits(stock, [first, *rest], direct_stop_cents=stop,
                           include_liquidity=True, include_3r=True)
-    return dict(con_id=cid, epoch=epoch, request=request, state=study["state"],
+    protection = touch = None
+    state = study["state"]
+    if continuous and state != "ENTRY_BLOCKED":
+        protection = review_bid(stock, first, candidates[(cid, epoch, request)],
+                                study["outcomes"]["FIXED_2R"], epoch, request, stop)
+        # Continue testing the 3R hypothesis even if the fixed 2R comparison closed.
+        tracker = FirstTouch(first[0], first[2], stop)
+        monitor = review_bid(stock, first, candidates[(cid, epoch, request)], {}, epoch, request, stop,
+                             tracker=tracker)
+        touch = dict(tracker.snapshot(), monitor=monitor["state"])
+        # A missed stop invalidates the paired result. Never claim a callback fill.
+        if state == "MATCHED" and protection["state"] == "STOP_OBSERVED" and not protection["same_sample"]:
+            state = "PROTECTION_DIVERGED"
+        elif state == "MATCHED" and protection["state"] in ("INTERRUPTED", "INVALID_RECEIPT"):
+            state = "PROTECTION_UNVERIFIED"
+    return dict(con_id=cid, epoch=epoch, request=request, state=state, bid_review=protection, first_touch=touch,
                 continuous=bool(continuous),
                 entry_utc=first[0].isoformat(), policies=study["outcomes"])
 
 
 def review(path):
     tape = defaultdict(list)
+    receipts = []
+    funnel = Counter()
     selections, signals, seen = {}, [], set()
     coverage = {}
     interruptions = 0
@@ -136,13 +171,25 @@ def review(path):
                     raise ValueError("incomplete recording")
             elif kind == "SELECTION":
                 selections[d["cycle"]] = d
+                evaluated = set(d.get("evaluated", []))
+                funnel["evaluated"] += len(evaluated)
+                funnel["contract_bound"] += len(evaluated.intersection(d.get("contracts", {})))
+                funnel["stream_bound"] += len(evaluated.intersection(d.get("streams", {})))
+                funnel["setup_detected"] += len(evaluated.intersection(d.get("setups", [])))
             elif kind == "SIGNAL":
                 signals.append((now, d, selections.get(d["cycle"])))
+            elif kind in ("ENTRY_REVIEW", "RISK_APPROVED", "RISK_REJECTED", "ORDER_SUBMITTED",
+                          "EXECUTION_OBSERVED", "ORDER_OBSERVED", "COMMISSION", "RELEASE_RESOLVED"):
+                receipts.append((kind, dict(d, journal_time=now)))
             elif kind == "FOCUS_INTERRUPTED":
                 interruptions += 1
             elif kind == "FOCUS_OPENED":
                 key = d["symbol"], d["con_id"], d["epoch"], d["request"]
                 coverage[key] = dict(d, opened=now.isoformat(), bid_count=0, max_bid_gap_s=None)
+            elif kind in ("FOCUS_RETIRED", "FOCUS_STARTUP_TIMEOUT", "FOCUS_INVALIDATED"):
+                key = d["symbol"], d["con_id"], d.get("epoch"), d["request"]
+                if key in coverage:
+                    coverage[key][kind.lower()] = now.isoformat()
             elif kind == "QUOTE_FIELD":
                 tape[d["symbol"]].append((seq, now, d))
     if not ended:
@@ -171,32 +218,97 @@ def review(path):
             record["last_bid"] = stamp.isoformat()
             record["bid_count"] += 1
             previous = stamp
+        end = clock(record["focus_retired"]) if "focus_retired" in record else last
+        opened = clock(record["opened"])
+        first = clock(record["first_bid"]) if previous else end
+        record["first_bid_delay_s"] = max(0, (first-opened).total_seconds()) if previous else None
+        record["end_silence_s"] = max(0, (end-(previous or opened)).total_seconds())
+        record["longest_silence_s"] = max(record["max_bid_gap_s"] or 0,
+                                           record["first_bid_delay_s"] or 0, record["end_silence_s"])
     rows = []
+    entries = set()
+    latest_close = {}
     for when, signal, selection in signals:
         symbol, family = signal.get("symbol"), signal.get("setup_family_id")
         identity = signal["cycle"], symbol, family, signal.get("trigger_id")
+        cid = (selection or {}).get("contracts", {}).get(symbol)
+        occurrence = signal.get("occurrence_id")
+        tf = signal.get("timeframe")
+        close = None
+        bad_clock = False
+        if signal.get("bar_close_utc") is not None:
+            try:
+                close = clock(signal["bar_close_utc"])
+                bad_clock = close > when
+            except (ValueError, TypeError):
+                bad_clock = True
+        series = (symbol, cid, family, tf)
+        if type(cid) is int and cid > 0:
+            if isinstance(occurrence, str) and occurrence.strip():
+                identity = ("occurrence", symbol, cid, family, occurrence)
+            elif close and tf:
+                identity = ("bar", series, close, signal.get("trigger_level"))
         if not symbol or not family or not selection or symbol not in selection["evaluated"]:
             outcome = dict(state="UNBOUND_SIGNAL")
+        elif bad_clock or (close and close < latest_close.get(series, close)):
+            outcome = dict(state="INVALID_SIGNAL_CLOCK")
         elif identity in seen:
             outcome = dict(state="DUPLICATE_SIGNAL")
         elif signal.get("trigger_ready") is False:
             outcome = dict(state="NOT_READY")
         else:
             seen.add(identity)
-            outcome = trial(signal, when, tape[symbol], selection.get("contracts"))
+            if close:
+                latest_close[series] = close
+            outcome = trial(signal, when, tape[symbol], selection.get("contracts"), selection.get("streams"))
+        repeat_entry = False
+        if outcome["state"] == "MATCHED":
+            entry = (outcome["con_id"], outcome["entry_utc"])
+            repeat_entry = entry in entries
+            entries.add(entry)
+        timing = readiness(signal, when, selection, tape.get(symbol, ()))
         rows.append(dict(signal=signal, selection=selection, signal_utc=when.isoformat(),
+                         quote_timing=timing,
+                         shared_entry=repeat_entry,
                          focus_source=("MANUAL" if selection and symbol in selection.get("manual", [])
                                        else "AUTOMATIC" if selection and symbol in selection.get("automatic", [])
                                        else "OTHER"), **outcome))
-    clean = [r for r in rows if r["state"] == "MATCHED" and r["signal"]["symbol"] not in ("SPY", "QQQ")]
+    clean = [r for r in rows if r["state"] == "MATCHED" and not r["shared_entry"]
+             and r["signal"]["symbol"] not in ("SPY", "QQQ")]
     deltas = {}
     if clean:
         for mode in clean[0]["policies"]:
             deltas[mode] = sum(r["policies"][mode]["gross_r"] - r["policies"]["FIXED_2R"]["gross_r"]
                                for r in clean) / len(clean)
-    return dict(lane="PAPER_SIGNAL_SHADOW", run=run, execution_allowed=False, decisions=rows,
+    groups = defaultdict(list)
+    for row in clean:
+        groups[row["signal"]["setup_family_id"]].append(row)
+    # Early observations remain usable even when a later outage censored a longer policy.
+    observations = {}
+    for r in rows:
+        if r.get("first_touch") and r["signal"]["symbol"] not in ("SPY", "QQQ"):
+            observations.setdefault((r["con_id"], r["entry_utc"]), r["first_touch"])
+    receipts_report = reconcile(receipts, rows)
+    times = receipts_report.pop("_receipt_times", None)
+    if times and receipts_report["state"] in ("CLOSED_RECEIPTS", "OPEN_PROTECTED"):
+        from tools.ross.paper_bid_review import receipt_coverage
+        symbol = receipts_report["symbol"]
+        bought, sold, stream = times
+        if not isinstance(stream, dict) or stream.get("con_id") != receipts_report["con_id"]:
+            stream = None
+        receipts_report["after_buy_receipt"] = receipt_coverage(stream, tape[symbol], bought, sold or last)
+    return dict(receipt_review=receipts_report, focus_counts=dict(funnel),
+                missing_fields=dict(Counter(field for row in rows
+                                            for field in row["quote_timing"].get("missing_at_two_s", []))),
+                quote_states=dict(Counter(row["quote_timing"]["state"] for row in rows)),
+                initial_bid_coverage=dict(Counter(x["initial_coverage"] for x in observations.values())),
+                touch_entries=len(observations), first_touch=aggregate(list(observations.values())),
+                paired=paired_metrics(clean),
+                by_family={name: paired_metrics(group) for name, group in groups.items()},
+                lane="PAPER_SIGNAL_SHADOW", run=run, execution_allowed=False, decisions=rows,
                 coverage=list(coverage.values()), focus_interruptions=interruptions,
                 selection_cycles=len(selections), states=dict(Counter(r["state"] for r in rows)),
+                shared_entries=sum(r["shared_entry"] for r in rows),
                 matched_stock_signals=len(clean), distinct_matched_stocks=len({r["con_id"] for r in clean}),
                 matched_families=dict(Counter(r["signal"]["setup_family_id"] for r in clean)),
                 mean_matched_delta_r_vs_2r=deltas)
