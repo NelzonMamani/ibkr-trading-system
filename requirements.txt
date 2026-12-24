@@ -6,3 +6,6 @@ feedparser>=6.0.10
 python-dateutil>=2.8.2
 # dev/test
 pytest>=7.4.0
+# Offline Ross model training and cross-platform tests
+numpy>=1.26,<3
+scikit-learn>=1.4,<2

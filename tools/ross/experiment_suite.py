@@ -133,6 +133,9 @@ def run(rows,archives,bounds):
                 detailed=sum(a['detailed'] for a in archives),bounds=bounds,
                 families=Counter(r['family'] for r in core if 'family' in r),
                 clock_windows=len(clocks),comparison=ledger(rows),models={})
+    from tools.ross.exit_matrix import compare, matched_horizons
+    report['shadow_exits']=compare(core)
+    report["matched_horizons"]=matched_horizons(core)
     snapshots={}
     from tools.ross import hold_value, entry_value
     for delay in (.25,.5,1):
@@ -196,9 +199,10 @@ def main():
     if not paths or args.output.exists():
         parser.error('supply recording ZIPs and a new output directory')
     inventory=[]
-    rows=list(replay(paths,clocks=True,research=True,inventory=inventory))
+    rows=list(replay(paths,clocks=True,research=True,inventory=inventory,wide=True))
     report,snapshots=run(rows,inventory,args.bounds)
     args.output.mkdir(parents=True,exist_ok=False)
+    (args.output/".gitignore").write_text("*\n",encoding="utf-8")
     for name,obj in [('inventory',inventory),('snapshots',snapshots),('summary',report)]:
         with (args.output/(name+'.json')).open('x',encoding='utf-8') as f:
             json.dump(obj,f,allow_nan=False,indent=2)

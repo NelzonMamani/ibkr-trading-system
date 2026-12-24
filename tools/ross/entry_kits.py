@@ -132,7 +132,7 @@ def trend(chart, edge, width, seen):
     return rows[-1][0][3]>rows[0][0][0]
 
 
-def opportunity(chart,t,books,tape):
+def opportunity(chart,t,books,tape,*,wide=False):
     if t-10 not in chart:
         return
     (o,h,l,c),v,seen = chart[t]
@@ -214,6 +214,9 @@ def opportunity(chart,t,books,tape):
         if not stop<bid<=ask or not trigger<=ask<target:
             result['blocked']='PRICE'
             break
+        if wide:
+            from tools.ross.exit_matrix import evaluate
+            result['exit_matrix']={'ROSS':evaluate(books,i,stop,trigger)}
         for name in ('ROSS','D','E'):
             enter(name,i,name)
         if trend(chart,edge,60,seen) and trend(chart,edge,300,seen):
@@ -224,7 +227,7 @@ def opportunity(chart,t,books,tape):
     return result
 
 
-def run_segment(windows, *, clocks=False, research=False):
+def run_segment(windows, *, clocks=False, research=False, wide=False):
     epoch=windows[0][0]['connection_epoch']
     quotes,tape=defaultdict(list),defaultdict(list)
     records=[]
@@ -258,21 +261,30 @@ def run_segment(windows, *, clocks=False, research=False):
                 for arm in scan(chart,t,quotes[identity]):
                     tag=(identity,t,arm['family'])
                     if tag not in research_done:
+                        if wide:
+                            from tools.ross.exit_matrix import evaluate
+                            series=quotes[identity]
+                            i=bisect_left(series,(arm['decision'],))
+                            arm['exit_matrix']={arm['family']:evaluate(series,i,arm['stop'],arm['trigger'])}
                         research_done.add(tag)
                         yield dict(arm,symbol=key[0],cid=key[1],request=key[2],epoch=epoch)
             if (identity,t) in done:
                 continue
-            result=opportunity(chart,t,quotes[identity],tape[identity])
+            result=opportunity(chart,t,quotes[identity],tape[identity],wide=wide)
             if result:
                 if research and 'decision' in result:
                     at=result['decision']
                     series=quotes[identity]
+                    if wide:
+                        from tools.ross.exit_matrix import evaluate
+                        result.setdefault('exit_matrix',{})['MICRO']=evaluate(
+                            series,bisect_left(series,(at,)),result['stop'],result['trigger'])
                     result.update(family='MICRO',path8=series[bisect_left(series,(at,)):bisect_left(series,(at+33,))])
                 done.add((identity,t))
                 yield dict(result,symbol=key[0],cid=key[1],request=key[2],epoch=epoch)
 
 
-def replay(paths, *, clocks=False, research=False, inventory=None):
+def replay(paths, *, clocks=False, research=False, inventory=None, wide=False):
     """Replay original files or collector bundles, splitting outages and reconnects."""
     from tools.ross.review_sessions import ordered_archives
     import csv
@@ -289,12 +301,12 @@ def replay(paths, *, clocks=False, research=False, inventory=None):
                 inventory.append(dict(sha256=digest,start=start.timestamp(),
                                       detailed={'focus_bars.jsonl','quote_events.csv'}<=set(z.namelist())))
             if 'focus_bars.jsonl' not in z.namelist() or 'quote_events.csv' not in z.namelist():
-                yield from run_segment(windows,clocks=clocks,research=research) if windows else ()
+                yield from run_segment(windows,clocks=clocks,research=research,wide=wide) if windows else ()
                 windows=[]
                 continue
             if windows and (abs(start.timestamp()-previous)>1 or
                             windows[-1][0]['connection_epoch']!=meta['connection_epoch']):
-                yield from run_segment(windows,clocks=clocks,research=research)
+                yield from run_segment(windows,clocks=clocks,research=research,wide=wide)
                 windows=[]
             previous=stamp(meta['capture_end_utc'])
             records=[r for r in map(json.loads,z.open('focus_bars.jsonl'))
@@ -312,7 +324,7 @@ def replay(paths, *, clocks=False, research=False, inventory=None):
                         trades.append(row)
             windows.append((meta,records,quotes,trades))
     if windows:
-        yield from run_segment(windows,clocks=clocks,research=research)
+        yield from run_segment(windows,clocks=clocks,research=research,wide=wide)
 
 
 if __name__=='__main__':
