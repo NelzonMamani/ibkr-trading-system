@@ -29,13 +29,52 @@ def cents(value):
     return int(n)
 
 
-def books(events):
+def supplemental_book(d, seq, now, fields, signal_time):
+    """Atomic fallback for research only. A size update never refreshes a price."""
+    from src.strategies.ross_momentum.focus_bidask import paired_quote
+    sample = d.get("value")
+    if (not isinstance(sample, dict) or "market_timestamp" not in fields
+            or d.get("continuous") is not True or d.get("confirmed") is not True
+            or d.get("tick_type") != "BidAsk" or type(d.get("pair_request")) is not int
+            or d["pair_request"] == d["request"] or sample.get("id") != d["pair_request"]
+            or sample.get("received") != d.get("received_at")):
+        return None
+    source = dict(symbol=d["symbol"], con_id=d["con_id"], stream_id=d["request"],
+                  connection_epoch=d["epoch"], market_data_type=d["feed"],
+                  requested_utc=d["requested_at"], market_data_type_received_utc=d["feed_at"])
+    for side in ("bid", "ask"):
+        if side in fields:
+            source[side+"_received_utc"] = fields[side][0].isoformat()
+    book = paired_quote(source, sample, now)
+    tt, trade = fields["market_timestamp"]
+    if (not book or (now-trade).total_seconds()>2 or clock(d["received_at"]) < tt
+            or (signal_time and clock(book["book_market_utc"]) <= signal_time)):
+        return None
+    # The journal already binds all three fields to the same paper_stream.
+    # Avoid mixing the archive-only connection clock with journal identities.
+    for k in ("connection_epoch", "stream_id", "requested_utc"):
+        book.pop(k)
+    book.update(request_id=seq, frozen_utc=now.isoformat(), new_bid=True,
+                paper_stream=(d["epoch"],d["request"]), last_trade_epoch=int(trade.timestamp()),
+                last_trade_epoch_received_utc=tt.isoformat())
+    return now, cents(sample["bid"]), cents(sample["ask"]), book
+
+
+def books(events, signal_time=None):
     """Never borrow a field from another request, connection or delayed feed."""
     fields = {}
     for seq, now, d in events:
         if d.get("interrupted"):
             break
         name = d.get("field")
+        if name == "paired_book":
+            try:
+                pair = supplemental_book(d, seq, now, fields, signal_time)
+                if pair:
+                    yield pair
+            except (ValueError, KeyError, TypeError, ArithmeticError, OverflowError):
+                pass
+            continue
         if name not in ("bid", "ask", "market_timestamp"):
             continue
         if not fields and d.get("confirmed") is not True:
@@ -106,7 +145,7 @@ def trial(signal, when, tape, contracts=None, streams=None):
             continue
         if (events[0][1]-when).total_seconds() > 2:
             continue
-        path = books(events)
+        path = books(events, when)
         first = next(path, None)
         if first and (first[0]-when).total_seconds() <= 2 and all(
                 clock(first[3][k]) > when for k in ("bid_received_utc", "ask_received_utc")):
@@ -133,9 +172,21 @@ def trial(signal, when, tape, contracts=None, streams=None):
         from tools.ross.adaptive_trail import AdaptiveTrail
         adaptive = AdaptiveTrail(first[0], first[2], stop)
         tracker = FirstTouch(first[0], first[2], stop)
+        path = []
         monitor = review_bid(stock, first, candidates[(cid, epoch, request)], {}, epoch, request, stop,
-                             tracker=tracker, adaptive=adaptive)
+                             tracker=tracker, adaptive=adaptive, path=path)
         touch = dict(tracker.snapshot(), monitor=monitor["state"], adaptive_trail=adaptive.snapshot())
+        from tools.ross.protection_study import experiments
+        try:
+            trigger = cents(signal.get("trigger_level"))
+        except (ValueError, TypeError, ArithmeticError):
+            trigger = None
+        if trigger is not None and not stop < trigger <= first[2]:
+            trigger = None
+        if monitor["state"] not in ("INTERRUPTED", "INVALID_RECEIPT", "NO_REQUEST_CLOCK"):
+            touch["protection"] = experiments(first[0], first[2], stop, trigger, path)
+            if trigger is None:
+                touch["protection"]["FAILED_BREAK"] = dict(state="NO_TRIGGER", execution_allowed=False)
         # A missed stop invalidates the paired result. Never claim a callback fill.
         if state == "MATCHED" and protection["state"] == "STOP_OBSERVED" and not protection["same_sample"]:
             state = "PROTECTION_DIVERGED"
@@ -143,6 +194,7 @@ def trial(signal, when, tape, contracts=None, streams=None):
             state = "PROTECTION_UNVERIFIED"
     return dict(con_id=cid, epoch=epoch, request=request, state=state, bid_review=protection, first_touch=touch,
                 continuous=bool(continuous),
+                entry_book_source=first[3].get("book_source","PRIMARY"),
                 entry_utc=first[0].isoformat(), policies=study["outcomes"])
 
 

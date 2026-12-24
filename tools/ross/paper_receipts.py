@@ -81,6 +81,8 @@ def reconcile(events, decisions):
             side = "BOT" if oid == root else "SLD"
             if d["side"] != side or number(d["quantity"]) != 1 or number(d["price"]) <= 0:
                 return dict(result, state="FILL_CONFLICT")
+            if side == "SLD" and "BOT" not in times:
+                return dict(result, state="EXECUTION_SEQUENCE_UNVERIFIED")
             times.setdefault(side, d.get("journal_time"))
             facts = (oid, number(d["price"]))
             if fills.setdefault(identity, facts) != facts:
@@ -108,7 +110,8 @@ def reconcile(events, decisions):
             fixed = linked["policies"]["FIXED_2R"]
             result["paper_buy_minus_shadow_ask_cents"] = str(buys[0]*100 - number(fixed["ask_cents"]))
         result["stop_ack_observed"] = any(
-            d.get("con_id") == cid and d.get("client_id") == client and positive_id(d["order_id"]) == child
+            (not times.get("SLD") or (d.get("journal_time") and d["journal_time"] < times["SLD"]))
+            and d.get("con_id") == cid and d.get("client_id") == client and positive_id(d["order_id"]) == child
             and d["side"] == "SELL" and d["order_type"] == "STP" and number(d["quantity"]) == 1
             and number(d["aux"]) == stop and d.get("status") in ("Submitted", "PreSubmitted")
             for d in rows("ORDER_OBSERVED"))

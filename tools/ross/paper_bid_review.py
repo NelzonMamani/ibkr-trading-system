@@ -7,7 +7,7 @@ from src.strategies.ross_momentum.protective_bid import ProtectiveBid
 from src.strategies.ross_momentum.three_engine_replay import Plan
 
 
-def review_bid(stock, first, events, fixed, epoch, request, stop, *, tracker=None, adaptive=None):
+def review_bid(stock, first, events, fixed, epoch, request, stop, *, tracker=None, adaptive=None, path=None):
     entered, _, ask, sample = first
     result = dict(execution_allowed=False, fill_inferred=False, state="NO_REQUEST_CLOCK")
     anchor = next(d for i, _, d in events if i == sample["request_id"])
@@ -60,6 +60,8 @@ def review_bid(stock, first, events, fixed, epoch, request, stop, *, tracker=Non
                 result["paired_updates"] += int(paired)
                 if tracker is not None:
                     tracker.bid(watch.last_bid[0], watch.last_bid[1])
+                if path is not None:
+                    path.append(watch.last_bid[:2])
                 if adaptive is not None:
                     adaptive.bid(*watch.last_bid[:2])
                 gap = max(gap, (at-previous).total_seconds())

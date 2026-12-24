@@ -12,6 +12,7 @@ from src.strategies.ross_momentum import natural_review
 from src.strategies.ross_momentum.observation_management import compare_exits, _bound
 from src.strategies.ross_momentum.observation_replay import usable, stamp
 from tools.ross.review_sessions import ordered_archives
+from tools.ross.protection_study import experiments, frame_warning, downside_check
 
 
 def triggers(z, epoch):
@@ -27,7 +28,7 @@ def triggers(z, epoch):
             key = t["event_id"]
             if key in natural and t["bar_close_utc"] == r["bar_close_utc"]:
                 found[key] = dict(t, symbol=r["symbol"], con_id=r["con_id"], epoch=epoch,
-                                  decision=r["finished_utc"], selection=natural[key]["prior_selection"])
+                                  chart_request=r["request_id"], decision=r["finished_utc"], selection=natural[key]["prior_selection"])
     for key, item in found.items():
         book = books.get(key)
         if book and (stamp(item["decision"]) <= stamp(book["frozen_utc"])
@@ -52,7 +53,7 @@ def read_books(z, epoch, wanted, offset):
                 continue
 
 
-def study(t, quotes, lane, ticks):
+def study(t, quotes, lane, ticks, bars=None):
     stock = CandidateIdentity(t["symbol"],con_id=t["con_id"],currency="USD")
     close = stamp(t["bar_close_utc"])
     if lane not in ("STREAM", "HISTORICAL_DECISION", "HINDSIGHT") or stamp(t["decision"]) < close:
@@ -87,8 +88,9 @@ def study(t, quotes, lane, ticks):
         if _bound(stock,b):
             path.append(b)
     report = compare_exits(stock,path,direct_stop_cents=t["stop_cents"],include_3r=True,include_liquidity=True)
-    trials = callback_study(t,path[0],ticks) if report["state"]!="ENTRY_BLOCKED" else {}
-    return dict(row, state=report["state"], entry=at.isoformat(), ask=ask, bid=bid,
+    warning = frame_warning(bars or {}, at) if lane=="STREAM" else None
+    trials = callback_study(t,path[0],ticks,warning) if report["state"]!="ENTRY_BLOCKED" else {}
+    return dict(row, reversal=warning, state=report["state"], entry=at.isoformat(), ask=ask, bid=bid,
                 above_trigger=ask>=t["trigger_cents"], policies=report["outcomes"],
                 callback_horizons=trials)
 
@@ -96,9 +98,15 @@ def study(t, quotes, lane, ticks):
 def replay(paths):
     archives = ordered_archives(paths)
     jobs, historical, quotes = {}, {}, defaultdict(list)
+    bars=defaultdict(dict)
     for _,_,raw in archives:
         with ZipFile(BytesIO(raw)) as z:
             epoch = json.loads(z.read("metadata.json"))["connection_epoch"]
+            for record in map(json.loads,z.open("focus_bars.jsonl")):
+                if record["kind"]=="TRADES_5S" and record["connection_epoch"]==epoch:
+                    key=epoch,record["symbol"],record["con_id"],record["request_id"]
+                    start=int(record["start"])
+                    bars[key][start]=None if start in bars[key] else record
             for t in triggers(z,epoch):
                 if t["event_id"] in jobs:
                     raise ValueError("duplicate trigger")
@@ -133,7 +141,8 @@ def replay(paths):
     for lane,group in (("STREAM",jobs),("HISTORICAL_DECISION",historical),("HINDSIGHT",historical)):
         for t in sorted(group.values(),key=lambda r:stamp(r["bar_close_utc"])):
             path=quotes[t["epoch"],t["symbol"],t["con_id"]]
-            rows.append(study(t,path,lane,ticks[t["epoch"],t["symbol"],t["con_id"]]))
+            rows.append(study(t,path,lane,ticks[t["epoch"],t["symbol"],t["con_id"]],
+                              bars.get((t["epoch"],t["symbol"],t["con_id"],t.get("chart_request")))))
     return dict(sequential=sequential(rows), comparisons=summary(rows),execution_allowed=False,windows=len(archives),unique_events=len(jobs.keys()|historical.keys()),
                 rows=rows,counts={k:dict(Counter(r["state"] for r in rows if r["lane"]==k))
                                   for k in sorted({r["lane"] for r in rows})})
@@ -183,7 +192,7 @@ def bid_grid(entry, ask, stop, bids, horizon=120):
     return results
 
 
-def callback_study(t, first, ticks):
+def callback_study(t, first, ticks, warning=None):
     from src.strategies.ross_momentum.observation_management import _open_sim
     from src.strategies.ross_momentum.protective_bid import ProtectiveBid
     from src.strategies.ross_momentum.three_engine_replay import Plan
@@ -208,7 +217,11 @@ def callback_study(t, first, ticks):
             bids.append(watch.last_bid[:2])
         if signal or watch.retired:
             break
-    return {str(h):bid_grid(entered,ask,t["stop_cents"],bids,h) for h in (30,60,120)}
+    if warning is not None:
+        warning["outcome_30s"] = downside_check(entered,ask,t["stop_cents"],bids)
+    return {str(h):dict(bid_grid(entered,ask,t["stop_cents"],bids,h),
+                        **experiments(entered,ask,t["stop_cents"],t["trigger_cents"],bids,h))
+            for h in (30,60,120)}
 
 
 def summary(rows):
