@@ -164,6 +164,8 @@ def replay(paths, previous):
                                       bid_cents=bid, ask_cents=ask)
                 break
         row = study(signal, path, "STREAM", ticks[key[:-1]], bars[key])
+        from tools.ross.entry_continuity import shadow
+        row["clock_trials"] = shadow(signal, stock, path, ticks[key[:-1]], bars[key])
         from tools.ross.level_replay import at_signal
         row["level_context"] = at_signal(bars[key], ready)
         if row.get("opening"):
@@ -171,9 +173,11 @@ def replay(paths, previous):
             row["entry_clock"] = entry_clock(at, q, row["opening"]["first_bid_s"])
         rows.append(dict(row, segment=key[0], selection_time=signal["selection_time"]))
     from tools.ross.context_decision import compare, evaluate, coverage, matched_controls, sensitivity
+    from tools.ross.entry_continuity import summarize
     for row in rows:
         row["context_trial"] = evaluate(row)
     return dict(execution_allowed=False, source="REDETECTED_FOCUS_RESEARCH", previous_session=previous,
+                entry_continuity=summarize(rows),
                 sensitivity=sensitivity(rows), matched_controls=matched_controls(rows),
                 contextual=compare(rows), quote_timing=coverage(rows),
                 recordings=[w[-1] for w in windows], segments=segment, diagnostics=dict(counts),

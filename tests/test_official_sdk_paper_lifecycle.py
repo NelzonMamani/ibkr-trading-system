@@ -232,6 +232,11 @@ def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, a
     path = tmp_path / ("official-restart.json" if restart else "official-ordinary.json")
     path.write_text(json.dumps(facts, default=str), encoding="utf-8")
     evidence_dir = tmp_path / ("official-restart" if restart else "official-child")
+    # On hosted Windows, independent ordinary and protective-ID tapes have
+    # reached cycles 2–5 before exhausting the supervisor's 20-second default.
+    # Keep explicit per-test budgets and the production supervisor unchanged.
+    if sys.platform == "win32" and child_timeout is None:
+        child_timeout = 60
     supervisor_options = {"timeout": child_timeout} if child_timeout is not None else {}
     with monkeypatch.context() as patch:
         patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", source)
@@ -1381,9 +1386,7 @@ def test_official_sdk_binds_protective_fill_to_durable_permanent_id(
     facts["paper_stop_status_first"] = delivery == "late-mismatch"
     for step in facts["paper_cycle_steps"][3:]:
         step["executions"][0]["execution"]["permId"] = 540_000_123 if delivery == "matched" else 540_000_124
-    # Keep the five-cycle subprocess bounded on slower Windows runners.
-    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts,
-                              child_timeout=60 if sys.platform == "win32" else None)
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
     entry, stop = report["synthetic_memory_dispatches"]
     root = entry["root_id"]
     ack, _, protected, closed, replayed = report["cycles"]

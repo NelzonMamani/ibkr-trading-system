@@ -253,6 +253,21 @@ def review(path):
                 tape[d["symbol"]].append((seq, now, d))
     if not ended:
         raise ValueError("unsealed recording")
+    # Use the same ownership boundaries for replay, timing, and broker receipt review.
+    # A startup warning is not retirement. Never extend a dead request with a late callback.
+    for symbol, events in tape.items():
+        usable = []
+        for seq, now, data in events:
+            key = symbol, data.get("con_id"), data.get("epoch"), data.get("request")
+            if not all(type(i) is int and i>0 for i in key[1:]):
+                continue
+            if retired.get(key) and now >= retired[key][0]:
+                continue
+            if disabled_at is not None and now >= disabled_at and (
+                    data.get("continuous") is True or key in coverage):
+                continue
+            usable.append((seq,now,data))
+        tape[symbol] = usable
     for key, record in coverage.items():
         symbol, cid, epoch, request = key
         previous = None
@@ -277,7 +292,8 @@ def review(path):
             record["last_bid"] = stamp.isoformat()
             record["bid_count"] += 1
             previous = stamp
-        end = clock(record["focus_retired"]) if "focus_retired" in record else last
+        end = min(last, disabled_at or last, retired[key][0] if retired.get(key) else last)
+        record["monitored_until"] = end.isoformat()
         opened = clock(record["opened"])
         first = clock(record["first_bid"]) if previous else end
         record["first_bid_delay_s"] = max(0, (first-opened).total_seconds()) if previous else None
