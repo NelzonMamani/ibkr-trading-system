@@ -156,3 +156,52 @@ def pressure_review(paths):
         state = frame_warning(data[key],at)["state"]
         counts[state][chart_outcomes(data[key],at)] += 1
     return dict(execution_allowed=False,counts={k:dict(v) for k,v in counts.items()})
+
+
+def opening_probe(entered, entry_bid, ask, stop, trigger, bids):
+    """First ten seconds of a long SIM. Require a defended level before declaring failure."""
+    from src.market_data.ross_book_clock import MAX_SIDE_AGE
+
+    defended = entry_bid >= trigger
+    below = first = None
+    prior = gap = 0.0
+    state = "BELOW_TRIGGER_ENTRY" if ask < trigger else None
+    decision = price_at_exit = None
+    for now, value in bids:
+        age = (now-entered).total_seconds()
+        if age > 10:
+            break
+        price = Decimal(str(value))
+        if age <= 0 or age < prior or not price.is_finite() or price <= 0:
+            raise ValueError("invalid opening bid")
+        if first is None:
+            first = age
+        gap = max(gap, age-prior)
+        prior = age
+        if state:
+            continue
+        if gap > MAX_SIDE_AGE:
+            state = "COVERAGE_LOST"
+        elif price <= stop:
+            state = "INITIAL_STOP"
+        elif price >= ask + 2*(ask-stop):
+            state = "TARGET"
+        elif price >= trigger:
+            defended, below = True, None
+        elif defended:
+            if below is None:
+                below = age
+            elif age > below:
+                state = "CONFIRMED_FAILURE"
+        if state:
+            decision = age
+            if state != "COVERAGE_LOST":
+                price_at_exit = float(price)
+                break
+    if state is None:
+        gap = max(gap, 10-prior)
+        state = ("INSUFFICIENT_COVERAGE" if gap > MAX_SIDE_AGE else
+                 "NO_FAILURE" if defended else "NEVER_CONFIRMED")
+    return dict(state=state, first_bid_s=first, first_bid_within_1s=first is not None and first <= 1,
+                max_gap_s=gap, decision_s=decision, exit_bid_cents=price_at_exit,
+                execution_allowed=False)

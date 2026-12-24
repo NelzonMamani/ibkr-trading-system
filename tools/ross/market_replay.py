@@ -167,7 +167,7 @@ def replay(paths, previous):
         rows.append(dict(row, segment=key[0], selection_time=signal["selection_time"]))
     return dict(execution_allowed=False, source="REDETECTED_FOCUS_RESEARCH", previous_session=previous,
                 recordings=[w[-1] for w in windows], segments=segment, diagnostics=dict(counts),
-                rows=rows, counts=dict(Counter(r["state"] for r in rows)),
+                rows=rows, opening_summary=opening_summary(rows), counts=dict(Counter(r["state"] for r in rows)),
                 setup_scorecard=scorecard([dict(rows=rows, execution_allowed=False)]),
                 sequential=sequential(rows), comparisons=summary(rows))
 
@@ -204,6 +204,38 @@ def save(path, label, report):
     return key
 
 
+def scan(folder):
+    return tuple(sorted((p, s.st_size, s.st_mtime_ns)
+                        for p in folder.glob("*.zip") if p.is_file()
+                        for s in (p.stat(),)))
+
+
+def monitor(folder, interval, run, sleep):
+    """Replay a stable folder snapshot once, retaining history across changes."""
+    from zipfile import BadZipFile
+    previous = finished = ()
+    while True:
+        try:
+            current = scan(folder)
+            if current and current == previous and current != finished:
+                run([p for p, _, _ in current])
+                finished = current
+            previous = current
+        except (BadZipFile, OSError, ValueError, KeyError) as exc:
+            print(f"Recording pending or invalid: {exc}", file=sys.stderr, flush=True)
+            previous = ()
+        sleep(interval)
+
+
+def opening_summary(rows):
+    probes = [r["opening"] for r in rows if r.get("opening")]
+    return dict(evaluated=len(probes), no_probe=len(rows)-len(probes),
+                first_second=sum(o["first_bid_within_1s"] for o in probes),
+                no_bid_in_10s=sum(o["first_bid_s"] is None for o in probes),
+                replacements=sum(o["replacements_150s"] for o in probes),
+                states=dict(Counter(o["state"] for o in probes)))
+
+
 def main():
     from contextlib import closing, redirect_stdout
     parser = argparse.ArgumentParser(description=__doc__)
@@ -213,6 +245,8 @@ def main():
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--list", action="store_true")
     action.add_argument("--export", metavar="RUN_ID")
+    action.add_argument("--watch", type=Path, help="one session folder of completed ZIPs")
+    parser.add_argument("--interval", type=int, default=60)
     parser.add_argument("--output", type=Path)
     parser.add_argument("archives", nargs="*", type=Path)
     args = parser.parse_args()
@@ -229,15 +263,28 @@ def main():
                 with args.output.open("x", encoding="utf-8") as f:
                     json.dump(json.loads(row[0]), f, indent=2)
         return
-    if not args.archives or not args.previous_session or len(args.previous_session) != 8:
+    if not (args.archives or args.watch) or not args.previous_session or len(args.previous_session) != 8:
         parser.error("provide ZIPs and --previous-session YYYYMMDD")
     datetime.strptime(args.previous_session, "%Y%m%d")
-    with open(os.devnull, "w") as sink, redirect_stdout(sink):
-        report = replay(args.archives, args.previous_session)
-    key = save(args.database, args.label, report)
-    print(json.dumps(dict(run=key, recordings=len(report["recordings"]), signals=len(report["rows"]),
-                          segments=report["segments"], counts=report["counts"],
-                          diagnostics=report["diagnostics"], execution_allowed=False)))
+    def run(paths):
+        with open(os.devnull, "w") as sink, redirect_stdout(sink):
+            report = replay(paths, args.previous_session)
+        key = save(args.database, args.label, report)
+        print(json.dumps(dict(run=key, recordings=len(report["recordings"]), signals=len(report["rows"]),
+                              segments=report["segments"], counts=report["counts"],
+                              opening=report["opening_summary"], diagnostics=report["diagnostics"],
+                              execution_allowed=False)), flush=True)
+
+    if args.watch:
+        import time
+        if args.archives or not args.watch.is_dir() or args.interval < 1:
+            parser.error("use one existing watch directory and a positive interval without ZIP arguments")
+        try:
+            monitor(args.watch, args.interval, run, time.sleep)
+        except KeyboardInterrupt:
+            return
+    else:
+        run(args.archives)
 
 
 if __name__ == "__main__":

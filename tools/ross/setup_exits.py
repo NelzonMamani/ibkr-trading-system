@@ -89,10 +89,11 @@ def study(t, quotes, lane, ticks, bars=None):
             path.append(b)
     report = compare_exits(stock,path,direct_stop_cents=t["stop_cents"],include_3r=True,include_liquidity=True)
     warning = frame_warning(bars or {}, at) if lane=="STREAM" else None
-    trials = callback_study(t,path[0],ticks,warning) if report["state"]!="ENTRY_BLOCKED" else {}
+    opening = {}
+    trials = callback_study(t,path[0],ticks,warning,opening) if report["state"]!="ENTRY_BLOCKED" else {}
     return dict(row, reversal=warning, state=report["state"], entry=at.isoformat(), ask=ask, bid=bid,
                 above_trigger=ask>=t["trigger_cents"], policies=report["outcomes"],
-                callback_horizons=trials)
+                callback_horizons=trials, opening=opening)
 
 
 def replay(paths):
@@ -194,7 +195,7 @@ def bid_grid(entry, ask, stop, bids, horizon=120):
     return results
 
 
-def callback_study(t, first, ticks, warning=None):
+def callback_study(t, first, ticks, warning=None, opening=None):
     from src.strategies.ross_momentum.observation_management import _open_sim
     from src.strategies.ross_momentum.protective_bid import ProtectiveBid
     from src.strategies.ross_momentum.three_engine_replay import Plan
@@ -209,6 +210,7 @@ def callback_study(t, first, ticks, warning=None):
     watch=ProtectiveBid(account,key,entered=entered,epoch=t["epoch"],stream=q["stream_id"],
                         requested=stamp(q["requested_utc"]),live_since=stamp(q["market_data_type_received_utc"]))
     bids=[]
+    replacements = 0
     for tick in ticks:
         now=stamp(tick["received_utc"])
         if now<=entered or now>entered+timedelta(seconds=150):
@@ -217,8 +219,18 @@ def callback_study(t, first, ticks, warning=None):
         signal=watch.on_callback(tick,now=now)
         if watch.observed_bids>before:
             bids.append(watch.last_bid[:2])
+        if watch.retired and not signal and opening is not None:
+            resumed = watch.resume_sim_stream(tick, now=now)
+            if resumed is not None:
+                replacements += 1
+                watch = resumed
+                continue
         if signal or watch.retired:
             break
+    if opening is not None:
+        from tools.ross.protection_study import opening_probe
+        opening.update(opening_probe(entered,first[1],ask,t["stop_cents"],t["trigger_cents"],bids),
+                       replacements_150s=replacements, terminal_reason=watch.retirement_reason)
     if warning is not None:
         warning["outcome_30s"] = downside_check(entered,ask,t["stop_cents"],bids)
     return {str(h):dict(bid_grid(entered,ask,t["stop_cents"],bids,h),
