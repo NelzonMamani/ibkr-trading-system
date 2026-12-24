@@ -46,15 +46,21 @@ class ExitEvidence:
             outcomes[reason] += 1
             if reason not in ("SAMPLED_STOP", "TRAILING_STOP"):
                 continue
-            gap = row["exit_observation_gap_s"]
+            gap = row.get("exit_observation_gap_s")
             lane = "UNKNOWN"
             if gap:
                 seconds = Decimal(gap)
                 if not seconds.is_finite() or seconds < 0:
                     raise ValueError("invalid exit gap")
                 lane = "OVER_2S" if seconds > 2 else "WITHIN_2S"
+            # Earlier exports can lack the price evidence independently of timing.
+            if any(row.get(k) in (None, "") for k in ("exit_stop_cents", "bid_cents")):
+                stops[lane].update(stops=1, unknown_shortfall=1)
+                continue
             short = max(0, int(row["exit_stop_cents"]) - int(row["bid_cents"]))
-            if short != int(row["stop_shortfall_cents"] or 0):
+            if "stop_shortfall_cents" not in row:
+                stops[lane].update(derived_shortfall=1)
+            elif short != int(row["stop_shortfall_cents"] or 0):
                 raise ValueError("stop shortfall mismatch")
             stops[lane].update(stops=1, below_stop=int(short > 0), shortfall_cents=short)
         focus = Counter()
