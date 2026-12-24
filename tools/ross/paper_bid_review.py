@@ -74,7 +74,7 @@ def review_bid(stock, first, events, fixed, epoch, request, stop, *, tracker=Non
         return dict(result, state="INVALID_RECEIPT")
 
 
-def receipt_coverage(stream, events, bought, through):
+def receipt_coverage(stream, events, bought, through, *, study=None):
     """Measure callback delay from owned buy receipt to first fresh bid before sale."""
     from decimal import Decimal
     from src.strategies.ross_momentum.focus_bidask import paired_quote
@@ -82,21 +82,32 @@ def receipt_coverage(stream, events, bought, through):
         return dict(state="NO_BOUND_STREAM")
     if through <= bought:
         return dict(state="UNRESOLVED_INTERVAL")
-    identity = stream["con_id"], stream["epoch"], stream["request"]
+    identity = tuple(stream.get(k) for k in ("con_id", "epoch", "request"))
     if any(type(x) is not int or x <= 0 for x in identity):
         return dict(state="INVALID_STREAM")
+    first = None
+    requested = None
+    previous = bought
     for _, now, d in events:
         if now <= bought or now >= through:
             continue
-        if (d.get("con_id"), d.get("epoch"), d.get("request")) != identity:
+        actual = d.get("con_id"), d.get("epoch"), d.get("request")
+        if any(type(x) is not int for x in actual) or actual != identity:
             continue
-        if (d.get("interrupted") or d.get("continuous") is not True or d.get("feed") != 1
-                or d.get("confirmed") is not True):
-            return dict(state="INTERRUPTED")
+        if (d.get("interrupted") or d.get("continuous") is not True or type(d.get("feed")) is not int
+                or d.get("feed") != 1 or d.get("confirmed") is not True):
+            if study is not None:
+                study.interrupted = True
+            return first or dict(state="INTERRUPTED")
         try:
             received = datetime.fromisoformat(d["received_at"])
-            if not (datetime.fromisoformat(d["requested_at"]) <= bought < received <= now
-                    and datetime.fromisoformat(d["feed_at"]) <= received
+            start = datetime.fromisoformat(d["requested_at"])
+            if requested is not None and start != requested:
+                if study is not None:
+                    study.interrupted = True
+                return first or dict(state="INTERRUPTED")
+            if not (start <= bought < received <= now and received > previous
+                    and start <= datetime.fromisoformat(d["feed_at"]) <= received
                     and (now-received).total_seconds() <= 2):
                 continue
             field = d["field"]
@@ -105,18 +116,56 @@ def receipt_coverage(stream, events, bought, through):
                 source = dict(symbol=d["symbol"], con_id=identity[0], stream_id=identity[2],
                               connection_epoch=identity[1], market_data_type=1,
                               requested_utc=d["requested_at"], market_data_type_received_utc=d["feed_at"])
-                if (v["id"] != d["pair_request"] or v["id"] == identity[2]
+                if (type(d["pair_request"]) is not int or v["id"] != d["pair_request"] or v["id"] == identity[2]
                         or v["received"] != d["received_at"] or v["second"] <= bought.timestamp()
                         or not paired_quote(source, v, now)):
                     continue
-            elif field == "bid" and d["tick_type"] == 1:
+                bid = Decimal(str(v["bid"]))
+            elif field == "bid" and type(d["tick_type"]) is int and d["tick_type"] == 1:
                 bid = Decimal(str(d["value"]))
                 if not bid.is_finite() or not 0 < bid < 10**10 or bid*100 != int(bid*100):
                     continue
             else:
                 continue
             delay = (received-bought).total_seconds()
-            return dict(state="TIMELY" if delay <= 2 else "LATE", first_bid_s=delay, source=field)
+            if first is None:
+                first = dict(state="TIMELY" if delay <= 2 else "LATE", first_bid_s=delay, source=field)
+            if study is None:
+                return first
+            requested, previous = start, received
+            study.observe(received, bid*100, field)
         except (KeyError, TypeError, ValueError, ArithmeticError, OverflowError):
             continue
-    return dict(state="UNOBSERVED" if (through-bought).total_seconds() >= 2 else "CENSORED")
+    return first or dict(state="UNOBSERVED" if (through-bought).total_seconds() >= 2 else "CENSORED")
+
+
+class ReceiptStudy:
+    """Research only, bounded by the first owned buy and sale receipt or journal end."""
+
+    def __init__(self, bought, buy, risk):
+        from decimal import Decimal
+        from tools.ross.first_touch import FirstTouch
+        entry, unit = Decimal(buy)*100, Decimal(risk)*100
+        self.trackers = [FirstTouch(bought, entry, entry-unit, n) for n in (1, 2)]
+        self.last = bought
+        self.max_gap = 0
+        self.counts = {"bid": 0, "paired_book": 0}
+        self.interrupted = False
+
+    def observe(self, when, cents, source):
+        self.counts[source] += 1
+        self.max_gap = max(self.max_gap, (when-self.last).total_seconds())
+        self.last = when
+        for tracker in self.trackers:
+            tracker.bid(when, cents)
+
+    def report(self, through):
+        tail = (through-self.last).total_seconds()
+        if tail < 0:
+            return dict(state="INVALID_INTERVAL", execution_allowed=False)
+        gap = max(self.max_gap, tail)
+        return dict(state="INTERRUPTED" if self.interrupted else "GAPPED" if gap > 2
+                    else "OBSERVED" if sum(self.counts.values()) else "CENSORED",
+                    sources=self.counts, max_gap_s=gap, end_silence_s=tail,
+                    thresholds={str(t.silence): t.snapshot() for t in self.trackers},
+                    execution_allowed=False, fill_inferred=False)

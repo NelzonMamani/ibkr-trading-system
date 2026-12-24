@@ -151,6 +151,7 @@ def review(path):
     selections, signals, seen = {}, [], set()
     coverage = {}
     interruptions = 0
+    retired = defaultdict(list)
     run = last = None
     ended = False
     with Path(path).open(encoding="utf8") as f:
@@ -188,6 +189,8 @@ def review(path):
                 coverage[key] = dict(d, opened=now.isoformat(), bid_count=0, max_bid_gap_s=None)
             elif kind in ("FOCUS_RETIRED", "FOCUS_STARTUP_TIMEOUT", "FOCUS_INVALIDATED"):
                 key = d["symbol"], d["con_id"], d.get("epoch"), d["request"]
+                if kind != "FOCUS_STARTUP_TIMEOUT":
+                    retired[key].append(now)
                 if key in coverage:
                     coverage[key][kind.lower()] = now.isoformat()
             elif kind == "QUOTE_FIELD":
@@ -288,20 +291,41 @@ def review(path):
     for r in rows:
         if r.get("first_touch") and r["signal"]["symbol"] not in ("SPY", "QQQ"):
             observations.setdefault((r["con_id"], r["entry_utc"]), r["first_touch"])
+    cohorts = defaultdict(dict)
+    for r in rows:
+        if not r.get("first_touch") or r["signal"]["symbol"] in ("SPY", "QQQ"):
+            continue
+        signal = r["signal"]
+        cohort = (r["focus_source"], signal.get("setup_family_id"), signal.get("timeframe"))
+        cohorts[cohort].setdefault((r["con_id"], r["entry_utc"]), r["first_touch"])
     receipts_report = reconcile(receipts, rows)
     times = receipts_report.pop("_receipt_times", None)
-    if times and receipts_report["state"] in ("CLOSED_RECEIPTS", "OPEN_PROTECTED"):
-        from tools.ross.paper_bid_review import receipt_coverage
+    if times and receipts_report["state"] in ("CLOSED_RECEIPTS", "OPEN_PROTECTED", "MISSING_FEES", "MISSING_STOP_ACK"):
+        from tools.ross.paper_bid_review import ReceiptStudy, receipt_coverage
         symbol = receipts_report["symbol"]
         bought, sold, stream = times
         if not isinstance(stream, dict) or stream.get("con_id") != receipts_report["con_id"]:
             stream = None
-        receipts_report["after_buy_receipt"] = receipt_coverage(stream, tape[symbol], bought, sold or last)
+        through = sold or last
+        study = ReceiptStudy(bought, receipts_report["buy"], receipts_report["initial_risk"])
+        limit = through
+        if stream:
+            key = symbol, stream.get("con_id"), stream.get("epoch"), stream.get("request")
+            if all(type(k) is int for k in key[1:]) and retired.get(key):
+                limit = min(through, retired[key][0])
+                study.interrupted = limit < through
+        initial = receipt_coverage(stream, tape[symbol], bought, limit, study=study)
+        receipts_report["after_buy_receipt"] = initial
+        if initial["state"] not in ("INVALID_STREAM", "NO_BOUND_STREAM", "UNRESOLVED_INTERVAL"):
+            receipts_report["holding_coverage"] = study.report(through)
     return dict(receipt_review=receipts_report, focus_counts=dict(funnel),
                 missing_fields=dict(Counter(field for row in rows
                                             for field in row["quote_timing"].get("missing_at_two_s", []))),
                 quote_states=dict(Counter(row["quote_timing"]["state"] for row in rows)),
                 initial_bid_coverage=dict(Counter(x["initial_coverage"] for x in observations.values())),
+                setup_studies=[dict(focus_source=source, family=family, timeframe=tf,
+                                    entries=len(group), first_touch=aggregate(list(group.values())))
+                               for (source, family, tf), group in cohorts.items()],
                 touch_entries=len(observations), first_touch=aggregate(list(observations.values())),
                 paired=paired_metrics(clean),
                 by_family={name: paired_metrics(group) for name, group in groups.items()},

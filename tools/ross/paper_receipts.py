@@ -117,6 +117,12 @@ def reconcile(events, decisions):
             streams = (linked["selection"].get("streams") or {})
             stream = streams.get(symbol) if isinstance(streams, dict) else None
             result["_receipt_times"] = times["BOT"], times.get("SLD"), stream
+            measurements = linked["selection"].get("measurements") or {}
+            result["entry_context"] = dict(
+                focus_source=linked.get("focus_source"), family=owner["family"],
+                timeframe=linked["signal"].get("timeframe"),
+                trigger_ready=linked["signal"].get("trigger_ready"),
+                measurements=measurements.get(symbol) if isinstance(measurements, dict) else None)
         if result["terminal_inventory"] == "OPEN_PROTECTED":
             return dict(result, state="INVENTORY_CONFLICT" if sells else "OPEN_PROTECTED")
         if not sells:
