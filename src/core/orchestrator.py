@@ -4341,8 +4341,8 @@ class CoreOrchestrator:
                 selected_watchlist = list(cadence.watchlist.rows)
                 selected_focus = list(cadence.focus.rows)
                 selected_observations = observations
-                if (active_strategy == "ross_momentum" and self.run_mode == RunMode.PAPER
-                        and getattr(self, "_ross_journal", None) is not None and top_n_cache_fresh
+                if (active_strategy == "ross_momentum" and getattr(self, "_ross_journal", None) is not None
+                        and self.run_mode == RunMode.PAPER and top_n_cache_fresh
                         and cadence.top_n.authority == "SCANNER_PAYLOAD" and provider_override is None
                         and cadence.top_n.timestamp_utc <= cycle_started_at):
                     payload = cadence.scanner_payload or {}

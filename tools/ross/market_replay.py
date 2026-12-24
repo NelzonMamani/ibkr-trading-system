@@ -70,6 +70,7 @@ def replay(paths, previous):
     if not archives:
         raise ValueError("empty replay")
     counts, jobs, windows = Counter(), {}, []
+    pattern_counts = defaultdict(Counter)
     bars = defaultdict(dict)
     segment = 0
     day = None
@@ -129,6 +130,16 @@ def replay(paths, previous):
                     counts[str(exc)] += 1
                     continue
                 counts["reviews"] += 1
+                for pattern in review.get("patterns", ()):
+                    # A repeated chart check is not a unique setup.
+                    counter = pattern_counts[pattern["id"]]
+                    counter["checks"] += 1
+                    if pattern.get("trigger_error") or "exception" in str(pattern.get("reason")).lower():
+                        counter["errors"] += 1
+                    elif pattern.get("detected"):
+                        counter["detected"] += 1
+                    elif str(pattern.get("reason")).startswith("pr4_input_block:"):
+                        counter["input_blocked"] += 1
                 if review["risk_off"]:
                     counts["risk_off"] += 1
                     continue
@@ -168,6 +179,10 @@ def replay(paths, previous):
         row["clock_trials"] = shadow(signal, stock, path, ticks[key[:-1]], bars[key])
         from tools.ross.level_replay import at_signal
         row["level_context"] = at_signal(bars[key], ready)
+        from tools.ross.paired_audit import signal_audit
+        row["research_audit"] = signal_audit(
+            row, bars[key], (b for b in path if ready <= b[0] < deadline and _bound(stock, b))
+        )
         if row.get("opening"):
             from tools.ross.context_decision import entry_clock
             row["entry_clock"] = entry_clock(at, q, row["opening"]["first_bid_s"])
@@ -177,7 +192,7 @@ def replay(paths, previous):
     for row in rows:
         row["context_trial"] = evaluate(row)
     return dict(execution_allowed=False, source="REDETECTED_FOCUS_RESEARCH", previous_session=previous,
-                entry_continuity=summarize(rows),
+                detector_checks=dict(pattern_counts), entry_continuity=summarize(rows),
                 sensitivity=sensitivity(rows), matched_controls=matched_controls(rows),
                 contextual=compare(rows), quote_timing=coverage(rows),
                 recordings=[w[-1] for w in windows], segments=segment, diagnostics=dict(counts),
