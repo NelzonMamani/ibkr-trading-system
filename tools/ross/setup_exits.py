@@ -144,7 +144,12 @@ def bid_grid(entry, ask, stop, bids, horizon=120):
     risk = ask-stop
     if horizon not in (30,60,120) or risk<=0:
         raise ValueError("invalid risk")
-    results = {}
+    from tools.ross.adaptive_trail import AdaptiveTrail
+    bids = tuple(bids)
+    adaptive = AdaptiveTrail(entry, ask, stop, horizon)
+    for when, bid in bids:
+        adaptive.bid(when, bid)
+    results = {"ADAPTIVE_TRAIL": adaptive.snapshot()}
     modes = [("FIXED_2R",0,0),("FIXED_3R",0,0),("BREAKEVEN_2R",2,0)]
     modes += [(f"TRAIL_{a/2:g}R_BY_{w/2:g}R",a,w) for a in (1,2,3,4) for w in (1,2,3) if w<=a]
     for name, activation, width in modes:

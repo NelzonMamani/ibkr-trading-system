@@ -7,7 +7,7 @@ from src.strategies.ross_momentum.protective_bid import ProtectiveBid
 from src.strategies.ross_momentum.three_engine_replay import Plan
 
 
-def review_bid(stock, first, events, fixed, epoch, request, stop, *, tracker=None):
+def review_bid(stock, first, events, fixed, epoch, request, stop, *, tracker=None, adaptive=None):
     entered, _, ask, sample = first
     result = dict(execution_allowed=False, fill_inferred=False, state="NO_REQUEST_CLOCK")
     anchor = next(d for i, _, d in events if i == sample["request_id"])
@@ -60,6 +60,8 @@ def review_bid(stock, first, events, fixed, epoch, request, stop, *, tracker=Non
                 result["paired_updates"] += int(paired)
                 if tracker is not None:
                     tracker.bid(watch.last_bid[0], watch.last_bid[1])
+                if adaptive is not None:
+                    adaptive.bid(*watch.last_bid[:2])
                 gap = max(gap, (at-previous).total_seconds())
                 previous = at
             if signal:
@@ -146,6 +148,8 @@ class ReceiptStudy:
         from decimal import Decimal
         from tools.ross.first_touch import FirstTouch
         entry, unit = Decimal(buy)*100, Decimal(risk)*100
+        from tools.ross.adaptive_trail import AdaptiveTrail
+        self.adaptive = AdaptiveTrail(bought, entry, entry-unit)
         self.trackers = [FirstTouch(bought, entry, entry-unit, n) for n in (1, 2)]
         self.last = bought
         self.max_gap = 0
@@ -156,6 +160,7 @@ class ReceiptStudy:
         self.counts[source] += 1
         self.max_gap = max(self.max_gap, (when-self.last).total_seconds())
         self.last = when
+        self.adaptive.bid(when, cents)
         for tracker in self.trackers:
             tracker.bid(when, cents)
 
@@ -167,5 +172,6 @@ class ReceiptStudy:
         return dict(state="INTERRUPTED" if self.interrupted else "GAPPED" if gap > 2
                     else "OBSERVED" if sum(self.counts.values()) else "CENSORED",
                     sources=self.counts, max_gap_s=gap, end_silence_s=tail,
+                    adaptive_trail=self.adaptive.snapshot(),
                     thresholds={str(t.silence): t.snapshot() for t in self.trackers},
                     execution_allowed=False, fill_inferred=False)

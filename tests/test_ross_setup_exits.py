@@ -13,7 +13,7 @@ def grid(*points, horizon=120):
 
 def test_trail_locks_gain_on_reversal_before_two_r():
     p=grid((1,110),(2,119),(3,109),(4,100),(5,90))
-    assert len(p)==12
+    assert len(p)==13
     assert p["TRAIL_1R_BY_1R"]["gross_cents"]==9
     assert p["FIXED_2R"]["gross_cents"]==-10
     assert p["BREAKEVEN_2R"]["gross_cents"]==0
@@ -46,7 +46,7 @@ def test_missing_book_cannot_be_repaired_from_hindsight():
 def test_gaps_and_historical_rows_are_separate():
     def row(lane,bids):
         return dict(lane=lane,ask=100,stop=90,callback_horizons={str(h):bids for h in (30,60,120)})
-    out=summary([row("STREAM",grid((1,90))),row("STREAM",grid((4,130),(5,115))),
+    out=summary([row("STREAM",grid((1,90))),row("STREAM",grid((4,130),(5,115),(6,90))),
                  row("HINDSIGHT",grid((1,110),(2,90))),row("STREAM",grid((1,110)))])
     s=out["STREAM"]["120"]
     assert (s["started"],s["complete"],s["covered"])==(3,2,1)

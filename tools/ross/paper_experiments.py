@@ -130,10 +130,12 @@ def trial(signal, when, tape, contracts=None, streams=None):
         protection = review_bid(stock, first, candidates[(cid, epoch, request)],
                                 study["outcomes"]["FIXED_2R"], epoch, request, stop)
         # Continue testing the 3R hypothesis even if the fixed 2R comparison closed.
+        from tools.ross.adaptive_trail import AdaptiveTrail
+        adaptive = AdaptiveTrail(first[0], first[2], stop)
         tracker = FirstTouch(first[0], first[2], stop)
         monitor = review_bid(stock, first, candidates[(cid, epoch, request)], {}, epoch, request, stop,
-                             tracker=tracker)
-        touch = dict(tracker.snapshot(), monitor=monitor["state"])
+                             tracker=tracker, adaptive=adaptive)
+        touch = dict(tracker.snapshot(), monitor=monitor["state"], adaptive_trail=adaptive.snapshot())
         # A missed stop invalidates the paired result. Never claim a callback fill.
         if state == "MATCHED" and protection["state"] == "STOP_OBSERVED" and not protection["same_sample"]:
             state = "PROTECTION_DIVERGED"
