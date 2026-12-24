@@ -38,10 +38,14 @@ def trigger_files(results):
     entries.writerow(["decision_uk", "symbol", "con_id", "event_id", "state", *stages])
     raw_fields = ("basis", "raw_volume", "raw_total", "fractional_days", "ratio", "at_least_5x")
     clock_fields = ("phase", "market_minute_ny", "sessions", "prior_total", "ratio", "at_least_5x")
+    states = ("float_status", "volume_status", "rvol_status", "news_status", "news_receipt")
+    # Use exact observation instants across replay workers, never rounded UK labels.
+    watch_groups = defaultdict(dict)
     selection.writerow(["decision_uk", "symbol", "con_id", "request_id", "rank", "state",
                         *[col for k in keys for col in (k, k+"_status")], "reasons",
                         *["matched_clock_"+k for k in clock_fields],
-                        *["rvol_study_"+k for k in raw_fields]])
+                        *["rvol_study_"+k for k in raw_fields], *["evidence_"+k for k in states],
+                        "watch_tier", "watch_exception", "watch_reason"])
     coverage_fields = ("valid_observations", "last_observed_utc", "missing_observation_seconds",
                        "max_observation_gap_s", "exit_observation_gap_s", "missing_seconds_before_exit",
                        "reconnect_count", "exit_after_reconnect", "resubscription_count",
@@ -165,12 +169,25 @@ def trigger_files(results):
         if lane == "E1_SELECTION":
             study = (row.get("ross_preferences") or {}).get("raw_rvol_study") or {}
             clock = (row.get("ross_preferences") or {}).get("matched_clock_rvol") or {}
+            evidence = (row.get("ross_preferences") or {}).get("evidence_states") or {}
+            watch = (row.get("ross_preferences") or {}).get("watchlist_review") or {}
+            tier = watch.get("tier")
+            exception = "|".join(watch.get("exceptions", []))
+            if (tier in ("STANDARD", "FLEX") and row.get("execution_allowed") is False
+                    and watch.get("execution_allowed") is False and row.get("manual_symbol") is False
+                    and row.get("decision_utc") and type(row.get("con_id")) is int
+                    and type(row.get("rank")) is int and 1 <= row["rank"] <= 50):
+                group = watch_groups[row["decision_utc"]]
+                cid = row["con_id"]
+                candidate = (tier == "FLEX", row["rank"], cid, row["symbol"], tier, exception)
+                group[cid] = candidate if cid not in group or group[cid] == candidate else None
             fields = [row.get("pillars", {}).get(k, {}).get(field)
                       for k in keys for field in ("value", "status")]
             selection.writerow([cell(x) for x in [*identity, row.get("request_id"), row.get("rank"),
                                                     state, *fields, " | ".join(row.get("reasons", [])),
                                                     *(clock.get(k) for k in clock_fields),
-                                                    *(study.get(k) for k in raw_fields)]])
+                                                    *(study.get(k) for k in raw_fields), *(evidence.get(k) for k in states),
+                                                    tier, exception, watch.get("reason")]])
         if lane in ("SEQUENTIAL_SIM", "E3_DIRECT_SIM", "FOCUS_STREAM_SIM"):
             if lane in ("E3_DIRECT_SIM", "FOCUS_STREAM_SIM"):
                 group = row.get("exit_comparison") or {}
@@ -285,7 +302,16 @@ def trigger_files(results):
                    status="TRIGGERS_CAPTURED" if events else "NO_CAPTURED_TRIGGERS" if counts else "NO_REPLAY_ROWS",
                    replay_counts={f"{lane} / {state}": n for (lane, state), n in counts.items()},
                    execution_allowed=False)
+    watch_file = io.StringIO(newline="")
+    watch_writer = csv.writer(watch_file)
+    watch_writer.writerow(["decision_utc", "watch_rank", "scanner_rank", "con_id", "symbol",
+                           "tier", "exception", "execution_allowed"])
+    for at, group in sorted(watch_groups.items()):
+        ranked = sorted(item for item in group.values() if item is not None)
+        for position, (_, rank, cid, symbol, tier, exception) in enumerate(ranked[:15], 1):
+            watch_writer.writerow([cell(at), position, rank, cid, cell(symbol), tier, exception, False])
     return {"engine1_selection.csv": e1.getvalue(),
+            "ross_watchlist_review.csv": watch_file.getvalue(),
             "ross_entry_timing.csv": timing.getvalue(),
             "ross_handoff.csv": handoff.getvalue(),
             "engine3_abcd_comparison.csv": comparison.getvalue(),

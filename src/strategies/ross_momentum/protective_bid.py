@@ -118,6 +118,10 @@ class ProtectiveBid:
         with self.account.lock:
             if (
                 self.retired
+                or self.account.callback_watches.get(self.key) is not self
+                or self.account.trades.get(self.key) is not self.trade
+                or self.trade.frozen or self.trade.pending or self.trade.exit_phase
+                or not self.trade.owned or self.trade.covered != self.trade.owned
                 or self.signal
                 or self.account.disconnected
                 or self.trade.closed

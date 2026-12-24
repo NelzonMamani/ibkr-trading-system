@@ -163,7 +163,9 @@ def standby_minute(api, leaders, elapsed, scan_at):
     seen = {r.get('con_id') for r in api.context.values() if r.get('kind') == 'minute'}
     for rank, contract in sorted(leaders, key=lambda p: p[0] or 999):
         cid = contract.conId
-        if (type(rank) is int and rank in (6, 7) and cid in api.prepared_ids
+        # A mid-round promotion can miss the scheduled history batch.
+        # Use only an idle dispatch slot, without creating another request loop.
+        if (type(rank) is int and (1 <= rank <= 5 or (rank in (6, 7) and cid in api.prepared_ids))
                 and cid not in seen and api.targets.get(cid) == contract.symbol):
             api.pending.append(('minute', contract, rank, scan_at))
             return
@@ -231,6 +233,43 @@ def connect_research():
 """
 
 
+def scope_evidence(source):
+    """Scope evidence to the collector connection and freeze worker module hashes."""
+    def replace(old, new):
+        nonlocal source
+        if source.count(old) != 1:
+            raise ValueError("unexpected evidence source " + old)
+        source = source.replace(old, new)
+
+    for lane in ("float", "news"):
+        bridge = ROOT / (PREFIX + "observer_" + lane + "_bridge.py")
+        digest = sha256(bridge.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        source, n = re.subn(r"(?m)^(RESEARCH_PROFILE=dict\(.*?\b" + lane + r"=')[a-f0-9]{64}'",
+                            lambda m: m[1] + digest + "'", source)
+        if n != 1:
+            raise ValueError("unrecognized bridge pin")
+    # An old cached provider clock cannot prove when a lookup entered this window.
+    replace("                    bucket.extend(items)", """                    available=stamp()
+                    bucket.extend(dict(x,available_utc=available) for x in items)""")
+    replace("if same(x) and x.get('shares') and _aware_timestamp(x['received_utc'])<=at]",
+            "if same(x) and x.get('shares') and _aware_timestamp(x['received_utc'])"
+            "<=_aware_timestamp(x.get('available_utc',x['received_utc']))<=at]")
+    # Bind generated snapshots and this connection's context before replay.
+    replace("            q=snapshot(r,None,i)\n            if q: quotes.append(q)", """            q=snapshot(r,None,i)
+            if q:
+                epoch=meta['connection_epoch']
+                connected=datetime.fromtimestamp(epoch//10**9,UTC).replace(microsecond=epoch%10**9//10**6*1000)
+                for tag in ('first_complete','direct_quote'):
+                    if tag in q:
+                        q[tag].update(connection_epoch=epoch,connection_start_utc=connected.isoformat(),
+                                      feed_conflict=r.get('feed_conflict'),broker_error=r.get('broker_error'))
+                quotes.append(q)""")
+    replace("results=replay(dict(quotes=quotes,context=context,", """scoped=[dict(x,connection_epoch=x.get('connection_epoch',meta['connection_epoch']))
+                        if x.get('kind')!='previous_close' else x for x in context]
+                results=replay(dict(quotes=quotes,context=scoped,""")
+    return source
+
+
 def patch(source):
     def replace(old, new):
         nonlocal source
@@ -248,6 +287,7 @@ def patch(source):
                     api.focus.step(group,t,observed_utc=at.isoformat())
                 segment.tick(at,rows,api)""")
     replace("                    api.focus.step(group,t)\n                    api.advance_context", "                    api.advance_context")
+    source = scope_evidence(source)
     replace("def start_float(api,c):", FOCUS_CONTEXT + "def start_float(api,c):")
     replace("""                if c.conId not in self.targets and len(self.targets)<12:
                     first_minutes.append((c.symbol,c.conId))

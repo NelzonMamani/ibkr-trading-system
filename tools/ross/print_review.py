@@ -163,7 +163,7 @@ def audit(z, meta):
     )
 
 
-def volume_links(z, meta):
+def volume_links(z, meta, *, observe=None):
     """Offline evidence only. Match cumulative states once, without rescaling."""
     from decimal import Decimal
     from collections import defaultdict
@@ -203,6 +203,8 @@ def volume_links(z, meta):
                 or row["feed_conflict"] not in ("", "False")
                 or field == "rt_rejected"
             ):
+                if observe is not None:
+                    observe(key, at, None, None)
                 generation[key] += 1
                 last_state_change.pop(key, None)
                 last_valid_callback.pop(key, None)
@@ -228,6 +230,8 @@ def volume_links(z, meta):
             prior = old.get(field)
             if not fresh:
                 counters["stale_rt_volume"] += 1
+                if observe is not None:
+                    observe(key, at, None, None)
                 generation[key] += 1
                 last_state_change.pop(key, None)
                 last_valid_callback.pop(key, None)
@@ -235,6 +239,8 @@ def volume_links(z, meta):
                 pending.pop(key, None)
                 continue
             if prior is not None and qty < prior:
+                if observe is not None:
+                    observe(key, at, None, None)
                 generation[key] += 1
                 last_state_change.pop(key, None)
                 last_valid_callback.pop(key, None)
@@ -242,6 +248,8 @@ def volume_links(z, meta):
                 old.clear()
                 prior = None
                 counters["reset"] += 1
+            if observe is not None:
+                observe(key, at, field, qty)
             duplicate = prior == qty
             scope = key, generation[key]
             if field == "rt_volume":

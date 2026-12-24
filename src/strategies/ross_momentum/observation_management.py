@@ -173,7 +173,8 @@ def manage(stock, quotes, plan=None, *, abcd_closes=None):
     return _manage(stock, quotes, plan, abcd_closes, "TRAIL_1R")
 
 
-def compare_exits(stock, quotes, plan=None, *, include_liquidity=False, pressure=None):
+def compare_exits(stock, quotes, plan=None, *, include_liquidity=False, pressure=None, include_3r=False,
+                  direct_stop_cents=None):
     """Replay the same chronological one-share entry under three independent SIM policies.
 
     Optional SPREAD_2R tests an early exit on two consecutive independently
@@ -189,15 +190,20 @@ def compare_exits(stock, quotes, plan=None, *, include_liquidity=False, pressure
     only. The bid at entry captures the spread. Each policy stops observing
     at its own exit. Missing time, reconnects and stream replacements disqualify the group.
     """
+    if direct_stop_cents is not None and (plan is not None or type(direct_stop_cents) is not int
+                                          or direct_stop_cents <= 0):
+        raise ValueError("Only direct SIM may specify an independent stop")
     path = tuple(quotes)
     outcomes = {}
     modes = ("FIXED_2R", "BREAKEVEN_2R", "TRAIL_1R")
+    if include_3r:
+        modes += ("FIXED_3R",)
     if include_liquidity:
         modes += ("SPREAD_2R",)
     if pressure is not None:
         modes += ("PRESSURE_2R", "PRESSURE_TRAIL")
     for mode in modes:
-        row = _manage(stock, path, plan, None, mode, explain=True,
+        row = _manage(stock, path, plan, None, mode, explain=True, direct_stop_cents=direct_stop_cents,
                       pressure=pressure if mode.startswith("PRESSURE_") else None)
         if row["state"] == "FLAT":
             row["gross_r"] = row["gross_cents"] / row["initial_risk_cents"]
@@ -238,7 +244,8 @@ def _open_sim(stock, plan, epoch, ask, direct):
     return account, key
 
 
-def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exit=None, pressure=None):
+def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exit=None, pressure=None,
+            direct_stop_cents=None):
     if not quotes or not _bound(stock, quotes[0]):
         return dict(state="ENTRY_BLOCKED")
     at, bid, ask, q = quotes[0]
@@ -246,7 +253,8 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
     direct = plan is None
     if direct:
         plan = Plan(stock, "observer-manual", frozenset(), epoch, epoch+10, ask,
-                    max(1, ask-max(1, ask//100)), ask, 1, family="MANUAL")
+                    direct_stop_cents if direct_stop_cents is not None else max(1, ask-max(1, ask//100)),
+                    ask, 1, family="MANUAL")
     if (plan.stock != stock or plan.size != 1 or type(plan.limit) is not int
             or plan.limit < ask):
         return dict(state="ENTRY_BLOCKED")
@@ -300,7 +308,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
         result.update(target_cents=int(target), trigger_cents=plan.trigger, observed_bars=0)
         evaluated = set()
     if candle_exit is None and mode not in ("TRAIL_1R", "PRESSURE_TRAIL"):
-        result["target_cents"] = ask + 2 * risk
+        result["target_cents"] = ask + (3 if mode == "FIXED_3R" else 2) * risk
     wide_at = None
     if mode == "SPREAD_2R":
         # At least two ticks, twice entry spread and half the initial risk.
@@ -420,7 +428,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
             result["timeout_to_bid_s"] = (bid_at - deadline).total_seconds()
             reason = "TEST_TIMEOUT"
         elif mode not in ("TRAIL_1R", "PRESSURE_TRAIL") and bid >= result["target_cents"]:
-            reason = "TARGET_2R"
+            reason = "TARGET_3R" if mode == "FIXED_3R" else "TARGET_2R"
         elif later >= deadline:
             # An existing target remains eligible on a pre-deadline bid.
             # Never initiate a new software trail after the deadline.
@@ -434,7 +442,7 @@ def _manage(stock, quotes, plan, abcd_closes, mode, *, explain=False, candle_exi
                 continue
             reason = "PERSISTENT_WIDE_SPREAD"
             result.update(first_wide_utc=wide_at.isoformat(), exit_spread_cents=offer - bid)
-        elif mode in ("FIXED_2R", "PRESSURE_2R"):
+        elif mode in ("FIXED_2R", "FIXED_3R", "PRESSURE_2R"):
             continue
         elif mode == "BREAKEVEN_2R":
             if bid >= ask + risk and active < ask:
@@ -541,12 +549,15 @@ def _review_direct(archive, bars=None, *, observe=None):
             states["ENTRY_MISMATCH"] += 1
             continue
         pressure = None if bars is None else _pressure(bars.get(key, ()))
-        comparison = compare_exits(stock, path, include_liquidity=True, pressure=pressure)
+        comparison = compare_exits(stock, path, include_liquidity=True, pressure=pressure, include_3r=True)
         states[comparison["state"]] += 1
         outcomes = comparison["outcomes"]
         rows.append(dict(symbol=key[0], con_id=key[1], entry_utc=anchor["entry_utc"],
                          state=comparison["state"], policies={
                              mode: {k: result[k] for k in ("state", "issue", "protection_reason", "spread_r", "exit_reason", "exit_utc",
+                                    "missing_observation_seconds", "max_observation_gap_s", "reconnect_count",
+                                    "resubscription_count", "stop_shortfall_cents", "ask_cents", "stop_cents",
+                                    "highest_bid_cents", "lowest_bid_cents", "bid_cents", "stop_events",
                                     "gross_cents", "gross_r", "initial_risk_cents", "observed_mfe_r", "observed_mae_r", "wide_threshold_cents", "signal_utc", "red_green_ratio") if k in result}
                              for mode, result in outcomes.items()}))
     if bars is not None and "quote_events.csv" in archive.namelist():

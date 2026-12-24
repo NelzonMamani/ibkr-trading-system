@@ -7,6 +7,7 @@ import re
 import stat
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from datetime import datetime as _Timestamp
 from decimal import Decimal, InvalidOperation
 from math import isfinite
 from pathlib import Path
@@ -25,7 +26,7 @@ EXTERNAL_PAPER_INVENTORY_MAX_CHARS = 16_384
 
 
 def _fresh(completed_at):
-    return (completed_at is not None
+    return (isinstance(completed_at, _Timestamp) and completed_at.utcoffset() is not None
             and 0 <= (datetime.now(timezone.utc) - completed_at).total_seconds()
             <= get_ibkr_snapshot_max_age_seconds())
 
@@ -129,6 +130,8 @@ class PreparedPaperEntryTerms:
     fingerprint: tuple
     con_id: int
     symbol: str
+    stop: float
+    limit: float
 
 
 def _paper_entry_terms(request, contract, order, expected_account):
@@ -175,7 +178,7 @@ def _paper_entry_terms(request, contract, order, expected_account):
     return PreparedPaperEntryTerms(
         fingerprint=tuple((type(value), value) for value in values),
         con_id=con_id,
-        symbol=symbol,
+        symbol=symbol, stop=stop, limit=limit,
     )
 
 
@@ -195,6 +198,8 @@ class PaperRelease:
         self._exclusive_position_revisions = {}
         self.external_activity = False
         self._account_orders_observed_at = None
+        self.journal = None
+        self.focus_streams = None
         self._entry_con_id = None
 
     @classmethod
@@ -226,9 +231,16 @@ class PaperRelease:
         inventory_digest = None if external_inventory is None else external_inventory.receipt_sha256
         if inventory_digest != os.environ.get("ROSS_PAPER_EXTERNAL_INVENTORY_SHA256"):
             raise RuntimeError("PAPER_RELEASE_EXTERNAL_INVENTORY_CHANGED")
-        return cls(account, entry_fee_ceiling=fee_ceiling, external_inventory=external_inventory)
+        release = cls(account, entry_fee_ceiling=fee_ceiling, external_inventory=external_inventory)
+        from src.core.ross_paper_journal import current_journal
+        release.journal = current_journal.get()
+        if os.environ.get("ROSS_PAPER_RECORD_DIR") and release.journal is None:
+            raise RuntimeError("PAPER_RELEASE_RECORDING_SCOPE_REQUIRED")
+        return release
 
     def _observe(self, event):
+        if self.journal is not None:
+            self.journal.observe(event, self.expected_account, self._entry_con_id)
         event_type = event.get("event_type")
         if event_type not in {"openOrder", "orderStatus", "execDetails", "position"}:
             return
@@ -386,6 +398,10 @@ class PaperRelease:
         scope = self._check(client, engine, now, require_recovery=require_recovery)
         if self.scope is None:
             client.register_reconciliation_callback(self._observe)
+            if self.journal is not None:
+                from src.core.ross_paper_focus import PaperFocus
+                client._ross_paper_journal = self.journal
+                self.focus_streams = PaperFocus(self)
             self.scope = scope
         all_orders = None
         # A clean position snapshot can coexist with another client's working order.
@@ -440,6 +456,9 @@ class PaperRelease:
         positions = self.check_start(client, engine, now, final_entry=True)
         if _paper_entry_terms(request, contract, order, self.expected_account) != entry_terms:
             raise RuntimeError("PAPER_RELEASE_ENTRY_TERMS_CHANGED")
+        if self.journal is not None:
+            self.journal.record("ENTRY_REVIEW", symbol=entry_terms.symbol, con_id=entry_terms.con_id,
+                                family="ABCD", quantity=1, stop=entry_terms.stop, limit=entry_terms.limit)
         orders_observed_at = self._account_orders_observed_at
         # All downstream decisions use the already-validated immutable snapshot.
         # Never re-read a mutable IB contract between fingerprint checks.
@@ -463,6 +482,8 @@ class PaperRelease:
                     raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
                 if _paper_entry_terms(request, contract, order, self.expected_account) != entry_terms:
                     raise RuntimeError("PAPER_RELEASE_ENTRY_TERMS_CHANGED")
+                if self.journal is not None and (self.journal.failed or self.journal.closed):
+                    raise RuntimeError("PAPER_RECORDING_UNAVAILABLE")
                 self._entry_con_id = con_id
                 self.attempted = True
         return consume

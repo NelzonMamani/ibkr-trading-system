@@ -327,3 +327,14 @@ def test_timeout_bid_evidence_does_not_reprice_or_cross_streams():
     report = row["timeout_bid_review"]
     assert report["bid_callbacks"] == 1 and report["first_bid_after_due_s"] == .444157
     assert report["sampled_delay_s"] == 34.987 and not report["fill_inferred"]
+
+
+@pytest.mark.parametrize("field,value", [("frozen", True), ("grant", 2), ("covered", 0),
+                                          ("exit_phase", "REVIEW"), ("fills", {})])
+def test_uncertain_trade_cannot_change_callback_stop(field, value):
+    w = arm()
+    if field == "grant":
+        w.trade.cancelled = False
+    setattr(w.trade, field, value)
+    assert not w.raise_stop(870, at(1))
+    assert w.stop == 866 and w.watermark == T

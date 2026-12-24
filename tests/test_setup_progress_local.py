@@ -81,3 +81,11 @@ def test_delayed_reconstruction_never_arms_a_repeat():
     assert check([blocked], dict(event, trigger_cents=201)) == "REVISED_LEVELS"
     assert check([dict(blocked, kind="CHART_REVIEW", decision_utc=utc(11), triggers=[])],
                  event) == "REVIEWED_WITHOUT_EVENT"
+
+
+def test_reclaims_distinguish_stop_and_idle():
+    r = run([1, 1, 1.01, 1.02, .95, .98, .89, 1.02, .96, .98, 1.03, 1.03])
+    assert [(x["elapsed_s"], x["stop_touched_by_close"]) for x in r["reclaim_reviews"]] == [
+        (20, False), (40, True), (60, True)]
+    assert not any(x["execution_allowed"] for x in r["reclaim_reviews"])
+    assert not run([1, 1, 0, 0] + [1.1]*8)["reclaim_reviews"]

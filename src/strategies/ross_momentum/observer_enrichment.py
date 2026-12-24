@@ -101,6 +101,9 @@ class ResearchCapture:
         self.profile, self.epoch, self.offline = profile, epoch, offline
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="RossEvidence")
         self.pending = {}
+        # Keep issuer rotation across archives on the same connection.
+        self.last_query_slot = {}
+        self.query_sequence = 0
         self.rotate()
 
     def rotate(self):
@@ -108,7 +111,6 @@ class ResearchCapture:
         self.attempted = set()
         self.timeout_retry = {}
         self.retried = set()
-        self.last_query_slot = {}
         self.next_news = 0
         self.news_due = None
         self.next_poll = 0
@@ -208,7 +210,8 @@ class ResearchCapture:
                     continue
                 if now >= self.next_news:
                     self.next_news = now + 90
-                _schedule_queries(candidates, self.last_query_slot, len(self.records))
+                _schedule_queries(candidates, self.last_query_slot, self.query_sequence)
+                self.query_sequence += 1
             for c in candidates:
                 retry = (lane, _identity(c))
                 if self.timeout_retry.pop(retry, None) is not None:

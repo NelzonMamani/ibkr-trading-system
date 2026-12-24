@@ -62,7 +62,7 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
         if book:
             direct.append(book)
             q = book[3]
-            key = (q["connection_epoch"], q["frozen_utc"], str(q["stream_id"]))
+            key = (q["connection_epoch"], book[0], str(q["stream_id"]))
             complete[key] = book if key not in complete else None
 
     direct.sort(key=lambda tick: tick[0])
@@ -129,7 +129,7 @@ def stream_outcomes(symbol, cid, journal, quotes, context, evidence, previous_da
             audit = dict(lane="FOCUS_STREAM_SIM", symbol=symbol, con_id=cid,
                          event_id=event["event_id"], execution_allowed=False, decision_utc=row["frozen_utc"],
                          risk_service="FIXED_ONE_SHARE_FIXTURE", connection_epoch=epoch)
-            book = complete.get((epoch, row["frozen_utc"], str(row["quote_id"])))
+            book = complete.get((epoch, stamp(row["frozen_utc"]), str(row["quote_id"])))
             if not book:
                 yield dict(audit, state="NO_BOUND_COMPLETE_QUOTE")
                 continue

@@ -137,3 +137,21 @@ def test_query_slots_rotate_without_changing_stock_rank():
         queries = operational_queries([NewsCandidate(symbol=r["symbol"], company_name=r["issuer"],
                                       priority_rank=r["query_priority"]) for r in got])
         assert [q["query_issuers"][0] for q in queries[:4]] == [f"T{i}" for i in expected]
+
+
+def test_rotation_preserves_issuer_fairness():
+    c = worker.ResearchCapture({}, 71, offline=True)
+    rows = [dict(symbol=f"T{i}", con_id=i, rank=i) for i in range(1, 8)]
+    api = SimpleNamespace(epoch=71, lock=Lock(), float_results=[], prepared_ids={6, 7},
+                          context={i: dict(r, kind="issuer", state="COMPLETE",
+                                           items=[dict(name="Issuer")]) for i, r in enumerate(rows)})
+    try:
+        with patch.object(c.pool, "submit", side_effect=lambda *args: Future()) as submit:
+            for n, expected in enumerate(({1,2,3,4}, {1,5,6,7}, {1,2,3,4})):
+                c.rotate()
+                for t in (0, 16):
+                    c.tick(api, rows, 180, clock=lambda: n*900+t)
+                assert {r["rank"] for r in submit.call_args.args[2] if r["query_priority"] <= 4} == expected
+                c.seal()
+    finally:
+        c.close()

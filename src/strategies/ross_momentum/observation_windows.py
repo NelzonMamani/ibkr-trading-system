@@ -33,7 +33,7 @@ def _float_pair(meta, fact, capture, frozen):
             if (row["symbol"], row["con_id"]) != (fact["symbol"], fact["con_id"]):
                 continue
             received = stamp(row["received_utc"])
-            if received > frozen:
+            if not received <= stamp(row.get("available_utc", row["received_utc"])) <= frozen:
                 continue
             name, shares = row["provider"], row.get("shares")
             if (name in values or row.get("issue") or type(row["con_id"]) is not int
@@ -81,6 +81,44 @@ def _volume_bound(meta, fact, tick, capture):
         return False
 
 
+def _without_empty_primary_clocks(row):
+    """CSV has empty columns even on streams without a secondary primary book."""
+    tick = row.copy()
+    for field in ("primary_bid", "primary_ask", "primary_bid_size", "primary_ask_size"):
+        clock = field + "_received_utc"
+        if tick.get(field) == "" and tick.get(clock) == "":
+            del tick[clock]
+    return tick
+
+
+def _history_identity(seen, item, epoch, previous_day, at):
+    """Only an identical price projection can reuse a prior request across windows."""
+    from .observation_selection import _cached_close
+    rid = item["request_id"]
+    if (type(rid) is not int or rid <= 0 or item.get("connection_epoch", epoch) != epoch):
+        raise ValueError("ambiguous history ID")
+    key = epoch, rid
+    old = seen.get(key)
+    if item["kind"] != "previous_close":
+        if old is not None:
+            raise ValueError("ambiguous history ID")
+    else:
+        if (_cached_close([item], (item["symbol"], item["con_id"]), rid, previous_day, at, epoch) is None
+                or len(item["items"]) != 1 or set(item["items"][0]) != {"date", "ohlc", "received_utc"}):
+            raise ValueError("invalid cached close")
+        if old is not None:
+            expected = old
+            if old["kind"] == "daily":
+                expected = dict(old, kind="previous_close", source_epoch=epoch,
+                                session_date=item["session_date"],
+                                items=[{k: bar[k] for k in ("date", "ohlc", "received_utc")}
+                                       for bar in old["items"] if bar["date"] == previous_day])
+                expected.pop("connection_epoch", None)
+            if expected != item:
+                raise ValueError("conflicting cached close")
+    seen[key] = item
+
+
 def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False):
     """Replay one recorded run. Only documented interruptions may change epochs."""
     if not symbol or type(con_id) is not int or con_id <= 0:
@@ -89,7 +127,7 @@ def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False
     journal = []
     scope = boundary = None
     ny = ZoneInfo("America/New_York")
-    history_ids = set()
+    history_ids = {}
     intervals = []
     interrupted = False
     prior_epoch = None
@@ -151,10 +189,10 @@ def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False
                 if (item["symbol"], item["con_id"]) != (symbol, con_id):
                     continue
                 rid = item["request_id"]
-                if type(rid) is not int or rid <= 0 or (epoch, rid) in history_ids:
+                if rid in window_history:
                     raise ValueError("ambiguous history ID")
-                history_ids.add((epoch, rid))
-                if item["state"] == "COMPLETE" and not (
+                _history_identity(history_ids, item, epoch, previous_day, sample_start)
+                if item["kind"] != "previous_close" and item["state"] == "COMPLETE" and not (
                         sample_start <= stamp(item["requested_utc"]) <= stamp(item["ended_utc"]) < end):
                     continue
                 window_history.add(rid)
@@ -208,7 +246,7 @@ def replay_windows(paths, symbol, con_id, previous_day, *, allow_reconnect=False
                         continue
                     if not (isfinite(bid) and isfinite(ask) and 0 < bid <= ask):
                         continue
-                    tick = dict(row, connection_epoch=epoch, connection_start_utc=connected.isoformat(),
+                    tick = dict(_without_empty_primary_clocks(row), connection_epoch=epoch, connection_start_utc=connected.isoformat(),
                                 request_id=offset+count, market_data_type=1, con_id=con_id,
                                 rank=int(row["rank"]) if row["rank"] else None,
                                 frozen_utc=row["time_utc"], last=last,
