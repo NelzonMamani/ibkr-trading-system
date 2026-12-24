@@ -143,7 +143,9 @@ def replay(paths):
             path=quotes[t["epoch"],t["symbol"],t["con_id"]]
             rows.append(study(t,path,lane,ticks[t["epoch"],t["symbol"],t["con_id"]],
                               bars.get((t["epoch"],t["symbol"],t["con_id"],t.get("chart_request")))))
-    return dict(sequential=sequential(rows), comparisons=summary(rows),execution_allowed=False,windows=len(archives),unique_events=len(jobs.keys()|historical.keys()),
+    from tools.ross.setup_scorecard import scorecard
+    cards = scorecard([dict(rows=rows, execution_allowed=False)])
+    return dict(setup_scorecard=cards, sequential=sequential(rows), comparisons=summary(rows),execution_allowed=False,windows=len(archives),unique_events=len(jobs.keys()|historical.keys()),
                 rows=rows,counts={k:dict(Counter(r["state"] for r in rows if r["lane"]==k))
                                   for k in sorted({r["lane"] for r in rows})})
 
