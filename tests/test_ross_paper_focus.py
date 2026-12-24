@@ -91,6 +91,9 @@ def test_scope_loss_never_cancels_another_epoch(tmp_path):
         c._position_connection_epoch += 1
         pool.refresh([row(1)])
         assert pool.disabled and not c.cancelled and len(c.sent) == 1
+        assert pool.bindings({"AAA":41}) == {}
+        pool.pin("AAA",41)
+        assert not pool.until
     assert review(log.path)["focus_interruptions"] == 1
 
 

@@ -27,10 +27,14 @@ class PaperFocus:
 
     def bindings(self, contracts):
         """Freeze ownership before the strategy emits any signals."""
+        if self.disabled:
+            return {}
         return {s: dict(con_id=c, request=t.reqId, epoch=t.volumeConnectionEpoch)
                 for (s, c), t in self.active.items() if contracts.get(s) == c}
 
     def pin(self, symbol, con_id=None):
+        if self.disabled:
+            return
         # Preserve a study through its 120s timeout and a final quote interval.
         for key in self.active:
             if key[0] == symbol and (con_id is None or key[1] == con_id):

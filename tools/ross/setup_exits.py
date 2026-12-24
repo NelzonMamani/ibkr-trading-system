@@ -211,10 +211,27 @@ def callback_study(t, first, ticks, warning=None, opening=None):
                         requested=stamp(q["requested_utc"]),live_since=stamp(q["market_data_type_received_utc"]))
     bids=[]
     replacements = 0
+    opening_fields = Counter()
+    market_seconds = Counter()
     for tick in ticks:
         now=stamp(tick["received_utc"])
         if now<=entered or now>entered+timedelta(seconds=150):
             continue
+        if (now-entered).total_seconds() <= 2:
+            if str(tick["stream_id"]) == str(watch.stream) and str(tick["connection_epoch"]) == str(watch.epoch):
+                opening_fields[tick["field"]] += 1
+                if tick["field"] == "paired_book":
+                    import json
+                    try:
+                        second = json.loads(tick["value"])["second"]
+                        if type(second) is not int:
+                            raise ValueError
+                        offset = second - int(entered.timestamp())
+                        market_seconds["prior" if offset < 0 else "ambiguous" if not offset else "later"] += 1
+                    except (TypeError, ValueError, KeyError):
+                        market_seconds["invalid"] += 1
+            else:
+                opening_fields["OTHER_STREAM"] += 1
         before=watch.observed_bids
         signal=watch.on_callback(tick,now=now)
         if watch.observed_bids>before:
@@ -230,7 +247,9 @@ def callback_study(t, first, ticks, warning=None, opening=None):
     if opening is not None:
         from tools.ross.protection_study import opening_probe
         opening.update(opening_probe(entered,first[1],ask,t["stop_cents"],t["trigger_cents"],bids),
-                       replacements_150s=replacements, terminal_reason=watch.retirement_reason)
+                       paired_seconds_first_2s=dict(market_seconds),
+                       validated_path=[[(at-entered).total_seconds(),str(price)] for at,price in bids],
+                       fields_first_2s=dict(opening_fields), replacements_150s=replacements, terminal_reason=watch.retirement_reason)
     if warning is not None:
         warning["outcome_30s"] = downside_check(entered,ask,t["stop_cents"],bids)
     return {str(h):dict(bid_grid(entered,ask,t["stop_cents"],bids,h),

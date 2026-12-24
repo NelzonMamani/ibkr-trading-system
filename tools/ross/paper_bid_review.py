@@ -137,7 +137,7 @@ def receipt_coverage(stream, events, bought, through, *, study=None):
             if study is None:
                 return first
             requested, previous = start, received
-            study.observe(received, bid*100, field)
+            study.observe(received, bid*100, field, available=now)
         except (KeyError, TypeError, ValueError, ArithmeticError, OverflowError):
             continue
     return first or dict(state="UNOBSERVED" if (through-bought).total_seconds() >= 2 else "CENSORED")
@@ -153,12 +153,23 @@ class ReceiptStudy:
         from tools.ross.adaptive_trail import AdaptiveTrail
         self.adaptive = AdaptiveTrail(bought, entry, entry-unit)
         self.trackers = [FirstTouch(bought, entry, entry-unit, n) for n in (1, 2)]
+        self.bought = self.available = bought
+        self.first_available = None
+        self.max_delivery_age = 0
         self.last = bought
         self.max_gap = 0
         self.counts = {"bid": 0, "paired_book": 0}
         self.interrupted = False
 
-    def observe(self, when, cents, source):
+    def observe(self, when, cents, source, *, available=None):
+        available = available or when
+        if available < when or available < self.available:
+            self.interrupted = True
+            return
+        self.first_available = self.first_available or available
+        # Until a receipt is available, the previous price keeps aging.
+        self.max_delivery_age = max(self.max_delivery_age, (available-self.last).total_seconds())
+        self.available = available
         self.counts[source] += 1
         self.max_gap = max(self.max_gap, (when-self.last).total_seconds())
         self.last = when
@@ -168,12 +179,14 @@ class ReceiptStudy:
 
     def report(self, through):
         tail = (through-self.last).total_seconds()
-        if tail < 0:
+        if tail < 0 or self.available > through:
             return dict(state="INVALID_INTERVAL", execution_allowed=False)
-        gap = max(self.max_gap, tail)
+        gap = max(self.max_gap, tail, self.max_delivery_age)
+        delay = (self.first_available-self.bought).total_seconds() if self.first_available else None
         return dict(state="INTERRUPTED" if self.interrupted else "GAPPED" if gap > 2
                     else "OBSERVED" if sum(self.counts.values()) else "CENSORED",
-                    sources=self.counts, max_gap_s=gap, end_silence_s=tail,
+                    first_available_bid_s=delay, available_within_1s=delay is not None and delay <= 1,
+                    receipt_gap_s=max(self.max_gap, tail), sources=self.counts, max_gap_s=gap, end_silence_s=tail,
                     adaptive_trail=self.adaptive.snapshot(),
                     thresholds={str(t.silence): t.snapshot() for t in self.trackers},
                     execution_allowed=False, fill_inferred=False)

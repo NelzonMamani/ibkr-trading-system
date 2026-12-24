@@ -205,6 +205,7 @@ def review(path):
     selections, signals, seen = {}, [], set()
     coverage = {}
     interruptions = 0
+    disabled_at = None
     retired = defaultdict(list)
     run = last = None
     ended = False
@@ -238,6 +239,7 @@ def review(path):
                 receipts.append((kind, dict(d, journal_time=now)))
             elif kind == "FOCUS_INTERRUPTED":
                 interruptions += 1
+                disabled_at = disabled_at or now
             elif kind == "FOCUS_OPENED":
                 key = d["symbol"], d["con_id"], d["epoch"], d["request"]
                 coverage[key] = dict(d, opened=now.isoformat(), bid_count=0, max_bid_gap_s=None)
@@ -368,7 +370,15 @@ def review(path):
             if all(type(k) is int for k in key[1:]) and retired.get(key):
                 limit = min(through, retired[key][0])
                 study.interrupted = limit < through
-        initial = receipt_coverage(stream, tape[symbol], bought, limit, study=study)
+        # The focus owner disables the whole run on an uncertain subscription.
+        # A later callback cannot restore ownership after that boundary.
+        if disabled_at is not None and disabled_at < limit:
+            limit = disabled_at
+            study.interrupted = True
+        if stream and study.interrupted and limit <= bought:
+            initial = dict(state="INTERRUPTED")
+        else:
+            initial = receipt_coverage(stream, tape[symbol], bought, limit, study=study)
         receipts_report["after_buy_receipt"] = initial
         if initial["state"] not in ("INVALID_STREAM", "NO_BOUND_STREAM", "UNRESOLVED_INTERVAL"):
             receipts_report["holding_coverage"] = study.report(through)

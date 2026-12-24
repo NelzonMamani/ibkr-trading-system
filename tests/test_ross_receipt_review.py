@@ -93,3 +93,56 @@ def test_bound_shadow_comparison_does_not_change_execution_pnl(tmp_path):
     assert float(report["net_r"]) == 1.6
     for altered in (dict(row, state="GAPPED"), dict(row, shared_entry=True)):
         assert "paper_buy_minus_shadow_ask_cents" not in reconcile(events,[altered])
+
+
+@pytest.mark.parametrize("fault,move,expected", [
+    ("open", "early_stop", "MISSING_STOP_ACK"),
+    (None, "late_stop", "MISSING_STOP_ACK"),
+    (None, "early_fill", "EXECUTION_SEQUENCE_UNVERIFIED"),
+])
+def test_order_boundaries_without_journal_times(tmp_path, fault, move, expected):
+    import json
+    from tools.ross.paper_receipts import reconcile
+    simulate(tmp_path, fault)
+    journal, = tmp_path.glob("*.jsonl")
+    records = [json.loads(line) for line in journal.read_text().splitlines()]
+    events = [(r["event"], r["data"]) for r in records if r["event"] != "END"]
+    row = dict(signal=next(d for k,d in events if k=="SIGNAL"),
+               selection=next(d for k,d in events if k=="SELECTION"), state="UNMATCHED")
+    target = "EXECUTION_OBSERVED" if move == "early_fill" else "ORDER_OBSERVED"
+    item = events.pop(next(i for i,(k,_) in enumerate(events) if k == target))
+    events.insert(-1 if move == "late_stop" else 0, item)
+    assert reconcile(events,[row])["state"] == expected
+
+
+@pytest.mark.parametrize("change", [dict(status="Cancelled"), dict(status="Inactive"),
+                                    dict(aux=9), dict(quantity=2), dict(order_type="LMT")])
+def test_open_protection_lost_after_ack(tmp_path, change):
+    import json
+    from tools.ross.paper_receipts import reconcile
+    simulate(tmp_path, "open")
+    path, = tmp_path.glob("*.jsonl")
+    events = [(d["event"],d["data"]) for d in map(json.loads, path.read_text().splitlines())
+              if d["event"] != "END"]
+    row = dict(signal=next(d for k,d in events if k=="SIGNAL"),
+               selection=next(d for k,d in events if k=="SELECTION"), state="UNMATCHED")
+    ack = next(d for k,d in events if k=="ORDER_OBSERVED")
+    events.insert(-1, ("ORDER_OBSERVED", dict(ack, **change)))
+    result = reconcile(events,[row])
+    assert result["state"] == "MISSING_STOP_ACK"
+    assert result["execution_allowed"] is False and not result["paper_ready"]
+
+
+@pytest.mark.parametrize("fault,expected", [(None,"CLOSED_RECEIPTS"), ("open","MISSING_STOP_ACK")])
+def test_terminal_status_alone_never_proves_protection(tmp_path, fault, expected):
+    import json
+    from tools.ross.paper_receipts import reconcile
+    simulate(tmp_path, fault)
+    path, = tmp_path.glob("*.jsonl")
+    events = [(d["event"],d["data"]) for d in map(json.loads, path.read_text().splitlines())
+              if d["event"] != "END"]
+    row = dict(signal=next(d for k,d in events if k=="SIGNAL"),
+               selection=next(d for k,d in events if k=="SELECTION"), state="UNMATCHED")
+    i=next(i for i,(kind,_) in enumerate(events) if kind=="ORDER_OBSERVED")
+    events.insert(i+1, ("ORDER_OBSERVED",dict(events[i][1],status="Filled")))
+    assert reconcile(events,[row])["state"]==expected

@@ -91,3 +91,39 @@ def test_supplemental_bid_requires_post_buy_exchange_time():
     assert first["first_bid_s"] == 1.2
     assert data["sources"]["paired_book"] == 1
     assert data["thresholds"]["2"]["horizons"]["10"]["2"]["state"] == "TARGET"
+
+
+def test_delayed_delivery_cannot_hide_exposure():
+    seq, _, data = tick(.6, 10)
+    first, report = run([(seq, T+timedelta(seconds=2.3), data)], 2.4)
+    assert first["first_bid_s"] == .6
+    assert report["first_available_bid_s"] == 2.3
+    assert not report["available_within_1s"]
+    assert report["receipt_gap_s"] == 1.8
+    assert report["state"] == "GAPPED" and report["max_gap_s"] == 2.3
+
+
+def test_delay_before_later_bid_and_sale_boundary():
+    seq, _, data = tick(1, 10)
+    _, report = run([tick(.2, 10), (seq, T+timedelta(seconds=2.4), data)], 2.5)
+    assert report["available_within_1s"] and report["max_gap_s"] == 2.2
+    _, report = run([(seq, T+timedelta(seconds=2.4), data)], 2.4)
+    assert report["first_available_bid_s"] is None
+
+
+def test_global_focus_failure_cuts_off_late_receipts(tmp_path):
+    simulate(tmp_path)
+    path, = tmp_path.glob("*.jsonl")
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[1]["data"].update(automatic=["AAA"], streams={"AAA":STREAM})
+    pos = next(i for i,r in enumerate(rows) if r["event"]=="EXECUTION_OBSERVED")
+    rows.insert(pos+1,dict(rows[pos],event="FOCUS_INTERRUPTED",data={"error":"TimeoutError"}))
+    rows.insert(pos+2,dict(rows[pos],event="QUOTE_FIELD",data=tick((pos+2)/10,10.05)[2]))
+    for i,row in enumerate(rows):
+        row["received"]=(T+timedelta(seconds=i/10)).isoformat()
+    path.write_text("".join(json.dumps(r)+"\n" for r in rows))
+    receipt=review(path)["receipt_review"]
+    assert receipt["state"]=="CLOSED_RECEIPTS"
+    assert receipt["holding_coverage"]["state"]=="INTERRUPTED"
+    assert receipt["holding_coverage"]["sources"]["bid"]==0
+    assert not receipt["paper_ready"]

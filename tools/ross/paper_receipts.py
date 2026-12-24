@@ -69,12 +69,20 @@ def reconcile(events, decisions):
             return dict(result, state="PLAN_CONFLICT")
         result.update(symbol=symbol, cycle=cycle, con_id=cid, shadow_state=links[0]["state"])
         fills, charges, times = {}, {}, {}
-        for d in rows("EXECUTION_OBSERVED"):
+        submitted = events.index(("ORDER_SUBMITTED", entry))
+        sale_index = len(events)
+        for i, (kind, d) in enumerate(events):
+            if kind != "EXECUTION_OBSERVED":
+                continue
             if d.get("con_id") != cid or d.get("client_id") != client:
                 continue
             oid = positive_id(d["order_id"])
             if oid not in (root, child):
                 continue
+            if i <= submitted:
+                return dict(result, state="EXECUTION_SEQUENCE_UNVERIFIED")
+            if oid == child:
+                sale_index = min(i, sale_index)
             identity = d["execution_id"]
             if not isinstance(identity, str) or not identity.strip():
                 raise ValueError("no execution identity")
@@ -109,12 +117,23 @@ def reconcile(events, decisions):
                 and linked.get("con_id") == cid):
             fixed = linked["policies"]["FIXED_2R"]
             result["paper_buy_minus_shadow_ask_cents"] = str(buys[0]*100 - number(fixed["ask_cents"]))
-        result["stop_ack_observed"] = any(
-            (not times.get("SLD") or (d.get("journal_time") and d["journal_time"] < times["SLD"]))
-            and d.get("con_id") == cid and d.get("client_id") == client and positive_id(d["order_id"]) == child
-            and d["side"] == "SELL" and d["order_type"] == "STP" and number(d["quantity"]) == 1
-            and number(d["aux"]) == stop and d.get("status") in ("Submitted", "PreSubmitted")
-            for d in rows("ORDER_OBSERVED"))
+        # A later cancellation, quantity change or price change invalidates a prior acknowledgement.
+        observed = [d for kind, d in events[submitted+1:sale_index]
+                    if kind == "ORDER_OBSERVED" and d.get("con_id") == cid
+                    and d.get("client_id") == client and positive_id(d["order_id"]) == child]
+        result["stop_ack_observed"] = False
+        if observed:
+            result["last_child_status"] = observed[-1].get("status")
+        # A terminal status may precede its execution. It never supplies the missing fill or ack.
+        if sells:
+            while observed and observed[-1].get("status") == "Filled":
+                observed.pop()
+        if observed:
+            d = observed[-1]
+            result["stop_ack_observed"] = bool(
+                (not times.get("SLD") or (d.get("journal_time") and d["journal_time"] < times["SLD"]))
+                and d["side"] == "SELL" and d["order_type"] == "STP" and number(d["quantity"]) == 1
+                and number(d["aux"]) == stop and d.get("status") in ("Submitted", "PreSubmitted"))
         if times.get("BOT") and ((result["terminal_inventory"] == "OPEN_PROTECTED" and not sells)
                                  or (result["terminal_inventory"] == "FLAT" and sells)):
             streams = (linked["selection"].get("streams") or {})
@@ -127,7 +146,9 @@ def reconcile(events, decisions):
                 trigger_ready=linked["signal"].get("trigger_ready"),
                 measurements=measurements.get(symbol) if isinstance(measurements, dict) else None)
         if result["terminal_inventory"] == "OPEN_PROTECTED":
-            return dict(result, state="INVENTORY_CONFLICT" if sells else "OPEN_PROTECTED")
+            if sells:
+                return dict(result, state="INVENTORY_CONFLICT")
+            return dict(result, state="OPEN_PROTECTED" if result["stop_ack_observed"] else "MISSING_STOP_ACK")
         if not sells:
             return dict(result, state="MISSING_SELL_RECEIPT")
         gross = sells[0] - buys[0]

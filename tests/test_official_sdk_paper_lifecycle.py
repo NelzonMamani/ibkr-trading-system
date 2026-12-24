@@ -1381,7 +1381,9 @@ def test_official_sdk_binds_protective_fill_to_durable_permanent_id(
     facts["paper_stop_status_first"] = delivery == "late-mismatch"
     for step in facts["paper_cycle_steps"][3:]:
         step["executions"][0]["execution"]["permId"] = 540_000_123 if delivery == "matched" else 540_000_124
-    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
+    # Keep the five-cycle subprocess bounded on slower Windows runners.
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts,
+                              child_timeout=60 if sys.platform == "win32" else None)
     entry, stop = report["synthetic_memory_dispatches"]
     root = entry["root_id"]
     ack, _, protected, closed, replayed = report["cycles"]
