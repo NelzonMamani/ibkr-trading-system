@@ -9,6 +9,8 @@ from zipfile import ZipFile
 
 from src.strategies.ross_momentum.observation_management import review_liquidity_exits
 from tools.ross.review_sessions import ordered_archives
+from tools.ross.paired_metrics import paired_metrics
+from tools.ross.exit_evidence import ExitEvidence
 
 
 def summarize(rows):
@@ -20,15 +22,17 @@ def summarize(rows):
         policies[mode] = dict(all_exit_counts=dict(Counter(
             r["policies"][mode].get("exit_reason", "NO_EXIT") for r in rows)),
             mean_matched_delta_r_vs_2r=mean(delta) if delta else None)
-    return dict(n=len(rows), matched=len(clean), states=dict(Counter(r["state"] for r in rows)),
+    return dict(paired=paired_metrics(clean), n=len(rows), matched=len(clean), states=dict(Counter(r["state"] for r in rows)),
                 policies=policies)
 
 
 def score(paths):
     rows, seen, states = [], set(), Counter()
     windows = ordered_archives(paths)
+    evidence = ExitEvidence()
     for _, digest, data in windows:
         with ZipFile(BytesIO(data)) as archive:
+            evidence.read(archive)
             report = review_liquidity_exits(archive)
         states.update(report["states"])
         for row in report["comparisons"]:
@@ -37,7 +41,7 @@ def score(paths):
                 raise ValueError("Overlapping SIM entries in distinct recordings")
             seen.add(key)
             rows.append(dict(row, recording=digest))
-    return dict(lane="E3_DIRECT_SIM", execution_allowed=False, windows=len(windows),
+    return dict(collector_evidence=evidence.report(), lane="E3_DIRECT_SIM", execution_allowed=False, windows=len(windows),
                 all_states=dict(states), rows=rows, **{
                     label: summarize([r for r in rows if (r["symbol"] in {"SPY", "QQQ"}) == benchmark])
                     for label, benchmark in (("stocks", False), ("benchmarks", True))})

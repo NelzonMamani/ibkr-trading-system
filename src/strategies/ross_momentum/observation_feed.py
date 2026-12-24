@@ -57,8 +57,21 @@ class FocusBars:
             self.focus = focus
             if now < self.next_send:
                 return
+            # Use a free slot for the next focus symbol before spending more
+            # polling cycles retiring the outgoing group. Errors take precedence.
+            while self.starts and now - self.starts[0] >= 601:
+                self.starts.popleft()
+            occupied = {s.con_id for s in self.active.values()}
+            incoming = next(((cid, c) for cid, c in desired.items()
+                             if (cid, c.symbol) in focus and cid not in occupied
+                             and self.retry.get(("contract", cid), 0) <= now), None)
+            can_start = (self.prepare and incoming is not None and len(self.active) < 7
+                         and len(self.starts) < 20
+                         and all(s.symbol != incoming[1].symbol for s in self.active.values()))
             for rid, stream in list(self.active.items()):
                 c = desired.get(stream.con_id)
+                if can_start and c is None and rid not in self.retry:
+                    continue
                 # Six consecutive missing five-second callbacks can leave a
                 # silent subscription occupying a focus slot indefinitely.
                 last, advanced = self.progress[rid]
@@ -89,8 +102,6 @@ class FocusBars:
                 self.next_send = now + 1
                 break
             else:
-                while self.starts and now - self.starts[0] >= 601:
-                    self.starts.popleft()
                 if len(self.starts) >= 20 or len(self.active) >= (7 if self.prepare else 5):
                     return
                 for cid, c in desired.items():

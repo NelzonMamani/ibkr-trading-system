@@ -182,6 +182,11 @@ def _paper_entry_terms(request, contract, order, expected_account):
     )
 
 
+# The supervised recording operator owns this one-share experiment.
+# Price risk only. Fills through a stop and fees can exceed this.
+PAPER_MAX_INITIAL_RISK_USD = Decimal("0.25")
+
+
 class PaperRelease:
     def __init__(self, expected_account, *, entry_fee_ceiling=None, external_inventory=None):
         self.expected_account = expected_account
@@ -451,6 +456,15 @@ class PaperRelease:
         entry_terms = _paper_entry_terms(request, contract, order, self.expected_account)
         if entry_terms is None:
             raise RuntimeError("PAPER_RELEASE_REQUIRES_STANDALONE_ABCD_ONE_SHARE")
+        planned = Decimal(str(entry_terms.limit)) - Decimal(str(entry_terms.stop))
+        from src.core.ross_paper_journal import current_journal
+        recording = self.journal
+        if current_journal.get() is not None and current_journal.get() is not recording:
+            raise RuntimeError("PAPER_RELEASE_RECORDING_SCOPE_REQUIRED")
+        if recording is not None and planned > PAPER_MAX_INITIAL_RISK_USD:
+            recording.record("ENTRY_RISK_BLOCKED", symbol=entry_terms.symbol,
+                             planned_usd=str(planned), cap_usd=str(PAPER_MAX_INITIAL_RISK_USD))
+            raise RuntimeError("PAPER_RELEASE_INITIAL_RISK_EXCEEDED")
         with self.lock:
             failures = self._failed_refreshes
         positions = self.check_start(client, engine, now, final_entry=True)
@@ -482,6 +496,8 @@ class PaperRelease:
                     raise RuntimeError("PAPER_RELEASE_POSITION_TRUTH_UNAVAILABLE")
                 if _paper_entry_terms(request, contract, order, self.expected_account) != entry_terms:
                     raise RuntimeError("PAPER_RELEASE_ENTRY_TERMS_CHANGED")
+                if self.journal is not recording:
+                    raise RuntimeError("PAPER_RELEASE_RECORDING_SCOPE_REQUIRED")
                 if self.journal is not None and (self.journal.failed or self.journal.closed):
                     raise RuntimeError("PAPER_RECORDING_UNAVAILABLE")
                 self._entry_con_id = con_id

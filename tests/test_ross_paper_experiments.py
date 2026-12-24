@@ -115,13 +115,13 @@ def test_real_price_callbacks_to_private_report(tmp_path, monkeypatch):
     monkeypatch.setattr(market_data_client, "datetime", Clock)
     with supervised_recording(tmp_path) as log:
         ticker = NS(contract=NS(symbol="ABC", conId=41), rossFocus=True, marketDataType=1,
-                    marketDataTypeConfirmed=True, marketDataTypeReceivedAt=START)
+                    marketDataTypeConfirmed=True, marketDataTypeReceivedAt=START, requestStartedAt=START)
         client = NS(_lock=RLock(), _market_update_event=Event(), _market_data={8: {}},
                     _quote_callback_ticker=lambda *a, **k: ticker, _freeze_first_complete=lambda _: None,
                     _position_connection_epoch=3, _ross_paper_journal=log)
         log.record("FOCUS_OPENED", symbol="ABC", con_id=41, epoch=3, request=8)
         log.record("SELECTION", cycle="one", evaluated=["ABC"], manual=["ABC"], watchlist=["ABC"],
-                   contracts={"ABC": 41})
+                   contracts={"ABC": 41}, streams={"ABC":dict(con_id=41, epoch=3, request=8)})
         log.record("SIGNAL", cycle="one", symbol="ABC", setup_family_id="ABCD", trigger_ready=True,
                    entry_price=10, stop_loss_price=9.95)
         for s, bid in enumerate((999, 1005, 1010, 1015, 1008), 1):
@@ -136,6 +136,10 @@ def test_real_price_callbacks_to_private_report(tmp_path, monkeypatch):
     assert stream["bid_count"] == 5 and stream["max_bid_gap_s"] == 1
     row, = report["decisions"]
     assert row["continuous"] is True
+    assert row["quote_timing"]["state"] == "FIELDS_SEEN"
+    assert report["touch_entries"] == 1
+    assert report["first_touch"]["10"]["3"] == {"TARGET":1}
+    assert row["first_touch"]["horizons"]["10"]["3"]["seconds"] == 3
     assert row["focus_source"] == "MANUAL"
     assert row["state"] == "MATCHED"
     assert row["policies"]["FIXED_3R"]["gross_r"] == 3

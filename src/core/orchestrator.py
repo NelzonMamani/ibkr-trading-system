@@ -4403,6 +4403,11 @@ class CoreOrchestrator:
             selected_focus = [row for row in selected_focus
                               if str(getattr(row, "symbol", "")).upper() not in occupied
                               and getattr(row, "con_id", None) not in occupied_contracts]
+        # Warm the first supervised focus while Engine 2 prepares its inputs.
+        if getattr(self, "_ross_journal", None) is not None:
+            pool = getattr(paper_release, "focus_streams", None)
+            if pool is not None and not pool.active:
+                pool.refresh(selected_focus)
         final_evaluation_symbols = self._symbols_from_candidates(selected_focus)
         print(f"[PIPELINE][WATCHLIST] count={len(watchlist_symbols)} symbols={watchlist_symbols}")
         print(f"[PIPELINE][FOCUS] count={len(final_evaluation_symbols)} symbols={final_evaluation_symbols}")
@@ -4766,8 +4771,13 @@ class CoreOrchestrator:
         if mock_scanner_mode and not session_execution_allowed:
             session_execution_allowed = True
             print("[SESSION][MOCK_OVERRIDE] execution_allowed=True")
-        if getattr(self, "_ross_journal", None) is not None and paper_release.focus_streams is not None:
-            paper_release.focus_streams.refresh(strategy_inputs)
+        if getattr(self, "_ross_journal", None) is not None:
+            from src.core.ross_paper_focus import focus_evidence, identities
+            contracts = identities(strategy_inputs)
+            selection_evidence = focus_evidence(strategy_inputs, contracts)
+            pool = paper_release.focus_streams
+            if pool is not None:
+                pool.refresh(strategy_inputs)
         for symbol in self._symbols_from_candidates(strategy_watchlist):
             print(f"[STRATEGY] runner=ross_momentum symbol={symbol} stage=evaluate")
             print(f"[ROSS][SYMBOL_EVAL][START] symbol={symbol} source=orchestrator_handoff")
@@ -4919,15 +4929,24 @@ class CoreOrchestrator:
             setup_detected_symbols.update(trace_setup_symbols)
         journal = getattr(self, "_ross_journal", None)
         if journal is not None:
-            from src.core.ross_paper_focus import identities
             journal.record("SELECTION", cycle=self._ensure_cycle_id(), watchlist=list(watchlist_symbols),
-                           contracts=identities(strategy_inputs),
+                           measurements=selection_evidence,
+                           contracts=contracts, streams=pool.bindings(contracts) if pool else {},
                            automatic=list(auto_focus_symbols), manual=list(manual_focus_accepted_symbols),
                            evaluated=list(final_evaluation_symbols), setups=sorted(setup_detected_symbols))
             for candidate in raw_strategy_output:
-                if paper_release.focus_streams is not None:
-                    paper_release.focus_streams.pin(getattr(candidate, "symbol", None))
-                journal.record("SIGNAL", cycle=self._ensure_cycle_id(), **{key: getattr(candidate, key, None)
+                symbol = getattr(candidate, "symbol", None)
+                if pool and symbol in contracts and getattr(candidate, "trigger_ready", None) is not False:
+                    pool.pin(symbol, contracts[symbol])
+                meta = getattr(candidate, "setup_metadata", None)
+                meta = meta if isinstance(meta, dict) else {}
+                stream = meta.get("execution_stream")
+                stream = stream if isinstance(stream, dict) else {}
+                journal.record("SIGNAL", cycle=self._ensure_cycle_id(),
+                               timeframe=stream.get("execution_trigger_timeframe"),
+                               trigger_level=meta.get("trigger_level"),
+                               bar_close_utc=stream.get("bar_close_utc") or meta.get("bar_close_utc"),
+                               occurrence_id=meta.get("occurrence_id"), **{key: getattr(candidate, key, None)
                                for key in ("symbol", "setup_family_id", "trigger_id", "trigger_ready", "entry_price",
                                            "stop_loss_price", "confidence", "gap_percent", "rvol", "float_millions")})
         self._pipeline_runtime_counts["setups_detected"] += len(setup_detected_symbols)
@@ -8079,6 +8098,9 @@ class CoreOrchestrator:
                         log(f"evidence unavailable: {exc}")
                 last_gate = gate
             if ready:
+                journal = getattr(self, "_ross_journal", None)
+                if journal is not None:
+                    journal.record_resolution(gate, self.execution_engine)
                 return gate
             try:
                 time.sleep(1)

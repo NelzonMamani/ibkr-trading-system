@@ -232,6 +232,11 @@ def _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, *, a
     path = tmp_path / ("official-restart.json" if restart else "official-ordinary.json")
     path.write_text(json.dumps(facts, default=str), encoding="utf-8")
     evidence_dir = tmp_path / ("official-restart" if restart else "official-child")
+    # On hosted Windows, independent ordinary and protective-ID tapes have
+    # reached cycles 2–5 before exhausting the supervisor's 20-second default.
+    # Keep explicit per-test budgets and the production supervisor unchanged.
+    if sys.platform == "win32" and child_timeout is None and facts.get("paper_cycle_steps"):
+        child_timeout = 60
     supervisor_options = {"timeout": child_timeout} if child_timeout is not None else {}
     with monkeypatch.context() as patch:
         patch.setattr(joined, "_NATIVE_CORE_COLD_START_CHILD", source)
@@ -1596,9 +1601,7 @@ def _verify_owned_structural_stop(reassessment, monkeypatch, tmp_path, runtime_s
         ack, filled, repeated, *_ = facts["paper_cycle_steps"]
         repeated.update(name="REPLAY_WITHOUT_VERIFIED_STANDALONE_STOP", open_orders=[], executions=filled["executions"])
         facts["paper_cycle_steps"] = [ack, filled, repeated]
-    # Hosted Windows has exceeded the default child budget mid-cycle in these tapes.
-    child_timeout = 30 if sys.platform == "win32" else None
-    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts, child_timeout=child_timeout)
+    report = _run_modern_tape(monkeypatch, tmp_path, runtime_schema_template, facts)
 
     entry, stop = report["synthetic_memory_dispatches"]
     root = entry["root_id"]

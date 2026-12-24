@@ -1855,6 +1855,9 @@ class IbkrClient(EWrapper, EClient):
                     thread.join(timeout=2)
                     if thread.is_alive():  # pragma: no cover - defensive
                         print("[IBKR] Warning: network thread still alive after disconnect.")
+            if getattr(self, "_ross_pairs", None):
+                from src.core.ross_paper_pairs import retire
+                retire(self)
             # After the socket is closed no research stream can survive this epoch.
             for req_id, ticker in tuple(getattr(self, "_ticker_by_req_id", {}).items()):
                 if getattr(ticker, "rossFocus", False) is True:
@@ -3311,7 +3314,14 @@ class IbkrClient(EWrapper, EClient):
         except BaseException:
             self._cleanup_market_request(req_id)
             raise
+        from src.core.ross_paper_pairs import subscribe
+        subscribe(self, ticker, journal)
         return ticker
+
+    def tickByTickBidAsk(self, reqId, time, bidPrice, askPrice, bidSize, askSize, tickAttribBidAsk):
+        if getattr(self, "_ross_pairs", None):
+            from src.core.ross_paper_pairs import receive
+            receive(self, reqId, time, bidPrice, askPrice, bidSize, askSize, tickAttribBidAsk)
 
     def paper_focus_current(self, ticker):
         with self._lock:
@@ -3328,6 +3338,8 @@ class IbkrClient(EWrapper, EClient):
                     or ticker.volumeConnectionEpoch != self._position_connection_epoch
                     or self._request_id_conflicted(ticker.reqId)):
                 raise RuntimeError("PAPER_FOCUS_OWNERSHIP_CHANGED")
+        from src.core.ross_paper_pairs import retire
+        retire(self, ticker)
         self.cancelMktData(ticker.reqId)
 
     def reqMktData(self, *args, **kwargs):  # type: ignore[override]
@@ -5144,6 +5156,9 @@ class IbkrClient(EWrapper, EClient):
         request_type_by_req_id = getattr(self, "_request_type_by_req_id", {})
         context = getattr(self, "_request_context_by_req_id", {}).get(reqId, {})
         request_type = request_type_by_req_id.get(reqId) or context.get("request_type")
+        if request_type == "ROSS_PAPER_PAIR":
+            from src.core.ross_paper_pairs import invalidate
+            invalidate(self, reqId)
         with self._lock:
             ticker = self._quote_callback_ticker(reqId, "error")
         event = sanitize({
