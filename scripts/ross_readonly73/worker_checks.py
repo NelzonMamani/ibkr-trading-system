@@ -26,6 +26,27 @@ with patch.object(sys, 'path', list(sys.path)):
         w = _load('worker')
 
 
+class WindowsStartup(unittest.TestCase):
+    def test_worker_profile_with_no_pwd_backend(self):
+        import getpass
+        import os
+        with tempfile.TemporaryDirectory() as name, patch.dict(sys.modules, {'pwd':None}):
+            with patch.dict(os.environ, {'USER':'personal', 'USERNAME':'personal'}, clear=True):
+                env = launcher.profile(Path(name), launcher.calendar())
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(getpass.getuser(), 'RossReadOnly73')
+                self.assertNotIn('personal', os.environ.values())
+
+    def test_error_location_drops_message_and_private_path(self):
+        try:
+            raise OSError(22, 'sensitive message', 'private-file')
+        except OSError as exc:
+            fields = w.error_site(exc)
+        self.assertEqual(fields['errno'], 22)
+        self.assertRegex(fields['error_site'], r'^worker_checks[.]py[.]L[0-9]+$')
+        self.assertEqual(set(fields), {'error_site','errno'})
+
+
 def instant(stamp):
     return datetime.fromisoformat(stamp + '+00:00')
 

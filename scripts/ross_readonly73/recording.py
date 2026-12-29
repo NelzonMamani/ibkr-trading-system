@@ -17,14 +17,15 @@ SIDECAR = re.compile(r"mdc/(?:skipped_[a-f0-9]{16}\.json|[0-9]{8}T[0-9]{6}Z_[a-f
 def public_status(report):
     """No positions, account, cash, exception text or user paths in upload metadata."""
     fields = {}
-    for key in ('status', 'reason', 'stage', 'sdk', 'shutdown', 'data_coverage'):
+    for key in ('status', 'reason', 'stage', 'sdk', 'storage', 'error_site', 'shutdown', 'data_coverage'):
         value = report.get(key)
         if isinstance(value, str) and TOKEN.fullmatch(value) and not RESERVED.search(value.encode()):
             fields[key] = value
-    for key in ('blocked_writes', 'broker_connections_attempted'):
+    for key in ('blocked_writes', 'broker_connections_attempted', 'errno', 'winerror'):
         if type(report.get(key)) is int:
             fields[key] = report[key]
-    fields['cleanup_verified'] = report.get('cleanup_verified') is True
+    if 'cleanup_verified' in report:
+        fields['cleanup_verified'] = report['cleanup_verified'] is True
     return fields
 
 

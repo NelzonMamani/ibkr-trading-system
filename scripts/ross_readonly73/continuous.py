@@ -195,6 +195,7 @@ def supervise(base, root, here, cal, profile, account_prompt, require, revision)
     print('Offline check', public_status(status), flush=True)
     require(proc.returncode == 0 and status.get('status') == 'LOCAL_CHECK_OK'
             and status.get('source') == revision and status.get('read_only_guards') == 'PASS'
+            and status.get('storage') == 'LOCAL_DATABASE_OK'
             and status.get('broker_connections_attempted') == status.get('blocked_writes') == 0,
             'LOCAL_CHECK_FAILED')
     sys.path.insert(0, str(here.parents[1]))

@@ -14,6 +14,8 @@ Use Windows PowerShell from the repository root with the approved project interp
 python -I -B .\scripts\ross_readonly73\ross73.py --continuous
 ```
 
+The offline storage check opens a separate private SQLite database and inserts a run before the first connection. The worker uses the fixed label `RossReadOnly73` for local database metadata. It still verifies the actual PAPER account against TWS.
+
 Look for CONNECTED and the first Saved line. A connection alone does not demonstrate live data. Leave the terminal open, Windows awake and TWS authenticated. Use **Ctrl+C once** in the client 73 terminal to stop gracefully. Wait for Collection ended. A STOP file inside the printed run folder also requests shutdown. If display or data limits affect MDC, stop client 73 first. TWS may require sign-in again after a restart.
 
 ## Evidence

@@ -53,7 +53,9 @@ def profile(folder,cal):
     root=folder.resolve()
     # This profile is a separate process. No inherited trading overrides, account or credentials.
     env=baseline()
-    env.update(RUN_MODE='READ_ONLY',RUN_MODE_EFFECTIVE='READ_ONLY',
+    # StorageEngine stores getpass.getuser() as run metadata. Windows lacks pwd.
+    # Label this isolated workload without sending the operator login to the child.
+    env.update(USERNAME='RossReadOnly73', RUN_MODE='READ_ONLY',RUN_MODE_EFFECTIVE='READ_ONLY',
         EXECUTION_ENABLED='false',EXECUTION_ENABLED_EFFECTIVE='false',
         IBKR_READONLY_ENABLED='true',IBKR_API_WRITE_ALLOWED='false',
         IBKR_ORDER_SUBMISSION_ENABLED='false',IBKR_ORDER_TRANSLATION_ENABLED='false',

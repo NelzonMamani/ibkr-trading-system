@@ -552,6 +552,40 @@ def launch_core(manager,guard,core_type,report):
         require(not guard.failed,guard.failed or 'UNSAFE_OR_INCOMPLETE')
     report['status']='READ_ONLY_COMPLETED'
 
+def check_storage(run):
+    """Exercise the same storage constructor and metadata insert in a separate check directory."""
+    import getpass
+    from src.storage.storage_engine import StorageEngine
+    from src.config.runtime_config import get_persistence_sqlite_path
+    require(getpass.getuser() == 'RossReadOnly73', 'WORKER_IDENTITY')
+    expected = (run / 'runtime.sqlite3').resolve()
+    require(not expected.exists() and
+            Path(get_persistence_sqlite_path()).resolve() == expected, 'UNSAFE_STORAGE_PATH')
+    store = StorageEngine()
+    try:
+        require(store.enabled and store.backend == 'sqlite' and expected.is_file(),
+                'PRIVATE_STORAGE_UNAVAILABLE')
+    finally:
+        store.shutdown()
+
+
+def error_site(error):
+    # Use code object locations only. Never persist messages, locals or full paths.
+    tb = error.__traceback__
+    fields = {}
+    if tb is not None:
+        while tb.tb_next is not None:
+            tb = tb.tb_next
+        name = Path(tb.tb_frame.f_code.co_filename).name
+        if re.fullmatch(r'[A-Za-z0-9_]{1,60}[.]py', name):
+            fields['error_site'] = name + '.L' + str(tb.tb_lineno)
+    for attr in ('errno','winerror'):
+        value = getattr(error, attr, None)
+        if type(value) is int:
+            fields[attr] = value
+    return fields
+
+
 def run_worker(mode,run,expected):
     report=dict(status='BLOCKED',stage='startup',source=REV,mode='READ_ONLY',client=73,mdc_client=71,
                 paper_ready=False,native_acceptance='PENDING',paper_account_matched=False)
@@ -603,9 +637,14 @@ def run_worker(mode,run,expected):
             if mode in ('observe','continuous'):
                 require(os.name=='nt' and re.fullmatch('DUK?[0-9]+',expected),'LOCAL_PAPER_ONLY')
                 launch_core(manager,guard,CoreOrchestrator,report)
-            else:report['status']='LOCAL_CHECK_OK'
+            else:
+                report['stage']='storage_preflight'
+                check_storage(run)
+                require(not guard.failed and guard.client is None, 'PREMATURE_CONNECTION')
+                report.update(status='LOCAL_CHECK_OK',storage='LOCAL_DATABASE_OK')
             result=0
     except BaseException as e:
+        report.update(error_site(e))
         report['reason']=guard.failed or (str(e) if isinstance(e,Blocked) else type(e).__name__)
         if not guard.failed and '326' in str(e) and report['stage']=='paper_tws_handshake':
             report['reason']='IBKR_326_CLIENT_ID_BUSY'
