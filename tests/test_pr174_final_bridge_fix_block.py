@@ -1,14 +1,44 @@
 from __future__ import annotations
 
-from quote_fixtures import current_broker_quote
-
-from catalyst_fixtures import canonical_catalyst_fixture
-
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from src.config.config_resolver import set_config_overrides
+import pytest
+
+from catalyst_fixtures import canonical_catalyst_fixture
+from quote_fixtures import current_broker_quote
 from src.core.orchestrator import CoreOrchestrator
 from src.models.data_models import TradeIntent
+
+
+@pytest.fixture
+def bridge_config(monkeypatch):
+    from src.config import config_resolver
+
+    # A resolver refresh during startup must keep the same read-only settings.
+    # Pin the environment as well as the in-process overrides, including for
+    # consumers that imported the resolver before a test reloaded it.
+    settings = {
+        "RUN_MODE": "READ_ONLY",
+        "EXECUTION_ENABLED": False,
+        "IBKR_API_WRITE_ALLOWED": False,
+        "ROSS_MOMENTUM_STRATEGY_ENABLED": True,
+        "SELECTED_STRATEGY": "ross_momentum",
+        "SESSION_PHASE_OVERRIDE": "PREMARKET",
+        "TOPN_REFRESH_SECONDS": 0,
+        "WATCHLIST_REFRESH_SECONDS": 0,
+        "FOCUS_REFRESH_SECONDS": 0,
+        "TOPN_MAX_SYMBOLS_PER_STRATEGY": 15,
+        "WATCHLIST_MAX_SYMBOLS_PER_STRATEGY": 15,
+        "FOCUS_MAX_SYMBOLS_PER_STRATEGY": 5,
+    }
+    for key, value in settings.items():
+        monkeypatch.setenv(key, str(value))
+    config_resolver.set_config_overrides(settings)
+    try:
+        yield config_resolver
+    finally:
+        config_resolver.clear_config_overrides()
 
 
 def _candidate(symbol: str, score: float) -> SimpleNamespace:
@@ -27,23 +57,7 @@ def _candidate(symbol: str, score: float) -> SimpleNamespace:
     )
 
 
-def test_live_pipeline_bridge_logs_watchlist_focus_strategy_and_summary(monkeypatch, capsys):
-    set_config_overrides(
-        {
-            "RUN_MODE": "READ_ONLY",
-            "EXECUTION_ENABLED": False,
-            "ROSS_MOMENTUM_STRATEGY_ENABLED": True,
-            "SELECTED_STRATEGY": "ross_momentum",
-            "SESSION_PHASE_OVERRIDE": "PREMARKET",
-            "TOPN_REFRESH_SECONDS": 0,
-            "WATCHLIST_REFRESH_SECONDS": 0,
-            "FOCUS_REFRESH_SECONDS": 0,
-            "TOPN_MAX_SYMBOLS_PER_STRATEGY": 15,
-            "WATCHLIST_MAX_SYMBOLS_PER_STRATEGY": 15,
-            "FOCUS_MAX_SYMBOLS_PER_STRATEGY": 5,
-        }
-    )
-
+def _check_bridge(monkeypatch, capsys):
     def _scanner_cycle(**kwargs):
         # These represent newly acquired scanner observations, not pre-startup
         # quotes whose eligibility depends on constructor speed.
@@ -61,7 +75,15 @@ def test_live_pipeline_bridge_logs_watchlist_focus_strategy_and_summary(monkeypa
 
     monkeypatch.setattr("src.core.orchestrator.run_scanner_cycle", _scanner_cycle)
 
+    # Keep background preparation from reading or writing shared state after
+    # this synthetic scanner test has restored its configuration.
+    monkeypatch.setattr(CoreOrchestrator, "_maybe_run_scheduled_prep_update", lambda *args, **kwargs: None)
     orchestrator = CoreOrchestrator()
+    assert orchestrator.run_mode.value == "READ_ONLY"
+    assert orchestrator.execution_engine.run_mode.value == "READ_ONLY"
+    assert not orchestrator.execution_enabled
+    assert not orchestrator.ibkr_api_write_allowed
+    assert orchestrator.execution_engine._provider is None
     orchestrator._refresh_manual_focus_if_due = lambda *_args, **_kwargs: []
     orchestrator._resolve_manual_focus_candidates = lambda **kwargs: ([], [])
     orchestrator.market_data_snapshot_manager = SimpleNamespace(batch_snapshots=lambda symbols: ({}, []))
@@ -77,11 +99,7 @@ def test_live_pipeline_bridge_logs_watchlist_focus_strategy_and_summary(monkeypa
         )
     ]
 
-    try:
-        assert orchestrator.run_once() is True
-    finally:
-        set_config_overrides({})
-
+    assert orchestrator.run_once() is True
     output = capsys.readouterr().out
     assert "[WATCHLIST] size=2 symbols=['AAPL', 'MSFT']" in output
     assert "[FOCUS] size=1 symbols=['AAPL']" in output, "\n".join(
@@ -90,51 +108,34 @@ def test_live_pipeline_bridge_logs_watchlist_focus_strategy_and_summary(monkeypa
     assert "[INTENT] symbol=AAPL side=LONG" in output
     assert "[DECISION] symbol=AAPL verdict=emit_intent setup=ROSS_TEST_SETUP executable=false" in output
     assert "[PIPELINE] scanner_kept=2 watchlist=2 focus=1 evaluated=1 intents=1" in output
+    return output
 
 
-def test_bridge_fixture_supplies_current_quote_after_slow_runtime_setup(monkeypatch, capsys):
-    """Advance startup deterministically; never sleep or relax production freshness."""
-    from datetime import datetime, timedelta, timezone
+def test_live_pipeline_bridge_logs_watchlist_focus_strategy_and_summary(monkeypatch, capsys, bridge_config):
+    _check_bridge(monkeypatch, capsys)
+
+
+def test_bridge_fixture_supplies_current_quote_after_slow_runtime_setup(monkeypatch, capsys, bridge_config):
+    """Advance startup deterministically without relaxing production freshness."""
     from src.domain import quote_freshness
-    from src.config.config_resolver import get_config
+
     class Clock(datetime):
         value = datetime.now(timezone.utc)
+
         @classmethod
         def now(cls, tz=None):
             return cls.value
-    monkeypatch.setattr(quote_freshness, 'datetime', Clock)
+
+    monkeypatch.setattr(quote_freshness, "datetime", Clock)
     original = CoreOrchestrator.__init__
+
     def delayed_setup(self, *args, **kwargs):
+        # Reproduce an override reset explicitly instead of depending on suite order.
+        bridge_config.clear_config_overrides()
+        assert bridge_config.get_config("RUN_MODE_EFFECTIVE") == "READ_ONLY"
+        assert bridge_config.get_config("EXECUTION_ENABLED_EFFECTIVE") is False
         original(self, *args, **kwargs)
-        Clock.value += timedelta(seconds=int(get_config('IBKR_SNAPSHOT_MAX_AGE_SECONDS')) + 1)
-    monkeypatch.setattr(CoreOrchestrator, '__init__', delayed_setup)
-    # The full suite may have imported a config function before another test
-    # refreshed the module.  Pin the current canonical module as READ_ONLY so a
-    # stale test reference can never expose the fixture to LIVE defaults.
-    from src.config import config_resolver as current_config
-    current_config.set_config_overrides(
-        {
-            "RUN_MODE": "READ_ONLY",
-            "EXECUTION_ENABLED": False,
-            "ROSS_MOMENTUM_STRATEGY_ENABLED": True,
-            "SELECTED_STRATEGY": "ross_momentum",
-            "SESSION_PHASE_OVERRIDE": "PREMARKET",
-            "TOPN_REFRESH_SECONDS": 0,
-            "WATCHLIST_REFRESH_SECONDS": 0,
-            "FOCUS_REFRESH_SECONDS": 0,
-            "TOPN_MAX_SYMBOLS_PER_STRATEGY": 15,
-            "WATCHLIST_MAX_SYMBOLS_PER_STRATEGY": 15,
-            "FOCUS_MAX_SYMBOLS_PER_STRATEGY": 5,
-        }
-    )
-    captured = []
-    class Capture:
-        def readouterr(self):
-            output = capsys.readouterr()
-            captured.append(output.out)
-            return output
-    try:
-        test_live_pipeline_bridge_logs_watchlist_focus_strategy_and_summary(monkeypatch, Capture())
-    finally:
-        current_config.set_config_overrides({})
-    assert not any('reason=MD_STALE' in text for text in captured)
+        Clock.value += timedelta(seconds=int(bridge_config.get_config("IBKR_SNAPSHOT_MAX_AGE_SECONDS")) + 1)
+
+    monkeypatch.setattr(CoreOrchestrator, "__init__", delayed_setup)
+    assert "reason=MD_STALE" not in _check_bridge(monkeypatch, capsys)
