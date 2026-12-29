@@ -1,0 +1,241 @@
+{
+  "coverage": {
+    "schema": "market.session_coverage.v1",
+    "authority": "NYSE",
+    "source_url": "https://www.nyse.com/markets/hours-calendars",
+    "version": "M2516-20261229",
+    "review_reference": "M2516 NYSE calendar and ICE 2026-2028 holiday notice, local planning only",
+    "days": {
+      "2026-12-23": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2026-12-24": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "13:00"
+      },
+      "2026-12-25": {
+        "status": "CLOSED",
+        "reason": "holiday"
+      },
+      "2026-12-26": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2026-12-27": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2026-12-28": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2026-12-29": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2026-12-30": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2026-12-31": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-01": {
+        "status": "CLOSED",
+        "reason": "holiday"
+      },
+      "2027-01-02": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2027-01-03": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2027-01-04": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-05": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-06": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-07": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-08": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-09": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2027-01-10": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2027-01-11": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-12": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-13": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-14": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-15": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-16": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2027-01-17": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2027-01-18": {
+        "status": "CLOSED",
+        "reason": "holiday"
+      },
+      "2027-01-19": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-20": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-21": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-22": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-23": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2027-01-24": {
+        "status": "CLOSED",
+        "reason": "weekend"
+      },
+      "2027-01-25": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-26": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-27": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-28": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      },
+      "2027-01-29": {
+        "status": "OPEN",
+        "pre_start": "04:00",
+        "rth_open": "09:30",
+        "opening_end": "10:30",
+        "rth_close": "16:00"
+      }
+    }
+  },
+  "holidays": "2026-12-25,2027-01-01,2027-01-18",
+  "half_days": "2026-12-24",
+  "early_close": "13:00"
+}
