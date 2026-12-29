@@ -21,12 +21,16 @@ class AdvCache:
         return True
 
     def lookup(self,symbol,contract,dates,frozen):
+        # Compare every estimate tied at the latest visible receipt. Equivalent
+        # text forms (20, 20.0) must not hide a conflicting third estimate.
         rows=self.db.execute("""SELECT ready,mean FROM adv20_v1
-            WHERE symbol=? AND contract=? AND dates=? AND ready<=?
-            ORDER BY ready DESC LIMIT 2""",
+            WHERE symbol=?1 AND contract=?2 AND dates=?3 AND ready=(
+                SELECT MAX(ready) FROM adv20_v1
+                WHERE symbol=?1 AND contract=?2 AND dates=?3 AND ready<=?4
+            )""",
             (symbol,contract,','.join(sorted(dates)),frozen)).fetchall()
-        if not rows or len(rows)>1 and rows[0][0]==rows[1][0] and Decimal(rows[0][1])!=Decimal(rows[1][1]):return None
-        return rows[0][0],Decimal(rows[0][1])
+        means={Decimal(mean) for _,mean in rows}
+        return (rows[0][0],means.pop()) if len(means)==1 else None
 
     def close(self):
         self.db.close()

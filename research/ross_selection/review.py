@@ -64,16 +64,21 @@ def core_facts(meta):
             if batch.get("lane") == "news":
                 item = {k: row.get(k) for k in ("symbol","con_id","issuer","received_utc")}
                 item["batch_received"] = batch["received_utc"]
+                for source, key in ((batch, "batch_available"), (row, "available_utc")):
+                    if "available_utc" in source:
+                        item[key] = source["available_utc"]
                 for name in ("headlines","ibkr_events"):
                     item[name] = [{k: h[k] for k in (
-                        "received_utc","fetched_at","published_at","published_raw","first_seen_at",
+                        "received_utc","available_utc","fetched_at","published_at","published_raw","first_seen_at",
                         "article_sha256","evidence_id","headline","retained_veto","dilution_or_offering"
                     ) if k in h} for h in row.get(name) or []]
                 data["news"].append(item)
             elif batch.get("lane") == "float":
-                data["ext"].append(dict(symbol=row["symbol"], con_id=row["con_id"],
-                                        observations=row.get("observations") or [],
-                                        batch_received=batch["received_utc"]))
+                item = {k:row[k] for k in ("symbol", "con_id", "received_utc", "available_utc") if k in row}
+                item.update(observations=row.get("observations") or [], batch_received=batch["received_utc"])
+                if "available_utc" in batch:
+                    item["batch_available"] = batch["available_utc"]
+                data["ext"].append(item)
     return data
 
 
@@ -97,13 +102,27 @@ def prepare(cache, meta, context, prior, session):
     return dates, core
 
 
+def _float_action_row(row):
+    """An action cannot suppress a float until its event and batch are visible."""
+    ready = max((row[k] for k in ("received_utc", "available_utc", "batch_received",
+                                  "batch_available") if k in row), key=stamp)
+    result = dict(row, received_utc=ready)
+    for group in ("headlines", "ibkr_events"):
+        result[group] = []
+        for event in row.get(group) or ():
+            clocks = [event.get("received_utc") or event.get("fetched_at") or ready]
+            if "available_utc" in event:
+                clocks.append(event["available_utc"])
+            result[group].append(dict(event, received_utc=max(clocks, key=stamp)))
+    return result
+
+
 def evidence(db, day, zone, symbols):
-    floats = FloatReceipts()
+    floats = FloatReceipts(require_receipts=True)
     news = News(zone, placement_zone=NY)
     older = (datetime.fromisoformat(day) - timedelta(days=8)).date().isoformat()
     recent = (datetime.fromisoformat(day) - timedelta(days=3)).date().isoformat()
     missing = Counter()
-    seen = set()
     for when, blob in db.execute("SELECT day,body FROM selection79 WHERE day BETWEEN ? AND ? ORDER BY day,start",
                                  (older, day)):
         data = json.loads(gzip.decompress(blob))
@@ -113,36 +132,31 @@ def evidence(db, day, zone, symbols):
         for group in data["ext"]:
             if group["symbol"] not in symbols:
                 continue
-            items = []
-            for obs in group["observations"]:
-                if not obs.get("received_utc"):
-                    continue
-                key = (group["symbol"],group["con_id"],obs.get("provider"),obs["received_utc"],obs.get("shares"))
-                if key in seen:
-                    continue
-                if obs.get("provider") != "YAHOO" or obs.get("status") != "OK":
-                    continue
-                if ((obs.get("symbol"),obs.get("con_id")) != key[:2] or obs.get("scope") != "SYMBOL_ONLY"):
-                    continue
-                # A cached quote from yesterday must not become a fresh estimate today.
-                if stamp(group["batch_received"]) > stamp(obs["received_utc"]) and (
-                        group["batch_received"][:10] != obs["received_utc"][:10]):
-                    continue
-                seen.add(key)
-                ready = max((group["batch_received"],obs["received_utc"]),key=stamp)
-                items.append(dict(obs,received_utc=ready))
-            floats.external(dict(group,observations=items))
+            floats.external(group)
         for row in data["news"]:
             if row["symbol"] not in symbols or not row.get("received_utc"):
                 continue
             try:
-                received = max((row["received_utc"],row["batch_received"]),key=stamp)
-                ingest(floats, {"batch":[dict(row,received_utc=received)]})
+                ingest(floats, {"batch":[_float_action_row(row)]})
                 if when >= recent:
                     news.add(row)
             except (KeyError,ValueError,TypeError):
                 missing["malformed_news"] += 1
     return floats, news, missing
+
+
+def _clear_flag(value):
+    """An empty collector field or an explicit false is clean. Unknown tokens block."""
+    return (value is None or value is False or type(value) is int and value == 0
+            or type(value) is str and value.strip().casefold() in ("", "false", "0"))
+
+
+def _clean_feed(kind, conflict, error):
+    return str(kind) == "1" and _clear_flag(conflict) and _clear_flag(error)
+
+
+def _live_sample(q):
+    return _clean_feed(q.get("market_data_type"), q.get("feed_conflict"), q.get("broker_error"))
 
 
 def events(lines, epoch, symbols):
@@ -151,7 +165,7 @@ def events(lines, epoch, symbols):
         if b',raw_volume,' not in line and b',rt_volume,' not in line:
             continue
         r = next(csv.reader([line.decode("utf-8")]))
-        if (len(r)!=12 or r[4] not in symbols or r[9]!="1" or any(r[10:])
+        if (len(r)!=12 or r[4] not in symbols or not _clean_feed(r[9], r[10], r[11])
                 or not r[8] or r[2]!=str(epoch) or not r[5] or not r[3]):
             continue
         k = r[4], int(r[5]), epoch, r[3]
@@ -160,7 +174,7 @@ def events(lines, epoch, symbols):
                 history.add(k,stamp(r[1]),r[8])
             elif r[7]=="rt_volume":
                 event = json.loads(r[8])
-                if event.get("fresh") and event.get("volume_raw") and event.get("market_ms"):
+                if event.get("fresh") is True and event.get("volume_raw") and event.get("market_ms"):
                     history.add_rt(k,stamp(r[1]),int(event["market_ms"])*1000,event["volume_raw"])
         except (ValueError,TypeError,InvalidOperation):
             continue
@@ -180,8 +194,7 @@ def quote_ready(q,t):
     try:
         b,a=float(q["bid"]),float(q["ask"])
         trade=int(q["last_trade_epoch"])*1000000
-        return bool(q["state"]=="LIVE" and str(q.get("market_data_type"))=="1" and
-            not q.get("broker_error") and not q.get("feed_conflict") and
+        return bool(q["state"]=="LIVE" and _live_sample(q) and
             math.isfinite(a) and 0<b<a and 0<=t-trade<=2000000 and
             trade<=stamp(q["last_trade_epoch_received_utc"])<=t and
             all(0<=t-stamp(q[k])<=1000000 for k in ("bid_received_utc","ask_received_utc")))
@@ -196,8 +209,7 @@ def evaluate_row(line, row, phase, e, q, meta, dates, core, cache, history, floa
             or e.get("connection_epoch")!=epoch or e.get("execution_allowed") is not False):
         raise ValueError("unmatched clock or epoch")
     start = phase_start(meta["ny_date"],core,t)
-    good = (str(q.get("market_data_type"))=="1" and not q.get("broker_error")
-            and not q.get("feed_conflict") and start is not None and bool(q.get("stream_id")))
+    good = (_live_sample(q) and start is not None and bool(q.get("stream_id")))
     key = (s,c,epoch,str(q.get("stream_id")))
     vol,_,ratio,why = evaluate(q.get("raw_volume"),q.get("raw_volume_received_utc"),t,None,
         "VERIFIED" if e.get("volume_status")=="TWS_CALIBRATED" else e.get("volume_status"),good,

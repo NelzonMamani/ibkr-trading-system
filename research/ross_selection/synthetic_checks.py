@@ -212,3 +212,84 @@ assert ranked([candidate_at('TEST',11,10),candidate_at('ZZZ',12,10)],late.timest
 assert ranked([candidate_at('TEST',11,11),candidate_at('ZZZ',12,10)],late.timestamp(),'RTH')[0]==['TEST','ZZZ']
 assert not ranked([candidate_at('ZZZ',12,7)],late.timestamp(),'RTH')[0]
 print('Ranking and one-pillar checks passed')
+
+
+def check_cumulative_conflicts():
+    key=('TEST',11,1,'12')
+    receipt='2026-12-29T14:59:59+00:00'
+    end=stamp(receipt)
+    start=end-1_000_000
+
+    def result(history,value):
+        return evaluate(value,receipt,end,(start,100),'UNCALIBRATED',
+                        history=history,identity=key,session_start=start)[2]
+
+    for values in [(400,500,500),(500,400,500),(500,500,400)]:
+        history=CumulativeHistory()
+        for value in values:
+            history.add(key,end,value)
+            history.add_rt(key,end,end,value)
+        assert history.last(key,end,start) is None
+        assert not history.agrees(key,start,end,end,500)
+        assert result(history,500) is None
+        assert not history.confirmed
+
+    history=CumulativeHistory()
+    assert result(history,500)==5  # First sample of a new segment.
+    for _ in range(2):
+        history.add(key,end,500)
+        history.add_rt(key,end,end,500)
+    assert result(history,500)==5
+    assert history.agrees(key,start,end,end,500)
+    assert result(history,499) is None
+    assert result(history,501) is None
+
+    # A late insert invalidates the cached maximum. Repeated decreases and
+    # partial rebounds must not erase an earlier larger cumulative reading.
+    for at,value in [(start,600),(start+1,450),(start+2,450),(end+1,600)]:
+        history.add(key,at,value)
+        history.add_rt(key,at,at,value)
+    assert history.last(key,end+1,start)==(end+1,600)
+    assert history.last(key,end,start) is None
+    assert not history.agrees(key,start,end,end,500)
+    assert result(history,500) is None
+    assert history.last(key,end,end)==(end,500)  # New phase.
+    assert history.agrees(key,end,end,end,500)
+    assert history.last(key,start,start)==(start,600)
+    assert history.last(key,start+2,start) is None
+    assert history.last(key,end,start) is None
+
+
+check_cumulative_conflicts()
+print('Cumulative callback tie, decrease, recovery and snapshot checks passed')
+
+
+def check_adv_ties():
+    cache=AdvCache(':memory:')
+    dates=[f'202611{day:02d}' for day in range(1,21)]
+    start='2026-12-29T14:59:58+00:00'
+    tied='2026-12-29T14:59:59+00:00'
+    later='2026-12-29T15:00:00+00:00'
+
+    def record_at(at,volume):
+        record=dict(symbol='TEST',con_id=11,requested_utc=start,ended_utc=at,
+                    state='COMPLETE',what='TRADES',use_rth=1,bar_size='1 day',
+                    items=[dict(date=d,volume=volume,received_utc=at) for d in dates])
+        assert cache.record(record,dates,stamp(start))
+
+    try:
+        record_at(start,'15')
+        record_at(tied,'20')
+        record_at(tied,'20.0')
+        assert cache.lookup('TEST',11,dates,stamp(tied))==(stamp(tied),D(20))
+        record_at(tied,'10')
+        record_at(later,'30')
+        assert cache.lookup('TEST',11,dates,stamp(tied)) is None
+        assert cache.lookup('TEST',11,dates,stamp(tied)-1)==(stamp(start),D(15))
+        assert cache.lookup('TEST',11,dates,stamp(later))==(stamp(later),D(30))
+    finally:
+        cache.close()
+
+
+check_adv_ties()
+print('ADV20 decimal tie and receipt boundary checks passed')

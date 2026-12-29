@@ -27,16 +27,23 @@ The code cannot submit orders, clear broker restrictions or establish trade prof
 ## Evidence rules
 
 Volume and ADV20 use a common unit assumption (×1). The daily window requires all
-20 completed sessions. Last-valid cumulative observations require matching identity,
+20 completed sessions. Conflicting averages at the latest timestamp are unusable.
+A cumulative decrease within the recorded phase and stream is held for review until
+the volume recovers. Duplicate values at one instant cannot hide a conflict.
+Last-valid cumulative observations require matching identity,
 stream and epoch within the same session phase. Their age does not establish quote
 freshness. Both bid and ask must be independently recent, with a timely last trade.
 Previous-day float receipts can be reused for up to seven days, subject to corporate
-action checks. Yahoo takes priority in qualifying disagreements.
+action checks. The provider observation sets the age of a float. Later batch or
+availability timestamps set the earliest decision that can use it. A known action
+can invalidate an older observation even on the same day. Re-fetching the same
+identified publication cannot advance its original availability time.
+Yahoo takes priority in qualifying disagreements.
 
 Issuer-attributed headlines can be provisional. The reports exclude offset-free IBKR
 timestamps by default. Six-hour relevance is evaluated alongside 12-, 24- and
 48-hour windows. Risk from attributed private placements remains visible through the
-New York date of publication. A risk flag is never an affirmative catalyst.
+New York date of publication. A later risk flag supersedes an earlier lead once available and cannot alter earlier decisions.
 
 The expansion review assembles five consecutive ten-second bars from timely five-second
 trade data. Each bar needs positive volume. A bullish close must exceed the preceding
@@ -69,6 +76,7 @@ Run these commands from the original repository root with Python 3.12 and timezo
 
 ```powershell
 python -I -B research/ross_selection/checks.py
+python -I -B research/ross_selection/feed_checks.py
 python -I -B research/ross_selection/synthetic_checks.py
 python -I -B research/ross_selection/window_experiment.py
 ```

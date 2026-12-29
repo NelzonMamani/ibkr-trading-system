@@ -15,6 +15,7 @@ SCRIPTS = (
     'scripts/ross_readonly73/storage_checks.py',
     'scripts/ross_readonly73/archive_checks.py',
     'research/ross_selection/checks.py',
+    'research/ross_selection/feed_checks.py',
     'research/ross_selection/synthetic_checks.py',
     'research/ross_selection/window_experiment.py',
 )

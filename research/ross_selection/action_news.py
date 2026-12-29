@@ -12,4 +12,7 @@ def ingest(cache,news):
                 pub=str(event.get('published_raw') or event.get('first_seen_at') or '')[:10]
                 try:date=datetime.fromisoformat(pub).date()
                 except ValueError:date=None
-                cache.action(r['symbol'],int(r['con_id']),received,date)
+                ident = event.get('article_sha256') or event.get('evidence_id')
+                published = event.get('published_raw') or event.get('published_at')
+                article = (ident, published, event.get('headline')) if ident and published else None
+                cache.action(r['symbol'], int(r['con_id']), received, date, article=article)

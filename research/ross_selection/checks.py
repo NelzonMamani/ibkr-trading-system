@@ -166,6 +166,60 @@ class NewsTests(unittest.TestCase):
         self.assertIs(r['catalyst'],False)
         self.assertEqual(r['catalyst_status'],'REVIEW_NEGATIVE')
         self.assertEqual(r['catalyst_relevance'],0)
+    def test_later_veto_has_its_own_receipt_clock(self):
+        title = "Sample Networks launches a new platform"
+        at = start + timedelta(minutes=1)
+        lead = row(title)
+        before = at - timedelta(microseconds=1)
+        for flag in ("retained_veto", "dilution_or_offering"):
+            risk = row(title.upper() + ".", received=at)
+            risk["ibkr_events"][0][flag] = True
+            for batch in ((lead, risk, lead), (risk, lead, risk)):
+                n = News()
+                for event in batch:
+                    n.add(event)
+                self.assertEqual(n.decision("TST", 42, before), ("LEAD", ["example"]))
+                self.assertEqual(n.evaluate("TST", 42, at), ("RISK_REVIEW", ["example"], 0.))
+                self.assertEqual(n.decision("TST", 42, at + timedelta(minutes=2))[0], "RISK_REVIEW")
+                self.assertEqual(n.decision("TST", 42, start + timedelta(hours=7))[0], "EXPIRED_OR_UNTIMED")
+
+    def test_repeat_without_veto_and_unrelated_risk_stay_separate(self):
+        title = "Sample Networks launches a new platform"
+        at = start + timedelta(minutes=1)
+        n = News()
+        n.add(row(title))
+        duplicate = row(title, received=at)
+        duplicate["ibkr_events"][0]["retained_veto"] = False
+        n.add(duplicate)
+        other = row(title, received=at)
+        other["ibkr_events"][0]["retained_veto"] = True
+        n.add(dict(other, con_id=43))
+        self.assertEqual(n.decision("TST", 42, at), ("LEAD", ["example"]))
+        self.assertEqual(n.decision("TST", 43, at), ("RISK_REVIEW", ["example"]))
+
+    def test_optional_availability_clocks(self):
+        title = "Sample Networks launches a new platform"
+        visible = start + timedelta(minutes=2)
+        for level, field in (("row", "available_utc"), ("row", "batch_available"),
+                             ("event", "available_utc")):
+            for value in (visible.isoformat(), None, "bad", "2026-12-29T14:00:00",
+                          (start - timedelta(seconds=1)).isoformat()):
+                item = row(title)
+                target = item if level == "row" else item["ibkr_events"][0]
+                target[field] = value
+                n = News()
+                n.add(item)
+                self.assertNotEqual(n.decision("TST", 42, visible - timedelta(microseconds=1))[0], "LEAD")
+                self.assertEqual(n.decision("TST", 42, visible)[0] == "LEAD", value == visible.isoformat())
+        risk = row(title, received=start + timedelta(seconds=30))
+        risk["ibkr_events"][0].update(retained_veto=True, available_utc=visible.isoformat())
+        risk["batch_available"] = (visible + timedelta(seconds=1)).isoformat()
+        n = News()
+        n.add(risk)
+        n.add(row(title))
+        self.assertEqual(n.decision("TST", 42, visible)[0], "LEAD")
+        self.assertEqual(n.decision("TST", 42, visible + timedelta(seconds=1))[0], "RISK_REVIEW")
+
     def test_ownership(self):
         issuer='Sample Networks Inc-A'
         def event(title):return ownership_event('TST',issuer,title)
@@ -182,6 +236,90 @@ class NewsTests(unittest.TestCase):
         self.assertEqual(apply_news(dict(symbol='TST',con_id=42,engine1_news=dict(cache=n)),start)['catalyst_status'],'PROVISIONAL')
         self.assertEqual(n.evaluate('TST',42,start+timedelta(hours=7))[0],'EXPIRED_OR_UNTIMED')
 
+
+
+class FloatAvailability(unittest.TestCase):
+    def setUp(self):
+        from research.ross_selection.engine1_float import FloatReceipts
+        self.cache = FloatReceipts()
+        self.received = "2026-12-29T14:00:00+00:00"
+        self.available = "2026-12-29T16:00:00+00:00"
+        self.cut = stamp(self.available)
+        self.source = dict(symbol="TEST", con_id=42, shares=10_000_000, provider="FINVIZ",
+                           received_utc=self.received, available_utc=self.available, cached=True)
+
+    def resolve(self, at, **kwargs):
+        return self.cache.resolve("TEST", 42, at, **kwargs)
+
+    def test_cached_and_summary_cannot_anticipate_receipt(self):
+        self.cache.add(self.source)
+        early = dict(cached={"FINVIZ":10_000_000}, confirmed=10_000_000)
+        self.assertEqual(self.resolve(self.cut - 1, **early), ("UNKNOWN", "NO_SOURCE"))
+        self.assertEqual(self.resolve(self.cut), ("STANDARD", "SINGLE"))
+
+    def test_earlier_observation_survives_delayed_update(self):
+        self.cache.add(self.source)
+        self.cache.add(dict(self.source, shares=30_000_000,
+                            received_utc="2026-12-29T13:00:00+00:00",
+                            available_utc=self.received))
+        self.assertEqual(self.resolve(self.cut - 1), ("FLEXIBLE", "SINGLE"))
+        self.assertEqual(self.resolve(self.cut), ("STANDARD", "SINGLE"))
+
+    def test_bad_availability_ignored(self):
+        for value in ("2026-12-29T12:00:00+00:00", "2026-12-29T16:00:00", "", "bad", None):
+            self.cache.add(dict(self.source, available_utc=value))
+        self.assertEqual(self.resolve(self.cut), ("UNKNOWN", "NO_SOURCE"))
+
+    def test_prior_uses_original_day_and_never_resets_age(self):
+        self.cache.add(dict(self.source, received_utc="2026-12-22T14:00:00+00:00"))
+        self.assertEqual(self.resolve(self.cut - 1)[0], "UNKNOWN")
+        self.assertEqual(self.resolve(self.cut), ("STANDARD", "PRIOR_SINGLE"))
+        self.assertEqual(self.resolve(self.cut + 86_400_000_000)[0], "UNKNOWN")
+
+    def test_equal_time_conflict_with_repeated_duplicate(self):
+        self.cache.add(dict(self.source, available_utc=self.received))
+        for _ in range(2):
+            self.cache.add(dict(self.source, shares=20_000_000))
+        self.assertEqual(self.resolve(self.cut - 1), ("STANDARD", "SINGLE"))
+        self.assertEqual(self.resolve(self.cut), ("UNKNOWN", "RECEIPT_CONFLICT"))
+        self.assertEqual(self.resolve(self.cut + 86_400_000_000)[1], "RECEIPT_CONFLICT")
+
+    def test_same_day_action_even_if_cache_becomes_visible_later(self):
+        self.cache.add(self.source)
+        self.cache.add(dict(self.source, provider="STOCKANALYSIS"))
+        self.cache.action("TEST", 42, self.cut - 1)
+        self.assertEqual(self.resolve(self.cut), ("UNKNOWN", "ACTION_REVIEW"))
+
+    def test_external_batch_uses_latest_clock_and_original_age(self):
+        yahoo = dict(self.source, provider="YAHOO", scope="SYMBOL_ONLY", status="OK",
+                     received_utc="2026-12-22T14:00:00+00:00")
+        self.cache.external(dict(symbol="TEST", con_id=42, observations=[yahoo],
+                                 batch_received="2026-12-29T17:00:00+00:00"))
+        self.assertEqual(self.resolve(self.cut)[0], "UNKNOWN")
+        self.assertEqual(self.resolve(self.cut + 3_600_000_000)[0], "STANDARD")
+        self.assertEqual(self.resolve(self.cut + 86_400_000_000)[0], "UNKNOWN")
+
+    def test_persistent_evidence_reloads_earliest_real_batch_and_later_action(self):
+        cache = AdvCache(":memory:")
+        self.addCleanup(cache.close)
+        yahoo = dict(self.source, provider="YAHOO", status="OK", scope="SYMBOL_ONLY")
+        row = dict(symbol="TEST", con_id=42, observations=[yahoo])
+        delay = "2026-12-29T17:00:00+00:00"
+        action = "2026-12-29T19:00:00+00:00"
+        batches = [
+            dict(lane="float", rows=[row], received_utc="2026-12-29T18:00:00+00:00"),
+            dict(lane="float", rows=[row], received_utc=self.available, available_utc=delay),
+            dict(lane="news", received_utc=delay, rows=[
+                dict(symbol="TEST", con_id=42, received_utc=delay, headlines=[
+                    dict(headline="Stock split", received_utc=delay, available_utc=action)])])]
+        meta = dict(ny_date="2026-12-29", capture_start_utc=self.received,
+                    connection_epoch=12, external_evidence=batches)
+        prepare(cache, meta, [], collector.prior_sessions, collector.session)
+        self.cache, _, _ = evidence(cache.db, meta["ny_date"], None, {"TEST"})
+        self.assertEqual(self.resolve(stamp(delay)-1, cached={"FINVIZ":1_000_000})[0], "UNKNOWN")
+        self.assertEqual(self.resolve(stamp(delay)), ("STANDARD", "YAHOO_SINGLE"))
+        self.assertEqual(self.resolve(stamp(action)-1)[0], "STANDARD")
+        self.assertEqual(self.resolve(stamp(action))[0], "UNKNOWN")
 
 
 class Incremental(unittest.TestCase):

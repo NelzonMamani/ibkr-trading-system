@@ -80,6 +80,15 @@ def ownership_event(symbol,issuer,title):
     if stake and _issuer_root(stake.group(1))==expected:return 'STAKE_DISCLOSURE'
     return None
 
+def _available(record, received, field="available_utc"):
+    if field not in record:
+        return received
+    available = clock(record[field])
+    if available < received:
+        raise ValueError("Availability predates receipt")
+    return available
+
+
 class News:
     def __init__(self,broker_zone=None,window_hours=6,*,ownership=False,placement_zone=None):
         self.ownership=ownership
@@ -95,15 +104,22 @@ class News:
     def add(self,r):
         key=r['symbol'],int(r['con_id'])
         if not r.get('batch_received') or not r.get('received_utc'):return
-        ready=max(clock(r['batch_received']),clock(r['received_utc']))
+        try:
+            ready = max(_available(r, clock(r['batch_received']), 'batch_available'),
+                        _available(r, clock(r['received_utc'])))
+        except (ValueError, OverflowError):
+            return
         def mark(table,at):table[key]=min(at,table.get(key,at))
         mark(self.attempt,ready)
         for field in ('headlines','ibkr_events'):
             for h in r.get(field) or []:
                 title=h.get('headline') or ''
                 if not title:continue
-                try:at=max(ready,clock(h.get('received_utc') or h.get('fetched_at')))
-                except ValueError:continue
+                try:
+                    received = clock(h.get('received_utc') or h.get('fetched_at'))
+                    at = max(ready, _available(h, received))
+                except (ValueError, OverflowError):
+                    continue
                 mark(self.rss if field=='headlines' else self.broker,at)
                 try:
                     raw=h.get('published_at') or h.get('published_raw')
@@ -112,7 +128,7 @@ class News:
                     if pub.tzinfo is None:
                         if field!='ibkr_events' or self.broker_zone is None:continue
                         pub=pub.replace(tzinfo=self.broker_zone)
-                    if pub>clock(h.get('received_utc') or h.get('fetched_at')):continue
+                    if pub > received:continue
                 except ValueError:continue
                 title_key=normalized(title),pub
                 self.titles[key][title_key]=min(at,self.titles[key].get(title_key,at))
@@ -131,7 +147,10 @@ class News:
                 if h.get('retained_veto') or h.get('dilution_or_offering') or detect_dilution(title):
                     kind='DILUTION'
                 entry=(at,kind,ident)
-                self.items[key][title_key]=min(self.items[key].get(title_key,entry),entry)
+                # A later veto must remain observable from its own receipt onward.
+                # Keep the first affirmative and first risk receipt independently.
+                event_key = (*title_key, kind == 'DILUTION')
+                self.items[key][event_key] = min(self.items[key].get(event_key, entry), entry)
 
     def evaluate(self,s,c,now,hours=None,*,hold=True):
         hours=self.window_hours if hours is None else hours
@@ -140,7 +159,7 @@ class News:
         k=s,c
         found=[]
         items=self.items.get(k,{})
-        for (title,pub),(at,kind,ident) in items.items():
+        for (title,pub,_),(at,kind,ident) in items.items():
             if at>now:continue
             if pub<start:
                 # A known placement is still a review flag after the positive window expires.
@@ -153,7 +172,7 @@ class News:
             if kind=='BRAND_FOLLOWUP':
                 # The earlier, issuer-attributed product launch must already be observable.
                 token=launch_token(s,title)
-                anchors=[p for (t,p),(a,cat,_) in items.items()
+                anchors=[p for (t,p,_risk),(a,cat,_) in items.items()
                          if cat=='PRODUCT' and a<=now and p<=pub<=p+timedelta(hours=1)
                          and launch_token(s,t)==token]
                 if not anchors:continue
