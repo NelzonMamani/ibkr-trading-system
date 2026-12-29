@@ -61,8 +61,10 @@ def _validate(archive):
 def _check_csv(text):
     """Output consists only of market identifiers, numerical measurements and fixed enums."""
     for row in csv.DictReader(io.StringIO(text)):
-        if (not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", row["symbol"])
-                or re.fullmatch(r"DUK?[0-9]+", row["symbol"])
+        # Some broker instruments use a single space before a one-letter
+        # suffix. Preserve that exact identity without accepting arbitrary text.
+        if (not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}|[A-Z]{1,6} [A-Z]", row["symbol"])
+                or re.search(r"(?:DUK?|U|F|I)[0-9]", row["symbol"])
                 or not row["con_id"].isdigit() or row["execution_allowed"] != "False"):
             raise ValueError("Unsupported market identity")
         if "prior_state" in row:
@@ -71,7 +73,9 @@ def _check_csv(text):
                 raise ValueError("Invalid pattern fields")
         if row.get("frozen_utc"):
             _clock(row["frozen_utc"])
-        for value in row.values():
+        for field, value in row.items():
+            if field == "symbol":
+                continue
             if (len(value) > 128 or value.lstrip().startswith(("=", "@", "+", "-"))
                     or not re.fullmatch(r"[A-Za-z0-9.:_+|\-]*", value)):
                 raise ValueError("Unsupported CSV value")

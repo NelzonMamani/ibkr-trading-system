@@ -405,10 +405,13 @@ class Incremental(unittest.TestCase):
 
     def test_export_filter(self):
         from research.ross_selection.incremental import _check_csv
-        for symbol in ("=1+1", "@test", "+4", "a b", "SYMBOL/FILE", "DU" + "0" * 6):
+        for symbol in ("=1+1", "@test", "+4", "a b", "ABC  D", "ABC DD", "ABC D ", "ABC 1", "ABC =",
+                       "ABCD\tU", "ABC +", "DU1234.A", "SYMBOL/FILE", "DU" + "0" * 6):
             with self.assertRaises(ValueError):
                 _check_csv(f"symbol,con_id,execution_allowed\n{symbol},42,False\n")
-        _check_csv("symbol,con_id,execution_allowed\nTEST,42,False\n")
+        _check_csv("symbol,con_id,execution_allowed\nTEST,42,False\nTEST U,43,False\n")
+        with self.assertRaises(ValueError):
+            _check_csv("symbol,con_id,note,execution_allowed\nTEST U,43,ABC D,False\n")
 
 
 if __name__=="__main__":unittest.main()
