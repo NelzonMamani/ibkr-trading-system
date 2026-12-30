@@ -98,6 +98,7 @@ from src.scanner.providers.factory import build_provider
 from src.scanner.providers.mock_provider import MockScannerProvider
 from src.scanner.ranking_registry import resolve_watchlist_selector
 from src.scanner.result_models import CandidateMetrics, ScannerResult
+from src.scanner import ross_readonly_rvol
 from src.market_data.reference_resolver import CanonicalReferenceResolver, resolve_reference_bundle
 from src.market_data.market_snapshot_enricher import MarketSnapshotEnricher
 from src.market_data.candidate_identity import CandidateIdentity
@@ -1815,6 +1816,7 @@ def _populate_pct_change(
         # Recheck after the attempt cache is gone: a later order callback may
         # quarantine IDs whose history had already ended. Never reacquire here.
         failure = guard.unavailable_reason()
+        context.pop("readonly_rvol", None)
         for key in ("avg_volume_20d", "average_daily_volume_window_days", "rvol",
                     "relative_volume", "rvol_discovery", "rvol_phase", "persisted_rvol",
                     "scanner_rvol", "time_normalized_rvol", "rvol_baseline",
@@ -4273,7 +4275,10 @@ def _candidate_from_context(
     session_value = session_label_override if session_label_override is not None else context.get("session")
     session = (session_value or "").upper()
     volume = context.get("volume")
+    discovery = context.get("readonly_rvol")
     premarket_volume = volume if session in {"PRE", "OVN"} else None
+    if discovery is not None and discovery["phase"] != "PRE":
+        premarket_volume = None
     catalyst_present = bool(news_context.get("ross_catalyst_valid"))
     if catalyst_present_override is not None:
         catalyst_present = catalyst_present_override
@@ -4341,6 +4346,7 @@ def _candidate_from_context(
         open_relative_pct_change=context.get("open_relative_pct_change"),
         hod_pct=context.get("hod_pct"),
         rvol=context.get("rvol"),
+        readonly_rvol=discovery,
         rvol_discovery=context.get("rvol_discovery"),
         rvol_phase=context.get("rvol_phase"),
         rvol_20d=context.get("rvol_20d"),
@@ -4355,7 +4361,7 @@ def _candidate_from_context(
         rvol_failure_reason=context.get("rvol_failure_reason"),
         rvol_degraded=context.get("degraded_rvol"),
         rvol_qualification_usable=context.get("rvol_status") == "RESOLVED" or bool(context.get("degraded_rvol_gate_bypass")),
-        rvol_execution_usable=context.get("rvol_status") == "RESOLVED" and bool(context.get("execution_eligible")),
+        rvol_execution_usable=discovery is None and context.get("rvol_status") == "RESOLVED" and bool(context.get("execution_eligible")),
         degraded_rvol_gate_bypass=context.get("degraded_rvol_gate_bypass"),
         float_shares=float_shares,
         float_source=context.get("float_source"),
@@ -5009,6 +5015,8 @@ def _build_symbol_context(
         "universe_rank": universe_rank,
     }
     context["rvol_20d"], context["rvol_20d_reason"] = _strict_ross_rvol_20d(context)
+    if get_run_mode() == RunMode.READ_ONLY and getattr(provider, "source_name", "") == "IBKR":
+        ross_readonly_rvol.project(context, read_only=True)
     attach_session_contract(context, session_contract)
     # Provisional rows intentionally omit their pct-change projection.
     # Calculate eligibility once that projection has been populated.
@@ -5205,6 +5213,7 @@ def _refresh_shortlisted_quote(context, provider, session_label, float_cache, *,
         context.pop("snapshot_supplemented_fields", None)
         # An old request's first rejection cannot describe its replacement.
         context.pop("quote_time_assessments", None)
+        context.pop("readonly_rvol", None)
         context.update(rebuilt)
         time_drop = _stale_market_data_drop(context)
         if ross_book and context.get("ross_side_refresh"):

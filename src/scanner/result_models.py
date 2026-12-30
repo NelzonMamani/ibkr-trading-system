@@ -112,6 +112,7 @@ class CandidateMetrics:
     timestamp_utc: str = ""
     gate_checks: dict[str, bool] = field(default_factory=dict)
     selection_rationale: dict[str, object] = field(default_factory=dict)
+    readonly_rvol: Optional[dict[str, object]] = None
 
 
 @dataclass(frozen=True)

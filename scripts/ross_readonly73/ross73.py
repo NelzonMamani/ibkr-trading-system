@@ -15,7 +15,8 @@ from zoneinfo import ZoneInfo
 from contextlib import contextmanager
 
 HERE = Path(__file__).resolve().parent
-REV = '192466c8d609f8bad376d84ba985b3ca0f706144'
+REV = 'b9732ca547e45178a352e07a86671b4c2d93421a'
+RVOL_DIGEST = '29e0be34f9f4c8094eaba8c2653e60de0cd81585b8c8e887f8a7b574baa3eba5'
 CALENDAR = HERE / 'sessions.json'
 DIGEST = 'be26c1d119766cb5d4dbc5c23e43ef29505c894d5430446f87d8562f94393bcc'
 ENDPOINT = ('127.0.0.1',7497,73,'READ_ONLY')
@@ -113,6 +114,9 @@ def source(repo):
                         (entry.external_attr>>16)&0o170000 != 0o120000,'ARCHIVE_PATH')
                 z.extract(entry,target)
         require((target/'src/core/orchestrator.py').is_file(),'INCOMPLETE_CORE')
+        metric=target/'src/scanner/ross_readonly_rvol.py'
+        require(metric.is_file() and hashlib.sha256(metric.read_bytes().replace(b'\r\n',b'\n')).hexdigest()
+                ==RVOL_DIGEST,'RVOL_SOURCE_MISMATCH')
         yield target
 
 def account_prompt():

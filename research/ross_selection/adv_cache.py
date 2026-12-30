@@ -21,9 +21,14 @@ class AdvCache:
         return True
 
     def lookup(self,symbol,contract,dates,frozen):
+        return self.lookup_connection(self.db, symbol, contract, dates, frozen)
+
+    @staticmethod
+    def lookup_connection(db, symbol, contract, dates, frozen):
+        """Use the same point-in-time rules on an existing read-only connection."""
         # Compare every estimate tied at the latest visible receipt. Equivalent
         # text forms (20, 20.0) must not hide a conflicting third estimate.
-        rows=self.db.execute("""SELECT ready,mean FROM adv20_v1
+        rows=db.execute("""SELECT ready,mean FROM adv20_v1
             WHERE symbol=?1 AND contract=?2 AND dates=?3 AND ready=(
                 SELECT MAX(ready) FROM adv20_v1
                 WHERE symbol=?1 AND contract=?2 AND dates=?3 AND ready<=?4

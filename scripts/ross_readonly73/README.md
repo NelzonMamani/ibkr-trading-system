@@ -1,6 +1,6 @@
 # Ross continuous READ_ONLY observation
 
-This adds a local client 73 process to the original IBKR system. An already-running MDC keeps client 71. Each process owns its connection. This launcher cannot enable order entry. It uses the original Core at commit `192466c8d609f8bad376d84ba985b3ca0f706144` from local Git history, in a temporary directory, with its own environment, evidence and state. No branch switch, account storage in arguments or change to Engine 3 is required.
+This adds a local client 73 process to the original IBKR system. An already-running MDC keeps client 71. Each process owns its connection. This launcher cannot enable order entry. It uses the original Core at commit `b9732ca547e45178a352e07a86671b4c2d93421a` from local Git history, in a temporary directory, with its own environment, evidence and state. No branch switch, account storage in arguments or change to Engine 3 is required.
 
 ## Start
 
@@ -37,3 +37,13 @@ python -I -B .\scripts\ross_readonly73\safety_tests.py
 ```
 
 The test programs use synthetic inputs and stand-ins. They do not test local TWS authentication, overnight availability, or concurrent capacity. The current repository process census recognises active continuous and short client 73 sessions. Other checkouts may use older guards. Never launch an order-enabled operator concurrently.
+
+## Engine 1 daily RVOL in continuous mode
+
+The launcher verifies the archived Core revision and the daily RVOL module digest. Look for `ROSS73_DAILY_V1` after the offline check. The calculation is enabled only in this guarded READ_ONLY worker. It has no authority to clear the strict Ross Focus, PAPER or execution checks.
+
+For the measured 9.81.1.post1 profile, use type 1 live tickSize 8 in shares divided by the mean share volume of the previous 20 completed New York regular sessions. There is no time-of-day multiplier in this metric. The 1-day TRADES request now records use_rth. A missing flag, non-RTH request, incomplete window or rejected end cannot supply the native denominator. Cumulative observations are scoped to a worker, New York date, symbol and contract. A last valid value can inform the watchlist. Never infer a fresh executable quote from it.
+
+The measured historical feed returned whole lots with the fractional lot removed. The estimate uses a 100-share interval per daily bar. An earlier matching share average in the private sealed MDC review cache can narrow the estimate. An inconsistent average, an unsupported SDK or an interval spanning the 2x or 5x boundary gives unknown. Confirm volume settings again after any TWS or SDK change. A configuration change without independent evidence can invalidate the measured profile.
+
+The selection event retains the original batch timestamp in asof. Use rvol_calculated_utc for the actual calculation time. The numerator is rvol_cumulative and the age at calculation is rvol_age_s. avg_volume_20d and adv20_lower bound the denominator in shares. rvol and rvol_upper bound the ratio. rvol_source identifies the evidence. rvol_band uses STANDARD, FLEXIBLE, BELOW or UNKNOWN. rvol_execution_usable is always false for the observation. The raw strict authority receipts remain separate. No raw ZIPs or local databases belong in Git.

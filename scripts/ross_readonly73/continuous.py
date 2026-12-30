@@ -200,6 +200,10 @@ def supervise(base, root, here, cal, profile, account_prompt, require, revision)
             'LOCAL_CHECK_FAILED')
     sys.path.insert(0, str(here.parents[1]))
     from research.ross_selection.incremental import collect
+    if status.get('sdk') == '9.81.1.post1':
+        print('ROSS73_DAILY_V1 | Engine 1 | live shares / prior 20 sessions | bounded historical lots or MDC shares')
+    else:
+        print('ROSS73_DAILY_V1 | SDK unit profile unverified | discovery RVOL unavailable')
     print('Confirm PAPER TWS on localhost 7497, Read-Only API ON, no other Ross operator,')
     print('client 73 free and client 71 reserved for MDC. No order entry. Keep Windows awake.')
     require(input('Type READONLY to start, or press Enter to cancel: ') == 'READONLY', 'NOT_CONFIRMED')

@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = (
     'scripts/ross_readonly73/inventory_checks.py',
     'scripts/ross_readonly73/worker_checks.py',
+    'scripts/ross_readonly73/rvol_worker_checks.py',
+    'scripts/ross_readonly73/daily_checks.py',
     'scripts/ross_readonly73/storage_checks.py',
     'scripts/ross_readonly73/archive_checks.py',
     'research/ross_selection/checks.py',
