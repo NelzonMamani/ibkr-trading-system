@@ -1,0 +1,27 @@
+{
+  "states": 288,
+  "mismatches": 0,
+  "calls": {
+    "cs_27cf7f1f2334_20_CreateOAuthTokenHandler": 288,
+    "cs_27cf7f1f2334_21_OnAuthenticationSucceeded": 82,
+    "cs_27cf7f1f2334_22_OnAuthenticationFailed": 124,
+    "cs_27cf7f1f2334_30_GetHistory": 288,
+    "cs_95040317b6d6_10_RequestAccessToken": 225,
+    "cs_95040317b6d6_11_StartRecovery": 178,
+    "cs_eebe7d41f740_0_LeanTokenHandler": 288,
+    "cs_eebe7d41f740_1_OnAuthenticationFailed": 412,
+    "cs_eebe7d41f740_2_SendAsync": 72,
+    "cs_eebe7d41f740_3_Send": 288
+  },
+  "sha256": {
+    "Brokerage.cs.reference": "a1505cd23b02c83564078eb5a11dc752e343260d0eee8e5585eceb4b95987b30",
+    "Fixture.cs": "03587ec68ea82bcae3dc1462c5f33367b86ce7fa50293739e65b2f8d6d6c2372",
+    "LeanOAuthTokenHandler.cs.reference": "58108e1feea9cdca6ca8b8315c59ef8ca0cdb14c13eac02b138fe7048847f698",
+    "LeanTokenHandler.cs.reference": "ef6c5238c38da93eb83d63a8e0b715204ffb2fdae3daa8a45fd09da7f062aca1",
+    "cases.txt": "6e7ca703d07d3d2833b633d0f11d70c43315539234bf6536a391eb3fb19975b2",
+    "golden.txt": "a18d53de4f4f3530345041fa32dfb1e92c936e9d9fb2bdbd0eebc6bba0847f88",
+    "sha.txt": "0fce5ae5f0506b44bd21937dab732edf08bbbef97cde2148da3c81b2795e69ea"
+  },
+  "execution_allowed": false,
+  "scope": "Pinned exact native token handler constructor, header factory, sync/async request delegation, auth failure event, OAuth request API response/expiry/cache/log filtering/recovery task lifecycle, brokerage event wires/reconnect/disconnect/empty base history. Synthetic credentials, controlled clock, delegate transport, single deterministic task scheduling and wait callbacks, controlled response failures. Native original GetAccessToken is known defective in Python; this fixture explicitly invokes isolated correction for dependency routing; its original is excluded from calls. Host exception wrappers adapt CLR Message (and missing-response NullReferenceException); no claims for actual HTTP, credential management, thread/concurrency/cancellation races or native Lock initialization."
+}

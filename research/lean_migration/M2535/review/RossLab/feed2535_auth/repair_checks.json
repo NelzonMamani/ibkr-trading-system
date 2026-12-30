@@ -1,0 +1,16 @@
+{
+  "original_method": "cs_95040317b6d6_7_GetAccessToken",
+  "states": 288,
+  "original_mismatches": 124,
+  "corrected_mismatches": 0,
+  "first_failure": {
+    "seed": 3,
+    "expected": "req|!InvalidOperationException:Authentication failed. Details: empty|1|null|20261230155900|0|0|fail:fixture;token;send:default:Other:abc;request:live/auth0/refresh:req-3;api:1;error:LeanOAuthTokenHandler.GetAccessToken: Failed to retrieve access token. Response: token1. Last known expiry: 20261230155900.;dispose-request;start;Disconnect:OAuthenticationFailed:Authentication failed. Details: empty;cancel;wait:30;dispose-recovery",
+    "actual": "req|!InvalidOperationException:Authentication failed. Details: empty|0|null|20261230155900|0|0|fail:fixture;token;send:default:Other:abc;request:live/auth0/refresh:req-3;api:1;error:LeanOAuthTokenHandler.GetAccessToken: Failed to retrieve access token. Response: token1. Last known expiry: 20261230155900.;dispose-request"
+  },
+  "original_method_credited": false,
+  "candidate_integrated": false,
+  "source_sha256": "1480eb444f02eaeb7c025572a576b0c32ca02f1e43f4659d73b0a86051454f8a",
+  "candidate_source": "def cs_95040317b6d6_7_GetAccessToken(ctx, cancellationToken):\n    with ctx._lock:\n        if ctx._tokenCredentials != None and ctx.DateTime.UtcNow < ctx._tokenExpiresAt:\n            return ctx._tokenCredentials\n        if ctx._authenticationFailed:\n            raise rt.construct(ctx, 'InvalidOperationException', 'LeanOAuthTokenHandler.' + rt.render('GetAccessToken', '') + ': Authentication failed, waiting for it to recover.')\n        retryCount = 0\n        while retryCount <= ctx.MaxRetryCount:\n            try:\n                return ctx.RequestAccessToken()\n            except Exception as ex:\n                if retryCount < ctx.MaxRetryCount:\n                    if cancellationToken.WaitHandle.WaitOne(ctx.RetryInterval):\n                        raise rt.construct(ctx, 'OperationCanceledException', 'LeanOAuthTokenHandler.' + rt.render('GetAccessToken', '') + ': Token fetch canceled during wait.', cancellationToken)\n                else:\n                    ctx._authenticationFailed = True\n                    ctx.StartRecovery()\n                    ctx.OnAuthenticationFailed(ex)\n                    raise\n            retryCount += 1\n        raise rt.construct(ctx, 'InvalidOperationException', 'LeanOAuthTokenHandler.' + rt.render('GetAccessToken', '') + ': Unexpected state in token retry loop.')\n",
+  "scope": "Isolated GetAccessToken catch-filter candidate under complete native controlled API request/recovery/event path. Fixture explicit exception-type/message adapters at the dependency boundary and fake scheduler. System.Threading.Lock is unavailable in installed Mono; actual host lock initializer remains unverified."
+}

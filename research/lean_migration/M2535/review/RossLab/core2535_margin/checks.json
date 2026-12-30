@@ -1,0 +1,17 @@
+{
+  "calls": {
+    "cs_235f53adfed0_1_GetMaintenanceMargin": 1530,
+    "cs_235f53adfed0_2_GetInitialMarginRequirement": 2292,
+    "cs_235f53adfed0_3_GetInitialMarginRequiredForOrder": 1146,
+    "cs_235f53adfed0_4_GetContemplatedGroupsInitialMargin": 300
+  },
+  "hashes": {
+    "Fixture.cs": "7ed970e1d43e56b6285964d1b332c6be9c81f3e4aa0e778d834f9d03dfb87d11",
+    "OptionStrategyPositionGroupBuyingPowerModel.cs.reference": "decb4e5749c30388a6abbed1eda98b9f9e81b0371234573e83d705d516805a52",
+    "golden.txt": "c540cd97968671f0b23c6514a0d7bfdf28421d02aed17b316f66c95921fce4c4"
+  },
+  "mismatches": 0,
+  "scope": "Native original four option group buying-power methods, all named strategy branches, controlled security/holding/fee/cash conversion and delegated margin helper values, zero groups, unknown strategy rejection, option premium positive/negative, order fee sign, contemplated group premium logic. Actual broker margin schedules and helper methods not claimed. No production mutations.",
+  "source_commit": "b8e3449b351389bdec58cd12b4c8995c02cef98e",
+  "states": 1470
+}

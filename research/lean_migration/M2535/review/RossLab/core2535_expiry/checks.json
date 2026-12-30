@@ -1,0 +1,15 @@
+{
+  "calls": {
+    "cs_1d7df8086264_1_FuturesExpiryDictionary": 1
+  },
+  "hashes": {
+    "Fixture.cs": "2e9509c381106da577a152aeaac185e094c56940c3e01afaff91f50e68cdfba1",
+    "FuturesExpiryFunctions.cs.reference": "e152a7da2aba84136a308df9de590dffce9ae2dad1336e4380348a79375d7f4f",
+    "FuturesExpiryUtilityFunctions.cs.reference": "1651c2ba2aa72328aeac1f37c6ccd495060d8250e09f8ea57c2a09b11d0e6707",
+    "golden.txt": "052fe72bfdedcda4e852cc0fffdc9a058710319042d5e0520fc2ff351443d374"
+  },
+  "mismatches": 0,
+  "scope": "Exact native original FuturesExpiryDictionary constructor produces matching canonical symbol/market dependency keys and callable entries. Full 218 delegate/date probes separately reported and not credited as constructor parity; actual exchange holidays and concrete symbol aliases excluded by dependency controls. No production mutations.",
+  "source_commit": "b8e3449b351389bdec58cd12b4c8995c02cef98e",
+  "states": 218
+}

@@ -1,0 +1,43 @@
+{
+  "execution_allowed": false,
+  "mismatches": 0,
+  "states": 612,
+  "scopes": {
+    "composer": 120,
+    "oom": 72,
+    "download": 420
+  },
+  "methods": {
+    "cs_8cce60ba5600_5_Single": {
+      "module": "common_8",
+      "calls": 120,
+      "source_sha256": "bdbb33633b6258479ba78650cfa363ed99312f26afaee9ba10440349dfd4d56d",
+      "staged_sha256": "bdbb33633b6258479ba78650cfa363ed99312f26afaee9ba10440349dfd4d56d"
+    },
+    "cs_8cce60ba5600_12_GetExportedValues": {
+      "module": "common_8",
+      "calls": 360,
+      "source_sha256": "01679ecc7ccaa8ec4ab848d82fb1c4b0070a2418ddbef0398a5cf7ef25ca36ae",
+      "staged_sha256": "10db343f12ccd51ad1a66301d51cc3e729c69c84f20480e684044afec985787b"
+    },
+    "cs_56fcfd194501_2_HandleAlgorithmError": {
+      "module": "engine_5",
+      "calls": 72,
+      "source_sha256": "5adf8bbb18dfeab0eeb8747b6247ea55661aad4564873dcf76bc8b4e44661261",
+      "staged_sha256": "5adf8bbb18dfeab0eeb8747b6247ea55661aad4564873dcf76bc8b4e44661261"
+    },
+    "cs_56fcfd194501_3_TryGetOutOfMemoryErrorDetails": {
+      "module": "engine_5",
+      "calls": 135,
+      "source_sha256": "4d31e3662934df928cbd61237c18022d17d045c983c1ff3858896f36d7be57e5",
+      "staged_sha256": "a047a448fff8d2d5bc2c162b92006c58f43eae4c09e8e97a5161542dd370ac43"
+    },
+    "cs_47b289b76d18_7_Fetch": {
+      "module": "engine_4",
+      "calls": 840,
+      "source_sha256": "17093e9d8d32927301157f294ce391e5c8feeaa45cf5714d122c33582e35724a",
+      "staged_sha256": "bb339eae6f7585f07c008e517701128191f98887b3199b0cf8e5dc1c0f8e868b"
+    }
+  },
+  "scope": "Native golden replay of static opt-in staged methods, no global monkeypatch. Composer OfType lazy adapter, OOM CLR type identity, downloader typed date constructor preserving parsed CLR date adapter. Context bindings explicitly required. No production modifications."
+}

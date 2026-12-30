@@ -1,0 +1,28 @@
+{
+  "states": 81,
+  "mismatches": 0,
+  "errors": [],
+  "staged_methods": [
+    "cs_9a18d49481fb_1_SetConfigurationFile",
+    "cs_9a18d49481fb_2_MergeCommandLineArgumentsWithConfiguration",
+    "cs_9a18d49481fb_3_Reset",
+    "cs_9a18d49481fb_4_Settings",
+    "cs_9a18d49481fb_5_ConfigFactory",
+    "cs_9a18d49481fb_6_GetEnvironment",
+    "cs_9a18d49481fb_7_Get",
+    "cs_9a18d49481fb_8_GetToken",
+    "cs_9a18d49481fb_9_Set",
+    "cs_9a18d49481fb_10_GetBool",
+    "cs_9a18d49481fb_11_GetInt",
+    "cs_9a18d49481fb_12_GetDouble",
+    "cs_9a18d49481fb_13_GetValue",
+    "cs_9a18d49481fb_14_TryGetValue",
+    "cs_9a18d49481fb_15_TryGetValue",
+    "cs_9a18d49481fb_16_Write",
+    "cs_9a18d49481fb_17_Flatten",
+    "cs_9a18d49481fb_18_Flatten",
+    "cs_9a18d49481fb_19_GetToken",
+    "cs_9a18d49481fb_20_GetToken"
+  ],
+  "scope": "Standalone Python Config host, exact pinned native LEAN with actual Newtonsoft 13.0.3, nested environment overrides, scalar conversion, lazy reset, missing config defaults, array union, file write and flatten. JSON simple property paths only, no arbitrary CLR conversions or live deployment. Not original generated function credit."
+}

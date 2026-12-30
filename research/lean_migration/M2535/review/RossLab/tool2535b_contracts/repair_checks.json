@@ -1,0 +1,15 @@
+{
+  "states": 8,
+  "mismatches": 0,
+  "execution_allowed": false,
+  "methods": {
+    "cs_2a9f29328919_3_GetMethodName": {
+      "calls": 8,
+      "normal_returns": 8,
+      "module": "common_2",
+      "source_sha256": "6bb88e0324fa69f1a5999cbb30dae44a4d34bcf8949c2e354c001849a2a8f380",
+      "staged_sha256": "4659755022bb78f46a52b91c32ef55074a39a8eabf223804a2c422e87698239f",
+      "note": "Generated literal string CLR Length to Python len; native scope only."
+    }
+  }
+}

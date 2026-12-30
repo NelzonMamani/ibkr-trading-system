@@ -1,0 +1,24 @@
+{
+  "states": 320,
+  "mismatches": 0,
+  "calls": {
+    "cs_3dc56c40e479_2_VBaseSignalExport": 268,
+    "cs_4f529739b573_7_GetCurrentRoundID": 320,
+    "cs_4f529739b573_8_GetLastSubmissionId": 320,
+    "cs_4f529739b573_9_DeleteLastSubmission": 320,
+    "cs_870ebaccbdfa_10_CreateMessage": 320,
+    "cs_870ebaccbdfa_8_ConvertHoldingsToCollective2": 320
+  },
+  "sha256": {
+    "Collective2SignalExport.cs.reference": "f39b089b55d6d943cc47bacca90891ba33011955947b1fd8abb7417bdf2b4799",
+    "CrunchDAOSignalExport.cs.reference": "e3c6beaace750248a8622740476129252de53a9f3b949be483e46e8d6fa06595",
+    "Fixture.cs": "b5fdbfcb6759fb69315c5d9939911a7544d8e7021cf22e569cda9389ccd1d656",
+    "VBaseSignalExport.cs.reference": "d8edd204a2de96b535fb0b0be44907b4b12af877fa24f941319dc99a61375be4",
+    "cases.txt": "56ed839bf8fbbec717ab43ae49de1cd7df02e378e7b948b35de9483b939cac3e",
+    "digest.txt": "119293c6c4543cf0f557b448249c9ad2f77facd643a4249395bcc10339d118a2",
+    "golden.txt": "5542872962291567ca529d8093b0924c73917fb3f8d604c10c106cb99de8b2c2",
+    "sha.txt": "da1424d6275f3f48cf0d3463ff1ac0cd1d3678f424c2b347241f74ad388811b3"
+  },
+  "execution_allowed": false,
+  "scope": "Original Collective2 target-to-position projection, skip rules and null rejection, typed serializer payload/settings; CrunchDAO round lookup, previous submission lookup, fake deletion response routing and disposal; vBase validation, URL, 3 SHA3-256 vectors from OpenSSL, flags/rate gate. Synthetic broker/HTTP/parser/serialization settings only. No actual request, order, signal submission, credential, delete or live connection."
+}

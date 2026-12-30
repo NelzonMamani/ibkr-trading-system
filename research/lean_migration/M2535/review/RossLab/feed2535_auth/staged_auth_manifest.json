@@ -1,0 +1,18 @@
+{
+  "function": "cs_95040317b6d6_7_GetAccessToken",
+  "original_source_sha256": "1480eb444f02eaeb7c025572a576b0c32ca02f1e43f4659d73b0a86051454f8a",
+  "candidate_source_sha256": "17fb44665413b0d1d6f21edfbb740544b54f248f8ab9835a3a7fb1ffafd13bb9",
+  "staged_module_sha256": "3aeb0e12158813a5d19761f774c3ec10a81b4bcce7f6e158ff195b804ea3ee21",
+  "comparison_scope": "288 controlled native workflow cases, 124 original mismatches, correction zero; fake requests/tasks/clock and explicit host exception wrappers. No production/real broker integration.",
+  "integration_allowed": "offline explicit opt-in only",
+  "execution_allowed": false,
+  "mismatches": 0,
+  "methods": {
+    "cs_95040317b6d6_7_GetAccessToken": {
+      "module": "brokerages_9",
+      "calls": 288,
+      "source_sha256": "1480eb444f02eaeb7c025572a576b0c32ca02f1e43f4659d73b0a86051454f8a",
+      "staged_sha256": "17fb44665413b0d1d6f21edfbb740544b54f248f8ab9835a3a7fb1ffafd13bb9"
+    }
+  }
+}

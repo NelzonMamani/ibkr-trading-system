@@ -1,0 +1,22 @@
+{
+  "calls": {
+    "cs_788d773df650_0_IsLinux": 1,
+    "cs_788d773df650_20_GetBytes": 169,
+    "cs_97649a8956d3_0_Encoding": 1,
+    "cs_97649a8956d3_1_ZipStreamWriter": 300,
+    "cs_97649a8956d3_2_Write": 285,
+    "cs_97649a8956d3_3_WriteLine": 325,
+    "cs_97649a8956d3_4_Flush": 600,
+    "cs_97649a8956d3_5_Dispose": 600
+  },
+  "hashes": {
+    "Compression.cs.reference": "1fc42633419709996e96250eccf8a1ccfd45434fa42d09454f9d4c374f1b88f5",
+    "Fixture.cs": "627fdbc14fc6dc424f21c33bb7150b8d0b6e5cad3441e84c9671a33fb71a28f2",
+    "ZipStreamWriter.cs.reference": "61f7349d49c83fae59b7cca1b5bf41ab961709ff6f10e361d2a884877c74e6e8",
+    "golden.txt": "4157f0d851f7108f8fd3e127d43a40924aac36a7bd15ec9d15f7e38d2f92d0cb"
+  },
+  "mismatches": 0,
+  "scope": "Original entire ZipStreamWriter compiled with real Mono CLR ZIP BCL; generated bodies exercised with Python zipfile-backed host across 50 independent ZIPs, 300 write/append/finalize operations, existing and new entries, UTF8, null/empty strings, non-ASCII chars, false-dispose, flush and full disposal, checking final entry names and content after every close and CRC integrity. PathEncoder 169 path pairs and IsLinux current Linux host. ZIP container byte metadata/compression level, cross-platform encodings and flush visibility during open archive are not claimed. Other Compression.cs families remain pending.",
+  "source_commit": "b8e3449b351389bdec58cd12b4c8995c02cef98e",
+  "states": 771
+}

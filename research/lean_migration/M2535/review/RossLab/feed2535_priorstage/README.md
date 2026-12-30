@@ -1,0 +1,2 @@
+# M2535 staged P1 repairs
+Five previous candidate methods now materialized and compared as static, opt-in offline staged functions. Composer and OOM routing include already-correct linked method bodies so a correctly bound host may dispatch the corrected dependency explicitly. Downloader typed date construction preserves the class of the source parsed date. All previous original files retained; no process-wide mutation. Native golden cases rechecked without global OfType or DateTime patch. Not production deployment, full CLR semantics or execution permission.
