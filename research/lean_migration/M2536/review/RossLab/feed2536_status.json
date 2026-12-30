@@ -1,0 +1,174 @@
+{
+  "checkpoint": "M2536",
+  "counts": {
+    "HOST_INTEGRATED_OFFLINE_NATIVE_GOLDEN_SCOPE": 9,
+    "ORIGINAL_DEPENDENT_SOURCE_CONTRACT": 1,
+    "REAL_PYTHON_HOST_SOURCE_CONTRACT": 1,
+    "STAGED_SOURCE_CONTRACT_NATIVE_DIFFERENTIAL_PENDING": 8,
+    "UNCHANGED_OUTSTANDING": 12
+  },
+  "dispositions": {
+    "cs_0020bba4e8a6_11_CreateUniverseSubscription": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/DataFeeds/LiveTradingDataFeed.cs"
+    },
+    "cs_0020bba4e8a6_17_GetUniverseProvider": {
+      "classification": "HOST_INTEGRATED_OFFLINE_NATIVE_GOLDEN_SCOPE",
+      "original_parity_credit": false,
+      "receipt": "feed2536_runtime/host_checks.json"
+    },
+    "cs_0020bba4e8a6_8_CreateDataSubscription": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/DataFeeds/LiveTradingDataFeed.cs"
+    },
+    "cs_1b1ce3ae9f16_12_StoreStatusFile": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/Results/LiveTradingResultHandler.cs"
+    },
+    "cs_1b1ce3ae9f16_25_SendFinalResult": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/Results/LiveTradingResultHandler.cs"
+    },
+    "cs_1b1ce3ae9f16_27_StoreResult": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/Results/LiveTradingResultHandler.cs"
+    },
+    "cs_1b1ce3ae9f16_33_ProcessSynchronousEvents": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/Results/LiveTradingResultHandler.cs"
+    },
+    "cs_1b1ce3ae9f16_5_Update": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/Results/LiveTradingResultHandler.cs"
+    },
+    "cs_3dc56c40e479_5_Stamp": {
+      "classification": "STAGED_SOURCE_CONTRACT_NATIVE_DIFFERENTIAL_PENDING",
+      "original_parity_credit": false,
+      "receipt": "feed2536_signals/source_contract_checks.json"
+    },
+    "cs_47aba19e1746_2_OnInvalidSource": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/DataFeeds/ZipEntryNameSubscriptionDataSourceReader.cs"
+    },
+    "cs_47b289b76d18_7_Fetch": {
+      "classification": "HOST_INTEGRATED_OFFLINE_NATIVE_GOLDEN_SCOPE",
+      "original_parity_credit": false,
+      "receipt": "feed2536_runtime/host_checks.json"
+    },
+    "cs_4ce46b5674fa_7_SendPositions": {
+      "classification": "STAGED_SOURCE_CONTRACT_NATIVE_DIFFERENTIAL_PENDING",
+      "original_parity_credit": false,
+      "receipt": "feed2536_signals/source_contract_checks.json"
+    },
+    "cs_4f529739b573_6_SendPositions": {
+      "classification": "STAGED_SOURCE_CONTRACT_NATIVE_DIFFERENTIAL_PENDING",
+      "original_parity_credit": false,
+      "receipt": "feed2536_signals/source_contract_checks.json"
+    },
+    "cs_56fcfd194501_1_Run": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/Engine.cs"
+    },
+    "cs_56fcfd194501_2_HandleAlgorithmError": {
+      "classification": "HOST_INTEGRATED_OFFLINE_NATIVE_GOLDEN_SCOPE",
+      "original_parity_credit": false,
+      "receipt": "feed2536_runtime/host_checks.json"
+    },
+    "cs_56fcfd194501_3_TryGetOutOfMemoryErrorDetails": {
+      "classification": "HOST_INTEGRATED_OFFLINE_NATIVE_GOLDEN_SCOPE",
+      "original_parity_credit": false,
+      "receipt": "feed2536_runtime/host_checks.json"
+    },
+    "cs_6b64ef3eb61d_10_GetFutureOptionContractList": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/DataFeeds/LiveOptionChainProvider.cs"
+    },
+    "cs_6b64ef3eb61d_12_FindOptionContracts": {
+      "classification": "HOST_INTEGRATED_OFFLINE_NATIVE_GOLDEN_SCOPE",
+      "original_parity_credit": false,
+      "receipt": "feed2536_runtime/host_checks.json"
+    },
+    "cs_870ebaccbdfa_11_SendPositions": {
+      "classification": "STAGED_SOURCE_CONTRACT_NATIVE_DIFFERENTIAL_PENDING",
+      "original_parity_credit": false,
+      "receipt": "feed2536_signals/source_contract_checks.json"
+    },
+    "cs_8cce60ba5600_11_GetExportedValueByTypeName": {
+      "classification": "STAGED_SOURCE_CONTRACT_NATIVE_DIFFERENTIAL_PENDING",
+      "original_parity_credit": false,
+      "receipt": "feed2536_composer/source_contract_checks.json"
+    },
+    "cs_8cce60ba5600_12_GetExportedValues": {
+      "classification": "HOST_INTEGRATED_OFFLINE_NATIVE_GOLDEN_SCOPE",
+      "original_parity_credit": false,
+      "receipt": "feed2536_runtime/host_checks.json"
+    },
+    "cs_8cce60ba5600_14_LoadPartsSafely": {
+      "classification": "STAGED_SOURCE_CONTRACT_NATIVE_DIFFERENTIAL_PENDING",
+      "original_parity_credit": false,
+      "receipt": "feed2536_composer/source_contract_checks.json"
+    },
+    "cs_8cce60ba5600_5_Single": {
+      "classification": "HOST_INTEGRATED_OFFLINE_NATIVE_GOLDEN_SCOPE",
+      "original_parity_credit": false,
+      "receipt": "feed2536_runtime/host_checks.json"
+    },
+    "cs_8d9b92151a27_1_ApiDataProvider": {
+      "classification": "STAGED_SOURCE_CONTRACT_NATIVE_DIFFERENTIAL_PENDING",
+      "original_parity_credit": false,
+      "receipt": "feed2536_providers/source_contract_checks.json"
+    },
+    "cs_95040317b6d6_4__lock": {
+      "classification": "REAL_PYTHON_HOST_SOURCE_CONTRACT",
+      "original_parity_credit": false,
+      "receipt": "feed2536_runtime/host_checks.json"
+    },
+    "cs_95040317b6d6_7_GetAccessToken": {
+      "classification": "HOST_INTEGRATED_OFFLINE_NATIVE_GOLDEN_SCOPE",
+      "original_parity_credit": false,
+      "receipt": "feed2536_runtime/host_checks.json"
+    },
+    "cs_9b6549e359c2_4_Setup": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/Setup/BrokerageSetupHandler.cs"
+    },
+    "cs_a2797c1c197b_2_WorkerThread": {
+      "classification": "UNCHANGED_OUTSTANDING",
+      "original_parity_credit": false,
+      "path": "Engine/DataFeeds/WorkScheduling/WeightedWorkQueue.cs"
+    },
+    "cs_adff90c5a355_2_FakeDataQueue": {
+      "classification": "ORIGINAL_DEPENDENT_SOURCE_CONTRACT",
+      "original_parity_credit": false,
+      "receipt": "feed2536_providers/source_contract_checks.json"
+    },
+    "cs_adff90c5a355_3_FakeDataQueue": {
+      "classification": "STAGED_SOURCE_CONTRACT_NATIVE_DIFFERENTIAL_PENDING",
+      "original_parity_credit": false,
+      "receipt": "feed2536_providers/source_contract_checks.json"
+    },
+    "cs_b4ff5281604f_2_FromConfiguration": {
+      "classification": "HOST_INTEGRATED_OFFLINE_NATIVE_GOLDEN_SCOPE",
+      "original_parity_credit": false,
+      "receipt": "feed2536_runtime/host_checks.json"
+    }
+  },
+  "execution_allowed": false,
+  "lock_thread_checks": 4,
+  "native_golden_states": 1748,
+  "new_original_native_parity_credit": 0,
+  "new_source_contract_states": 578,
+  "remaining_original_identities": 31,
+  "scope": "P1 only; controlled offline host integration, source-contract candidates, never actual broker/MEF/runtime deployment"
+}

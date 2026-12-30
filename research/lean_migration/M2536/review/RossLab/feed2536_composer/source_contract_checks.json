@@ -1,0 +1,25 @@
+{
+  "checkpoint": "M2536",
+  "execution_allowed": false,
+  "methods": {
+    "cs_8cce60ba5600_11_GetExportedValueByTypeName": {
+      "candidate_source_sha256": "0dcfaa98471cf3b43da013870ce85d28edbba5a800e52f6dde438e6ba69ec99e",
+      "cases": 96,
+      "native_git_blob": "9cb00c1843b6562c1a3b69a603f79c347c8c328e",
+      "original_disagreements": 57,
+      "original_source_sha256": "2abb8f22e46d192ba5da8ed6b1ad11759b5d0d6eca738b867fd2032a3424fc60"
+    },
+    "cs_8cce60ba5600_14_LoadPartsSafely": {
+      "candidate_source_sha256": "d2fc719724de93a221bfdc2920dbeb314b3896ea2d84abdf2218eb83fdae68f8",
+      "cases": 64,
+      "native_git_blob": "9cb00c1843b6562c1a3b69a603f79c347c8c328e",
+      "original_disagreements": 64,
+      "original_source_sha256": "6a849d55af9ebdfba1976c6dc5f78010e6409add6cba16f2507dcf09cfdeb415"
+    }
+  },
+  "native_differential_cases": 0,
+  "original_parity_credit": 0,
+  "scope": "Source contracts only. Existing cache selection, forced type matching, name variants, reflection errors, explicit typed registration of inherited exports, cache re-use, fallback MEF part selection. Assembly load/fallback, exported type filters, skipped logs, catalog creation, shutdown abort. Fake reflection registry, no actual MEF/CLR loading or arbitrary plugin imports; controlled serial execution, no native differential.",
+  "source_contract_cases": 160,
+  "source_contract_mismatches": 0
+}

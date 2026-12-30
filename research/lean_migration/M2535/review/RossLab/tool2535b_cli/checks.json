@@ -1,0 +1,19 @@
+{
+  "calls": {
+    "cs_430b4d90dc8e_0_CommandLineOption": 315,
+    "cs_550b75604f75_3_Options": 3,
+    "cs_550b75604f75_4_ParseArguments": 3,
+    "cs_795a3843ed97_3_Options": 3,
+    "cs_795a3843ed97_4_ParseArguments": 3,
+    "cs_795a3843ed97_5_GetTickers": 3,
+    "cs_82eb09e36217_3_Options": 3,
+    "cs_82eb09e36217_4_ParseArguments": 3,
+    "cs_a4e85790f0d8_3_Options": 3,
+    "cs_a4e85790f0d8_4_ParseArguments": 3,
+    "cs_c4e06e8cf800_3_Options": 3,
+    "cs_c4e06e8cf800_4_ParseArguments": 3
+  },
+  "mismatches": 0,
+  "scope": "Original native argument-parser option declarations, constructor, exact metadata and argument forwarding to a deterministic passive ApplicationParser fixture; toolbox ticker dictionary extraction including null and missing. No third-party parser grammar, execution, or brokerage interaction claimed.",
+  "states": 18
+}

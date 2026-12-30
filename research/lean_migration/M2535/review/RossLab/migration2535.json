@@ -1,0 +1,234 @@
+{
+  "exception_by_priority": {
+    "P0 trading core": 13,
+    "P1 runtime orchestration": 27,
+    "P2 remaining tooling/contracts": 721
+  },
+  "exception_new": 761,
+  "execution_allowed": false,
+  "group_details": {
+    "core2535_compress/checks.json": {
+      "category": "original",
+      "methods": 8,
+      "states": 771
+    },
+    "core2535_exceptions/exception_checks.json": {
+      "category": "exception",
+      "methods": 13,
+      "states": 13
+    },
+    "core2535_expiry/checks.json": {
+      "category": "original",
+      "methods": 1,
+      "states": 218
+    },
+    "core2535_margin/checks.json": {
+      "category": "original",
+      "methods": 4,
+      "states": 1470
+    },
+    "core2535_matcher/checks.json": {
+      "category": "original",
+      "methods": 13,
+      "states": 17102
+    },
+    "core2535_matcher/repair_checks.json": {
+      "category": "staged",
+      "methods": 1,
+      "states": 900
+    },
+    "core2535_misc/checks.json": {
+      "category": "original",
+      "methods": 9,
+      "states": 1305
+    },
+    "core2535_ql/checks.json": {
+      "category": "original",
+      "methods": 15,
+      "states": 683
+    },
+    "core2535_qleval/checks.json": {
+      "category": "original",
+      "methods": 1,
+      "states": 768
+    },
+    "core2535_repairs/repair_checks.json": {
+      "category": "staged",
+      "methods": 21,
+      "states": 69053
+    },
+    "feed2535_auth/checks.json": {
+      "category": "original",
+      "methods": 10,
+      "states": 288
+    },
+    "feed2535_auth/repair_checks.json": {
+      "category": "staged",
+      "methods": 1,
+      "states": 288
+    },
+    "feed2535_feed/checks.json": {
+      "category": "original",
+      "methods": 5,
+      "states": 320
+    },
+    "feed2535_feed/repair_checks.json": {
+      "category": "staged",
+      "methods": 1,
+      "states": 320
+    },
+    "feed2535_json/checks.json": {
+      "category": "original",
+      "methods": 16,
+      "states": 1200
+    },
+    "feed2535_json/exception_checks.json": {
+      "category": "exception",
+      "methods": 5,
+      "states": 1200
+    },
+    "feed2535_orchestration/checks.json": {
+      "category": "original",
+      "methods": 8,
+      "states": 320
+    },
+    "feed2535_priorstage/repair_checks.json": {
+      "category": "staged",
+      "methods": 5,
+      "states": 612
+    },
+    "feed2535_providerstage/repair_checks.json": {
+      "category": "staged",
+      "methods": 2,
+      "states": 528
+    },
+    "feed2535_rejections/exception_checks.json": {
+      "category": "exception",
+      "methods": 22,
+      "states": 22
+    },
+    "feed2535_signal/checks.json": {
+      "category": "original",
+      "methods": 6,
+      "states": 320
+    },
+    "feed2535_util/checks.json": {
+      "category": "original",
+      "methods": 13,
+      "states": 900
+    },
+    "tool2535a_api/checks.json": {
+      "category": "original",
+      "methods": 23,
+      "states": 520
+    },
+    "tool2535a_api/repair_checks.json": {
+      "category": "staged",
+      "states": 520
+    },
+    "tool2535a_api/staged_checks.json": {
+      "category": "staged",
+      "methods": 4,
+      "states": 0
+    },
+    "tool2535a_commands/checks.json": {
+      "category": "original",
+      "methods": 7,
+      "states": 97
+    },
+    "tool2535a_connection/checks.json": {
+      "category": "original",
+      "methods": 13,
+      "states": 578
+    },
+    "tool2535a_connection/repair_checks.json": {
+      "category": "staged",
+      "states": 578
+    },
+    "tool2535a_connection/staged_checks.json": {
+      "category": "staged",
+      "methods": 1,
+      "states": 0
+    },
+    "tool2535a_dto/checks.json": {
+      "category": "original",
+      "methods": 20,
+      "states": 411
+    },
+    "tool2535a_exceptions/exception_checks.json": {
+      "category": "exception",
+      "methods": 13,
+      "states": 26
+    },
+    "tool2535a_retired/exception_checks.json": {
+      "category": "exception",
+      "methods": 677,
+      "states": 2031
+    },
+    "tool2535b_cli/checks.json": {
+      "category": "original",
+      "methods": 12,
+      "states": 18
+    },
+    "tool2535b_config/staged_checks.json": {
+      "category": "staged",
+      "methods": 20,
+      "states": 81
+    },
+    "tool2535b_contracts/checks.json": {
+      "category": "original",
+      "methods": 9,
+      "states": 38
+    },
+    "tool2535b_contracts/repair_checks.json": {
+      "category": "staged",
+      "methods": 1,
+      "states": 8
+    },
+    "tool2535b_exceptions/exception_checks.json": {
+      "category": "exception",
+      "methods": 31,
+      "states": 33
+    },
+    "tool2535b_messages/checks.json": {
+      "category": "original",
+      "methods": 51,
+      "states": 171
+    },
+    "tool2535b_notify/checks.json": {
+      "category": "original",
+      "methods": 28,
+      "states": 58
+    }
+  },
+  "ordinary_by_priority": {
+    "P0 trading core": 43,
+    "P1 runtime orchestration": 58,
+    "P2 remaining tooling/contracts": 171
+  },
+  "ordinary_new": 272,
+  "original_entry_count": 25466,
+  "original_return_count": 24704,
+  "original_runtime_total": 26127,
+  "original_scopes": {
+    "scoped_exception": 761,
+    "scoped_reference": 23622,
+    "source_empty_block": 1131,
+    "unverified": 613
+  },
+  "prior_backlog": 1648,
+  "remaining_by_priority": {
+    "P0 trading core": 23,
+    "P1 runtime orchestration": 31,
+    "P2 remaining tooling/contracts": 559
+  },
+  "remaining_original": 613,
+  "staged_by_priority": {
+    "P0 trading core": 22,
+    "P1 runtime orchestration": 9,
+    "P2 remaining tooling/contracts": 26
+  },
+  "staged_new": 57,
+  "unresolved_excluding_stages": 556,
+  "verified_noop_new": 2
+}

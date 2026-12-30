@@ -1,0 +1,38 @@
+{
+  "states": 1200,
+  "mismatches": 0,
+  "calls": {
+    "cs_0a2a19dcf917_1_CanConvert": 1200,
+    "cs_0a2a19dcf917_2_ReadJson": 1200,
+    "cs_0a2a19dcf917_4_Read": 1200,
+    "cs_39f07d82b30f_0_Convert": 1200,
+    "cs_39f07d82b30f_1_Convert": 1200,
+    "cs_69532fc94230_0_Convert": 1200,
+    "cs_69532fc94230_1_Convert": 1200,
+    "cs_779be6efeecf_0_WriteJson": 1200,
+    "cs_779be6efeecf_1_ReadJson": 720,
+    "cs_779be6efeecf_2_CanConvert": 1200,
+    "cs_8aa499ab28de_0_Convert": 1200,
+    "cs_8aa499ab28de_1_Convert": 960,
+    "cs_8aa499ab28de_2_HexToInt": 3480,
+    "cs_c2fae52291f9_2_CanConvert": 1200,
+    "cs_c2fae52291f9_4_WriteJson": 1200,
+    "cs_f7c50c6e9f34_1_ReadJson": 1200
+  },
+  "sha256": {
+    "ColorJsonConverter.cs.reference": "a2440eac1a0240e90da095f4ab641ec34a82f5f433b612b8da8747c326155294",
+    "DecimalJsonConverter.cs.reference": "bc0a5997a3245595ca8419dd7b524d0795d597c1d5d02f603b099c06787920be",
+    "Fixture.cs": "3454891f65cb648a7e51a6c1c7b46db38d88ea921329f76d73f06a486fbf70af",
+    "InsightJsonConverter.cs.reference": "653e43186f387a25496029d281b8a3318f161c39c3d12d407ebe86acfd975a76",
+    "JsonRoundingConverter.cs.reference": "8513033aa17fe3cdb30998abf8a09aed518c38579ce549533a10e944d96f2964",
+    "NullStringValueConverter.cs.reference": "049cf052fabc3f5bee1732ee735e84a5ce0c9ba4c0b0d453b4e2b78d3fa0c815",
+    "ParameterDictionaryJsonConverter.cs.reference": "b5ddc97ec952643bb6cbb1be3d10de78063325d8896bc9c73a1c3eabc25c1eb9",
+    "SecurityIdentifierJsonConverter.cs.reference": "8857895e4b538db418185af86be35e71af8a7ee108ca052413c6bebbbeeba67f",
+    "SingleValueListConverter.cs.reference": "863cec7b0d466727f486fc519ff1d679c06c7c3310371fc7e2d403d12736f628",
+    "cases.txt": "6b2fb420457ea634968c9d37941f81cf2931b449d336a83879fe1de229169af5",
+    "golden.txt": "ce276fbf3a5b959e4ecc963df80b72fd422612aa07962a32e7b9c4405fbab4c9",
+    "sha.txt": "0161372810345aab666e5cbcd041390cc579695f5becacaa051ea9010b8ad8be"
+  },
+  "execution_allowed": false,
+  "scope": "Pinned original JSON converter methods: color RGB and exact hex parse/length/error; four-place decimal/double rounding and invariant writer value (bounded values, double away from midpoint); null-string/default construction versus typed deserializer; singleton/list normalization and rejection of other tokens for controlled reference type; parameter reader null, plain object, JToken string array and duplicate/missing keys, resolved type-token routing; identifier and insight conversion call-through. Fake JSON reader/writer, typed payloads and dependency factories; actual Newtonsoft serialization, DateTime token branch, arbitrary generic identity and full CLR numeric domain not credited."
+}

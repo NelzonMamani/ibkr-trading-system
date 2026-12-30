@@ -1,0 +1,50 @@
+{
+  "checkpoint": "M2536",
+  "execution_allowed": false,
+  "host_assertions": {
+    "blocked_nonfixture_endpoint": 120,
+    "chart_request_count": 120,
+    "decimal_payload": 120,
+    "estimate_response": 120,
+    "failed_backtest": 24,
+    "native_auth_hash": 20,
+    "native_dependent_hash": 20,
+    "native_method_name": 8,
+    "native_secure_hash": 20,
+    "no_token_retention": 20,
+    "null_response": 24,
+    "offline_gate": 1,
+    "optimization_response": 120,
+    "preserve_existing_chart": 72,
+    "replace_only_good_chart": 72,
+    "request_backtest": 120,
+    "response_not_mutated": 120,
+    "serializer_keyword_route": 120,
+    "successful_backtest": 72,
+    "virtual_retry_count": 26,
+    "virtual_retry_payload_stable": 26,
+    "virtual_retry_terminal": 26
+  },
+  "mismatches": 0,
+  "native_dependent_original_methods": [
+    "cs_9b1fa8413aa3_0_Hash"
+  ],
+  "prior_staged_offline_host_methods": [
+    "cs_2a9f29328919_3_GetMethodName",
+    "cs_7251df38d0d3_25_ReadBacktest",
+    "cs_7251df38d0d3_60_CreateSecureHash",
+    "cs_7251df38d0d3_63_EstimateOptimization",
+    "cs_7251df38d0d3_64_CreateOptimization",
+    "cs_9b1fa8413aa3_1_Hash"
+  ],
+  "retained_native_replay_states": {
+    "tool2535a_api": 520,
+    "tool2535a_connection": 578,
+    "tool2535b_contracts": 8
+  },
+  "scope": "Explicit in-memory API host. Four API and one auth hash plus method-name staged identities bound through exact M2535 resolver. Native hashes and text outputs directly repeated; earlier native API routing fixture rerun separately. New typed backtest/optimization response ownership and virtual chart retry are source-contract tests, not full HTTP/CLR or production parity.",
+  "source_contract_only_original_methods": [
+    "cs_7251df38d0d3_27_ReadBacktestChart"
+  ],
+  "total_host_assertions": 1391
+}

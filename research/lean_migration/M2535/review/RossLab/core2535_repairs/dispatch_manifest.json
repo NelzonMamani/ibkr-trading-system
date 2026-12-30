@@ -1,0 +1,132 @@
+{
+  "execution_allowed": false,
+  "methods": {
+    "cs_08c6c0738c6b_12_CanSubmitOrder": {
+      "module": "common_0",
+      "note": "Correct CLR type matching and Binance local function scope",
+      "source_sha256": "a77ffcac6b55acd69828ad05beb959a341991a5ae456434f8823b94c50b6781c",
+      "staged_sha256": "9931ad59b2aaa59973f2fb05abbabb7c08b58fc0ba10c060fe98dcc9a076ba1c"
+    },
+    "cs_113ff9b0e2cb_1_GetBrokerageName": {
+      "module": "common_1",
+      "note": "Correct CLR type-pattern dispatch",
+      "source_sha256": "daf49b515821b9ac3a73047df61134ac09a1f622c1e6013a58c081d8c7c6212a",
+      "staged_sha256": "a5bfa633ca03e016e8f539820846bf820e039fc6cd9a2bd5452a2af0c458656b"
+    },
+    "cs_136ca45aeb03_8_CanSubmitOrder": {
+      "module": "common_1",
+      "note": "Null-safe CLR lifted nullable price comparisons",
+      "source_sha256": "d9ab3a311d151dc51e4c3ea27d3281d61c9e143cdb291b3b768abb7705659cbc",
+      "staged_sha256": "0291479b2fb2b45bd8e43b2ce69bc958211c31fe934ebac0d42f0d206ab07779"
+    },
+    "cs_2eb8e0ec87d0_0_ComputeScore": {
+      "module": "common_2",
+      "note": "Use typed sequence Concat without unsupported subscripting",
+      "source_sha256": "b8b51e90805026901cc305b0397c95e8de16e63b5cfc4e576c3170e154a7a597",
+      "staged_sha256": "4f8c0df37fc58844f52cd5c36d213341264743b3de3f1e3555f6b094d2ac8251"
+    },
+    "cs_4468fafdef65_3_GetOptionPriceModel": {
+      "module": "common_4",
+      "note": "Same provider body; dependencies must bind corrected static provider",
+      "source_sha256": "b547e7a4129c7ff18691ecf1733b2fea90cb5c2b12c5bee8995dd9a6a7832519",
+      "staged_sha256": "b547e7a4129c7ff18691ecf1733b2fea90cb5c2b12c5bee8995dd9a6a7832519"
+    },
+    "cs_4468fafdef65_4_GetOptionPriceModel": {
+      "module": "common_4",
+      "note": "Resolve explicitly specialized generic tree using host registry",
+      "source_sha256": "7a32a98023846ff63795589ffc211731966a422afddf320d381e88ef73369883",
+      "staged_sha256": "02e527c443a5535bdc6b398d8f26589a06ee3ecba465eddfe5856006bda4edc7"
+    },
+    "cs_5d497de0542c_3_CanSubmitOrder": {
+      "module": "common_5",
+      "note": "Correct Webull TIF pattern without replacing source message or state",
+      "source_sha256": "f9cd8526bda03645acc1f30c66915fd2f19f52b5751da31cba5d448aab20c4ea",
+      "staged_sha256": "eb3f6efc4aa1fb0503024dce43508506d78a1a5399e4d0e23d2fc4f94e848e58"
+    },
+    "cs_6e6473d3e342_1_Resolve": {
+      "module": "common_6",
+      "note": "Reject negative CLR list index",
+      "source_sha256": "a82405d490283bf98475e1563495ac68431d12d57217a3a484eacbafba117658",
+      "staged_sha256": "2c7c0f64130a8ecf8b385bf7c160304c4057965b6214a5bce3f8dd0e8b04428d"
+    },
+    "cs_708b01027479_7_CanSubmitOrder": {
+      "module": "common_7",
+      "note": "Correct Kraken conditional type pattern",
+      "source_sha256": "f941f8406a519d468a61a440ae3cbe28127aa63e2e15f1c00f1cf5f7f1401ecf",
+      "staged_sha256": "5b2d73693d227b4a8c1d3c324d7472b084c8a56188d1935d6e92a74508cd602d"
+    },
+    "cs_7377106a5603_2_Create": {
+      "module": "common_7",
+      "note": "Unsupported-value diagnostics; Python type name substituted, native exception type only covered",
+      "source_sha256": "daf1cca6d7ee3a348172f8d0439d12ec9123062b94d8edd70b94c0803022f847",
+      "staged_sha256": "e56681112be4664e811f6a63ec4492e870143321f575d732cc274b6d711b86ea"
+    },
+    "cs_8e07a6e31b6a_10_BinomialTrigeorgis": {
+      "module": "common_8",
+      "note": "Resolve explicitly specialized generic tree using host registry",
+      "source_sha256": "ced33b63d3d9fe6607d1277f56ba85f225029c727fdaf9c75a6837ac4d0fcc19",
+      "staged_sha256": "9bb83342bc1b3737b95795ef7b32e3ab7053d9ea5b2c6c5d4f6a16241824ff51"
+    },
+    "cs_8e07a6e31b6a_11_BinomialTian": {
+      "module": "common_8",
+      "note": "Resolve explicitly specialized generic tree using host registry",
+      "source_sha256": "039c846a343648e08c0a6eedb3a6669b448c3b9ada0fc85ecd1db924c4c20bb1",
+      "staged_sha256": "0125c14bcc37c85347c3b1a1a41ed0bedf8e769c6a3e1a55cf1d68e4384dfb1c"
+    },
+    "cs_8e07a6e31b6a_12_BinomialLeisenReimer": {
+      "module": "common_8",
+      "note": "Resolve explicitly specialized generic tree using host registry",
+      "source_sha256": "1afa7b45944a23802e4684916c2cdb799752eb212e7c3064c5cf51196bbc8294",
+      "staged_sha256": "4e4616d2d422affad54c2000e9fb59cccdd601d10521d663506b5e987f01e182"
+    },
+    "cs_8e07a6e31b6a_13_BinomialJoshi": {
+      "module": "common_8",
+      "note": "Resolve explicitly specialized generic tree using host registry",
+      "source_sha256": "90000a2c49d11af4b4e46538909d3a274383bc493857d738e3ec68e73523bfc9",
+      "staged_sha256": "301c68d4aaa70845febe9139bbd1453ea9252943e582b1cfea8b2bbc35ffc9d9"
+    },
+    "cs_8e07a6e31b6a_7_BinomialJarrowRudd": {
+      "module": "common_8",
+      "note": "Resolve explicitly specialized generic tree using host registry",
+      "source_sha256": "893562ff6f3056222f781eb9915a8bb637b77ff43fdeb327cdd2ac925d1e66bf",
+      "staged_sha256": "938bd4080fd3d677506b1f8fb9bbe7b872f0032d39a49c6bb8b87301c09c4c32"
+    },
+    "cs_8e07a6e31b6a_8_BinomialCoxRossRubinstein": {
+      "module": "common_8",
+      "note": "Same provider body; dependencies must bind corrected static provider",
+      "source_sha256": "6164f3be5176ffe44064af8c7b2dcfa021219ad3afbe62f60153d7fbaef42561",
+      "staged_sha256": "6164f3be5176ffe44064af8c7b2dcfa021219ad3afbe62f60153d7fbaef42561"
+    },
+    "cs_8e07a6e31b6a_9_AdditiveEquiprobabilities": {
+      "module": "common_8",
+      "note": "Resolve explicitly specialized generic tree using host registry",
+      "source_sha256": "0e79f5cd2db78902ef01812cbc4174acbdc9b5555e776588deb8588df6ba1046",
+      "staged_sha256": "3cc257b961240a05c7866d359b2613b2bdc6ac94d5334fbab13b574aa4662f54"
+    },
+    "cs_8f5b7749ae05_8_CanSubmitOrder": {
+      "module": "common_8",
+      "note": "Correct CLR type matching and Binance local function scope",
+      "source_sha256": "90a178d3aab0a43028dbc2f77e929462b9cf13921b81007cc7a50cec4eb548a2",
+      "staged_sha256": "0779bae153a39d5ae911c7d7f87122589ddd46eba1383fd61f5a4f643fe4e030"
+    },
+    "cs_bb274d030b24_7_CanSubmitOrder": {
+      "module": "common_b",
+      "note": "Correct CLR type matching and Binance local function scope",
+      "source_sha256": "866302ed3042b477607f31151b258c6d3ae8ec1ba49904d0a67345fdc440e9bb",
+      "staged_sha256": "a512b0b41614c2ec67f85793518cddcd947132389b39fb0df4eeb2972565212e"
+    },
+    "cs_e4cfc930bcef_0__indexExchange": {
+      "module": "common_e",
+      "note": "ASCII financial ticker case-insensitive mapping; reject non-ASCII lookups in staging rather than silently approximate CLR culture",
+      "source_sha256": "1514d1c031cebd6eee520c0014e802637541bace39ae4e023efa6508e693526e",
+      "staged_sha256": "edbf41064ef44931c2d9d95fd75847b9edecb80d7675143f350ef5aadc497662"
+    },
+    "cs_e4cfc930bcef_1__indexMarket": {
+      "module": "common_e",
+      "note": "ASCII financial ticker case-insensitive mapping; reject non-ASCII lookups in staging rather than silently approximate CLR culture",
+      "source_sha256": "6da37f737bcba9aca3ed067a94e6a11ea1c8950d540050a9900615868ab9af7d",
+      "staged_sha256": "0fd9ab91652d891eaed13e6f966c59742660dd05ed077c34e2472a0fec601bd2"
+    }
+  },
+  "scope": "Opt-in staged replacements, not activated in production. Dispatch through exact original method identities in validated host; no archive mutation."
+}

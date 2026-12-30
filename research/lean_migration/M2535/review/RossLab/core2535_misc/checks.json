@@ -1,0 +1,26 @@
+{
+  "calls": {
+    "cs_044e9de396dc_6_CheckCanonicalSecurityModels": 2048,
+    "cs_1d7df8086264_0_FuturesExpiryFunction": 1,
+    "cs_1d7df8086264_2_GetDAXFuturesExpiry": 216,
+    "cs_c5ca877a272c_5_GetHashCode": 25,
+    "cs_c5ca877a272c_7___": 16,
+    "cs_c5ca877a272c_8___": 16,
+    "cs_f07b254839a6_0_MarketHoursDatabase": 1,
+    "cs_f07b254839a6_22_ExpiriesPriorMonth": 1,
+    "cs_f892eabef9fa_0__locker": 1
+  },
+  "hashes": {
+    "Fixture.cs": "d712c79ac2a82a9ef6bdbc445cadab2a665718201c1c54267084faea6ce50cbd",
+    "FutureMarginModel.cs.reference": "d9b360b2b865822ecfc54a456496696df0444d236267bcd3913e76cae13f3bce",
+    "FuturesExpiryFunctions.cs.reference": "e152a7da2aba84136a308df9de590dffce9ae2dad1336e4380348a79375d7f4f",
+    "FuturesExpiryUtilityFunctions.cs.reference": "1651c2ba2aa72328aeac1f37c6ccd495060d8250e09f8ea57c2a09b11d0e6707",
+    "PositionGroupKey.cs.reference": "f0d6b9d23976600fe5dc9a4936faae3cd25a980e7cca279600c7cf1197bcb07b",
+    "SecurityService.cs.reference": "616d0864edbc89aa38e36d670bc2579f8d2cc792a504ec38fba6e0775ad88384",
+    "golden.txt": "7426ab66ba664009f0c88b1c9ae0723d4051a27ee463f6539a90e0b12b3801b6"
+  },
+  "mismatches": 0,
+  "scope": "Native original future lock object with serial reentrancy, market hours database initialization delegation, prior-month mapping symbolic financial constants, expiry lookup/unknown rejection and DAX expiry closure for 216 dates under controlled holiday calendar, PositionGroupKey bounded no-overflow hash and equality delegation, SecurityService one-shot canonical warning across all seven model type masks. Full CLR hash overflow and actual exchange holiday/timezone semantics not claimed. No production mutation.",
+  "source_commit": "b8e3449b351389bdec58cd12b4c8995c02cef98e",
+  "states": 1305
+}

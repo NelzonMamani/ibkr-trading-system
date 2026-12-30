@@ -1,0 +1,50 @@
+{
+  "calls": {
+    "cs_09c2ae45645c_4_PrettyFormatRam": 6,
+    "cs_2a9f29328919_4_GetOverloadsHint": 5,
+    "cs_46f84bacb3cc_0_IsWithinCustomLimits": 4,
+    "cs_795a3843ed97_2_ApplicationHelpText": 1,
+    "cs_828844109b0f_3_GetRegexInInput": 4,
+    "cs_8ca643a57f71_12_NormalizeHostname": 7,
+    "cs_925f4ed7d9b2_0_JsonKey": 6,
+    "cs_b6073851dbfe_3_CompletedBacktests": 3,
+    "cs_b6073851dbfe_6_Disposed": 2
+  },
+  "excluded_mismatches": {
+    "cs_2a9f29328919_3_GetMethodName": [
+      [
+        2,
+        "X",
+        "ERROR AttributeError: 'str' object has no attribute 'Length'"
+      ],
+      [
+        3,
+        "GetPrice",
+        "ERROR AttributeError: 'str' object has no attribute 'Length'"
+      ],
+      [
+        4,
+        "alone",
+        "ERROR AttributeError: 'str' object has no attribute 'Length'"
+      ],
+      [
+        5,
+        "A.B",
+        "ERROR AttributeError: 'str' object has no attribute 'Length'"
+      ],
+      [
+        6,
+        ":",
+        "ERROR AttributeError: 'str' object has no attribute 'Length'"
+      ],
+      [
+        7,
+        "A",
+        "ERROR AttributeError: 'str' object has no attribute 'Length'"
+      ]
+    ]
+  },
+  "mismatches": 0,
+  "scope": "Pinned original exception message parsing, reporting, hostname normalization, runtime/optimizer helpers and command help text against deterministic controlled native fixtures.",
+  "states": 38
+}

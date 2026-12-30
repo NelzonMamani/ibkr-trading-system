@@ -1,0 +1,28 @@
+{
+  "calls": {
+    "cs_7bd7fbfa44ad_0__defaultAllowedOptionStyles": 33,
+    "cs_7bd7fbfa44ad_10_Evaluate": 32,
+    "cs_7bd7fbfa44ad_11_EvaluateOption": 18,
+    "cs_7bd7fbfa44ad_12_ImpliedVolatilityEstimation": 144,
+    "cs_7bd7fbfa44ad_13_CreateBlackCalculator": 680,
+    "cs_7bd7fbfa44ad_14_AddDays": 450,
+    "cs_7bd7fbfa44ad_15_SetEvaluationDate": 7,
+    "cs_7bd7fbfa44ad_1__defaultUnderlyingVolEstimator": 33,
+    "cs_7bd7fbfa44ad_2__defaultRiskFreeRateEstimator": 33,
+    "cs_7bd7fbfa44ad_3__defaultDividendYieldEstimator": 33,
+    "cs_7bd7fbfa44ad_4__calendar": 33,
+    "cs_7bd7fbfa44ad_5_EnableGreekApproximation": 33,
+    "cs_7bd7fbfa44ad_6_VolatilityEstimatorWarmedUp": 32,
+    "cs_7bd7fbfa44ad_7_QLOptionPriceModel": 16,
+    "cs_7bd7fbfa44ad_8_QLOptionPriceModel": 32
+  },
+  "hashes": {
+    "core2535_ql/Fixture.cs": "3c8658218a72266aabd004779a7eeddd968ea409315df6f8d895ffaf2f4684eb",
+    "core2535_ql/golden.txt": "8eff6c327bb469a141dfb438162b3cdb189bb7c9d26e2b5f234a7bc70793bbf7",
+    "core2535_sources/QLOptionPriceModel.cs.reference": "85fe8bfc2b84f452dccd618cb330fa49eabdfbdd9930dad151446239ca742480"
+  },
+  "mismatches": 0,
+  "scope": "Native pinned QLOptionPriceModel field initialization, constructor dependency identity/default, delegate invocation, warmup state, parameter wrapper, controlled NPV clamp/error/casting, bounded positive-vega Newton iteration against linear/quadratic/exponential controlled Black calculator, holiday rollover via controlled calendar, evaluation date update. QL engine mathematics and full Evaluate(security,slice,contract) not compared. Zero-vega, nonfinite input and actual dependency computations excluded. No production mutation.",
+  "source_commit": "b8e3449b351389bdec58cd12b4c8995c02cef98e",
+  "states": 683
+}

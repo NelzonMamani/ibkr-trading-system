@@ -1,0 +1,23 @@
+{
+  "states": 320,
+  "mismatches": 0,
+  "calls": {
+    "cs_6b64ef3eb61d_11_GetEquityIndexOptionContractList": 161,
+    "cs_6b64ef3eb61d_13_TryDownload": 853,
+    "cs_0020bba4e8a6_2_Initialize": 274,
+    "cs_0020bba4e8a6_10_Subscribe": 320,
+    "cs_adff90c5a355_0__random": 320
+  },
+  "sha256": {
+    "FakeDataQueue.cs.reference": "bd2dce4874002ff15b773a6589fad5d6da65ebd1f583314e5ad548f9ca82f6c2",
+    "Fixture.cs": "e84dab61bbbc80757e765c25efc181d9df0fda98ec727d9b1225d560f9a504d3",
+    "LiveOptionChainProvider.cs.reference": "c6bca9bd4ac9e80de739a9a7af7fadcee549b0f59ac76cb048dbc5673ca164a8",
+    "LiveTradingDataFeed.cs.reference": "ddc9943bf8a4f73e5aab6bbe55b62640dd13850728f50b13907a9d5e94599668",
+    "TokenBucket.cs.reference": "7d164a71b82d15e5caf5d1938b9c7a60284cedd80377e9ffebd0a8d07cc063ac",
+    "cases.txt": "56ed839bf8fbbec717ab43ae49de1cd7df02e378e7b948b35de9483b939cac3e",
+    "golden.txt": "bc9d4fe9069301cc222b2a964f3a799b0f154f35b7e08c6d34af056ce9dfba5e",
+    "sha.txt": "efe919a456fb6cf45ad71d0b17f4d050a10d8070073ed20ec7b49f8d55f3ab68"
+  },
+  "execution_allowed": false,
+  "scope": "Original equity/index option download retry/error/timeout and successful projection under explicit staged parser dependency; TryDownload exact out-value forwarding; LiveTradingDataFeed initialization including invalid job, absent data queue, dependency wiring, custom exchange start and base dispatch; Subscribe constructor input/callback routing; FakeDataQueue Random field initializer construction only, no random sequence compatibility. Native downloader, event and queue dependencies are controlled stubs, no network, provider or broker. Staged parser and source-defined empty token consume reported separately."
+}

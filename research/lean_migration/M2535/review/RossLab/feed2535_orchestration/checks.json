@@ -1,0 +1,26 @@
+{
+  "states": 320,
+  "mismatches": 0,
+  "calls": {
+    "cs_10ff799bcf95_14_ProcessAssignmentOrders": 620,
+    "cs_1b1ce3ae9f16_26_SaveLogs": 576,
+    "cs_1b1ce3ae9f16_29_Exit": 640,
+    "cs_1b1ce3ae9f16_3_Initialize": 320,
+    "cs_1b1ce3ae9f16_41_StatisticsResults": 320,
+    "cs_1b1ce3ae9f16_4_Run": 320,
+    "cs_6478666aa169_3_SetupCurrencyConversions": 320,
+    "cs_9b6549e359c2_11_PreloadDataQueueHandler": 320
+  },
+  "sha256": {
+    "BacktestingBrokerage.cs.reference": "b1b9cd03c48841db12cfc810496cd8af7e3d9fd4838edd4cfbf9559a85e4e308",
+    "BaseSetupHandler.cs.reference": "e3e3d05cf6143c1aef869b66c1049a46f94e7f771d3ea62dce78e65ca1c35087",
+    "BrokerageSetupHandler.cs.reference": "7b2b43120c45364522a227abaa6cbd4e5acc58f8d8444180c98e25357961a61c",
+    "Fixture.cs": "60fb0c660b2d24281611f848bf186e2e8c981c58c4162ac2c686f4cbd8214186",
+    "LiveTradingResultHandler.cs.reference": "9f419d941bc52e5f39ad5f8a7c8bfd0e175b40e050b6172ed3de4cdb64a8d754",
+    "cases.txt": "56ed839bf8fbbec717ab43ae49de1cd7df02e378e7b948b35de9483b939cac3e",
+    "golden.txt": "85efaca2533db92a7090b9bd8ceb7a3493bcbd9b38e2318e2509e4e1ea924c1f",
+    "sha.txt": "8abc0577ab07f4853739fd84b48de302da9c2d317045808bff2fa01fbd9e3551"
+  },
+  "execution_allowed": false,
+  "scope": "Original hourly option assignment routing (option/short/quantity eligibility, source sequence ordering, duplicate pending assignment protection); currency subscription/whitelist seeding and margin logging routing; data queue preload factory reflection, preserving prior broker data and controlled connection receipt; LiveTradingResultHandler initialization and time rounding, finite message queue sender and wait/error routing, fake log append path/return on error, idempotent exit/cancel/log/flush and statistics delegation. Deterministic clock/loop exit, fake reflection types, explicit CLR KeyValuePair collection adapter, all dependencies including connection, file, final-result sender and broker model are simulated, no actual broker/order/API/network/filesystem actions."
+}

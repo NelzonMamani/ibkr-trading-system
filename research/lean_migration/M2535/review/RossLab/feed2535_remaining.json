@@ -1,0 +1,682 @@
+{
+  "checkpoint": "M2535",
+  "counts": {
+    "deliberate_exception_only": 27,
+    "scoped_original": 58,
+    "source_defined_empty_body": 1,
+    "staged_offline": 9
+  },
+  "dispositions": {
+    "cs_0020bba4e8a6_10_Subscribe": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_feed/checks.json"
+    },
+    "cs_0020bba4e8a6_17_GetUniverseProvider": {
+      "kind": "staged_offline",
+      "receipt": "RossLab/feed2535_providerstage/repair_checks.json"
+    },
+    "cs_0020bba4e8a6_2_Initialize": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_feed/checks.json"
+    },
+    "cs_0a2a19dcf917_1_CanConvert": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_0a2a19dcf917_2_ReadJson": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_0a2a19dcf917_3_WriteJson": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_json/exception_checks.json"
+    },
+    "cs_0a2a19dcf917_4_Read": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_0b2da3be6b4b_21_GetInsights": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_0cd3b13c1341_3_Reset": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_0ff51bc20e34_10_Remove": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_0ff51bc20e34_11_Add": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_0ff51bc20e34_12_Add": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_0ff51bc20e34_13_Remove": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_0ff51bc20e34_8_Item": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_0ff51bc20e34_9_Clear": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_10ff799bcf95_14_ProcessAssignmentOrders": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_orchestration/checks.json"
+    },
+    "cs_1b1c377ebe45_9_Reset": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_1b1ce3ae9f16_26_SaveLogs": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_orchestration/checks.json"
+    },
+    "cs_1b1ce3ae9f16_29_Exit": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_orchestration/checks.json"
+    },
+    "cs_1b1ce3ae9f16_3_Initialize": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_orchestration/checks.json"
+    },
+    "cs_1b1ce3ae9f16_41_StatisticsResults": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_orchestration/checks.json"
+    },
+    "cs_1b1ce3ae9f16_4_Run": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_orchestration/checks.json"
+    },
+    "cs_1cd57b3e41a8_11_Enumerator": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_1cd57b3e41a8_5_StreamReaderEnumerable": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_27cf7f1f2334_20_CreateOAuthTokenHandler": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_auth/checks.json"
+    },
+    "cs_27cf7f1f2334_21_OnAuthenticationSucceeded": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_auth/checks.json"
+    },
+    "cs_27cf7f1f2334_22_OnAuthenticationFailed": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_auth/checks.json"
+    },
+    "cs_27cf7f1f2334_30_GetHistory": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_auth/checks.json"
+    },
+    "cs_27cf7f1f2334_41_PlaceCrossZeroOrder": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_2834a45357f3_0_EmailAddress": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_2834a45357f3_1_NormalizeEmailAddressDomainName": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_2834a45357f3_2_EmailDomainName": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_2834a45357f3_3_Email": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_2a372dd948f0_9_DetermineTargetPercent": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_2c1855101793_2_WriteJson": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_json/exception_checks.json"
+    },
+    "cs_39f07d82b30f_0_Convert": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_39f07d82b30f_1_Convert": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_3dc56c40e479_2_VBaseSignalExport": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_signal/checks.json"
+    },
+    "cs_40c396f7b2a2_1_Update": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_47b289b76d18_7_Fetch": {
+      "kind": "staged_offline",
+      "receipt": "RossLab/feed2535_priorstage/repair_checks.json"
+    },
+    "cs_4b58cf3aba77_10_Reset": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_4f529739b573_7_GetCurrentRoundID": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_signal/checks.json"
+    },
+    "cs_4f529739b573_8_GetLastSubmissionId": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_signal/checks.json"
+    },
+    "cs_4f529739b573_9_DeleteLastSubmission": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_signal/checks.json"
+    },
+    "cs_526fc8e00a89_1_Execute": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_56fcfd194501_2_HandleAlgorithmError": {
+      "kind": "staged_offline",
+      "receipt": "RossLab/feed2535_priorstage/repair_checks.json"
+    },
+    "cs_56fcfd194501_3_TryGetOutOfMemoryErrorDetails": {
+      "kind": "staged_offline",
+      "receipt": "RossLab/feed2535_priorstage/repair_checks.json"
+    },
+    "cs_636b5ea448df_5_Consume": {
+      "kind": "source_defined_empty_body",
+      "receipt": "RossLab/feed2535_feed/empty_checks.json"
+    },
+    "cs_6478666aa169_3_SetupCurrencyConversions": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_orchestration/checks.json"
+    },
+    "cs_69532fc94230_0_Convert": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_69532fc94230_1_Convert": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_6b64ef3eb61d_11_GetEquityIndexOptionContractList": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_feed/checks.json"
+    },
+    "cs_6b64ef3eb61d_12_FindOptionContracts": {
+      "kind": "staged_offline",
+      "receipt": "RossLab/feed2535_feed/repair_checks.json"
+    },
+    "cs_6b64ef3eb61d_13_TryDownload": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_feed/checks.json"
+    },
+    "cs_6f09b3dc9e35_0_InsightScoreFunctionPythonWrapper": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_6f09b3dc9e35_1_Score": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_779be6efeecf_0_WriteJson": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_779be6efeecf_1_ReadJson": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_779be6efeecf_2_CanConvert": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_78853310066b_10_PythonExceptionParser": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_870ebaccbdfa_10_CreateMessage": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_signal/checks.json"
+    },
+    "cs_870ebaccbdfa_8_ConvertHoldingsToCollective2": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_signal/checks.json"
+    },
+    "cs_8aa499ab28de_0_Convert": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_8aa499ab28de_1_Convert": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_8aa499ab28de_2_HexToInt": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_8cce60ba5600_12_GetExportedValues": {
+      "kind": "staged_offline",
+      "receipt": "RossLab/feed2535_priorstage/repair_checks.json"
+    },
+    "cs_8cce60ba5600_5_Single": {
+      "kind": "staged_offline",
+      "receipt": "RossLab/feed2535_priorstage/repair_checks.json"
+    },
+    "cs_927b7e22b6b5_4_Reset": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_95040317b6d6_10_RequestAccessToken": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_auth/checks.json"
+    },
+    "cs_95040317b6d6_11_StartRecovery": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_auth/checks.json"
+    },
+    "cs_95040317b6d6_7_GetAccessToken": {
+      "kind": "staged_offline",
+      "receipt": "RossLab/feed2535_auth/staged_auth_manifest.json"
+    },
+    "cs_9b6549e359c2_11_PreloadDataQueueHandler": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_orchestration/checks.json"
+    },
+    "cs_9c89d3b79fec_0_Subscribe": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_9c89d3b79fec_1_Unsubscribe": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_adff90c5a355_0__random": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_feed/checks.json"
+    },
+    "cs_b4ff5281604f_2_FromConfiguration": {
+      "kind": "staged_offline",
+      "receipt": "RossLab/feed2535_providerstage/repair_checks.json"
+    },
+    "cs_be79f5f30078_2_CreateUniverses": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_c2109e329e74_59_Initialize": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_c2fae52291f9_2_CanConvert": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_c2fae52291f9_3_ReadJson": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_json/exception_checks.json"
+    },
+    "cs_c2fae52291f9_4_WriteJson": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_c446c4deaf68_5_Reset": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_c8011df76285_0_CanConvert": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_c8011df76285_1_WriteJson": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_e7bd4ea4c2e1_10_Run": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_e7bd4ea4c2e1_15_Run": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_e93a8ea47f6a_0_ManageRisk": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_rejections/exception_checks.json"
+    },
+    "cs_eebe7d41f740_0_LeanTokenHandler": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_auth/checks.json"
+    },
+    "cs_eebe7d41f740_1_OnAuthenticationFailed": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_auth/checks.json"
+    },
+    "cs_eebe7d41f740_2_SendAsync": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_auth/checks.json"
+    },
+    "cs_eebe7d41f740_3_Send": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_auth/checks.json"
+    },
+    "cs_f3c2aea68b52_3_SetInsightScoreFunction": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_util/checks.json"
+    },
+    "cs_f7c50c6e9f34_0_WriteJson": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_json/exception_checks.json"
+    },
+    "cs_f7c50c6e9f34_1_ReadJson": {
+      "kind": "scoped_original",
+      "receipt": "RossLab/feed2535_json/checks.json"
+    },
+    "cs_f7c50c6e9f34_2_CanConvert": {
+      "kind": "deliberate_exception_only",
+      "receipt": "RossLab/feed2535_json/exception_checks.json"
+    }
+  },
+  "execution_allowed": false,
+  "remaining": [
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_95040317b6d6_4__lock",
+      "path": "Brokerages/Authentication/LeanOAuthTokenHandler.cs",
+      "planned_action": "Offline request/response contract and failure replay; no real credentials/network",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Modern source System.Threading.Lock unavailable in Mono runtime. Existing generated rt.RLock unresolved by current structured runtime; prior fixtures supply explicit host RLock, not actual initializer.",
+      "source_line": "70",
+      "test_entry": "1",
+      "test_return": "1"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_870ebaccbdfa_11_SendPositions",
+      "path": "Common/Algorithm/Framework/Portfolio/SignalExports/Collective2SignalExport.cs",
+      "planned_action": "Offline request/response contract and failure replay; no real credentials/network",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Static source review: native HTTP response using declaration is not mirrored by generated scoped disposal. Needs native fake transport lifetime verification; no live request.",
+      "source_line": "279",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_4f529739b573_6_SendPositions",
+      "path": "Common/Algorithm/Framework/Portfolio/SignalExports/CrunchDAOSignalExport.cs",
+      "planned_action": "Offline request/response contract and failure replay; no real credentials/network",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Static source review: stream content, model, multipart and response using declarations omitted by generated body; needs native fake transport lifetime verification.",
+      "source_line": "167",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_4ce46b5674fa_7_SendPositions",
+      "path": "Common/Algorithm/Framework/Portfolio/SignalExports/NumeraiSignalExport.cs",
+      "planned_action": "Offline request/response contract and failure replay; no real credentials/network",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Static source review: nested native request/content/stream using declarations omitted by generated body; needs native fake request/response + lifetime verification.",
+      "source_line": "168",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_3dc56c40e479_5_Stamp",
+      "path": "Common/Algorithm/Framework/Portfolio/SignalExports/VBaseSignalExport.cs",
+      "planned_action": "Offline request/response contract and failure replay; no real credentials/network",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Static source review: generated Boolean.ToString calls on Python bool and nested using request/response lifetime require explicit repairs and differential tests.",
+      "source_line": "140",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_8cce60ba5600_11_GetExportedValueByTypeName",
+      "path": "Common/Util/Composer.cs",
+      "planned_action": "Pinned reference comparison or explicit missing dependency/error coverage",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Native full-method differential fixture and dependency integration yet to be implemented. No behavior credit.",
+      "source_line": "207",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_8cce60ba5600_14_LoadPartsSafely",
+      "path": "Common/Util/Composer.cs",
+      "planned_action": "Pinned reference comparison or explicit missing dependency/error coverage",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Native full-method differential fixture and dependency integration yet to be implemented. No behavior credit.",
+      "source_line": "349",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_8d9b92151a27_1_ApiDataProvider",
+      "path": "Engine/DataFeeds/ApiDataProvider.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Static source review: generated rt.render(\":d\") date formatting path unsupported by current runtime; needs explicit locale host and signed-agreement branch fixture. No data access/purchase.",
+      "source_line": "48",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_6b64ef3eb61d_10_GetFutureOptionContractList",
+      "path": "Engine/DataFeeds/LiveOptionChainProvider.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Complex external CME option chain parsing and request path not yet native differential tested; must use synthetic archived response fixtures.",
+      "source_line": "144",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_0020bba4e8a6_8_CreateDataSubscription",
+      "path": "Engine/DataFeeds/LiveTradingDataFeed.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Native full-method differential fixture and dependency integration yet to be implemented. No behavior credit.",
+      "source_line": "202",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_0020bba4e8a6_11_CreateUniverseSubscription",
+      "path": "Engine/DataFeeds/LiveTradingDataFeed.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Native full-method differential fixture and dependency integration yet to be implemented. No behavior credit.",
+      "source_line": "318",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_adff90c5a355_2_FakeDataQueue",
+      "path": "Engine/DataFeeds/Queues/FakeDataQueue.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Constructor chaining and transport-free FakeDataQueue host wiring not yet native differential verified.",
+      "source_line": "56",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_adff90c5a355_3_FakeDataQueue",
+      "path": "Engine/DataFeeds/Queues/FakeDataQueue.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Static source review: generated timer callback uses timedelta.TotalSeconds and plain float.ToStringInvariant; exact fake timer/clock lifecycle needed.",
+      "source_line": "65",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_a2797c1c197b_2_WorkerThread",
+      "path": "Engine/DataFeeds/WorkScheduling/WeightedWorkQueue.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Native worker method loops forever. Must use bounded controlled stop/sentinel, verify event behavior rather than normal-return credit.",
+      "source_line": "55",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "Prior source review: no ordinary return; reconfirm rejection contract.",
+      "evidence": "PRIOR_SOURCE_REJECTION_OR_NO_RETURN",
+      "function": "cs_47aba19e1746_2_OnInvalidSource",
+      "path": "Engine/DataFeeds/ZipEntryNameSubscriptionDataSourceReader.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "Pinned ZipEntryNameSubscriptionDataSourceReader.cs lines 96\u201399 recurse unconditionally. Python reports once. Divergent by design, retained in denominator without behavioural credit.",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Pinned native method unconditionally calls itself. Likely source recursion defect; not invoked to avoid stack exhaustion. Must verify safe intended interface/event behavior before changing.",
+      "source_line": "96",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_56fcfd194501_1_Run",
+      "path": "Engine/Engine.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "End-to-end engine orchestration and real host composition not covered by scoped fixtures; requires native integrated infrastructure and replay.",
+      "source_line": "87",
+      "test_entry": "0",
+      "test_return": "0"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_1b1ce3ae9f16_5_Update",
+      "path": "Engine/Results/LiveTradingResultHandler.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Native full-method differential fixture and dependency integration yet to be implemented. No behavior credit.",
+      "source_line": "161",
+      "test_entry": "1",
+      "test_return": "1"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_1b1ce3ae9f16_12_StoreStatusFile",
+      "path": "Engine/Results/LiveTradingResultHandler.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Native full-method differential fixture and dependency integration yet to be implemented. No behavior credit.",
+      "source_line": "492",
+      "test_entry": "1",
+      "test_return": "1"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_1b1ce3ae9f16_25_SendFinalResult",
+      "path": "Engine/Results/LiveTradingResultHandler.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Native full-method differential fixture and dependency integration yet to be implemented. No behavior credit.",
+      "source_line": "824",
+      "test_entry": "1",
+      "test_return": "1"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_1b1ce3ae9f16_27_StoreResult",
+      "path": "Engine/Results/LiveTradingResultHandler.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Native full-method differential fixture and dependency integration yet to be implemented. No behavior credit.",
+      "source_line": "913",
+      "test_entry": "1",
+      "test_return": "1"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_1b1ce3ae9f16_33_ProcessSynchronousEvents",
+      "path": "Engine/Results/LiveTradingResultHandler.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Native full-method differential fixture and dependency integration yet to be implemented. No behavior credit.",
+      "source_line": "1118",
+      "test_entry": "1",
+      "test_return": "1"
+    },
+    {
+      "confirmed_blocker_or_status": "No confirmed blocker; missing scoped source verification only.",
+      "evidence": "RAW_UNVERIFIED",
+      "function": "cs_9b6549e359c2_4_Setup",
+      "path": "Engine/Setup/BrokerageSetupHandler.cs",
+      "planned_action": "Extract deterministic orchestration dependencies, compare failures and sequence",
+      "prior_exclusion_reason": "",
+      "priority": "P1 runtime orchestration",
+      "remaining_reason": "Whole brokerage setup orchestration integration remains unverified; use controlled brokerage model, account and event dependencies only.",
+      "source_line": "148",
+      "test_entry": "0",
+      "test_return": "0"
+    }
+  ],
+  "scope": "P1 only",
+  "starting": 117
+}

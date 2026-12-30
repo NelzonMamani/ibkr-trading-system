@@ -1,0 +1,3 @@
+# M2536 P1 signal lifetime source contracts
+Four explicit lifetime candidates generated from immutable source and tested on 226 deterministic fake-transport cases. Correct body, headers, branch return/log, error propagation and ownership cleanup, with no actual request. Numerai native response variables are not using declarations; they remain undisposed as in the native source and the report deliberately excludes whole-lifetime equivalence. Native source blobs match the M2535 pinned inventory. No new native comparison credits; independent native execution is required before promotion.
+Recheck: cd RossLab/feed2536_signals && python -B compare.py | cmp - source_contract_checks.json

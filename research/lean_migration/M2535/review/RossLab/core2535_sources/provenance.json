@@ -1,0 +1,161 @@
+{
+  "count": 31,
+  "files": {
+    "Common/Brokerages/BinanceBrokerageModel.cs": {
+      "blob_sha1": "6ca433856838bfa5351689965859fcbb7dbd2306",
+      "reference": "core2535_sources/BinanceBrokerageModel.cs.reference",
+      "sha256": "22c76f0d465fe6006c0f3aa305b776c09fa39d2fa7e0131d6d9c43b87bdebf6c"
+    },
+    "Common/Brokerages/BybitBrokerageModel.cs": {
+      "blob_sha1": "d39735bb9329f08c19fb3ac5489f37a6bdfb1467",
+      "reference": "core2535_sources/BybitBrokerageModel.cs.reference",
+      "sha256": "c229255ff5cc848ebf07a7ecea433624020f836997b59bfd4afad933c871df8c"
+    },
+    "Common/Brokerages/FTXBrokerageModel.cs": {
+      "blob_sha1": "f429e82bd426b92ae8c4a5a143e4373012ed10f1",
+      "reference": "core2535_sources/FTXBrokerageModel.cs.reference",
+      "sha256": "70ae485ed7deac0c38d045989832e6ef56cc938073ec8b4b76a2c9ce67776e09"
+    },
+    "Common/Brokerages/IBrokerageModel.cs": {
+      "blob_sha1": "9cc4428fc0b8e0bbe6e17c35f9b0097a00ef1690",
+      "reference": "core2535_sources/IBrokerageModel.cs.reference",
+      "sha256": "f16d7d144ab53bde262d5b9f7d32e5d1b3982699a2a842e8583ad319c046e501"
+    },
+    "Common/Brokerages/KrakenBrokerageModel.cs": {
+      "blob_sha1": "6c9bbae564e270f711f61cbe97e0117d3295eef2",
+      "reference": "core2535_sources/KrakenBrokerageModel.cs.reference",
+      "sha256": "f46036feb56b78387e2ed6d61ee3d09b8ba675b3a89e370e423d7ccb3799d6fb"
+    },
+    "Common/Brokerages/WebullBrokerageModel.cs": {
+      "blob_sha1": "efce0b8be7de222355a8577688bdd6011fa69e04",
+      "reference": "core2535_sources/WebullBrokerageModel.cs.reference",
+      "sha256": "543fe235c5de40f6dbe9484b77ef0413cefa29c24be46abb7cddcfd3307c4622"
+    },
+    "Common/Brokerages/dYdXBrokerageModel.cs": {
+      "blob_sha1": "d01d987bfa99f13858719c6ab59384626fc4fc49",
+      "reference": "core2535_sources/dYdXBrokerageModel.cs.reference",
+      "sha256": "3f81bf8ad8b4dc9d14cf33ca16c1d7aa897089740adced5ad72b45130804fef6"
+    },
+    "Common/Orders/OrderJsonConverter.cs": {
+      "blob_sha1": "4af4ace972d15c582e08b5b540e512a5cdf77d96",
+      "reference": "core2535_sources/OrderJsonConverter.cs.reference",
+      "sha256": "0483451658744ddca5a9dc2773612419d3cb933186cedbc28ce28a8b945be70a"
+    },
+    "Common/Securities/CashBuyingPowerModel.cs": {
+      "blob_sha1": "da8b3b88d6fece9a15934ecb2e1187ebe572e6f0",
+      "reference": "core2535_sources/CashBuyingPowerModel.cs.reference",
+      "sha256": "23a8eeccab6f3c877cf7ac62b8ac5295691d56e706f5d18d8bdd1f8c8833390d"
+    },
+    "Common/Securities/DynamicSecurityData.cs": {
+      "blob_sha1": "df25560455108ad11d0151f240d83a7882a359b1",
+      "reference": "core2535_sources/DynamicSecurityData.cs.reference",
+      "sha256": "6c456e1e4c6ad14961627a3047252fa8b0a2b493e83161fb2c40085beeceb569"
+    },
+    "Common/Securities/ErrorCurrencyConverter.cs": {
+      "blob_sha1": "b7ec847eb611dc100d94524e3bca3eac351e1860",
+      "reference": "core2535_sources/ErrorCurrencyConverter.cs.reference",
+      "sha256": "681bdeb1935c45505c7c88be31ceb57d207b96a86825c04c93a02f511e98bd62"
+    },
+    "Common/Securities/Future/FutureMarginModel.cs": {
+      "blob_sha1": "d1191f6cf66afb8a619263d0f9aa4c4c4e02decd",
+      "reference": "core2535_sources/FutureMarginModel.cs.reference",
+      "sha256": "d9b360b2b865822ecfc54a456496696df0444d236267bcd3913e76cae13f3bce"
+    },
+    "Common/Securities/Future/FuturesExpiryFunctions.cs": {
+      "blob_sha1": "9e80bde83917ec511af1847e9a30ac99d7ed3306",
+      "reference": "core2535_sources/FuturesExpiryFunctions.cs.reference",
+      "sha256": "e152a7da2aba84136a308df9de590dffce9ae2dad1336e4380348a79375d7f4f"
+    },
+    "Common/Securities/Future/FuturesExpiryUtilityFunctions.cs": {
+      "blob_sha1": "ef0209be3030650e54be4269dcc420d5fb144296",
+      "reference": "core2535_sources/FuturesExpiryUtilityFunctions.cs.reference",
+      "sha256": "1651c2ba2aa72328aeac1f37c6ccd495060d8250e09f8ea57c2a09b11d0e6707"
+    },
+    "Common/Securities/Index/IndexSymbol.cs": {
+      "blob_sha1": "b64375c54984ec8179ec06f052f2ea8fbc22217a",
+      "reference": "core2535_sources/IndexSymbol.cs.reference",
+      "sha256": "c116750d6b31cf683596bf7854c8df4ccb2219b42cfbb9c78a9a9dbb49b5de7e"
+    },
+    "Common/Securities/Option/OptionMarginModel.cs": {
+      "blob_sha1": "3b956753369d5149e47f56fd5462694bfd1bc040",
+      "reference": "core2535_sources/OptionMarginModel.cs.reference",
+      "sha256": "aa499f524f4b0b214857331a407238c120df228d65d8fb7ada4b25807c443a36"
+    },
+    "Common/Securities/Option/OptionPriceModels.QuantLib.cs": {
+      "blob_sha1": "360e0adc57de3890a9fd129ee7851778cd70688a",
+      "reference": "core2535_sources/OptionPriceModels.QuantLib.cs.reference",
+      "sha256": "aaa876eb194956495b84d10f2ac3994b533cc28c2ccc443d3e6f465d05914567"
+    },
+    "Common/Securities/Option/OptionStrategyPositionGroupBuyingPowerModel.cs": {
+      "blob_sha1": "02333dd7da72ebb94541db66432102ea569c55c4",
+      "reference": "core2535_sources/OptionStrategyPositionGroupBuyingPowerModel.cs.reference",
+      "sha256": "decb4e5749c30388a6abbed1eda98b9f9e81b0371234573e83d705d516805a52"
+    },
+    "Common/Securities/Option/QLOptionPriceModel.cs": {
+      "blob_sha1": "01c723c59b81bbe284b0427d3840e9c20e25fa2b",
+      "reference": "core2535_sources/QLOptionPriceModel.cs.reference",
+      "sha256": "85fe8bfc2b84f452dccd618cb330fa49eabdfbdd9930dad151446239ca742480"
+    },
+    "Common/Securities/Option/QLOptionPriceModelProvider.cs": {
+      "blob_sha1": "1e909b0418b3f60a492169ebede7e19ee1c130a7",
+      "reference": "core2535_sources/QLOptionPriceModelProvider.cs.reference",
+      "sha256": "06a5c757ae7d0bddb5038433ea247baa4abacf9d7030334b53306ed7a475b7ee"
+    },
+    "Common/Securities/Option/StrategyMatcher/AbsoluteRiskOptionPositionCollectionEnumerator.cs": {
+      "blob_sha1": "057989638a702531b247fd9ea93be6dc444a60eb",
+      "reference": "core2535_sources/AbsoluteRiskOptionPositionCollectionEnumerator.cs.reference",
+      "sha256": "d80fdcfcdc9dd854269c396880bba7c607438aacd0db9499201ee0ac8f9cf92c"
+    },
+    "Common/Securities/Option/StrategyMatcher/ConstantOptionStrategyLegPredicateReferenceValue.cs": {
+      "blob_sha1": "d276bf96e6d96336e95b855000593f60c242d810",
+      "reference": "core2535_sources/ConstantOptionStrategyLegPredicateReferenceValue.cs.reference",
+      "sha256": "330f5056ed427d8c1d8e0c57eff72fce52f91527e3c792da8f94519c70dadf8a"
+    },
+    "Common/Securities/Option/StrategyMatcher/OptionStrategyDefinition.cs": {
+      "blob_sha1": "881faac2997fd4b18b59527957177a14c3c45ca3",
+      "reference": "core2535_sources/OptionStrategyDefinition.cs.reference",
+      "sha256": "f382787e22abc5e8dc38c27ae1403088e9f6e34844165e87283f5483d0ab2489"
+    },
+    "Common/Securities/Option/StrategyMatcher/OptionStrategyDefinitions.cs": {
+      "blob_sha1": "56dc2b90b83eddb8a4f32f959d6bebaf3b19393f",
+      "reference": "core2535_sources/OptionStrategyDefinitions.cs.reference",
+      "sha256": "faf7e18d0cc8e9f1e887e031c6808da21fc966ab085524f9d2b30d0f7d63d6f5"
+    },
+    "Common/Securities/Option/StrategyMatcher/OptionStrategyLegPredicateReferenceValue.cs": {
+      "blob_sha1": "6b161c63316ef1fe8897dbf6130d795a19e8ca25",
+      "reference": "core2535_sources/OptionStrategyLegPredicateReferenceValue.cs.reference",
+      "sha256": "42e07d1849e505270cf2c1e92001425d8e186b590a434cb35f1ac435712a32e5"
+    },
+    "Common/Securities/Option/StrategyMatcher/OptionStrategyMatcher.cs": {
+      "blob_sha1": "69a6eb5edc3d5038c9d96d47da9ad3a29b06e765",
+      "reference": "core2535_sources/OptionStrategyMatcher.cs.reference",
+      "sha256": "52307374852197c0b9c25a2f45ee75abc3f3e3c5856c192424edc2e564965a93"
+    },
+    "Common/Securities/Option/StrategyMatcher/UnmatchedPositionCountOptionStrategyMatchObjectiveFunction.cs": {
+      "blob_sha1": "111b5396bbe2f14254c6960cd4abea490a42bba4",
+      "reference": "core2535_sources/UnmatchedPositionCountOptionStrategyMatchObjectiveFunction.cs.reference",
+      "sha256": "61d3354e670b0a3ca6c5a1a8151038e2247cd59a9c974c72df52d577f68a26df"
+    },
+    "Common/Securities/Positions/PositionGroupKey.cs": {
+      "blob_sha1": "25ab6cb9fa941c5ad78dfa5f5d32254a740edce6",
+      "reference": "core2535_sources/PositionGroupKey.cs.reference",
+      "sha256": "f0d6b9d23976600fe5dc9a4936faae3cd25a980e7cca279600c7cf1197bcb07b"
+    },
+    "Common/Securities/Positions/SecurityPositionGroupModel.cs": {
+      "blob_sha1": "320747b0f250e1710f88a88fb2a79088b7c62fd1",
+      "reference": "core2535_sources/SecurityPositionGroupModel.cs.reference",
+      "sha256": "b7c46a205fe03994e97a6e955de30f733734e6ec5b200d655cf75b4670bcd949"
+    },
+    "Common/Securities/SecurityPortfolioManager.cs": {
+      "blob_sha1": "bbe9f96962ae7a2dea643c0045f1f10a81428361",
+      "reference": "core2535_sources/SecurityPortfolioManager.cs.reference",
+      "sha256": "a8933207646ed14280d15b94efe3dc7b2db655bab97e609c40be40a8e7e59ee2"
+    },
+    "Common/Securities/SecurityService.cs": {
+      "blob_sha1": "892e5938f0fb8f351d58face572196ae3a887884",
+      "reference": "core2535_sources/SecurityService.cs.reference",
+      "sha256": "616d0864edbc89aa38e36d670bc2579f8d2cc792a504ec38fba6e0775ad88384"
+    }
+  },
+  "source_commit": "b8e3449b351389bdec58cd12b4c8995c02cef98e"
+}

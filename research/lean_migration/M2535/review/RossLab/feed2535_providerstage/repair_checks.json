@@ -1,0 +1,24 @@
+{
+  "execution_allowed": false,
+  "mismatches": 0,
+  "states": 528,
+  "scopes": {
+    "provider": 240,
+    "configuration": 288
+  },
+  "methods": {
+    "cs_0020bba4e8a6_17_GetUniverseProvider": {
+      "module": "engine_0",
+      "calls": 96,
+      "source_sha256": "b3b19c59df04ee20519e8f3891859402e4030fe7c0a85419685f1f8cae7a468d",
+      "staged_sha256": "f5a5db2d9e9fcedea53838d42ef3878ad3f633abc415f4cc7f808c493fed1df8"
+    },
+    "cs_b4ff5281604f_2_FromConfiguration": {
+      "module": "engine_b",
+      "calls": 216,
+      "source_sha256": "e8af15c571ee3710e4dcc0d17c584b7e015537d791af649591dedf9fdecd62b1",
+      "staged_sha256": "5ab21c27b05b0768d6be795497fa4ae736dc7d6acd3ed6194f1c75b386bf0ad5"
+    }
+  },
+  "scope": "Native prior goldens: provider accepted/rejected class pattern matching and configuration injection validation. Explicit static type-test repairs; controlled host, no live providers or deployment."
+}

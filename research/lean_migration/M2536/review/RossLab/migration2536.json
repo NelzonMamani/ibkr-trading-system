@@ -1,0 +1,347 @@
+{
+  "checkpoint": "M2536",
+  "execution_allowed": false,
+  "new_native_staged": 3,
+  "new_native_staged_methods": {
+    "cs_502eee25324a_2__storage": {
+      "calls": 41,
+      "file": "staged_checks.json",
+      "group": "tool2536_commands",
+      "scope": "Original generated command metadata, passive property set/get, declared derived field/property fallback, object wrapper conversion, metaobject construction/member enumeration and string rendering matched saved exact pinned native fixture. Actual domain host limited to printable ASCII dictionary keys, explicit registered fields/properties and controlled fixture JSON serialization. Three staged repairs (case comparer, callback token conversion, statistics ordering) scoped replay only. No execution, integration into production, Unicode CLR equality or dynamic binder parity."
+    },
+    "cs_a5581e774ad9_5_TryGetCallbackCommand": {
+      "calls": 16,
+      "file": "staged_checks.json",
+      "group": "tool2536_commands",
+      "scope": "Original generated command metadata, passive property set/get, declared derived field/property fallback, object wrapper conversion, metaobject construction/member enumeration and string rendering matched saved exact pinned native fixture. Actual domain host limited to printable ASCII dictionary keys, explicit registered fields/properties and controlled fixture JSON serialization. Three staged repairs (case comparer, callback token conversion, statistics ordering) scoped replay only. No execution, integration into production, Unicode CLR equality or dynamic binder parity."
+    },
+    "cs_e028a3b7e60e_1_StatisticNames": {
+      "calls": 1,
+      "file": "staged_checks.json",
+      "group": "tool2536_commands",
+      "scope": "Original generated command metadata, passive property set/get, declared derived field/property fallback, object wrapper conversion, metaobject construction/member enumeration and string rendering matched saved exact pinned native fixture. Actual domain host limited to printable ASCII dictionary keys, explicit registered fields/properties and controlled fixture JSON serialization. Three staged repairs (case comparer, callback token conversion, statistics ordering) scoped replay only. No execution, integration into production, Unicode CLR equality or dynamic binder parity."
+    }
+  },
+  "new_source_contract_only": 30,
+  "ordinary_new": 9,
+  "ordinary_new_methods": {
+    "cs_502eee25324a_0_SetPropertyMethodInfo": {
+      "calls": 41,
+      "file": "checks.json",
+      "group": "tool2536_commands",
+      "scope": "Original generated command metadata, passive property set/get, declared derived field/property fallback, object wrapper conversion, metaobject construction/member enumeration and string rendering matched saved exact pinned native fixture. Actual domain host limited to printable ASCII dictionary keys, explicit registered fields/properties and controlled fixture JSON serialization. Three staged repairs (case comparer, callback token conversion, statistics ordering) scoped replay only. No execution, integration into production, Unicode CLR equality or dynamic binder parity."
+    },
+    "cs_502eee25324a_1_GetPropertyMethodInfo": {
+      "calls": 41,
+      "file": "checks.json",
+      "group": "tool2536_commands",
+      "scope": "Original generated command metadata, passive property set/get, declared derived field/property fallback, object wrapper conversion, metaobject construction/member enumeration and string rendering matched saved exact pinned native fixture. Actual domain host limited to printable ASCII dictionary keys, explicit registered fields/properties and controlled fixture JSON serialization. Three staged repairs (case comparer, callback token conversion, statistics ordering) scoped replay only. No execution, integration into production, Unicode CLR equality or dynamic binder parity."
+    },
+    "cs_502eee25324a_3_GetMetaObject": {
+      "calls": 20,
+      "file": "checks.json",
+      "group": "tool2536_commands",
+      "scope": "Original generated command metadata, passive property set/get, declared derived field/property fallback, object wrapper conversion, metaobject construction/member enumeration and string rendering matched saved exact pinned native fixture. Actual domain host limited to printable ASCII dictionary keys, explicit registered fields/properties and controlled fixture JSON serialization. Three staged repairs (case comparer, callback token conversion, statistics ordering) scoped replay only. No execution, integration into production, Unicode CLR equality or dynamic binder parity."
+    },
+    "cs_502eee25324a_4_SetProperty": {
+      "calls": 40,
+      "file": "checks.json",
+      "group": "tool2536_commands",
+      "scope": "Original generated command metadata, passive property set/get, declared derived field/property fallback, object wrapper conversion, metaobject construction/member enumeration and string rendering matched saved exact pinned native fixture. Actual domain host limited to printable ASCII dictionary keys, explicit registered fields/properties and controlled fixture JSON serialization. Three staged repairs (case comparer, callback token conversion, statistics ordering) scoped replay only. No execution, integration into production, Unicode CLR equality or dynamic binder parity."
+    },
+    "cs_502eee25324a_5_GetProperty": {
+      "calls": 80,
+      "file": "checks.json",
+      "group": "tool2536_commands",
+      "scope": "Original generated command metadata, passive property set/get, declared derived field/property fallback, object wrapper conversion, metaobject construction/member enumeration and string rendering matched saved exact pinned native fixture. Actual domain host limited to printable ASCII dictionary keys, explicit registered fields/properties and controlled fixture JSON serialization. Three staged repairs (case comparer, callback token conversion, statistics ordering) scoped replay only. No execution, integration into production, Unicode CLR equality or dynamic binder parity."
+    },
+    "cs_502eee25324a_7_ToString": {
+      "calls": 20,
+      "file": "checks.json",
+      "group": "tool2536_commands",
+      "scope": "Original generated command metadata, passive property set/get, declared derived field/property fallback, object wrapper conversion, metaobject construction/member enumeration and string rendering matched saved exact pinned native fixture. Actual domain host limited to printable ASCII dictionary keys, explicit registered fields/properties and controlled fixture JSON serialization. Three staged repairs (case comparer, callback token conversion, statistics ordering) scoped replay only. No execution, integration into production, Unicode CLR equality or dynamic binder parity."
+    },
+    "cs_502eee25324a_8_SerializableDynamicMetaObject": {
+      "calls": 20,
+      "file": "checks.json",
+      "group": "tool2536_commands",
+      "scope": "Original generated command metadata, passive property set/get, declared derived field/property fallback, object wrapper conversion, metaobject construction/member enumeration and string rendering matched saved exact pinned native fixture. Actual domain host limited to printable ASCII dictionary keys, explicit registered fields/properties and controlled fixture JSON serialization. Three staged repairs (case comparer, callback token conversion, statistics ordering) scoped replay only. No execution, integration into production, Unicode CLR equality or dynamic binder parity."
+    },
+    "cs_502eee25324a_9_GetDynamicMemberNames": {
+      "calls": 20,
+      "file": "checks.json",
+      "group": "tool2536_commands",
+      "scope": "Original generated command metadata, passive property set/get, declared derived field/property fallback, object wrapper conversion, metaobject construction/member enumeration and string rendering matched saved exact pinned native fixture. Actual domain host limited to printable ASCII dictionary keys, explicit registered fields/properties and controlled fixture JSON serialization. Three staged repairs (case comparer, callback token conversion, statistics ordering) scoped replay only. No execution, integration into production, Unicode CLR equality or dynamic binder parity."
+    },
+    "cs_9b1fa8413aa3_0_Hash": {
+      "calls": 20,
+      "file": "host_checks.json",
+      "group": "tool2536_api_host",
+      "scope": "Original forwarding overload; retained exact native goldens reproduced through explicit offline staged hash dependency."
+    }
+  },
+  "original_scopes": {
+    "scoped_exception": 761,
+    "scoped_reference": 23631,
+    "source_empty_block": 1131,
+    "unverified": 604
+  },
+  "original_total": 26127,
+  "prior_staged_ids": [
+    "cs_0020bba4e8a6_17_GetUniverseProvider",
+    "cs_08c6c0738c6b_12_CanSubmitOrder",
+    "cs_113ff9b0e2cb_1_GetBrokerageName",
+    "cs_136ca45aeb03_8_CanSubmitOrder",
+    "cs_2a9f29328919_3_GetMethodName",
+    "cs_2eb8e0ec87d0_0_ComputeScore",
+    "cs_4468fafdef65_3_GetOptionPriceModel",
+    "cs_4468fafdef65_4_GetOptionPriceModel",
+    "cs_47b289b76d18_7_Fetch",
+    "cs_56fcfd194501_2_HandleAlgorithmError",
+    "cs_56fcfd194501_3_TryGetOutOfMemoryErrorDetails",
+    "cs_5d497de0542c_3_CanSubmitOrder",
+    "cs_6b64ef3eb61d_12_FindOptionContracts",
+    "cs_6e6473d3e342_1_Resolve",
+    "cs_708b01027479_7_CanSubmitOrder",
+    "cs_7251df38d0d3_25_ReadBacktest",
+    "cs_7251df38d0d3_60_CreateSecureHash",
+    "cs_7251df38d0d3_63_EstimateOptimization",
+    "cs_7251df38d0d3_64_CreateOptimization",
+    "cs_7377106a5603_2_Create",
+    "cs_8cce60ba5600_12_GetExportedValues",
+    "cs_8cce60ba5600_5_Single",
+    "cs_8e07a6e31b6a_10_BinomialTrigeorgis",
+    "cs_8e07a6e31b6a_11_BinomialTian",
+    "cs_8e07a6e31b6a_12_BinomialLeisenReimer",
+    "cs_8e07a6e31b6a_13_BinomialJoshi",
+    "cs_8e07a6e31b6a_7_BinomialJarrowRudd",
+    "cs_8e07a6e31b6a_8_BinomialCoxRossRubinstein",
+    "cs_8e07a6e31b6a_9_AdditiveEquiprobabilities",
+    "cs_8f5b7749ae05_8_CanSubmitOrder",
+    "cs_95040317b6d6_7_GetAccessToken",
+    "cs_9947dddc6391_2_MatchOnce",
+    "cs_9a18d49481fb_10_GetBool",
+    "cs_9a18d49481fb_11_GetInt",
+    "cs_9a18d49481fb_12_GetDouble",
+    "cs_9a18d49481fb_13_GetValue",
+    "cs_9a18d49481fb_14_TryGetValue",
+    "cs_9a18d49481fb_15_TryGetValue",
+    "cs_9a18d49481fb_16_Write",
+    "cs_9a18d49481fb_17_Flatten",
+    "cs_9a18d49481fb_18_Flatten",
+    "cs_9a18d49481fb_19_GetToken",
+    "cs_9a18d49481fb_1_SetConfigurationFile",
+    "cs_9a18d49481fb_20_GetToken",
+    "cs_9a18d49481fb_2_MergeCommandLineArgumentsWithConfiguration",
+    "cs_9a18d49481fb_3_Reset",
+    "cs_9a18d49481fb_4_Settings",
+    "cs_9a18d49481fb_5_ConfigFactory",
+    "cs_9a18d49481fb_6_GetEnvironment",
+    "cs_9a18d49481fb_7_Get",
+    "cs_9a18d49481fb_8_GetToken",
+    "cs_9a18d49481fb_9_Set",
+    "cs_9b1fa8413aa3_1_Hash",
+    "cs_b4ff5281604f_2_FromConfiguration",
+    "cs_bb274d030b24_7_CanSubmitOrder",
+    "cs_e4cfc930bcef_0__indexExchange",
+    "cs_e4cfc930bcef_1__indexMarket"
+  ],
+  "prior_staged_offline_host_integrated": 57,
+  "remaining_by_priority": {
+    "P0 trading core": 23,
+    "P1 runtime orchestration": 31,
+    "P2 remaining tooling/contracts": 550
+  },
+  "remaining_original": 604,
+  "source_contract_dependent_methods": {
+    "cs_adff90c5a355_2_FakeDataQueue": {
+      "calls": 32,
+      "file": "source_contract_checks.json",
+      "group": "feed2536_providers",
+      "scope": "Source-derived fake API constructor: explicit culture short date binding, preferred or configured org, signed agreement rejection and limit clamp; no data purchases, external account access or real sleep. FakeDataQueue constructor chain/event callbacks, interval and manual time, controlled provider fallbacks, log rate, reset and disposed timer catch. No native differential or actual timer scheduler; CLR midpoint formatting outside scope."
+    }
+  },
+  "source_contract_methods": {
+    "cs_3dc56c40e479_5_Stamp": {
+      "calls": 12,
+      "file": "source_contract_checks.json",
+      "group": "feed2536_signals",
+      "scope": "Four isolated source-derived lifetime repairs; fake response, payload, branch and cleanup oracle, no native execution or live network. Numerai native source does not dispose response variables; retained and explicitly excluded from whole-lifecycle claim. Requires independent native differential before promotion."
+    },
+    "cs_4ce46b5674fa_7_SendPositions": {
+      "calls": 180,
+      "file": "source_contract_checks.json",
+      "group": "feed2536_signals",
+      "scope": "Four isolated source-derived lifetime repairs; fake response, payload, branch and cleanup oracle, no native execution or live network. Numerai native source does not dispose response variables; retained and explicitly excluded from whole-lifecycle claim. Requires independent native differential before promotion."
+    },
+    "cs_4f529739b573_6_SendPositions": {
+      "calls": 16,
+      "file": "source_contract_checks.json",
+      "group": "feed2536_signals",
+      "scope": "Four isolated source-derived lifetime repairs; fake response, payload, branch and cleanup oracle, no native execution or live network. Numerai native source does not dispose response variables; retained and explicitly excluded from whole-lifecycle claim. Requires independent native differential before promotion."
+    },
+    "cs_7251df38d0d3_27_ReadBacktestChart": {
+      "calls": 26,
+      "file": "host_checks.json",
+      "group": "tool2536_api_host",
+      "scope": "Virtual chart retry source-contract, no independent native differential credit."
+    },
+    "cs_788d773df650_10_ZipBytesAsync": {
+      "calls": 80,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_11_ZipBytesAsync": {
+      "calls": 80,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_12_ZipStreamsAsync": {
+      "calls": 160,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_13_ZipStreamsAsync": {
+      "calls": 161,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_1_ZipData": {
+      "calls": 83,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_25_Unzip": {
+      "calls": 81,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_26_Unzip": {
+      "calls": 80,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_27_ReadLines": {
+      "calls": 81,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_28_ReadLinesImpl": {
+      "calls": 80,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_29_ReadZipEntry": {
+      "calls": 80,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_2_ZipData": {
+      "calls": 80,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_39_ValidateZip": {
+      "calls": 81,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_3_ZipData": {
+      "calls": 160,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_40_GetZipEntryFileNames": {
+      "calls": 80,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_4_ZipCreateAppendData": {
+      "calls": 240,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_5_ZipCreateAppendData": {
+      "calls": 240,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_6_ZipCreateAppendData": {
+      "calls": 80,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_7_UnzipData": {
+      "calls": 80,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_8_UnzipDataAsync": {
+      "calls": 80,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_788d773df650_9_ZipBytes": {
+      "calls": 80,
+      "file": "source_contract_checks.json",
+      "group": "tool2536_compression",
+      "scope": "Staged bounded offline compression host, independent source-contract tests with real Python ZIP bytes/content/CRC, file ordering, append versus overwrite, stream ownership, newline and BOM handling, missing/limited/corrupt input, containment. Pinned native source validated but native C# methods not rerun; no original or native parity credit."
+    },
+    "cs_870ebaccbdfa_11_SendPositions": {
+      "calls": 18,
+      "file": "source_contract_checks.json",
+      "group": "feed2536_signals",
+      "scope": "Four isolated source-derived lifetime repairs; fake response, payload, branch and cleanup oracle, no native execution or live network. Numerai native source does not dispose response variables; retained and explicitly excluded from whole-lifecycle claim. Requires independent native differential before promotion."
+    },
+    "cs_8cce60ba5600_11_GetExportedValueByTypeName": {
+      "calls": 96,
+      "file": "source_contract_checks.json",
+      "group": "feed2536_composer",
+      "scope": "Source contracts only. Existing cache selection, forced type matching, name variants, reflection errors, explicit typed registration of inherited exports, cache re-use, fallback MEF part selection. Assembly load/fallback, exported type filters, skipped logs, catalog creation, shutdown abort. Fake reflection registry, no actual MEF/CLR loading or arbitrary plugin imports; controlled serial execution, no native differential."
+    },
+    "cs_8cce60ba5600_14_LoadPartsSafely": {
+      "calls": 64,
+      "file": "source_contract_checks.json",
+      "group": "feed2536_composer",
+      "scope": "Source contracts only. Existing cache selection, forced type matching, name variants, reflection errors, explicit typed registration of inherited exports, cache re-use, fallback MEF part selection. Assembly load/fallback, exported type filters, skipped logs, catalog creation, shutdown abort. Fake reflection registry, no actual MEF/CLR loading or arbitrary plugin imports; controlled serial execution, no native differential."
+    },
+    "cs_8d9b92151a27_1_ApiDataProvider": {
+      "calls": 128,
+      "file": "source_contract_checks.json",
+      "group": "feed2536_providers",
+      "scope": "Source-derived fake API constructor: explicit culture short date binding, preferred or configured org, signed agreement rejection and limit clamp; no data purchases, external account access or real sleep. FakeDataQueue constructor chain/event callbacks, interval and manual time, controlled provider fallbacks, log rate, reset and disposed timer catch. No native differential or actual timer scheduler; CLR midpoint formatting outside scope."
+    },
+    "cs_95040317b6d6_4__lock": {
+      "calls": 4,
+      "file": "host_checks.json",
+      "group": "feed2536_runtime",
+      "scope": "Python RLock source-contract; modern native CLR Lock not compared."
+    },
+    "cs_adff90c5a355_3_FakeDataQueue": {
+      "calls": 64,
+      "file": "source_contract_checks.json",
+      "group": "feed2536_providers",
+      "scope": "Source-derived fake API constructor: explicit culture short date binding, preferred or configured org, signed agreement rejection and limit clamp; no data purchases, external account access or real sleep. FakeDataQueue constructor chain/event callbacks, interval and manual time, controlled provider fallbacks, log rate, reset and disposed timer catch. No native differential or actual timer scheduler; CLR midpoint formatting outside scope."
+    }
+  },
+  "unresolved_excluding_offline_and_new_stage": 544
+}

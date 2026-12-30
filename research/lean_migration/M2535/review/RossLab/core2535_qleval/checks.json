@@ -1,0 +1,14 @@
+{
+  "calls": {
+    "cs_7bd7fbfa44ad_9_Evaluate": 640
+  },
+  "hashes": {
+    "Fixture.cs": "985e222811a96a5b00cb4fe64cc31f1e1a4edf721a59dcc23fb08449bea7ae4f",
+    "QLOptionPriceModel.cs.reference": "85fe8bfc2b84f452dccd618cb330fa49eabdfbdd9930dad151446239ca742480",
+    "golden.txt": "43a8be323f14ad330bb31f5df6902f1664f99957359e9ba93c6ad1c175ae1965"
+  },
+  "mismatches": 0,
+  "scope": "Original native full QLOptionPriceModel.Evaluate control path using controlled QL dependency engine, expiry/unsupported styles/non-positive prices, estimator fallback readiness, lazy Greeks success/exception/nonfinite, IV fallback and approximation enable, engine failure. Actual QLNet numerical pricing, day count and market calendar not claimed. No production mutation.",
+  "source_commit": "b8e3449b351389bdec58cd12b4c8995c02cef98e",
+  "states": 768
+}

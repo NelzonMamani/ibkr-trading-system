@@ -1,0 +1,35 @@
+{
+  "states": 900,
+  "mismatches": 0,
+  "calls": {
+    "cs_0b2da3be6b4b_21_GetInsights": 675,
+    "cs_1cd57b3e41a8_11_Enumerator": 1,
+    "cs_1cd57b3e41a8_5_StreamReaderEnumerable": 2,
+    "cs_2834a45357f3_0_EmailAddress": 900,
+    "cs_2834a45357f3_1_NormalizeEmailAddressDomainName": 1764,
+    "cs_2834a45357f3_2_EmailDomainName": 1,
+    "cs_2834a45357f3_3_Email": 1,
+    "cs_6f09b3dc9e35_0_InsightScoreFunctionPythonWrapper": 450,
+    "cs_6f09b3dc9e35_1_Score": 450,
+    "cs_78853310066b_10_PythonExceptionParser": 900,
+    "cs_c8011df76285_0_CanConvert": 900,
+    "cs_c8011df76285_1_WriteJson": 900,
+    "cs_f3c2aea68b52_3_SetInsightScoreFunction": 900
+  },
+  "sha256": {
+    "Extensions.cs.reference": "7632109156f99265898f43643cee0f6d1142480f91cfe54edb8715c70d9b38c4",
+    "Fixture.cs": "35951ef95ff2b0a0ea4e7524e13338cf666450028b58f669fd678023c1ccc988",
+    "InsightCollection.cs.reference": "33e91cf9627e1184c2bc20bfe07f40d90ad964f530e91e0254cb8feb27f3608f",
+    "InsightManager.cs.reference": "ff2d62367e82455b856f4829cd9868a85a408721fa2200839804e6c43977ec74",
+    "InsightScoreFunctionPythonWrapper.cs.reference": "9c7e428e20668083e0c9b9b0435279988cbf5545fb898af15be23e9aff3855cd",
+    "JsonSmartRoundingConverter.cs.reference": "ddefa0aaa99fbdc38f943adfc98514ddd6a2a3758217f9ec7860b096a23b34af",
+    "PythonUtil.cs.reference": "f44ee8f033d2ec87258dfe6203119cbce72febe78bb98342cc70bcd7f2a24649",
+    "StreamReaderEnumerable.cs.reference": "5363c16ddfea66778b40f58f0a22e7fab16c7c0a79170ea9bd090047cf7329f9",
+    "Validate.cs.reference": "62a558d42c4b65652ae4cd8c56a6d63b0f91f40c02950c6f8796af42bbf5b9d2",
+    "cases.txt": "54ddf2b2e898bd644ca54f640e015a4fa47824c3e1ae45e651fdba09e435325b",
+    "golden.txt": "3213ce06bdca176a2adf67a591ac4d673e6e0b7eb131c7686cb1ba92dd45328b",
+    "sha.txt": "635867fdb535741c2d14cac3105e948dc2040312df7f4a56c5868b84891810b3"
+  },
+  "execution_allowed": false,
+  "scope": "Pinned original insight Python wrapper/filter and conversion routing (controlled Python.NET bridge, callback and GIL receipts); exception-parser composition; native color-independent smart rounding decimal writer across bounded small/large values with native Extensions arithmetic and host decimal adapter; IDN email normalization and regex validation (controlled input domain, exact original regex literals, Python equivalent assertion alternation); native GC finalizer delegated Dispose call count compared with direct translated finalizer calls; no claim concurrent disposal, real Python.NET or complete IDNA/CLR regex library compatibility."
+}

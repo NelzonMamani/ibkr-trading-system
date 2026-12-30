@@ -1,0 +1,32 @@
+{
+  "native_dependency_packages": {
+    "libmono-sharpzip4.84-cil.deb": {
+      "sha256": "7dd5f8dc2d072efdf955837a4c5827574853b6112224d4d3c64befdd5df9ca2f",
+      "url": "https://deb.debian.org/debian/pool/main/m/mono/libmono-sharpzip4.84-cil_6.8.0.105+dfsg-3.3+deb12u1_all.deb",
+      "version": "6.8.0.105+dfsg-3.3+deb12u1"
+    },
+    "libmono-system-io-compression-filesystem4.0-cil.deb": {
+      "sha256": "580f85009363031ce864bf772b9ef5039f8b11964620497beb28bec01e97646e",
+      "url": "https://deb.debian.org/debian/pool/main/m/mono/libmono-system-io-compression-filesystem4.0-cil_6.8.0.105+dfsg-3.3+deb12u1_all.deb",
+      "version": "6.8.0.105+dfsg-3.3+deb12u1"
+    },
+    "libmono-system-io-compression4.0-cil.deb": {
+      "sha256": "bd7a04f7fa304a180f89e30e41c269262cd8361728fede75682dabf66ba6112f",
+      "url": "https://deb.debian.org/debian/pool/main/m/mono/libmono-system-io-compression4.0-cil_6.8.0.105+dfsg-3.3+deb12u1_all.deb",
+      "version": "6.8.0.105+dfsg-3.3+deb12u1"
+    }
+  },
+  "source_commit": "b8e3449b351389bdec58cd12b4c8995c02cef98e",
+  "sources": {
+    "Compression/Compression.cs": {
+      "git_blob_sha1": "4ac5faab530f8a026987bbd40a9863af9f838452",
+      "pinned_tree_blob_sha1": "4ac5faab530f8a026987bbd40a9863af9f838452",
+      "sha256": "1fc42633419709996e96250eccf8a1ccfd45434fa42d09454f9d4c374f1b88f5"
+    },
+    "Compression/ZipStreamWriter.cs": {
+      "git_blob_sha1": "cf56f85911ed1daf402b425d2efb3adef06ab441",
+      "pinned_tree_blob_sha1": "cf56f85911ed1daf402b425d2efb3adef06ab441",
+      "sha256": "61f7349d49c83fae59b7cca1b5bf41ab961709ff6f10e361d2a884877c74e6e8"
+    }
+  }
+}

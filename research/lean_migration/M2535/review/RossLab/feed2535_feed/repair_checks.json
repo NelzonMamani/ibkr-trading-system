@@ -1,0 +1,15 @@
+{
+  "execution_allowed": false,
+  "mismatches": 0,
+  "states": 320,
+  "original_mismatches": 161,
+  "methods": {
+    "cs_6b64ef3eb61d_12_FindOptionContracts": {
+      "module": "engine_6",
+      "calls": 161,
+      "source_sha256": "25395b2417404ac579158592296736467e30f31f95fbeb5883f69a13f19ff6b4",
+      "staged_sha256": "ae65e17f336e9d4c443d0f329f5a69e802edfbf561599c1c37a57c99a37c2264"
+    }
+  },
+  "scope": "Pinned original OCC line parser uses CLR ToDecimal extension; corrected static invariant decimal Parse. Native offline mocked download, case-insensitive ticker/right, exact expiry and strike/output and terminal retry receipt."
+}

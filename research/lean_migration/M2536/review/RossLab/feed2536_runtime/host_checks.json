@@ -1,0 +1,82 @@
+{
+  "checkpoint": "M2536",
+  "execution_allowed": false,
+  "host_receipt": {
+    "candidate_sha256": {
+      "cs_0020bba4e8a6_17_GetUniverseProvider": "f5a5db2d9e9fcedea53838d42ef3878ad3f633abc415f4cc7f808c493fed1df8",
+      "cs_47b289b76d18_7_Fetch": "bb339eae6f7585f07c008e517701128191f98887b3199b0cf8e5dc1c0f8e868b",
+      "cs_56fcfd194501_2_HandleAlgorithmError": "5adf8bbb18dfeab0eeb8747b6247ea55661aad4564873dcf76bc8b4e44661261",
+      "cs_56fcfd194501_3_TryGetOutOfMemoryErrorDetails": "a047a448fff8d2d5bc2c162b92006c58f43eae4c09e8e97a5161542dd370ac43",
+      "cs_6b64ef3eb61d_12_FindOptionContracts": "ae65e17f336e9d4c443d0f329f5a69e802edfbf561599c1c37a57c99a37c2264",
+      "cs_8cce60ba5600_12_GetExportedValues": "10db343f12ccd51ad1a66301d51cc3e729c69c84f20480e684044afec985787b",
+      "cs_8cce60ba5600_5_Single": "bdbb33633b6258479ba78650cfa363ed99312f26afaee9ba10440349dfd4d56d",
+      "cs_95040317b6d6_4__lock": "9caf39c266ae2ad4a56f082395c110dbfac4fb119233d4ea82b4b4d833c43222",
+      "cs_95040317b6d6_7_GetAccessToken": "17fb44665413b0d1d6f21edfbb740544b54f248f8ab9835a3a7fb1ffafd13bb9",
+      "cs_b4ff5281604f_2_FromConfiguration": "5ab21c27b05b0768d6be795497fa4ae736dc7d6acd3ed6194f1c75b386bf0ad5"
+    },
+    "entries": {
+      "cs_0020bba4e8a6_17_GetUniverseProvider": 240,
+      "cs_47b289b76d18_7_Fetch": 840,
+      "cs_56fcfd194501_2_HandleAlgorithmError": 72,
+      "cs_56fcfd194501_3_TryGetOutOfMemoryErrorDetails": 135,
+      "cs_6b64ef3eb61d_12_FindOptionContracts": 533,
+      "cs_8cce60ba5600_12_GetExportedValues": 360,
+      "cs_8cce60ba5600_5_Single": 120,
+      "cs_95040317b6d6_4__lock": 290,
+      "cs_95040317b6d6_7_GetAccessToken": 288,
+      "cs_b4ff5281604f_2_FromConfiguration": 288
+    },
+    "rejections": {
+      "cs_0020bba4e8a6_17_GetUniverseProvider": 144,
+      "cs_6b64ef3eb61d_12_FindOptionContracts": 372,
+      "cs_95040317b6d6_7_GetAccessToken": 156,
+      "cs_b4ff5281604f_2_FromConfiguration": 72
+    },
+    "returns": {
+      "cs_0020bba4e8a6_17_GetUniverseProvider": 96,
+      "cs_47b289b76d18_7_Fetch": 840,
+      "cs_56fcfd194501_2_HandleAlgorithmError": 72,
+      "cs_56fcfd194501_3_TryGetOutOfMemoryErrorDetails": 135,
+      "cs_6b64ef3eb61d_12_FindOptionContracts": 161,
+      "cs_8cce60ba5600_12_GetExportedValues": 360,
+      "cs_8cce60ba5600_5_Single": 120,
+      "cs_95040317b6d6_4__lock": 290,
+      "cs_95040317b6d6_7_GetAccessToken": 132,
+      "cs_b4ff5281604f_2_FromConfiguration": 216
+    }
+  },
+  "integrated_offline_ids": [
+    "cs_95040317b6d6_7_GetAccessToken",
+    "cs_8cce60ba5600_5_Single",
+    "cs_8cce60ba5600_12_GetExportedValues",
+    "cs_47b289b76d18_7_Fetch",
+    "cs_56fcfd194501_2_HandleAlgorithmError",
+    "cs_56fcfd194501_3_TryGetOutOfMemoryErrorDetails",
+    "cs_0020bba4e8a6_17_GetUniverseProvider",
+    "cs_b4ff5281604f_2_FromConfiguration",
+    "cs_6b64ef3eb61d_12_FindOptionContracts"
+  ],
+  "lock_native_git_blob": "6f4b834c06957d6b5de1087e2cecfa7c87aaec2c",
+  "lock_native_modern_clr_compared": false,
+  "lock_original_source_sha256": "36245ebc12fc7cfcffe65c6c211334d77c87378c666c10f411f8b67d317d70e7",
+  "lock_runtime_checks": [
+    "reentrant",
+    "mutual_exclusion",
+    "independent_instances",
+    "exception_release"
+  ],
+  "lock_source_contract_id": "cs_95040317b6d6_4__lock",
+  "mismatches": 0,
+  "native_golden_scopes": {
+    "composer": 120,
+    "configuration": 288,
+    "download": 420,
+    "error": 72,
+    "oauth": 288,
+    "option": 320,
+    "provider": 240
+  },
+  "native_golden_states": 1748,
+  "original_parity_credit": 0,
+  "scope": "Real opt-in Python session routing nine previously staged methods through existing independent native controlled lifecycle goldens. Host creates real per-instance RLock; four actual threading checks, no .NET modern Lock differential. No live I/O, external transport, production activation or full LEAN runtime equivalence."
+}

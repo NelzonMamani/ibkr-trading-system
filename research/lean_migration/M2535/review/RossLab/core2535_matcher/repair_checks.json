@@ -1,0 +1,19 @@
+{
+  "candidate_mismatches": 0,
+  "execution_allowed": false,
+  "methods": {
+    "cs_9947dddc6391_2_MatchOnce": {
+      "calls": 900,
+      "module": "common_9",
+      "normal_returns": 900,
+      "note": "Move native local CannotImprove closure above execution; keep captured host dependencies",
+      "source_sha256": "a016b4801aebb0d5a39f2888564d0fb82201aefe054872771090df050f36eb4f",
+      "staged_sha256": "d5281f5bcdcd8367ea03b38b79e1da74229ce4bb9f5e99bf26eac87e0dd8df10"
+    }
+  },
+  "mismatches": 0,
+  "raw_mismatches": 900,
+  "scope": "MatchOnce local function scope, exact source staged closure.",
+  "source_commit": "b8e3449b351389bdec58cd12b4c8995c02cef98e",
+  "states": 900
+}

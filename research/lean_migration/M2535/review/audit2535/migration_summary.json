@@ -1,0 +1,39 @@
+{
+  "exception_by_priority": {
+    "P0 trading core": 13,
+    "P1 runtime orchestration": 27,
+    "P2 remaining tooling/contracts": 721
+  },
+  "exception_new": 761,
+  "execution_allowed": false,
+  "ordinary_by_priority": {
+    "P0 trading core": 43,
+    "P1 runtime orchestration": 58,
+    "P2 remaining tooling/contracts": 171
+  },
+  "ordinary_new": 272,
+  "original_entry_count": 25466,
+  "original_return_count": 24704,
+  "original_runtime_total": 26127,
+  "original_scopes": {
+    "scoped_exception": 761,
+    "scoped_reference": 23622,
+    "source_empty_block": 1131,
+    "unverified": 613
+  },
+  "prior_backlog": 1648,
+  "remaining_by_priority": {
+    "P0 trading core": 23,
+    "P1 runtime orchestration": 31,
+    "P2 remaining tooling/contracts": 559
+  },
+  "remaining_original": 613,
+  "staged_by_priority": {
+    "P0 trading core": 22,
+    "P1 runtime orchestration": 9,
+    "P2 remaining tooling/contracts": 26
+  },
+  "staged_new": 57,
+  "unresolved_excluding_stages": 556,
+  "verified_noop_new": 2
+}
