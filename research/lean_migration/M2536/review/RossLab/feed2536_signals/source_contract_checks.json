@@ -1,0 +1,47 @@
+{
+  "checkpoint": "M2536",
+  "execution_allowed": false,
+  "methods": {
+    "cs_3dc56c40e479_5_Stamp": {
+      "candidate_source_sha256": "0a6d562ec18b5eb5aff7de1c6841d837fee6ac14ee8bfeab8be95186c75d21c7",
+      "cases": 12,
+      "native_git_blob": "4ceba38f310c584cedcad168f39b68ce329f31c9",
+      "native_reference": "feed2535_signal/VBaseSignalExport.cs.reference",
+      "native_reference_sha256": "d8edd204a2de96b535fb0b0be44907b4b12af877fa24f941319dc99a61375be4",
+      "original_disagreements": 12,
+      "original_source_sha256": "c96bdb99980a030871591063c16e74489c10b581530f72e9b3c7878e4fdaeea3"
+    },
+    "cs_4ce46b5674fa_7_SendPositions": {
+      "candidate_source_sha256": "23277d1c4fd2345784300481ea95ac7995610cd21c6b5dad83b1fc89e6905737",
+      "cases": 180,
+      "native_git_blob": "5112f1f383b258d9b57276d409c2eb038355aaa0",
+      "native_reference": "feed2534_signal_csv/NumeraiSignalExport.cs.reference",
+      "native_reference_sha256": "32481d92fc551a323554204893144f446b9bd52d4513d981e10a152fc0a52131",
+      "original_disagreements": 180,
+      "original_source_sha256": "d2a72cf7cc3fbeed77cf24d057d3db2db4a1c886f6ecada72ca128f03550f26b"
+    },
+    "cs_4f529739b573_6_SendPositions": {
+      "candidate_source_sha256": "02293184980600d1d75772eeaa8f62ff0be550dc40adc95c6f246a7999855a40",
+      "cases": 16,
+      "native_git_blob": "5d431273730db66e01ae5e4b76b9cc2be74e0e7a",
+      "native_reference": "feed2535_signal/CrunchDAOSignalExport.cs.reference",
+      "native_reference_sha256": "e3c6beaace750248a8622740476129252de53a9f3b949be483e46e8d6fa06595",
+      "original_disagreements": 16,
+      "original_source_sha256": "71bb6621027dd301ecef454876f4f45744c025c4303d02a9838300d99f25c3f9"
+    },
+    "cs_870ebaccbdfa_11_SendPositions": {
+      "candidate_source_sha256": "3f94f95b486a775a82e0c475226e4acb319bcb6bbfc7b0953d303af4e1b76a50",
+      "cases": 18,
+      "native_git_blob": "89a6e50e83e7c4f0a93e5cb61c8c478ff15953da",
+      "native_reference": "feed2535_signal/Collective2SignalExport.cs.reference",
+      "native_reference_sha256": "f39b089b55d6d943cc47bacca90891ba33011955947b1fd8abb7417bdf2b4799",
+      "original_disagreements": 12,
+      "original_source_sha256": "8bc0893fcc51ea98fdd7018119c97f8935fc962c6311210348bd8d877aae2ce4"
+    }
+  },
+  "native_differential_cases": 0,
+  "original_parity_credit": 0,
+  "scope": "Four isolated source-derived lifetime repairs; fake response, payload, branch and cleanup oracle, no native execution or live network. Numerai native source does not dispose response variables; retained and explicitly excluded from whole-lifecycle claim. Requires independent native differential before promotion.",
+  "source_contract_cases": 226,
+  "source_contract_mismatches": 0
+}

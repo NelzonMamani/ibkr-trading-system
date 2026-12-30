@@ -1,0 +1,3 @@
+# M2536 Composer source contracts
+96 controlled explicit Python type/part registry scenarios verify name/qualified-name matching, typed export lists, cache and provider fallback, reflection-exception logging. 64 synthetic assembly catalog cases verify primary/fallback loading, type filters, skip-log policy, composition failure and abort. No arbitrary file or MEF runtime loading; controlled serial scheduler, no native differential. Source blob identity checked against the audited M2535 native tree.
+Recheck: cd RossLab/feed2536_composer && python -B compare.py | cmp - source_contract_checks.json

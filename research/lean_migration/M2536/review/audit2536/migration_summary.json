@@ -1,0 +1,22 @@
+{
+  "checkpoint": "M2536",
+  "execution_allowed": false,
+  "new_native_staged": 3,
+  "new_source_contract_only": 30,
+  "ordinary_new": 9,
+  "original_scopes": {
+    "scoped_exception": 761,
+    "scoped_reference": 23631,
+    "source_empty_block": 1131,
+    "unverified": 604
+  },
+  "original_total": 26127,
+  "prior_staged_offline_host_integrated": 57,
+  "remaining_by_priority": {
+    "P0 trading core": 23,
+    "P1 runtime orchestration": 31,
+    "P2 remaining tooling/contracts": 550
+  },
+  "remaining_original": 604,
+  "unresolved_excluding_offline_and_new_stage": 544
+}

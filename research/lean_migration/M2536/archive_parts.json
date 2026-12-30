@@ -1,0 +1,35 @@
+{
+  "archive": "lean_m2536_update.zip",
+  "sha256": "07c9909b627b6a8e9d67121350771a64144f27d3a83d3b9cc2446927cb8478f3",
+  "bytes": 916099,
+  "parts": [
+    {
+      "part": 0,
+      "name": "lean_m2536_update.zip.part000",
+      "bytes": 262144,
+      "sha256": "1288aff82eb3454856c3c093443864dd15aa066097dab63e88a9e2a8f264857c",
+      "git_blob_sha1": "dea7908bdcf88a6f8be086d99e4038ee0843b6d9"
+    },
+    {
+      "part": 1,
+      "name": "lean_m2536_update.zip.part001",
+      "bytes": 262144,
+      "sha256": "8f89d66a7951924105d9613b39c2d787366b0fb87483507ebc3e9081036fa5cc",
+      "git_blob_sha1": "af36e359c991642cc5c3799c5aa19715b3053af2"
+    },
+    {
+      "part": 2,
+      "name": "lean_m2536_update.zip.part002",
+      "bytes": 262144,
+      "sha256": "662980963d1e54842d90b9cc983f7187ffae03027b50d202f66ea8bb1009896b",
+      "git_blob_sha1": "160827c8d548018feaca7e1023ccd737030e19d5"
+    },
+    {
+      "part": 3,
+      "name": "lean_m2536_update.zip.part003",
+      "bytes": 129667,
+      "sha256": "1c37b97b69286f36c47bb9ef59772ae05a269acd29294355cfa3a8f76f363eec",
+      "git_blob_sha1": "53339ce191dddfbd4786665c7c357ea0c2aa4ff9"
+    }
+  ]
+}

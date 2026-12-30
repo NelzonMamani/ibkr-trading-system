@@ -1,0 +1,219 @@
+{
+  "execution_allowed": false,
+  "methods": {
+    "cs_08c6c0738c6b_12_CanSubmitOrder": {
+      "host_calls": 11,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 5000,
+      "production_integrated": false,
+      "scope": "typed local eligibility only; noncontingent explicit known model order types and GTC/DAY; diagnostic tokens, execution denied",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_113ff9b0e2cb_1_GetBrokerageName": {
+      "host_calls": 68,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 158,
+      "production_integrated": false,
+      "scope": "typed existing fee and diagnostic model names, direct and wrapped",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_136ca45aeb03_8_CanSubmitOrder": {
+      "host_calls": 6,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 5000,
+      "production_integrated": false,
+      "scope": "typed local eligibility only; noncontingent explicit known model order types and GTC/DAY; diagnostic tokens, execution denied",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_2eb8e0ec87d0_0_ComputeScore": {
+      "host_calls": 552,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 1800,
+      "production_integrated": false,
+      "scope": "typed actual port option strategy and remaining positions score",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_4468fafdef65_3_GetOptionPriceModel": {
+      "host_calls": 8,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 42,
+      "production_integrated": false,
+      "scope": "typed factory routes, existing BS/CRR approximation only",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_4468fafdef65_4_GetOptionPriceModel": {
+      "host_calls": 8,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 64,
+      "production_integrated": false,
+      "scope": "typed factory routes, existing BS/CRR approximation only",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_5d497de0542c_3_CanSubmitOrder": {
+      "host_calls": 8,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 12960,
+      "production_integrated": false,
+      "scope": "typed local eligibility only; noncontingent explicit known model order types and GTC/DAY; diagnostic tokens, execution denied",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_6e6473d3e342_1_Resolve": {
+      "host_calls": 6,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 160,
+      "production_integrated": false,
+      "scope": "typed option-position reference lookup and rejected invalid index/target",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_708b01027479_7_CanSubmitOrder": {
+      "host_calls": 6,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 18000,
+      "production_integrated": false,
+      "scope": "typed local eligibility only; noncontingent explicit known model order types and GTC/DAY; diagnostic tokens, execution denied",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_7377106a5603_2_Create": {
+      "host_calls": 7,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 9,
+      "production_integrated": false,
+      "scope": "typed constant date/time, decimal and right predicate creation",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_8e07a6e31b6a_10_BinomialTrigeorgis": {
+      "host_calls": 1,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 6,
+      "production_integrated": false,
+      "scope": "typed generic factory routing only; numerical backend unavailable",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_8e07a6e31b6a_11_BinomialTian": {
+      "host_calls": 1,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 6,
+      "production_integrated": false,
+      "scope": "typed generic factory routing only; numerical backend unavailable",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_8e07a6e31b6a_12_BinomialLeisenReimer": {
+      "host_calls": 1,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 6,
+      "production_integrated": false,
+      "scope": "typed generic factory routing only; numerical backend unavailable",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_8e07a6e31b6a_13_BinomialJoshi": {
+      "host_calls": 1,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 6,
+      "production_integrated": false,
+      "scope": "typed generic factory routing only; numerical backend unavailable",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_8e07a6e31b6a_7_BinomialJarrowRudd": {
+      "host_calls": 1,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 6,
+      "production_integrated": false,
+      "scope": "typed generic factory routing only; numerical backend unavailable",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_8e07a6e31b6a_8_BinomialCoxRossRubinstein": {
+      "host_calls": 1,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 6,
+      "production_integrated": false,
+      "scope": "typed 100-step CRR factory route; existing approximate backend",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_8e07a6e31b6a_9_AdditiveEquiprobabilities": {
+      "host_calls": 1,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 6,
+      "production_integrated": false,
+      "scope": "typed generic factory routing only; numerical backend unavailable",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_8f5b7749ae05_8_CanSubmitOrder": {
+      "host_calls": 7,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 5000,
+      "production_integrated": false,
+      "scope": "typed local eligibility only; noncontingent explicit known model order types and GTC/DAY; diagnostic tokens, execution denied",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_9947dddc6391_2_MatchOnce": {
+      "host_calls": 288,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 900,
+      "production_integrated": false,
+      "scope": "actual port matcher and built-in objectives; no margin/custom callback or complete native parity",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_bb274d030b24_7_CanSubmitOrder": {
+      "host_calls": 4,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 5000,
+      "production_integrated": false,
+      "scope": "typed local eligibility only; noncontingent explicit known model order types and GTC/DAY; diagnostic tokens, execution denied",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_e4cfc930bcef_0__indexExchange": {
+      "host_calls": 322,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 1,
+      "production_integrated": false,
+      "scope": "complete ASCII ticker dictionary with typed existing Market constants",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    },
+    "cs_e4cfc930bcef_1__indexMarket": {
+      "host_calls": 17,
+      "original_body_credit": false,
+      "prior_native_fixture_calls": 1,
+      "production_integrated": false,
+      "scope": "complete ASCII ticker dictionary with typed existing Market constants",
+      "status": "OFFLINE_HOST_SCOPED_INTEGRATED"
+    }
+  },
+  "offline_scoped_integrated_count": 22,
+  "original_credit": 0,
+  "public_scope_note": "Public adaptation excludes private Engine 3 source verification. All host method assertions and native reference scopes unchanged.",
+  "sha256": {
+    "README.md": "84f114d83bd4d13b56b48442136a5751b43d4c3716c6e7c9c98f42cd9070f641",
+    "host.py": "dcb648c657e61a457af150ea07051ae595d62f8c6ecba3da511bc56f46271848",
+    "host_checks.json": "cf088b0d0a3d10f35438e2583a5da15e089e3dc829f01eb93ea696413770cd03",
+    "native_checks.json": "7e0b73338ac0fda874f0ca962770bbea0cc7ccbccb3675fbdd703a2a70cf383f",
+    "native_receipt.py": "5176a759adb64efdd0bf98bc009b79c89545175c55ef28b901ec23025157452c",
+    "verify.py": "dfb408ac7ce76d48ec984085d7e989c2fecb343e6d40805e2fac1b74c6811618"
+  },
+  "source_commit": "b8e3449b351389bdec58cd12b4c8995c02cef98e",
+  "upstream_incomplete": [
+    {
+      "confirmed_blocker_or_status": "Pinned native AbsoluteRisk iterator throws NotImplementedException on nonempty input; no behavioral credit.",
+      "evidence": "SOURCE_INCOMPLETE",
+      "function": "cs_ddb7941a5bc0_1_Enumerate",
+      "native_fixture": "core2534a/reference.sh",
+      "native_recheck": [
+        "absolute|0||OK",
+        "absolute|1|p0|NotImplementedException",
+        "absolute|2|p0|NotImplementedException",
+        "absolute|3|p0|NotImplementedException",
+        "absolute|4|p0|NotImplementedException",
+        "absolute|5|p0|NotImplementedException",
+        "absolute|6|p0|NotImplementedException",
+        "absolute|7|p0|NotImplementedException"
+      ],
+      "path": "Common/Securities/Option/StrategyMatcher/AbsoluteRiskOptionPositionCollectionEnumerator.cs",
+      "planned_action": "Upstream incomplete; independently design only with explicit scope. core2534a",
+      "prior_exclusion_reason": "",
+      "priority": "P0 trading core",
+      "source_line": "42",
+      "status": "Upstream native implementation explicitly incomplete: empty yields none, nonempty yields partial positions then throws; no ordinary complete native contract beyond that. Not implement invented behavior.",
+      "test_entry": "0",
+      "test_return": "0"
+    }
+  ]
+}

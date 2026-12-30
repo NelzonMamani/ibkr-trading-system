@@ -1,0 +1,42 @@
+{
+  "execution_allowed": false,
+  "mismatches": 0,
+  "prior_native_golden_rows_replayed": 86155,
+  "prior_native_matcher_rows": 17102,
+  "prior_native_original_mismatch_control": 900,
+  "prior_native_repair_groups": {
+    "binance_bybit_ftx_dydx": 35000,
+    "brokerage_name": 158,
+    "index_dictionary": 479,
+    "kraken": 18000,
+    "option_factory_provider": 169,
+    "option_matcher_repairs": 2287,
+    "webull": 12960
+  },
+  "resolved_host_method_calls": {
+    "cs_08c6c0738c6b_12_CanSubmitOrder": 5000,
+    "cs_113ff9b0e2cb_1_GetBrokerageName": 158,
+    "cs_136ca45aeb03_8_CanSubmitOrder": 5000,
+    "cs_2eb8e0ec87d0_0_ComputeScore": 1800,
+    "cs_4468fafdef65_3_GetOptionPriceModel": 42,
+    "cs_4468fafdef65_4_GetOptionPriceModel": 64,
+    "cs_5d497de0542c_3_CanSubmitOrder": 12960,
+    "cs_6e6473d3e342_1_Resolve": 160,
+    "cs_708b01027479_7_CanSubmitOrder": 18000,
+    "cs_7377106a5603_2_Create": 9,
+    "cs_8e07a6e31b6a_10_BinomialTrigeorgis": 6,
+    "cs_8e07a6e31b6a_11_BinomialTian": 6,
+    "cs_8e07a6e31b6a_12_BinomialLeisenReimer": 6,
+    "cs_8e07a6e31b6a_13_BinomialJoshi": 6,
+    "cs_8e07a6e31b6a_7_BinomialJarrowRudd": 6,
+    "cs_8e07a6e31b6a_8_BinomialCoxRossRubinstein": 6,
+    "cs_8e07a6e31b6a_9_AdditiveEquiprobabilities": 6,
+    "cs_8f5b7749ae05_8_CanSubmitOrder": 5000,
+    "cs_9947dddc6391_2_MatchOnce": 900,
+    "cs_bb274d030b24_7_CanSubmitOrder": 5000,
+    "cs_e4cfc930bcef_0__indexExchange": 1,
+    "cs_e4cfc930bcef_1__indexMarket": 1
+  },
+  "scope": "Prior pinned native fixture goldens replayed through M2536 resolved functions; not fresh independent native compilation or wider parity. Typed M2536 actual host test is separate.",
+  "source_commit": "b8e3449b351389bdec58cd12b4c8995c02cef98e"
+}

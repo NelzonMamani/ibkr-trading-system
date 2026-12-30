@@ -1,0 +1,30 @@
+{
+  "checkpoint": "M2536",
+  "execution_allowed": false,
+  "methods": {
+    "cs_8d9b92151a27_1_ApiDataProvider": {
+      "candidate_source_sha256": "212e6af98519104d6121c7b488491e272c261d5bdfb4e29a354ba9dcd0fd821a",
+      "cases": 128,
+      "native_git_blob": "0fd05d6a797aeb5b2e2163fd3bedf3bd48bbc346",
+      "original_disagreements": 102,
+      "original_source_sha256": "db1dce96eb8142ee8b4f3c651ed85b1d9a8d1ea2bb3d421e89920eabedfec2a3"
+    },
+    "cs_adff90c5a355_2_FakeDataQueue": {
+      "cases": 32,
+      "credit": false,
+      "original_unchanged_dependency": true
+    },
+    "cs_adff90c5a355_3_FakeDataQueue": {
+      "candidate_source_sha256": "f6a716d6ed9989ec01a72f5af9aadc379665c1478c55395c1864f59c89796466",
+      "cases": 64,
+      "native_git_blob": "88c5ba1a569cb677fbd379035c00038dc873cdcc",
+      "original_disagreements": 64,
+      "original_source_sha256": "af72fe18cd3fa401da2a6d7e99c4f725f4122593f38c46826a54eca81e7a3ddb"
+    }
+  },
+  "native_differential_cases": 0,
+  "original_parity_credit": 0,
+  "scope": "Source-derived fake API constructor: explicit culture short date binding, preferred or configured org, signed agreement rejection and limit clamp; no data purchases, external account access or real sleep. FakeDataQueue constructor chain/event callbacks, interval and manual time, controlled provider fallbacks, log rate, reset and disposed timer catch. No native differential or actual timer scheduler; CLR midpoint formatting outside scope.",
+  "source_contract_cases": 192,
+  "source_contract_mismatches": 0
+}

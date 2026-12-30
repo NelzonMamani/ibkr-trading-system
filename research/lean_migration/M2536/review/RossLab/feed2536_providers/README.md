@@ -1,0 +1,3 @@
+# M2536 provider / fake queue source contracts
+128 fake API constructor cases verify culture-specific signed-date adapter, organization lookup, signed terms and credit clamp. 64 deterministic fake data queue constructor/callback cases verify null interface cast fallback, constructor chain, event handlers, fake timer, rate formatting and dispose-reset catch. 32 original default-constructor calls depend on the candidate overload. No real data access, account, purchase, timer scheduling or broker. Native blob provenance independently verified; no new native comparison credit.
+Recheck: cd RossLab/feed2536_providers && python -B compare.py | cmp - source_contract_checks.json
