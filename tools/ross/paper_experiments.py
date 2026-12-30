@@ -5,6 +5,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 
+from src.core.ross_research_routes import source as route_source
 from tools.ross.paper_receipts import reconcile
 from tools.ross.first_touch import FirstTouch, aggregate
 from tools.ross.quote_readiness import readiness
@@ -185,6 +186,14 @@ def trial(signal, when, tape, contracts=None, streams=None):
             trigger = None
         if monitor["state"] not in ("INTERRUPTED", "INVALID_RECEIPT", "NO_REQUEST_CLOCK"):
             touch["protection"] = experiments(first[0], first[2], stop, trigger, path)
+            from tools.ross.setup_exits import bid_grid
+            touch["parallel"] = {}
+            for horizon in (30, 60, 120):
+                grid = bid_grid(first[0], first[2], stop, path, horizon)
+                grid.update(experiments(first[0], first[2], stop, trigger, path, horizon))
+                if trigger is None:
+                    grid["FAILED_BREAK"] = dict(state="NO_TRIGGER", execution_allowed=False)
+                touch["parallel"][str(horizon)] = grid
             if trigger is None:
                 touch["protection"]["FAILED_BREAK"] = dict(state="NO_TRIGGER", execution_allowed=False)
         # A missed stop invalidates the paired result. Never claim a callback fill.
@@ -201,6 +210,7 @@ def trial(signal, when, tape, contracts=None, streams=None):
 def review(path):
     tape = defaultdict(list)
     receipts = []
+    admission = []
     funnel = Counter()
     selections, signals, seen = {}, [], set()
     coverage = {}
@@ -237,6 +247,8 @@ def review(path):
             elif kind in ("ENTRY_REVIEW", "RISK_APPROVED", "RISK_REJECTED", "ORDER_SUBMITTED",
                           "EXECUTION_OBSERVED", "ORDER_OBSERVED", "COMMISSION", "RELEASE_RESOLVED"):
                 receipts.append((kind, dict(d, journal_time=now)))
+            elif kind == "ADMISSION_BLOCK":
+                admission.append({k:d.get(k) for k in ("cycle","symbol","code")})
             elif kind == "FOCUS_INTERRUPTED":
                 interruptions += 1
                 disabled_at = disabled_at or now
@@ -345,9 +357,7 @@ def review(path):
         rows.append(dict(signal=signal, selection=selection, signal_utc=when.isoformat(),
                          quote_timing=timing,
                          shared_entry=repeat_entry,
-                         focus_source=("MANUAL" if selection and symbol in selection.get("manual", [])
-                                       else "AUTOMATIC" if selection and symbol in selection.get("automatic", [])
-                                       else "OTHER"), **outcome))
+                         focus_source=route_source(selection, symbol), **outcome))
     clean = [r for r in rows if r["state"] == "MATCHED" and not r["shared_entry"]
              and r["signal"]["symbol"] not in ("SPY", "QQQ")]
     deltas = {}
@@ -399,6 +409,7 @@ def review(path):
         if initial["state"] not in ("INVALID_STREAM", "NO_BOUND_STREAM", "UNRESOLVED_INTERVAL"):
             receipts_report["holding_coverage"] = study.report(through)
     return dict(receipt_review=receipts_report, focus_counts=dict(funnel),
+                route_cycles=list(selections.values()), admission_blocks=admission,
                 missing_fields=dict(Counter(field for row in rows
                                             for field in row["quote_timing"].get("missing_at_two_s", []))),
                 quote_states=dict(Counter(row["quote_timing"]["state"] for row in rows)),

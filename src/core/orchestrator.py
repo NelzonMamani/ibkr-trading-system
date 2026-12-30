@@ -4053,6 +4053,7 @@ class CoreOrchestrator:
         selected_watchlist: list[CandidateMetrics] = []
         selected_focus: list[CandidateMetrics] = []
         selected_observations: list[CandidateMetrics] = []
+        research_ranks = []
         selected_candidates: list[object] = []
 
         pipeline_trace("SCAN")
@@ -4340,6 +4341,14 @@ class CoreOrchestrator:
                 selected_watchlist = list(cadence.watchlist.rows)
                 selected_focus = list(cadence.focus.rows)
                 selected_observations = observations
+                if (active_strategy == "ross_momentum" and getattr(self, "_ross_journal", None) is not None
+                        and self.run_mode == RunMode.PAPER and top_n_cache_fresh
+                        and cadence.top_n.authority == "SCANNER_PAYLOAD" and provider_override is None
+                        and cadence.top_n.timestamp_utc <= cycle_started_at):
+                    payload = cadence.scanner_payload or {}
+                    universe = payload.get("universe_top_n") or []
+                    research_ranks = ([x.get("symbol") if isinstance(x, dict) else None for x in universe]
+                                      if universe else list(payload.get("top_n_symbols") or []))
                 selected_candidates = list(strategy_payload.get("candidates", [])) or selected_candidates
                 # Save the current scan before mock fallback and manual focus merging.
                 # Cached cadence rows must not renew yesterday's preparation history.
@@ -4397,6 +4406,14 @@ class CoreOrchestrator:
             manual_candidates=manual_focus_rows if manual_allowed else [],
             session_phase=session_phase,
         )
+        research_rows, research_audit = [], {}
+        if (self.run_mode == RunMode.PAPER and strategy_key == "ross_momentum"
+                and not mock_scanner_mode and getattr(self, "_ross_journal", None) is not None):
+            from src.core.ross_research_routes import ranked_focus
+            research_rows, research_audit = ranked_focus(
+                os.environ.get("ROSS_PAPER_TOP5_MODE", "OFF"), paper_release, self._ross_journal,
+                research_ranks, selected_observations, selected_focus, auto_focus_symbols, fresh=bool(research_ranks))
+            selected_focus.extend(research_rows)
         if paper_release is not None and paper_release.external_inventory is not None:
             occupied = self._latest_position_truth_snapshot.broker_positions
             occupied_contracts = {con_id for con_id, _ in paper_release.external_inventory.quantities}
@@ -4517,7 +4534,7 @@ class CoreOrchestrator:
         else:
             print("[FOCUS][EMPTY] reason=no_focus_symbols_after_selection")
         self._trace_event("FOCUS", {"focus": [{"symbol": s} for s in final_evaluation_symbols]})
-        if not watchlist_symbols and not manual_focus_accepted_symbols:
+        if not watchlist_symbols and not manual_focus_accepted_symbols and not research_rows:
             print("[PIPELINE][SKIP] empty watchlist")
             final_evaluation_symbols = []
         elif not watchlist_symbols:
@@ -4533,6 +4550,10 @@ class CoreOrchestrator:
                     manual_candidates=manual_focus_rows,
                     session_phase=session_phase,
                 )
+            if research_rows and final_evaluation_symbols:
+                # Keep the original scanner evidence on the extra Engine 2 inputs.
+                extras = {x.symbol:x for x in research_rows if x.symbol in final_evaluation_symbols}
+                strategy_watchlist = [x for x in strategy_watchlist if x.symbol not in extras] + list(extras.values())
         if not strategy_watchlist:
             fallback_candidates = [] if no_focus_execution_block else (list(selected_watchlist) or list(selected_observations))
             strategy_watchlist = [
@@ -4919,6 +4940,7 @@ class CoreOrchestrator:
         }
         setup_detected_symbols = set(emitted_intent_symbols)
         trace_identity_failures: set[str] = set()
+        traces = ()
         if strategy_watchlist and trace_collector is not None:
             traces = getattr(trace_collector, "_symbols", ())[trace_start:]
             trace_setup_symbols, trace_identity_failures = self._setup_detected_symbols_from_current_cycle_traces(
@@ -4929,8 +4951,12 @@ class CoreOrchestrator:
             setup_detected_symbols.update(trace_setup_symbols)
         journal = getattr(self, "_ross_journal", None)
         if journal is not None:
+            from src.core.ross_research_routes import pattern_evidence
             journal.record("SELECTION", cycle=self._ensure_cycle_id(), watchlist=list(watchlist_symbols),
                            measurements=selection_evidence,
+                           scan_time=cycle_started_at.isoformat(),
+                           patterns=pattern_evidence(traces,current_cycle_id,current_strategy_symbols),
+                           top5=research_audit, engine2_inputs=self._symbols_from_candidates(strategy_inputs),
                            contracts=contracts, streams=pool.bindings(contracts) if pool else {},
                            automatic=list(auto_focus_symbols), manual=list(manual_focus_accepted_symbols),
                            evaluated=list(final_evaluation_symbols), setups=sorted(setup_detected_symbols))
