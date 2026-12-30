@@ -157,7 +157,16 @@ def is_observation_controller(args):
              "run_natural_readonly_observation.ps1", "invoke-readonlyobservation.ps1",
              "read_only_local_execution_required.ps1", "ross_paper_release_operator.py"}
     if re.fullmatch(r"python(?:w)?(?:\d+(?:\.\d+)*)?(?:\.exe)?", executable):
-        for arg in args[1:]:
+        # Observe mode holds client 73. Offline checks must stay outside the
+        # inventory, including the parent of the original --check-only operator.
+        for index, arg in enumerate(args[1:], 1):
+            script = arg.replace("\\", "/").lower()
+            if script.rsplit("/", 1)[-1] == "ross73.py" and any(
+                    flag in args[index + 1:] for flag in ("--observe", "--continuous")):
+                return True
+            if (script.endswith(("/ross_readonly73/worker.py", "/ross_m2516/worker.py"))
+                    and index + 1 < len(args) and args[index + 1] in ("observe", "continuous")):
+                return True
             name = arg.replace("\\", "/").rsplit("/", 1)[-1].lower()
             if name in names or name in {"scripts.certification.pr1090_terminal_observation_supervisor",
                                         "scripts.certification.natural_readonly_operator"}:
