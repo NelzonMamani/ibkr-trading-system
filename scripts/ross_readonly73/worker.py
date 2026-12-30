@@ -5,6 +5,7 @@ import re
 import sys
 import time
 import threading
+from contextlib import closing, nullcontext
 import json
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -64,7 +65,7 @@ def numeric(value):
         return value if type(value) is int else float(value)
 
 
-def selection_facts(row):
+def selection_facts(row, *, daily=False):
     """Raw scalar measurements only. No fill-in or attribution by symbol alone."""
     get = row.get if isinstance(row, dict) else lambda key: getattr(row, key, None)
     symbol = symbol_of(get('symbol'))
@@ -77,7 +78,56 @@ def selection_facts(row):
     for key in QUALIFIERS:
         value = get(key)
         facts[key] = value if type(value) is bool else None
+    if daily:
+        # Prep-only or quarantined candidates cannot fall back to legacy phase RVOL.
+        metric = get('readonly_rvol') or {}
+        facts.update(rvol=numeric(metric.get('rvol')), avg_volume_20d=numeric(metric.get('adv')),
+                     rvol_upper=numeric(metric.get('rvol_upper')), adv20_lower=numeric(metric.get('adv_lower')),
+                     rvol_cumulative=numeric(metric.get('volume')), rvol_age_s=numeric(metric.get('age_s')),
+                     rvol_execution_usable=False)
+        if metric.get('phase') != 'PRE':
+            facts['premarket_volume'] = None
+        for key, target in [('source','rvol_source'), ('rvol_band','rvol_band')]:
+            value = metric.get(key)
+            if type(value) is str and value in (
+                    'ROSS73_LOT_BOUND','MDC_SHARES','IDENTITY','NO_CUMULATIVE','INVALID_ADV',
+                    'UNIT_CONFLICT','NO_ADV','THRESHOLD_UNCERTAIN','UNMEASURED_SDK',
+                    'OUTSIDE_SESSION','UNKNOWN','STANDARD','FLEXIBLE','BELOW'):
+                facts[target] = value
+        calculated = metric.get('calculated')
+        if type(calculated) is str and re.fullmatch(r'[0-9T:.+\-]{19,40}',calculated):
+            facts['rvol_calculated_utc'] = calculated
+        if facts['rvol'] is None:
+            facts['rvol_qualification_usable'] = False
     return facts
+
+
+def volume_book(folder):
+    # Only the launcher's private review cache can supply an exact ADV.
+    # Never create a database or wait for the background reviewer here.
+    import sqlite3
+    from src.scanner.ross_readonly_rvol import VolumeBook
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+    try:
+        from research.ross_selection.sessions import prior_sessions
+        from research.ross_selection.adv_cache import AdvCache
+    finally:
+        sys.path.pop()
+    path = folder.parent / 'review' / 'supplements.sqlite'
+
+    def lookup(symbol, contract, dates, at):
+        try:
+            if (not path.is_file() or path.is_symlink() or path.parent.is_symlink()
+                    or getattr(path.parent, 'is_junction', lambda:False)()):
+                return None
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=0)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                hit = AdvCache.lookup_connection(db, symbol, contract, dates,
+                                                 round(at.timestamp()*1_000_000))
+                return hit[1] if hit else None
+        except (OSError, sqlite3.Error, ArithmeticError, ValueError):
+            return None
+    return VolumeBook(prior_sessions, lookup)
 
 
 def pipeline(core):
@@ -95,6 +145,7 @@ class Observation:
         self.core = None
         self.dispatch = {}
         self.previous = {}
+        self.rvol_book = None
         self.stream = (guard.run / 'events.jsonl').open('x', encoding='utf-8', buffering=1)
 
     def emit(self, kind, **fields):
@@ -109,6 +160,8 @@ class Observation:
                 self.stream.write(json.dumps(data, allow_nan=False, separators=(',', ':')) + '\n')
             except (OSError, ValueError, TypeError):
                 self.guard.fail('EVENT_WRITE_FAILED')
+        if self.rvol_book is not None:
+            self.rvol_book.record(data)
 
     def attach_requests(self, sdk):
         # Observe the final IB API request after native compatibility conversion.
@@ -129,6 +182,8 @@ class Observation:
                         self.dispatch[key] = (name, con_id)
                         extra = {}
                         if method == 'reqHistoricalData':
+                            rth = args[6] if len(args)>6 else kwargs.get('useRTH')
+                            extra['use_rth'] = int(rth) if type(rth) in (bool,int) and rth in (0,1) else None
                             width = args[4] if len(args)>4 else kwargs.get('barSizeSetting')
                             if isinstance(width, str) and re.fullmatch(r'\d{1,3} (?:secs?|mins?|hours?|days?)', width):
                                 extra['bar_size'] = width
@@ -163,6 +218,12 @@ class Observation:
                       **{k:numeric(getattr(bar, k, None)) for k in ('open','high','low','close','volume')})
         elif name == 'historicalDataEnd':
             sym, cid = self.dispatch.get(('reqHistoricalData', rid), (None, None))
+            states = getattr(self.guard.client, '_historical_states', None)
+            if isinstance(states,dict):
+                state = states.get(rid) or {}
+                if state.get('status') != 'COMPLETE_BARS' or not state.get('end_received'):
+                    self.emit('history_end', request_id=rid, symbol=sym, con_id=cid, accepted=False)
+                    return
             self.emit('history_end', request_id=rid, symbol=sym, con_id=cid)
         elif name in ('tickPrice','tickSize','marketDataType','tickString') and len(args)>=2:
             sym, cid = self.dispatch.get(('reqMktData', rid), (None, None))
@@ -204,7 +265,7 @@ class Observation:
                 lists[name] = dict(asof=asof,
                     symbols=[s for s in (getattr(batch, 'symbols', None) or []) if symbol_of(s)][:50])
                 rows = (getattr(batch, 'rows', None) or [])[:50]
-                points = [point for row in rows if (point:=selection_facts(row)) is not None]
+                points = [point for row in rows if (point:=selection_facts(row, daily=self.rvol_book is not None)) is not None]
                 if self.previous.get(name) != (asof, points):
                     self.previous[name] = (asof, points)
                     for point in points:
@@ -353,10 +414,16 @@ class Guard:
         def count_after(name,original):
             @wraps(original)
             def observed(client,*a,**kw):
-                result=original(client,*a,**kw)
-                if client is self.client and self.authorized:
-                    self.record(name,a)
-                return result
+                book = getattr(self.observation, 'rvol_book', None)
+                # Serialize publication with the native wake-up. Dispatch holds
+                # the same RLock. Never hold the volume lock across an SDK call.
+                native_lock = getattr(client, '_lock', None)
+                synchronize = book is not None and native_lock is not None and name in ('historicalDataEnd','tickSize')
+                with (native_lock if synchronize else nullcontext()):
+                    result=original(client,*a,**kw)
+                    if client is self.client and self.authorized:
+                        self.record(name,a)
+                    return result
             return observed
         for name in ('scannerData','historicalData','historicalDataEnd','tickSize','tickPrice','tickString','marketDataType'):
             if hasattr(native,name):setattr(native,name,count_after(name,getattr(native,name)))
@@ -630,6 +697,11 @@ def run_worker(mode,run,expected):
             if mode=='continuous':
                 require(os.name=='nt' and re.fullmatch('DUK?[0-9]+',expected),'LOCAL_PAPER_ONLY')
                 guard.observation=Observation(guard,calendar()['coverage']['days'])
+                from src.scanner import ross_readonly_rvol
+                guard.observation.rvol_book = volume_book(run)
+                ross_readonly_rvol.install(guard.observation.rvol_book,
+                    lambda now: observation_phase(now,guard.observation.days),
+                    sdk=report['sdk'], endpoint=ENDPOINT)
             guard.install(EClient,IbkrClient)
             require(CoreOrchestrator._enabled_strategy_keys()==['ross_momentum'],'EXTRA_STRATEGY')
             check_policy()
