@@ -81,7 +81,7 @@ def _check_csv(text):
                 raise ValueError("Unsupported CSV value")
 
 
-def _supplements(archive, meta, context, path):
+def _supplements(archive, meta, context, path, entry_review=None):
     pillars = archive.read("p01_evidence.jsonl").decode("utf-8-sig")
     selection = archive.read("engine1_selection.csv").decode("utf-8-sig")
     wanted = {json.loads(line)["request_id"] for line in pillars.splitlines() if line}
@@ -99,6 +99,14 @@ def _supplements(archive, meta, context, path):
         reports.update(expansion(meta["connection_epoch"], bars, baseline))
     for name in ("selection79.csv", "expansion79.csv"):
         _check_csv(reports[name])
+    if entry_review is not None:
+        try:
+            evidence, health = entry_review(archive, meta, reports["selection79.csv"])
+            _check_csv(evidence)
+            reports["entry_evidence.csv"] = evidence
+        except INPUT_ERRORS:
+            health = dict(status="INCOMPATIBLE", source_client=71, execution_allowed=False)
+        reports["entry_health.json"] = json.dumps(health, sort_keys=True, allow_nan=False)
     return {name: content.encode("utf-8") for name, content in reports.items()}
 
 
@@ -106,7 +114,7 @@ def _json(record):
     return json.dumps(record, sort_keys=True, allow_nan=False).encode("utf-8")
 
 
-def process(archive: zipfile.ZipFile, cache: Path, since: datetime) -> dict[str, bytes]:
+def process(archive: zipfile.ZipFile, cache: Path, since: datetime, *, entry_review=None) -> dict[str, bytes]:
     """Process a single open individual ZIP. Overlapping segments are reported in full."""
     meta, start, end = _validate(archive)
     if since.utcoffset() is None:
@@ -121,7 +129,7 @@ def process(archive: zipfile.ZipFile, cache: Path, since: datetime) -> dict[str,
             with closing(AdvCache(cache)) as db:
                 prepare(db, meta, context, prior_sessions, session)
             return {}
-        output = _supplements(archive, meta, context, cache)
+        output = _supplements(archive, meta, context, cache, entry_review)
     elif end <= since:
         return {}
     summary = dict(source_client=71, execution_allowed=False, broker_clearance=False,
@@ -154,7 +162,7 @@ def _archives(root, since):
 
 
 def collect(state_dir: Path, since: datetime, *, root: Path | None = None,
-            limit: int = 2) -> dict[str, bytes]:
+            limit: int = 2, entry_review=None) -> dict[str, bytes]:
     """Poll every minute from one background worker with a private per-run state directory.
 
     Only completed individual MDC ZIPs are read. Each poll handles at most 32 historical
@@ -185,7 +193,7 @@ def collect(state_dir: Path, since: datetime, *, root: Path | None = None,
                     continue
                 try:
                     with zipfile.ZipFile(source) as archive:
-                        rows = process(archive, path, since)
+                        rows = process(archive, path, since, entry_review=entry_review)
                 except INPUT_ERRORS:
                     rows = {"mdc/skipped_" + key[:16] + ".json": _json(
                         dict(reason="INVALID_OR_INCOMPATIBLE_SEGMENT", execution_allowed=False))}

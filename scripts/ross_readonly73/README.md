@@ -47,3 +47,14 @@ For the measured 9.81.1.post1 profile, use type 1 live tickSize 8 in shares divi
 The measured historical feed returned whole lots with the fractional lot removed. The estimate uses a 100-share interval per daily bar. An earlier matching share average in the private sealed MDC review cache can narrow the estimate. An inconsistent average, an unsupported SDK or an interval spanning the 2x or 5x boundary gives unknown. Confirm volume settings again after any TWS or SDK change. A configuration change without independent evidence can invalidate the measured profile.
 
 The selection event retains the original batch timestamp in asof. Use rvol_calculated_utc for the actual calculation time. The numerator is rvol_cumulative and the age at calculation is rvol_age_s. avg_volume_20d and adv20_lower bound the denominator in shares. rvol and rvol_upper bound the ratio. rvol_source identifies the evidence. rvol_band uses STANDARD, FLEXIBLE, BELOW or UNKNOWN. rvol_execution_usable is always false for the observation. The raw strict authority receipts remain separate. No raw ZIPs or local databases belong in Git.
+
+## Stock selection and entry review
+
+For a temporary Git archive include all three directories together from the same revision
+(`scripts/ross_readonly73`, `research/ross_selection`, `research/ross_entry`). Run the launcher from the repository root as above. Look for `ROSS73_ENTRY` before confirming the connection.
+
+- Each native client 73 selection in the sealed events file gets an advisory `engine1_review` (MATCH, REJECT or UNKNOWN). It uses the flexible rule with at most one soft pillar. A missing contract, old batch or unusable percentage change gives UNKNOWN. Only the two calibrated daily volume sources supply RVOL. A match does not certify a news source, change scanner ranking or authorize trading.
+- The background worker reads completed client 71 windows independently. In each eligible MDC folder, `entry_health.json` counts contracts, books, observations and supported pairs. INCOMPATIBLE means the optional analysis failed. Raw-only windows still produce coverage alone.
+- `entry_evidence.csv` uses the [entry research rules](../../research/ross_entry/README.md). The decision time (`at`) and optional later receipt are UTC microseconds. The first qualifying quote is tested separately at 500 ms with extra 2¢ per side. Paired candidates and comparison observations are distinguished. A supported pair is neither a fill nor a profit. Each window starts with fresh detector state.
+
+These reports run after capture. No client 73 price callback substitutes for a source-stamped client 71 book. If MDC is absent the native recording continues without entry reports. No additional market requests, order route or change to trade management is introduced.
