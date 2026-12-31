@@ -14,8 +14,20 @@ def instant(t):
     return (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=t)).isoformat()
 
 
-def sample(*, blocked=False, wrong=False, delayed=False, phase="RTH", repeat=False):
+def sample(
+    *,
+    blocked=False,
+    wrong=False,
+    delayed=False,
+    phase="RTH",
+    repeat=False,
+    dropped=0,
+    total=4,
+    final_seq=4,
+):
     meta = dict(
+        quote_events_dropped=dropped,
+        quote_events=total,
         connection_epoch=12,
         phase=phase,
         client_id=71,
@@ -56,6 +68,9 @@ def sample(*, blocked=False, wrong=False, delayed=False, phase="RTH", repeat=Fal
         )
     buf = io.StringIO()
     writer = csv.writer(buf)
+    writer.writerow(
+        "sequence received_utc connection_epoch stream_id symbol con_id requested_utc field value market_data_type feed_conflict broker_error".split()
+    )
     for i, (t, b, a, bs, size) in enumerate(
         [
             (40.1, 305, 306, 400, 100),
@@ -80,7 +95,7 @@ def sample(*, blocked=False, wrong=False, delayed=False, phase="RTH", repeat=Fal
         )
         writer.writerow(
             [
-                i,
+                i + 1 if i < 3 else final_seq,
                 instant(t),
                 12,
                 1,
@@ -121,6 +136,17 @@ class ObservationTests(unittest.TestCase):
                 self.assertEqual(0, sample(**{k: True})[1]["paired"])
         with self.assertRaises(ValueError):
             sample(phase="CLOSED")
+
+    def test_incomplete_callbacks(self):
+        for changes in (
+            dict(dropped=1),
+            dict(total=5),
+            dict(final_seq=5),
+            dict(final_seq=3),
+            dict(total=None),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                sample(**changes)
 
     def test_native(self):
         row = dict(

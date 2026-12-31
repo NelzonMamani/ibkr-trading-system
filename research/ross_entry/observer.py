@@ -96,7 +96,34 @@ def _book(x, key, epoch, t, stream, requested, live):
     ]
 
 
-def _channels(archive, epoch, wanted, begin, end):
+def _complete_tape(stream, meta):
+    """Validate every callback before filtering by symbol or callback type."""
+    expected = meta.get("quote_events")
+    dropped = meta.get("quote_events_dropped")
+    if (
+        type(expected) is not int
+        or expected < 0
+        or type(dropped) is not int
+        or dropped != 0
+    ):
+        raise ValueError("missing callback coverage")
+    header = (
+        b"sequence,received_utc,connection_epoch,stream_id,symbol,con_id,"
+        b"requested_utc,field,value,market_data_type,feed_conflict,broker_error"
+    )
+    if stream.readline().rstrip(b"\r\n") != header:
+        raise ValueError("unexpected callback columns")
+    count = 0
+    for count, raw in enumerate(stream, 1):
+        if count > expected or not raw.startswith(str(count).encode("ascii") + b","):
+            raise ValueError("callback sequence mismatch")
+        yield raw
+    if count != expected:
+        raise ValueError("incomplete callback tape")
+
+
+def _channels(archive, meta, wanted, begin, end):
+    epoch = meta["connection_epoch"]
     channels = {k: ([], [], []) for k in wanted}
     peers = {}
     seen = set()
@@ -127,7 +154,7 @@ def _channels(archive, epoch, wanted, begin, end):
                     channels[key][1].append(bars[-1])
     with archive.open("quote_events.csv") as f:
         count = 0
-        for raw in f:
+        for raw in _complete_tape(f, meta):
             if b",paired_book," not in raw and b",rt_volume," not in raw:
                 continue
             _, at, ep, sid, s, c, req, field, body, kind, conflict, error = next(
@@ -235,7 +262,7 @@ def review(archive, meta, selection):
         supported_pairs=0,
     )
     if wanted:
-        channels, peers = _channels(archive, epoch, wanted, begin, end)
+        channels, peers = _channels(archive, meta, wanted, begin, end)
         for (s, c), (q, bars, tr) in sorted(channels.items()):
             counts["books"] += len(q)
             counts["valid_books"] += sum(x[8] for x in q)
