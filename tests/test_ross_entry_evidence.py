@@ -46,6 +46,27 @@ def run(q, b, events=(EVENT,), phase="RTH"):
 
 
 class Evidence(unittest.TestCase):
+    def test_spanning_bid_counts_only_inside_window(self):
+        now = T + 100000
+        boundary = now - 30 * M
+        low = book(boundary - 200000, 305, 306)
+        tail = [book(t) for t in range(boundary + 300000, now, 400000)]
+        self.assertEqual(persistence([low, *tail], now, tight=True)[:2], (35, 30 * M))
+        # One microsecond short, despite a long pre-window hold.
+        short = [low, book(boundary + 99999), *tail]
+        self.assertEqual(persistence(short, now)[0], 0)
+        self.assertEqual(persistence([low, book(boundary + 100000), *tail], now)[0], 35)
+        self.assertEqual(persistence([low, book(boundary), *tail], now)[0], 0)
+
+    def test_spanning_bid_requires_continuity(self):
+        now = T + 100000
+        low = book(9900000, 305, 306)
+        tail = [book(t) for t in range(10400000, now, 400000)]
+        for prior in ([low, low], [book(9900000, 305, 306, stream=2)],
+                      [book(9200000, 305, 306)], [low[:8] + [False, False]]):
+            self.assertEqual(persistence(prior + tail, now)[0], 0)
+        self.assertEqual(persistence([book(9899999, 305, 306), *tail], now, tight=True)[0], 0)
+
     def test_prefix_equivalence(self):
         q, b = data()
         (one,) = paired(run(q, b))

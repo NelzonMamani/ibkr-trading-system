@@ -1,6 +1,6 @@
 """Selection snapshots and book continuity at decision time."""
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -109,28 +109,31 @@ def persistence(prefix, t, seconds=30, dwell=100000, tight=False):
     h = bisect_right(prefix, t, key=lambda y: y[0])
     if not h or not state_at(prefix, h - 1, t):
         return 0, 0, 0
-    q = prefix[bisect_left(prefix, t - seconds * M, hi=h, key=lambda y: y[0]) : h]
-    if not q:
+    boundary = t - seconds * M
+    # Keep the preceding quote if it spans the boundary. Check links on
+    # the original sequence so a duplicate just before it remains visible.
+    q = prefix
+    if seconds <= 0:
         return 0, 0, 0
-    lo = len(q) - 1
-    while lo > 0 and link(q, lo):
+    lo = h - 1
+    while lo > 0 and q[lo][0] > boundary and link(q, lo):
         if tight and (
             q[lo][0] - q[lo - 1][0] > M // 2 or q[lo][0] - q[lo - 1][1] > 2 * M
         ):
             break
         lo -= 1
-    start = q[lo][0]
+    earliest = start = max(boundary, q[lo][0])
     trough = None
     rise = 0
     witnesses = 0
-    for j in range(lo, len(q)):
+    for j in range(lo, h):
         y = q[j]
         if j != lo and q[j - 1][4] != y[4]:
             start = y[0]
-        end = t if j + 1 == len(q) else q[j + 1][0]
+        end = t if j + 1 == h else q[j + 1][0]
         if end - start < dwell:
             continue
         witnesses += 1
         trough = y[4] if trough is None else min(trough, y[4])
         rise = max(rise, y[4] - trough)
-    return rise, t - q[lo][0], witnesses
+    return rise, t - earliest, witnesses
