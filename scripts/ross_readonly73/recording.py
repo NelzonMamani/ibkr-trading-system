@@ -11,7 +11,7 @@ import zipfile
 UTC = timezone.utc
 TOKEN = re.compile(r"[A-Za-z0-9._-]{1,90}")
 RESERVED = re.compile(rb'(?i)\b(?:DUK?|U|F|I)\d{4,}\b')
-SIDECAR = re.compile(r"mdc/(?:skipped_[a-f0-9]{16}\.json|[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}/(?:coverage\.json|(?:selection|expansion)79(?:\.csv|_health\.json)))")
+SIDECAR = re.compile(r"mdc/(?:skipped_[a-f0-9]{16}\.json|[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}/(?:coverage\.json|entry_evidence\.csv|entry_health\.json|(?:selection|expansion)79(?:\.csv|_health\.json)))")
 
 
 def public_status(report):
@@ -53,7 +53,8 @@ def publish(path, writer, compression=zipfile.ZIP_DEFLATED):
 
 
 class Capture:
-    def __init__(self, base, run, start, revision):
+    def __init__(self, base, run, start, revision, *, native_review=None):
+        self.native_review = native_review
         self.base = base
         self.run = run
         self.parts = run / 'segments'
@@ -122,6 +123,9 @@ class Capture:
                                 raise ValueError('UNSAFE_EVENT')
                             metrics[event['kind']] += 1
                             phases[event['phase']] += 1
+                            if event['kind'] == 'selection' and self.native_review is not None:
+                                event['engine1_review'] = self.native_review(event)
+                                event['execution_allowed'] = False
                             event['worker'] = folder.name
                             dest.write(json.dumps(event, allow_nan=False, separators=(',', ':')).encode() + b'\n')
                             offset = stream.tell()

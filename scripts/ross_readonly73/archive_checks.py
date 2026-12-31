@@ -50,6 +50,23 @@ class Archives(unittest.TestCase):
             self.assertEqual(len(arc.read('events.jsonl').splitlines()),1)
         self.assertEqual(len(list(self.capture.out.glob('*.zip'))),2)
 
+    def test_entry_reports_and_native_annotation(self):
+        self.capture.native_review = lambda row: "UNKNOWN"
+        self.events.write_bytes(b'{"kind":"selection","phase":"AH","seq":1}\n')
+        prefix = 'mdc/20261229T234500Z_0123456789abcdef/'
+        reports = {prefix+'entry_evidence.csv': b'symbol,execution_allowed\n',
+                   prefix+'entry_health.json': b'{"execution_allowed":false}'}
+        self.capture.add_review(reports)
+        with self.assertRaises(ValueError):
+            self.capture.add_review({prefix+'entry_raw.csv': b'private'})
+        part = self.capture.seal(self.first+timedelta(seconds=2), {})
+        with zipfile.ZipFile(part) as archive:
+            row = json.loads(archive.read('events.jsonl'))
+            self.assertEqual(row['engine1_review'], 'UNKNOWN')
+            self.assertIs(row['execution_allowed'], False)
+            for name, data in reports.items():
+                self.assertEqual(archive.read(name), data)
+
     def test_allowlist_and_integrity(self):
         self.events.write_bytes(self.line)
         (self.folder/'runtime.sqlite3').write_bytes(b'private')

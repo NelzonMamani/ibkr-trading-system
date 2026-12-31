@@ -199,7 +199,10 @@ def supervise(base, root, here, cal, profile, account_prompt, require, revision)
             and status.get('broker_connections_attempted') == status.get('blocked_writes') == 0,
             'LOCAL_CHECK_FAILED')
     sys.path.insert(0, str(here.parents[1]))
+    from functools import partial
     from research.ross_selection.incremental import collect
+    from research.ross_entry.observer import native_selection, review
+    print('ROSS73_ENTRY | READ_ONLY | native selection and sealed MDC entry evidence')
     if status.get('sdk') == '9.81.1.post1':
         print('ROSS73_DAILY_V1 | Engine 1 | live shares / prior 20 sessions | bounded historical lots or MDC shares')
     else:
@@ -208,13 +211,13 @@ def supervise(base, root, here, cal, profile, account_prompt, require, revision)
     print('client 73 free and client 71 reserved for MDC. No order entry. Keep Windows awake.')
     require(input('Type READONLY to start, or press Enter to cancel: ') == 'READONLY', 'NOT_CONFIRMED')
     account = account_prompt()
-    capture = Capture(base, run, now(), revision)
+    capture = Capture(base, run, now(), revision, native_review=native_selection)
     print('Ctrl+C to finish and seal the last ZIP. Upload folder', capture.out, flush=True)
     stop = threading.Event()
     previous = signal.signal(signal.SIGINT, lambda *_: stop.set())
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             return run_session(capture, root, here, lambda folder: profile(folder, cal),
-                               account, stop, Reviews(pool, collect))
+                               account, stop, Reviews(pool, partial(collect, entry_review=review)))
     finally:
         signal.signal(signal.SIGINT, previous)
