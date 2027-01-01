@@ -138,10 +138,13 @@ def evidence(quotes, trades, *, now_us, previous_quote=None):
         if a[0]<reset or a[2]!=z[2] or t-a[0]>2*M:
             return None
         obs.append(a)
-    # Check the complete same-stream counter prefix between the snapshots.
-    # A reset hidden inside the interval must not appear as buying pressure.
-    samples=[p for p in live if obs[0][0]<=p[0]<=obs[-1][0]]
-    if any(p[2]!=z[2] for p in samples) or any(y[1]<x[1] or y[5]<x[5] for x,y in zip(samples,samples[1:])):
+    # Validate the raw receipt-known counter interval, not just the valid
+    # snapshot candidates. Zero/invalid counters and later invalid observations
+    # can invalidate the comparison even when a subsequent counter is higher.
+    samples=[p for p in tr if obs[0][0]<=p[0]<=now_us]
+    if any(not _valid_trade(p) or p[2]!=z[2] for p in samples):
+        return None
+    if any(y[1]<x[1] or y[5]<x[5] for x,y in zip(samples,samples[1:])):
         return None
     old,recent=obs[1][5]-obs[0][5],obs[2][5]-obs[1][5]
     older_elapsed = obs[1][1] - obs[0][1]
