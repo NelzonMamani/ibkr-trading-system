@@ -150,7 +150,8 @@ class Evidence(unittest.TestCase):
             for delta in (-1, 0):
                 bid = m.bid + rise + delta
                 self.assertEqual(
-                    net100(n, limit, bid - adverse(bid, 2)) > 0, delta == 0
+                    net100(n, limit + adverse(limit, 2),
+                           max(1, bid - adverse(bid, 2))) > 0, delta == 0
                 )
             self.assertEqual(budget(m, rise, pad), pad)
             self.assertGreaterEqual(net100(n, limit + 3, stop - 3), -20000)
