@@ -8,6 +8,7 @@ No execution, account or position-management interfaces are used.
 
 from bisect import bisect_right
 from dataclasses import dataclass
+from itertools import groupby
 from operator import itemgetter
 
 from .selection import M
@@ -70,10 +71,15 @@ def window(quotes, at: int) -> Window | None:
     ):
         return None
     start = bisect_right(quotes, at - 3 * M, hi=end, key=itemgetter(0))
-    recent = [
-        q for q in quotes[start:end]
-        if q[2:4] == latest[2:4] and _usable(q)
-    ]
+    # Filter ties before checking validity so a conflicting update cannot
+    # survive just because another update with the same receipt was invalid.
+    recent = []
+    for _, updates in groupby(quotes[start:end], key=itemgetter(0)):
+        row = next(updates)
+        if next(updates, None) is not None:
+            continue
+        if row[2:4] == latest[2:4] and _usable(row):
+            recent.append(row)
     bids = [q[4] for q in recent]
     spreads = [q[5] - q[4] for q in recent]
     last = [q for q in recent if q[0] > at - M]
@@ -133,8 +139,7 @@ class ReentryReview:
             and not book.bid_changed and book.silence_us > 600_000
         ):
             return Review("QUIET_BOOK", until)
-        if until and (book.widest > 5 or book.pullback > 1):
-            return Review("AWAIT_RECOVERY", until)
+        # An extension renews the restriction even on a weak recovery.
         if (
             realized_net > 0 and paid_limit == book.ask
             and book.rise >= 10 and 2 * book.wide_updates > book.updates
@@ -142,4 +147,6 @@ class ReentryReview:
             until = book.at + 1_800 * M
             self._until[scope] = until
             return Review("EXTENDED_AFTER_GAIN", until)
+        if until and (book.widest > 5 or book.pullback > 1):
+            return Review("AWAIT_RECOVERY", until)
         return Review("KEEP", until)

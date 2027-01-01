@@ -36,6 +36,25 @@ class QuoteHistory(unittest.TestCase):
             with self.subTest(tape=tape):
                 self.assertIsNone(window(tape, T))
 
+    def test_tied_history_cannot_release_a_quiet_probe(self):
+        tied = [quote(-900_000, 190, 7), quote(-900_000, 200, 4)]
+        for rows in (tied, tied[::-1], tied + [quote(-900_000, 230)]):
+            with self.subTest(rows=rows):
+                book = window(rows + [quote()], T)
+                self.assertEqual(book, window([quote()], T))
+                result = ReentryReview().assess(
+                    "D1", 7, book, paid_limit=202, realized_net=0,
+                    one_share_probe=True,
+                )
+                self.assertEqual(result.reason, "QUIET_BOOK")
+
+    def test_tied_updates_do_not_create_an_extension(self):
+        first = quote(-2 * M, bid=201)
+        ambiguous = [quote(-M, bid=185, width=8) for _ in range(3)]
+        unique = [first, quote()]
+        tape = [first, *ambiguous, quote()]
+        self.assertEqual(window(tape, T), window(unique, T))
+
     def test_source_time_and_depth(self):
         for column, value in ((1, T + 1), (1, T - 2 * M - 1), (6, 0), (7, -1), (8, False)):
             last = quote()
@@ -90,6 +109,24 @@ class Repeats(unittest.TestCase):
         again = self.review(M)
         self.assertEqual(again.restricted_until, T + 1801 * M)
         self.assertFalse(self.review(1800 * M, rise=0, widest=6).keep)
+
+    def test_extension_restarts_timer_even_if_recovery_fails(self):
+        for fields in ({"widest": 6}, {"pullback": 2}):
+            with self.subTest(fields=fields):
+                self.state = ReentryReview()
+                self.assertFalse(self.review().keep)
+                again = self.review(100 * M, **fields)
+                self.assertEqual(again.reason, "EXTENDED_AFTER_GAIN")
+                self.assertEqual(again.restricted_until, T + 1900 * M)
+                still = self.review(1800 * M, rise=2, widest=6)
+                self.assertEqual(still.reason, "AWAIT_RECOVERY")
+                self.assertTrue(self.review(1900 * M, rise=2, widest=6).keep)
+
+    def test_non_extension_does_not_prolong_the_restriction(self):
+        self.review()
+        result = self.review(100 * M, net=0, widest=6)
+        self.assertEqual(result.reason, "AWAIT_RECOVERY")
+        self.assertEqual(result.restricted_until, T + 1800 * M)
 
     def test_quiet_flat_probe_needs_recent_evidence(self):
         self.assertTrue(self.review(paid=202, probe=True, silence_us=600_000).keep)

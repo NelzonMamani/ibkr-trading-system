@@ -58,9 +58,9 @@ if book is not None:
     assert result.reason == "EXTENDED_AFTER_GAIN"
 ```
 
-The quote history must be sorted by receipt and scoped to one contract. Skip missing or ambiguous books. The paid limit includes modeled buy slippage. The reviewer first screens discounts of at least 1% below the ask. A supplemental one-share probe with a ceiling 1¢ above the ask also needs a bid change or no gap above 600 ms during the preceding second. Set `one_share_probe=True` only for these probes.
+The quote history must be sorted by receipt and scoped to one contract. Skip missing or ambiguous books. A tie at the latest receipt invalidates the decision. Exclude every update at earlier tied receipts from the three-second history. The paid limit includes modeled buy slippage. The reviewer first screens discounts of at least 1% below the ask. A supplemental one-share probe with a ceiling 1¢ above the ask also needs a bid change or no gap above 600 ms during the preceding second. Set `one_share_probe=True` only for these probes.
 
-A profitable contract enters a 30-minute restriction if the ceiling equals the ask, the bid gained at least 10¢ from the preceding three-second low, and a majority of valid updates had a spread of at least 3¢. During that period, require the bid within 1¢ of its three-second high and every valid spread at most 5¢. A new qualifying extension restarts the timer. A passing review cannot authorize a trade.
+A profitable contract enters a 30-minute restriction if the ceiling equals the ask, the bid gained at least 10¢ from the preceding three-second low, and a majority of valid updates had a spread of at least 3¢. During that period, require the bid within 1¢ of its three-second high and every valid spread at most 5¢. A new qualifying extension restarts the timer even when the spread or pullback fails the recovery check. A passing review cannot authorize a trade.
 
 ### Sensitivity to delayed cancellation
 
