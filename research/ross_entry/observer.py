@@ -122,7 +122,13 @@ def _complete_tape(stream, meta):
         raise ValueError("incomplete callback tape")
 
 
-def _channels(archive, meta, wanted, begin, end):
+def _channels(archive, meta, wanted, begin, end, *, retain_counter_faults=False):
+    """Normalized channels. The recovery-only option retains counter faults.
+
+    Ordinary setup studies keep their existing positive-trade stream. Counter
+    continuity studies must opt in so that zero, stale and invalid observations
+    cannot disappear between otherwise increasing cumulative snapshots.
+    """
     epoch = meta["connection_epoch"]
     channels = {k: ([], [], []) for k in wanted}
     peers = {}
@@ -186,9 +192,11 @@ def _channels(archive, meta, wanted, begin, end):
                     _number(x[k]) for k in ("price", "size_raw", "volume_raw")
                 )
                 identity = (key, mt, p, n, total)
-                if identity in seen or not (
-                    0 <= t - mt <= 2 * M and 0 < p < 1000 and total > 0
-                ):
+                valid = 0 <= t - mt <= 2 * M and 0 < p < 1000 and total > 0
+                if not valid and retain_counter_faults:
+                    tr.append([t, mt, stream, float(p * 100), float(n), float(total), False, False])
+                    continue
+                if identity in seen or not valid:
                     continue
                 seen.add(identity)
                 tr.append(
@@ -203,6 +211,8 @@ def _channels(archive, meta, wanted, begin, end):
                         True,
                     ]
                 )
+            elif field == "rt_volume" and retain_counter_faults:
+                tr.append([t, 0, stream, 0.0, 0.0, 0.0, False, False])
     return channels, peers
 
 
