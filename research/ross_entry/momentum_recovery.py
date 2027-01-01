@@ -4,11 +4,14 @@ This is an offline attention mechanism. It never permits an order, infers a
 fill, or updates stock selection, capital or exit policy. Quote and trade
 rows follow the normalized entry study schema. Prices are integer cents;
 timestamps are received/source UTC microseconds. The caller scopes both
-streams to one date, contract and recording epoch.
+streams to one date, contract and recording epoch. Counter continuity requires
+raw invalid/reset observations to be retained (observer._channels with
+retain_counter_faults=True); a filtered positive-trade tape is insufficient.
 """
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from operator import itemgetter
+from math import isfinite
 from statistics import median
 
 M = 1_000_000
@@ -40,10 +43,17 @@ def _valid_quote(q):
             0 < q[4] < q[5] and min(q[6:8]) > 0)
 
 
+def _whole_counter(value):
+    # Normalized recordings use float(total); accept exact whole shares only.
+    return (type(value) is int and value > 0 or
+            type(value) is float and isfinite(value) and
+            0 < value <= 2**53-1 and value.is_integer())
+
+
 def _valid_trade(q):
     return (len(q) >= 8 and q[7] is True and
-            all(type(q[i]) is int for i in (0, 1, 2, 5)) and
-            0 < q[1] <= q[0] <= q[1] + 2*M and q[5] > 0)
+            all(type(q[i]) is int for i in (0, 1, 2)) and
+            0 < q[1] <= q[0] <= q[1] + 2*M and _whole_counter(q[5]))
 
 
 def _ordered_prefix(rows, now_us):
@@ -146,13 +156,14 @@ def evidence(quotes, trades, *, now_us, previous_quote=None):
         return None
     if any(y[1]<x[1] or y[5]<x[5] for x,y in zip(samples,samples[1:])):
         return None
-    old,recent=obs[1][5]-obs[0][5],obs[2][5]-obs[1][5]
+    first, middle, last = (int(p[5]) for p in obs)
+    old,recent=middle-first,last-middle
     older_elapsed = obs[1][1] - obs[0][1]
     recent_elapsed = obs[2][1] - obs[1][1]
     if min(old, recent, older_elapsed, recent_elapsed) <= 0:
         return None
     ratio = (recent * older_elapsed) / (old * recent_elapsed)
-    return RecoveryEvidence(reset, (now_us-reset)/M, bid,ask,bid-min(bids),bid-max(bids),ratio,obs[-1][5],recent,old,
+    return RecoveryEvidence(reset, (now_us-reset)/M, bid,ask,bid-min(bids),bid-max(bids),ratio,last,recent,old,
                             float(median(widths)-(ask-bid)),float(median(bids[-2:])-median(bids[:2])),
                             float(median([a[6]/(a[6]+a[7])for a in prior])))
 
