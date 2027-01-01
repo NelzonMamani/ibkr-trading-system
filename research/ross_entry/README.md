@@ -35,3 +35,40 @@ The first argument contains inventory.json and replay/ files. Each inventory ent
 | Trade | Receipt, market time, stream, price, size, cumulative volume, trade flag, valid |
 
 The second argument is a gzip CSV with segment, symbol, con_id, frozen_utc, pillar_match, scanner_fresh and quote_valid. Only literal True counts as affirmative. Retain rejections and contract changes so the latest observation can invalidate an earlier selection.
+
+## Optional offline review of repeat entries
+
+Use `reentry.window` and `ReentryReview` for a separate comparison on an already qualified, price-capped schedule. The existing scanner, observer and execution paths do not import this experiment. The rules were selected on historical observations and still require independent validation.
+
+Use one reviewer per chronological replay. Supply all scheduled observations, including those while the portfolio is busy. Use the same trading date and contract ID for the book and the realized balance. Pass cumulative **net** profit for that contract on that date, counting only sales received strictly before the observation. The integer unit is $0.0001. Never use the eventual result of a pending trade. Dates, risk checks, cash, fees and position limits remain the responsibility of the replay.
+
+```python
+from research.ross_entry.reentry import ReentryReview, window
+
+reviewer = ReentryReview()
+quotes = [
+    # Receipt and source times in microseconds. Bid and ask in cents.
+    [38_000_000, 38_000_000, 1, 3, 190, 193, 500, 400, True, False],
+    [39_000_000, 39_000_000, 1, 3, 196, 201, 500, 400, True, False],
+    [40_000_000, 40_000_000, 1, 3, 200, 201, 500, 400, True, False],
+]
+book = window(quotes, 40_000_000)
+if book is not None:
+    result = reviewer.assess("D1", 7, book, paid_limit=201, realized_net=1200)
+    assert result.reason == "EXTENDED_AFTER_GAIN"
+```
+
+The quote history must be sorted by receipt and scoped to one contract. Skip missing or ambiguous books. The paid limit includes modeled buy slippage. The reviewer first screens discounts of at least 1% below the ask. A supplemental one-share probe with a ceiling 1¢ above the ask also needs a bid change or no gap above 600 ms during the preceding second. Set `one_share_probe=True` only for these probes.
+
+A profitable contract enters a 30-minute restriction if the ceiling equals the ask, the bid gained at least 10¢ from the preceding three-second low, and a majority of valid updates had a spread of at least 3¢. During that period, require the bid within 1¢ of its three-second high and every valid spread at most 5¢. A new qualifying extension restarts the timer. A passing review cannot authorize a trade.
+
+### Sensitivity to delayed cancellation
+
+After a modeled miss, `cancellation.possible_late_fill` can flag a displayed offer that met the paid limit and size after an interruption and before a cancellation could take effect. Pass the decision quote followed by subsequent quotes. Use `first_only=True` for a single eligible quote or `False` for a resting price limit. The default checks a 500 ms entry delay on both clocks, a separate 500 ms cancellation delay and a three-second lifetime.
+
+A missing result leaves fill status unconfirmed. A flagged quote is a hypothetical exposure. Keep these diagnostics out of pre-entry features. Compare a separate replay with adverse fills, retaining the original stop, cash checks and any unresolved positions. Only execution reports can confirm actual fills.
+
+```powershell
+python -B -m unittest discover -s tests -p test_ross_reentry.py
+python -B -m unittest discover -s tests -p test_ross_cancellation.py
+```
