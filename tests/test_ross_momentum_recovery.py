@@ -1,5 +1,11 @@
 """Synthetic interruption, recovery and causal evidence tests."""
 import unittest
+import csv
+import io
+import json
+from datetime import datetime, UTC
+from zipfile import ZipFile
+from research.ross_entry.observer import _channels
 from dataclasses import replace
 from research.ross_entry.momentum_recovery import evidence, most_recent_reset, attention_candidate, M
 
@@ -72,6 +78,70 @@ class RecoveryTest(unittest.TestCase):
         x=self.assess()
         self.trades[0][5]=0
         self.assertEqual(x,self.assess())
+
+    def test_normalized_float_counters(self):
+        old=self.assess()
+        for row in self.trades:
+            row[5]=float(row[5])
+        result=self.assess()
+        self.assertEqual(old,result)
+        self.assertIs(type(result.cumulative_shares),int)
+        self.assertIs(type(result.recent_volume),int)
+
+    def test_invalid_numeric_counters_fail_closed(self):
+        old=self.trades[-3][5]
+        for value in (1.5, float('nan'), float('inf'), True, 0.0, -1.0, 2**53*1.0):
+            with self.subTest(value=value):
+                self.trades[-3][5]=value
+                self.assertIsNone(self.assess())
+        self.trades[-3][5]=old
+        self.assertIsNotNone(self.assess())
+
+    def normalized_recordings(self, *, fault=None, retain=False):
+        def stamp(t):
+            return datetime.fromtimestamp(t/M, UTC).isoformat()
+        rows=[]
+        for q in self.quotes:
+            body=dict(epoch=1,stream=q[2],symbol='SYN',con_id=10,second=q[1]//M,
+                      sent=stamp(M),received=stamp(q[0]),bid=q[4]/100,ask=q[5]/100,
+                      bid_size=q[6],ask_size=q[7],id=q[3])
+            rows.append((q[0],q[2],'paired_book',body))
+        for t,mt,stream,price,size,total,single,valid in self.trades:
+            fresh=True
+            if t==124*M:
+                if fault=='zero':
+                    total=0
+                if fault=='stale':
+                    fresh=False
+            rows.append((t,stream,'rt_volume',dict(fresh=fresh,market_ms=mt//1000,
+                         price=price/100,size_raw=size,volume_raw=total,single=single)))
+        rows.sort(key=lambda row:row[0])
+        tape=io.StringIO()
+        writer=csv.writer(tape)
+        writer.writerow("sequence received_utc connection_epoch stream_id symbol con_id requested_utc field value market_data_type feed_conflict broker_error".split())
+        for i,(t,stream,field,body) in enumerate(rows,1):
+            writer.writerow([i,stamp(t),1,stream,'SYN',10,stamp(M),field,json.dumps(body),1,'',''])
+        meta=dict(connection_epoch=1,quote_events=len(rows),quote_events_dropped=0)
+        z=io.BytesIO()
+        with ZipFile(z,'w') as output:
+            output.writestr('focus_bars.jsonl','')
+            output.writestr('quote_events.csv',tape.getvalue())
+        with ZipFile(z) as archive:
+            channels,_=_channels(archive,meta,{('SYN',10)},M,127*M,retain_counter_faults=retain)
+        return channels['SYN',10]
+
+    def test_observer_compatible_counter_types(self):
+        q,_,tr=self.normalized_recordings(retain=True)
+        self.assertTrue(all(type(x[5]) is float for x in tr))
+        self.assertEqual(self.assess(),evidence(q,tr,now_us=126*M))
+
+    def test_observer_recovery_opt_in_preserves_faults(self):
+        for fault in ('zero','stale'):
+            with self.subTest(fault=fault):
+                q,_,tr=self.normalized_recordings(fault=fault,retain=False)
+                self.assertIsNotNone(evidence(q,tr,now_us=126*M))
+                q,_,tr=self.normalized_recordings(fault=fault,retain=True)
+                self.assertIsNone(evidence(q,tr,now_us=126*M))
 
     def test_wrong_trade_stream(self):
         self.trades[-4][2]=9;self.assertIsNone(self.assess())
