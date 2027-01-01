@@ -196,7 +196,9 @@ def _channels(archive, meta, wanted, begin, end, *, retain_counter_faults=False)
                 if not valid and retain_counter_faults:
                     tr.append([t, mt, stream, float(p * 100), float(n), float(total), False, False])
                     continue
-                if identity in seen or not valid:
+                # The ordinary setup tape deduplicates repeated trades.
+                # Recovery continuity must see replays and source regressions.
+                if not valid or (identity in seen and not retain_counter_faults):
                     continue
                 seen.add(identity)
                 tr.append(
