@@ -31,7 +31,9 @@ def assess(*, now_us: int, opening_reference_cents: int, avg_daily_volume: float
            minimum_ratio: float = 1.5, max_spread_cents: int = 2) -> Attention:
     """Alert for relative acceleration, using only known prior observations.
 
-    A 10s/30s rate comparison is not an imbalance or a guarantee of continuation.
+    A rate comparison over the requested 10s/30s windows uses actual source
+    timestamp differences, not assumed window lengths. It is not an imbalance
+    or a guarantee of continuation.
     Caller must provide the previously verified float, prior close, ADV and
     complete preceding bid-high window, all available before now_us.
     """
@@ -62,9 +64,12 @@ def assess(*, now_us: int, opening_reference_cents: int, avg_daily_volume: float
     if any(not 0 <= cut-x.receipt_us <= 10_000_000 for cut,x in zip(cuts,obs)) or not obs[0].receipt_us < obs[1].receipt_us < obs[2].receipt_us:
         return Attention(False, 'STALE_VOLUME')
     old, new = obs[1].cumulative_shares-obs[0].cumulative_shares, obs[2].cumulative_shares-obs[1].cumulative_shares
-    if old <= 0 or new <= 0:
+    old_elapsed = obs[1].source_us - obs[0].source_us
+    new_elapsed = obs[2].source_us - obs[1].source_us
+    if min(old, new, old_elapsed, new_elapsed) <= 0:
         return Attention(False, 'RESET_OR_NO_COMPARISON')
-    ratio, rvol = 3*new/old, recent.cumulative_shares/avg_daily_volume
+    ratio = (new * old_elapsed) / (old * new_elapsed)
+    rvol = recent.cumulative_shares / avg_daily_volume
     if recent.cumulative_shares < minimum_volume or ratio < minimum_ratio or rvol < 2:
         return Attention(False, 'NO_ACCELERATION',ratio,rvol)
     return Attention(True, 'EARLY_MOMENTUM_WATCH',ratio,rvol)
