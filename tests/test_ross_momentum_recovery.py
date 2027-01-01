@@ -115,6 +115,9 @@ class RecoveryTest(unittest.TestCase):
                     fresh=False
             rows.append((t,stream,'rt_volume',dict(fresh=fresh,market_ms=mt//1000,
                          price=price/100,size_raw=size,volume_raw=total,single=single)))
+        if fault=='replay':
+            at,stream,field,body=next(row for row in rows if row[0]==118*M and row[2]=='rt_volume')
+            rows.append((119*M+M//2,stream,field,body))
         rows.sort(key=lambda row:row[0])
         tape=io.StringIO()
         writer=csv.writer(tape)
@@ -136,7 +139,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(self.assess(),evidence(q,tr,now_us=126*M))
 
     def test_observer_recovery_opt_in_preserves_faults(self):
-        for fault in ('zero','stale'):
+        for fault in ('zero','stale','replay'):
             with self.subTest(fault=fault):
                 q,_,tr=self.normalized_recordings(fault=fault,retain=False)
                 self.assertIsNotNone(evidence(q,tr,now_us=126*M))
