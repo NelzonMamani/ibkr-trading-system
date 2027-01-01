@@ -1,6 +1,6 @@
 """Synthetic evidence tests. No broker, real stock symbol, or external data."""
 import unittest
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from research.ross_entry.post_sale_reset import Bar, Quote, SettledPrimarySale, assess_reset, earned_risk_room
 
 M = 1_000_000
@@ -33,8 +33,12 @@ class ResetTests(unittest.TestCase):
         self.assertEqual((r.peak, r.trough, r.risk_room), (108, 98, 2500))
         self.assertTrue(r.latest_bar_reclaimed and r.previous_peak_reclaimed)
         self.assertFalse(r.order_allowed)
-        with self.assertRaises(ValueError):
+        # CPython 3.12 raises ValueError; 3.13 raises TypeError for init=False.
+        with self.assertRaises((ValueError, TypeError)):
             replace(r, order_allowed=True)
+        with self.assertRaises(FrozenInstanceError):
+            r.order_allowed = True
+        self.assertFalse(r.order_allowed)
 
     def test_future_bar_publication(self):
         self.assertIsNone(self.assess(bars=(*self.bars[:-1], replace(self.bars[-1], published_us=self.now+1))))
