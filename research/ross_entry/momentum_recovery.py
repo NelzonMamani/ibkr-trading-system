@@ -90,7 +90,8 @@ def evidence(quotes, trades, *, now_us, previous_quote=None):
 
     Sample five preceding one-second books and the current book. Require four
     distinct source timestamps, rising bids, same subscription, and two
-    positive disjoint four-second cumulative-share changes after the reset.
+    positive disjoint cumulative-share changes after the reset, with a rate
+    normalized by actual source intervals around the four-second cutoffs.
     A volume-rate ratio is not trade direction or a continuation forecast.
     """
     if type(now_us) is not int or now_us <= 0:
@@ -143,9 +144,12 @@ def evidence(quotes, trades, *, now_us, previous_quote=None):
     if any(p[2]!=z[2] for p in samples) or any(y[1]<x[1] or y[5]<x[5] for x,y in zip(samples,samples[1:])):
         return None
     old,recent=obs[1][5]-obs[0][5],obs[2][5]-obs[1][5]
-    if min(old,recent)<=0:
+    older_elapsed = obs[1][1] - obs[0][1]
+    recent_elapsed = obs[2][1] - obs[1][1]
+    if min(old, recent, older_elapsed, recent_elapsed) <= 0:
         return None
-    return RecoveryEvidence(reset, (now_us-reset)/M, bid,ask,bid-min(bids),bid-max(bids),recent/old,obs[-1][5],recent,old,
+    ratio = (recent * older_elapsed) / (old * recent_elapsed)
+    return RecoveryEvidence(reset, (now_us-reset)/M, bid,ask,bid-min(bids),bid-max(bids),ratio,obs[-1][5],recent,old,
                             float(median(widths)-(ask-bid)),float(median(bids[-2:])-median(bids[:2])),
                             float(median([a[6]/(a[6]+a[7])for a in prior])))
 
