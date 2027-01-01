@@ -84,7 +84,10 @@ def component(native, monkeypatch, tmp_path):
     for module in (capture, native_module, market_module, historical, snapshot_module):
         monkeypatch.setattr(module,'datetime',Clock)
     monkeypatch.setattr(reference_module,'get_us_eastern_now',lambda:NOW.astimezone(reference_module.ZoneInfo('America/New_York')))
-    native = native_module.IbkrClient("127.0.0.1",7497,71,0.01,"LIVE",True)
+    # Match this fixture's one-second manager budget. Historical admission
+    # can perform two SQLite transactions before the synthetic SDK callback.
+    # A 10 ms disk deadline can pre-empt the source fault under test.
+    native = native_module.IbkrClient("127.0.0.1",7497,71,1,"LIVE",True)
     native.clientId=71
     native._position_connection_epoch=23
     monkeypatch.setattr(native,'isConnected',lambda:True)
