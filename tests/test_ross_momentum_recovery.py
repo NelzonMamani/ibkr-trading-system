@@ -56,6 +56,23 @@ class RecoveryTest(unittest.TestCase):
         self.quotes[-1][5]=self.quotes[-1][4];self.assertIsNone(self.assess())
     def test_counter_reset(self):
         self.trades[-3][5]=100;self.assertIsNone(self.assess())
+    def test_zero_counter_reset(self):
+        self.trades[-3][5]=0
+        self.assertIsNone(self.assess())
+
+    def test_invalid_counter_in_raw_interval(self):
+        self.trades[-3][7]=False
+        self.assertIsNone(self.assess())
+
+    def test_invalid_latest_counter_after_selected_snapshot(self):
+        self.trades[-1][5]=0
+        self.assertIsNone(self.assess())
+
+    def test_zero_counter_before_comparison_is_ignored(self):
+        x=self.assess()
+        self.trades[0][5]=0
+        self.assertEqual(x,self.assess())
+
     def test_wrong_trade_stream(self):
         self.trades[-4][2]=9;self.assertIsNone(self.assess())
     def test_replaced_subscription(self):
