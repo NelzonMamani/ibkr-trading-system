@@ -818,20 +818,23 @@ class RiskEngine:
         if portfolio_state is not None:
             evaluated_limits["lifecycle_total_exposure"] = float(portfolio_state.total_exposure)
             evaluated_limits["lifecycle_open_positions"] = int(portfolio_state.total_open_positions)
+        if lifecycle_signals is not None and lifecycle_signals.max_drawdown_breached:
+            self.kill_switch.activate("drawdown")
+        # An active kill is authoritative even when lifecycle telemetry is unavailable.
+        if self.kill_switch.active:
+            evaluated_limits["kill_switch_active"] = True
+            evaluated_limits["kill_switch_reason"] = self.kill_switch.reason
+            print(f"[RISK][BLOCKED][KILL_SWITCH] reason={self.kill_switch.reason}")
+            return self._block_for_lifecycle(
+                trade_intent=trade_intent,
+                run_mode=run_mode,
+                evaluated_limits=evaluated_limits,
+                timestamp=timestamp,
+                decision_id=decision_id,
+                reason_code=LIFECYCLE_KILL_SWITCH_ACTIVE,
+                rationale=f"Lifecycle kill switch active: {self.kill_switch.reason}",
+            )
         if lifecycle_signals is not None:
-            if lifecycle_signals.max_drawdown_breached:
-                self.kill_switch.activate("drawdown")
-            if self.kill_switch.active:
-                print(f"[RISK][BLOCKED][KILL_SWITCH] reason={self.kill_switch.reason}")
-                return self._block_for_lifecycle(
-                    trade_intent=trade_intent,
-                    run_mode=run_mode,
-                    evaluated_limits=evaluated_limits,
-                    timestamp=timestamp,
-                    decision_id=decision_id,
-                    reason_code=LIFECYCLE_KILL_SWITCH_ACTIVE,
-                    rationale=f"Lifecycle kill switch active: {self.kill_switch.reason}",
-                )
             if lifecycle_signals.max_drawdown_breached:
                 print("[RISK][BLOCKED][LIFECYCLE] reason=drawdown")
                 return self._block_for_lifecycle(
