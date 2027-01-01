@@ -65,6 +65,19 @@ def mark_at(q, j, t):
     return Mark(*current[4:8], min(x[4] for x in q[lo : j + 1]) - 1, t)
 
 
+def _projected_net(plan, raw_bid):
+    """Net after modeled friction at the worst allowed purchase limit.
+
+    The plan's second field is the unadjusted buy limit, not the paid price.
+    The entry and exit both use the same fixed two-cent stress as offer().
+    This is a price-room estimate, not evidence of a fill or a forecast.
+    """
+    n, limit, *_ = plan
+    paid = limit + adverse(limit, 2)
+    sold = max(1, raw_bid - adverse(raw_bid, 2))
+    return net100(n, paid, sold)
+
+
 def budget(mark, rise, maximum=4):
     # A repeat of the observed rise from the current bid must be enough
     # to sell at a net profit even if the buy takes all available headroom.
@@ -72,10 +85,9 @@ def budget(mark, rise, maximum=4):
     if not 1 <= maximum <= 4 or rise < 0:
         raise ValueError("invalid inputs")
     future = mark.bid + rise
-    sold = max(1, future - adverse(future, 2))
     for pad in range(maximum, 0, -1):
         plan = offer(mark, CASH, pad, 2)
-        if plan and net100(plan[0], plan[1], sold) > 0:
+        if plan and _projected_net(plan, future) > 0:
             return pad
     return 0
 
@@ -86,6 +98,6 @@ def breakeven(mark, pad):
         return None
     for rise in range(1, 201):
         nxt = mark.bid + rise
-        if net100(plan[0], plan[1], nxt - adverse(nxt, 2)) > 0:
+        if _projected_net(plan, nxt) > 0:
             return rise
     raise AssertionError("unusual cost")
