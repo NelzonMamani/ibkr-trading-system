@@ -20,6 +20,28 @@ class RecoveryTest(unittest.TestCase):
     def assess(self):return evidence(self.quotes,self.trades,now_us=126*M)
     def test_recovery(self):
         x=self.assess();self.assertIsNotNone(x);self.assertEqual(x.reset_us,110*M);self.assertEqual(x.recent_rise,5);self.assertEqual(x.volume_rate_ratio,1);self.assertFalse(x.allows_order)
+    def test_unequal_sampling_intervals(self):
+        self.trades=[trade(118,10800),trade(120,11000),trade(126,11200)]
+        x=self.assess()
+        self.assertIsNotNone(x)
+        self.assertAlmostEqual(x.volume_rate_ratio,1/3)
+        self.assertFalse(attention_candidate(replace(x,recent_rise=8)))
+
+    def test_source_elapsed_not_receipt_elapsed(self):
+        self.trades=[trade(118,10000),trade(122,10400),trade(126,11000)]
+        self.trades[1][1]=120*M
+        x=self.assess()
+        self.assertIsNotNone(x)
+        self.assertAlmostEqual(x.volume_rate_ratio,0.5)
+        self.assertFalse(attention_candidate(replace(x,recent_rise=8)))
+
+    def test_duplicate_source_snapshot(self):
+        self.trades=[trade(118,10000),trade(122,10400),trade(124,11000)]
+        # Receipt cutoff freshness allows latest record at t=124, but
+        # its source is identical to the preceding snapshot.
+        self.trades[2][1]=122*M
+        self.assertIsNone(self.assess())
+
     def test_profile_rejects_wide_spread(self):
         x=self.assess();good=replace(x,recent_rise=8)
         self.assertTrue(attention_candidate(good));self.assertFalse(attention_candidate(replace(good,ask=good.bid+4)))
