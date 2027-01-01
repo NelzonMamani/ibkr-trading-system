@@ -18,7 +18,7 @@ day,symbol,slot,opening,high,low,close,volume,session_slots
 2025-01-06,DEMO,0,201,205,199,204,8000,26
 ```
 
-Prices here are also **cents**, including fractional cents. Volume is whole shares. Slot zero starts at the regular open. Include zero-volume slots as recorded. A gap ends the prefix for new alerts. Use a new instrument key after splits or changes in contract identity. Session length is the scheduled number of bars including early closes. Supply data on both sides of the test date.
+Prices here are also **cents**, including fractional cents. Volume is whole shares. Slot zero starts at the regular open. Include zero-volume slots as recorded. A gap ends the prefix for new alerts. Use a new instrument key after splits or changes in contract identity. Dollar thresholds require as-traded prices. When earlier quotes are back-adjusted, include an optional `valid_from` column with the first usable ISO day repeated on every row for that key. The loader skips earlier bars. Exclude histories with unknown price basis. Session length is the scheduled number of bars including early closes. Supply data on both sides of the test date.
 
 ```sh
 python -m research.ross_entry.study_cli bars.csv --minutes 15 --test-from 2025-02-03 --ledger trials.jsonl
@@ -34,9 +34,13 @@ The optional ledger must be a new file. It contains all 504 training comparisons
 
 Each account starts with $2,000 cash. Reserve at most $185 per trade with a $2 modeled stop budget and a one-percent signal-volume ceiling. Gaps can exceed that budget. Hold one at a time, once per instrument per day. Keep proceeds unavailable. Stop the day after three consecutive losses or a $10 loss. The existing fee model charges each side $0.005 per share with a $1 minimum capped at 1% of value. Adverse price movement is at least a cent or ten basis points rounded up per side, plus the stress increment.
 
+## Separate pre-entry forecast
+
+The extra forecast is independent of the rule grid. For each breakout it compares a fixed set of price, range, volume, trend, VWAP and pattern features with earlier isolated entry simulations. Keep the nearest observation per instrument and session, then take at most 24 of these. Require 12 observations over at least three sessions. An unresolved neighbor blocks the estimate. The filter requires positive average net returns at both costs before a shared-account simulation can admit an entry. These averages are estimates from the selected sample and may be poorly calibrated. A skipped entry has no realized profit.
+
 ## Experiment log
 
-The initial four disjoint fifteen-minute evaluation blocks produced 5 wins in 28 completed breakouts and a $19.3514 loss. The fixed entry check produced 4 wins in 22 and a $14.0922 loss. The trailing blend produced 4 in 24 and a $15.4372 loss. A separate five-minute check lost on all three baseline trades. No automatic selection passed the training requirements across the five rounds. The limited watchlist was chosen from previous research, so results are conditional on that universe. No deployment decision follows from these figures.
+A price-basis audit excluded 543 pre-split bars for two instruments. The corrected four disjoint fifteen-minute evaluation blocks produced 4 wins in 26 completed breakouts and a $17.3598 loss. The fixed entry check produced 3 wins in 21 and a $14.1943 loss. The trailing blend produced 4 in 24 and a $14.0773 loss. A separate five-minute check lost on all three baseline trades. In five rounds the automatic selector never qualified a rule. The forecast also abstained throughout. It was added after reviewing the first results and needs fresh evaluation. The watchlist came from previous research, so the results are conditional on that universe. None of these results supports deployment.
 
 The quote timing and discretionary exit checks reproduced the prior private replay. The change in exit choice was concentrated in a single example. Historical reference winners are regression controls. They do not measure future hit rate.
 

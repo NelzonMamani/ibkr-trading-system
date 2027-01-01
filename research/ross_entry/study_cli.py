@@ -6,20 +6,29 @@ from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
+from .forecast import PositiveForecast, fit
 from .momentum_study import Bar, Study, Rule, choose
 
 
 def read_sample(stream, minutes):
     bars, sizes = [], {}
+    starts = {}
     for row in csv.DictReader(stream):
         day = date.fromisoformat(row["day"])
         size = int(row["session_slots"])
         if size != sizes.setdefault(day, size) or not 0 < size <= 390 // minutes:
             raise ValueError("inconsistent session length")
-        bars.append(Bar(day, row["symbol"].strip(), int(row["slot"]),
+        key = row["symbol"].strip()
+        cutoff = row.get("valid_from") or ""
+        if starts.setdefault(key, cutoff) != cutoff:
+            raise ValueError("inconsistent as-traded price boundary")
+        if cutoff and day < date.fromisoformat(cutoff):
+            continue
+        bars.append(Bar(day, key, int(row["slot"]),
                         *(float(row[k]) for k in ("opening", "high", "low", "close")),
                         int(row["volume"])))
-    return Study(bars, minutes, sizes)
+    present = {b.day for b in bars}
+    return Study(bars, minutes, {d: sizes[d] for d in present})
 
 
 def metrics(result):
@@ -49,7 +58,10 @@ def evaluate(study, split, ledger=None):
         return dict(rule=asdict(rule), standard=metrics(study.run(rule, test)),
                     stress=metrics(study.run(rule, test, 2)))
 
-    return dict(train_days=len(train), test_days=len(test), trials=len(trials),
+    forecast = PositiveForecast(fit(study, split), fit(study, split, 2))
+    return dict(forecast=dict(standard=metrics(study.run(forecast, test)),
+                              stress=metrics(study.run(forecast, test, 2))),
+                train_days=len(train), test_days=len(test), trials=len(trials),
                 first_test_day=test[0].isoformat(), baseline=test_rule(Rule()),
                 entry=test_rule(Rule("range", "agreement", .65, "time")),
                 blend=test_rule(Rule("any", "agreement", .65, "trail")),

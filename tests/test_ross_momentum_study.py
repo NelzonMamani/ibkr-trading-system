@@ -116,3 +116,41 @@ class MomentumTest(unittest.TestCase):
             self.assertEqual(len(p.read_text().splitlines()), 504)
             with self.assertRaises(FileExistsError):
                 evaluate(s, split, p)
+
+
+class ForecastTest(unittest.TestCase):
+    def test_as_traded_cutoff(self):
+        header = "day,symbol,slot,opening,high,low,close,volume,session_slots,valid_from\n"
+        row = "2025-01-06,DEMO,0,200,201,199,200,500,26,2025-01-07\n"
+        rows = row + row.replace("01-06", "01-07")
+        sample = read_sample(StringIO(header + rows), 15)
+        self.assertEqual(list(sample.slots), [DAY + timedelta(days=1)])
+        with self.assertRaises(ValueError):
+            read_sample(StringIO(header + rows.replace("07,DEMO", "08,DEMO")
+                                .replace("26,2025-01-07", "26,2025-01-08", 1)), 15)
+
+    def test_future_cannot_change_forecast(self):
+        from research.ross_entry.forecast import PositiveForecast, fit
+        days = [DAY + timedelta(days=j) for j in range(14)]
+        boundary = days[-1]
+        past = [b for d in days[:-1] for b in series(d)]
+        q = Study(past + series(boundary), 5, dict.fromkeys(days, 78))
+        standard = fit(q, boundary)
+        self.assertEqual(standard, fit(Study(past, 5, q.slots), boundary))
+        with self.assertRaises(ValueError):
+            standard.estimate(q.alerts[0])
+        with self.assertRaises(ValueError):
+            PositiveForecast(standard, standard)
+        f = PositiveForecast(standard, fit(q, boundary, 2))
+        self.assertTrue(f.accepts(q.alerts[-1]))
+        self.assertEqual(q.run(f, [boundary]).wins, 1)
+
+    def test_session_limit_and_unresolved_outcomes(self):
+        from research.ross_entry.forecast import History, features
+        a = next(observations(series(), 1))
+        rows = tuple(((DAY - timedelta(days=j), "DEMO"), features(a), 25)
+                     for j in range(1, 13))
+        self.assertIsNone(History(DAY, 0, rows[:4]*5).estimate(a).mean_net_usd)
+        self.assertEqual(History(DAY, 0, rows).estimate(a).win_fraction, 1)
+        broken = rows[1:] + ((rows[0][0], features(a), None),)
+        self.assertIsNone(History(DAY, 0, broken).estimate(a).mean_net_usd)
