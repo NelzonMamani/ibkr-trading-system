@@ -1,6 +1,7 @@
 """Offline probes for demonstrated natural-pass blockers; no transport."""
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -277,17 +278,22 @@ def test_refresh_binds_selected_adv_after_ignored_old_sentinel(monkeypatch):
     from src.market_data.session_pct_change import compute_phase_aware_rvol
     from src.strategies.ross_momentum.policy.contextual_selection import assess
 
-    selected_days = [date(2026, 11, 27) + timedelta(days=index) for index in range(20)]
-    bars = [NS(date="20261126", volume=2**127 - 1)] + [
+    # Keep the bars and their receipt on the same New York calendar date.
+    # Otherwise the fixed 2026 fixture expires under the 35-day contract.
+    now = datetime.now(timezone.utc)
+    cutoff = now.astimezone(ZoneInfo("America/New_York")).date()
+    selected_days = [cutoff - timedelta(days=20 - index) for index in range(20)]
+    sentinel_day = selected_days[0] - timedelta(days=1)
+    bars = [NS(date=sentinel_day.strftime("%Y%m%d"), volume=2**127 - 1)] + [
         NS(date=day.strftime("%Y%m%d"), volume=400000) for day in selected_days
     ]
     before_bars = [(bar.date, bar.volume) for bar in bars]
     average, days = average_daily_bar_volume(
-        bars, 20, now=datetime(2026, 12, 17, 15, tzinfo=timezone.utc))
+        bars, 20, now=now)
     assert (average, days) == (400000, 20)
     assert [(bar.date, bar.volume) for bar in bars] == before_bars
 
-    stamp = datetime.now(timezone.utc).isoformat()
+    stamp = now.isoformat()
     scope = dict(con_id=123, client_id=71, connection_epoch=3, server_version=226,
                  calibration_id="fixture", unit="SHARES")
     history = dict(scope, basis="IBKR_RTH_TRADES_DAILY", request_id=5,
@@ -313,7 +319,7 @@ def test_refresh_binds_selected_adv_after_ignored_old_sentinel(monkeypatch):
     phase = compute_phase_aware_rvol(
         session_label="RTH_MID", session_volume=2000000, avg_volume_20d=average)
     refreshed = dict(
-        context(age=0), quote_request_id=102, quote_received_at_utc=stamp,
+        context(age=0), quote_request_id=102, quote_timestamp_utc=stamp, quote_received_at_utc=stamp,
         session="RTH_MID", volume=2000000, avg_volume_20d=average,
         average_daily_volume_window_days=days, volume_evidence=tick,
         adv20_volume_basis=history,
