@@ -31,3 +31,10 @@ Run isolated synthetic tests from repository root:
     python -m unittest discover -s research/ross_selection/price_expansion -t . -p 'test_*.py'
 
 Run broader repository CI separately before integration.
+
+- `premarket_rail.py`: receipt-clock tracker for an explicitly bounded
+  premarket session. It distinguishes full coverage, partial observed
+  levels, no traded prices and conflicting bars. Late historical callbacks
+  cannot backdate availability. Idle observations supply time coverage but
+  not price extremes. It is a collector/observation building block, not
+  an integrated broker request scheduler or execution signal.
