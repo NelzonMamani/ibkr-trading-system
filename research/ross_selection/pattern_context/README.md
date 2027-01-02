@@ -31,3 +31,10 @@ Run the isolated tests from repository root:
 
 Run broader repository CI separately. Source archives, quote tape and
 private replay ledgers are intentionally excluded.
+
+- `locked_quotes.py`: isolated bounded quarantine classifier for extremely
+  brief locked-book episodes. It does not infer execution, consume a pending
+  order clock, or modify an existing protective stop. The caller must wait
+  for a valid observed recovery and continue ordinary execution validation.
+  Improved exit coverage in replay did not establish positive expectancy,
+  so this is a diagnostic alternative, not an enabled management change.
