@@ -1,0 +1,5 @@
+# Paired callback clock evidence
+
+Standalone read-only prospective capture adapter. Distinguishes source timestamp precision intervals, actual local callback entry receipt/monotonic clock, scope and per-pair sequence. A source interval overlapping a latency deadline is ambiguous, never a confirmed fill. Unknown source clocks are not reconstructed. Raw callback fields are preserved before legacy filtering by the prospective integration contract. Global callback and per-paired-request sequencing serve different purposes; a logged sequence alone does not prove uninterrupted wire delivery.
+
+Collector integration would require sampling both local clocks at actual callback entry, logging the raw paired callback and subscription lifecycle before acceptance/filtering, under a serialized callback contract. The adapter never connects, requests data, writes orders or enables execution. Not wired into production collector or strategy. Synthetic unit tests only; no private recordings, ledgers, account details or models. No recovered historical fills are implied.
